@@ -2086,10 +2086,14 @@ impl Game {
             } else {
                 "Client"
             };
-            let (mut cdoc, map) = replicate::initial_client(
+            let (mut cdoc, mut map) = replicate::initial_client(
                 &server_doc,
                 format!("{} ({label}: {tag})", self.doc.title),
             );
+            let one_way_lag = rustudio_core::rustudio_settings::one_way_lag_s();
+            if one_way_lag > 0.0 {
+                map.set_one_way_lag(one_way_lag);
+            }
             let cs = init_client_core_scripts(&mut cdoc);
             client_docs.push((cdoc, map, cs));
         }
@@ -2104,6 +2108,10 @@ impl Game {
         // One collision-group table for the session: the server's scripts
         // set it, the client's queries and the physics read it. It starts
         // as the place's (a client's: as its server replicated them).
+        let one_way_lag = rustudio_core::rustudio_settings::one_way_lag_s();
+        if one_way_lag > 0.0 {
+            self.info(format!("Simulated RTT: {:.1} ms (one-way {:.1} ms)", one_way_lag * 2000.0, one_way_lag * 1000.0));
+        }
         let groups = rustudio_core::collision_groups::shared_from_place(&self.doc);
         let avatar = if multi_client { None } else { self.account.avatar().cloned() };
         let configure_world = |w: &mut World| {
@@ -2111,6 +2119,7 @@ impl Game {
             w.avatar = avatar.clone();
             w.authority = authority;
             w.sim.fixed = authority.fixed_simulation;
+            w.network_ping = one_way_lag;
             // The session's first replication phase runs before
             // finish_client_phase can set this: a client World that thinks
             // it is fixed-step drains the whole join/streaming backlog
@@ -2478,20 +2487,25 @@ impl Game {
             (num, num as u64, format!("Player{num}"), -(num as i64))
         };
         rustudio_engine::lua_bridge::seed_vm(&side.runtime.lua, 2 + client_id);
+        let one_way_lag = rustudio_core::rustudio_settings::one_way_lag_s();
         if let Some(w) = side.world.as_mut() {
             w.groups = groups;
             w.avatar = None;
             w.authority = authority;
             w.sim.fixed = authority.fixed_simulation;
+            w.network_ping = one_way_lag;
             w.realtime = self.fixed_dt.is_none();
         }
         // Filter out all existing players' private containers (PlayerGui,
         // Backpack, StarterGear, PlayerScripts) from the late-join snapshot.
-        let (mut cdoc, map) = replicate::initial_client_for(
+        let (mut cdoc, mut map) = replicate::initial_client_for(
             &self.doc,
             format!("{} (Play: {name})", self.doc.title),
             Some(Ref::none()),
         );
+        if one_way_lag > 0.0 {
+            map.set_one_way_lag(one_way_lag);
+        }
         let cs = init_client_core_scripts(&mut cdoc);
         let new_idx = client_count;
         if let Some(s) = self.play.as_mut() {
@@ -3700,6 +3714,10 @@ impl Game {
                     .client_world()
                     .map(|w| std::mem::take(&mut w.outbox))
                     .unwrap_or_default();
+                let to_server = match self.play.as_mut() {
+                    Some(s) => s.map.gate_client_remotes(to_server),
+                    None => to_server,
+                };
                 rustudio_engine::runtime::domains::services::perf::remotes(false, &to_server);
                 if std::env::var_os("RUSTUDIO_GUI_DEBUG").is_some() {
                     for m in &to_server {
@@ -10377,5 +10395,73 @@ mod autoplay_sound_tests {
         // Verify the client document is still in front and its DOM didn't leak the 201 instances.
         assert_eq!(game.play.as_ref().unwrap().showing, Side::Client);
         assert_eq!(game.doc.dom.descendants().count(), before_dom);
+    }
+
+    #[test]
+    fn simulated_rtt_delays_round_trip_and_reports_network_ping() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let rs = game.doc.find_child(root, "ReplicatedStorage")
+            .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage")));
+        game.doc.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("PingPong"));
+        game.start_play_joined();
+        assert!(game.is_playing());
+        // Enable 100 ms RTT (50 ms one-way) directly on this session so parallel tests stay isolated.
+        if let Some(s) = game.play.as_mut() {
+            s.map.set_one_way_lag(0.05);
+            for w in [
+                s.server.as_mut().and_then(|x| x.world.as_mut()),
+                s.client.as_mut().and_then(|x| x.world.as_mut()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                w.network_ping = 0.05;
+            }
+        }
+        let ctx = egui::Context::default();
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local re = game:GetService("ReplicatedStorage").PingPong
+                re.OnServerEvent:Connect(function(plr, token)
+                    game:GetService("ReplicatedStorage"):SetAttribute("LastToken", token)
+                    re:FireClient(plr, token)
+                end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local p = game:GetService("Players").LocalPlayer
+                assert(math.abs(p:GetNetworkPing() - 0.05) < 1e-6, "ping=" .. tostring(p:GetNetworkPing()))
+                local re = game:GetService("ReplicatedStorage").PingPong
+                _G.got = nil
+                re.OnClientEvent:Connect(function(token)
+                    _G.got = token
+                    _G.attr = game:GetService("ReplicatedStorage"):GetAttribute("LastToken")
+                end)
+                re:FireServer("hello")
+            "#),
+            None
+        );
+        // 4 frames (66.7 ms < 100 ms RTT): reply must not have arrived yet.
+        for _ in 0..4 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"assert(_G.got == nil, "arrived too early: " .. tostring(_G.got))"#),
+            None
+        );
+        // Advance 4 more frames (total 133 ms > 100 ms RTT): reply + replicated attribute arrive in order.
+        for _ in 0..4 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                assert(_G.got == "hello", "got=" .. tostring(_G.got))
+                assert(_G.attr == "hello", "attr=" .. tostring(_G.attr))
+            "#),
+            None
+        );
     }
 }

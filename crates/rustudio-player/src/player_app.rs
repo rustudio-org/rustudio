@@ -457,6 +457,18 @@ pub fn run() -> eframe::Result<()> {
                     }
                 }
             }
+            "--rtt" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<f64>() {
+                    Ok(ms) if ms.is_finite() && ms >= 0.0 => {
+                        rustudio_core::rustudio_settings::set_rtt_ms(ms);
+                    }
+                    _ => {
+                        eprintln!("--rtt: expected non-negative milliseconds, got {v:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--result" => result = args.next().map(PathBuf::from),
             "--demo" => demo = true,
             "--headless" => headless = true,

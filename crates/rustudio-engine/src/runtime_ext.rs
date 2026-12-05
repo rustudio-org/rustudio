@@ -8099,7 +8099,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             };
             one(inst_value(lua, m)?)
         }
-        "GetNetworkPing" => one(Value::Number(0.0)),
+        "GetNetworkPing" => one(Value::Number(world(lua)?.network_ping)),
         "DistanceFromCharacter" => {
             let p = vec3_arg(args, 1, "DistanceFromCharacter")?;
             let at = character_root(world(lua)?.d(), this);

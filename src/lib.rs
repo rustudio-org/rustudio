@@ -190,6 +190,9 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --audio              with --headless / --no-render: play sound (default silent)
   --fixed-dt DT        deterministic stepping: every frame advances the game by
                        exactly DT (1/60, 0.0166 or 60hz) and frames run as fast
+  --rtt MS             simulate round-trip network latency in milliseconds
+                       (one-way lag = MS/2 on replication and remotes; also
+                       RUSTUDIO_RTT_MS)
                        as the machine allows. Harness times (--key, --luau,
                        --shots, --seconds), os.clock, tick, os.time, time,
                        DateTime.now, task.wait, RunService deltas and
@@ -989,6 +992,18 @@ pub fn run() -> eframe::Result<()> {
                     Some(dt) => fixed_dt = Some(dt),
                     None => {
                         eprintln!("--fixed-dt: can't read {v:?} (1/60, 0.0166 or 60hz)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--rtt" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<f64>() {
+                    Ok(ms) if ms.is_finite() && ms >= 0.0 => {
+                        rustudio_core::rustudio_settings::set_rtt_ms(ms);
+                    }
+                    _ => {
+                        eprintln!("--rtt: expected non-negative milliseconds, got {v:?}");
                         std::process::exit(2);
                     }
                 }

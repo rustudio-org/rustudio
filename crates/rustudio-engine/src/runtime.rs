@@ -199,6 +199,8 @@ pub struct World {
     /// animations) but not waits (Studio 0.746 at 4 fps: delay(1) fired at
     /// time() +0.27). Play sets it; off for fixed-step (deterministic) runs.
     pub realtime: bool,
+    /// Simulated one-way network latency in seconds (Player:GetNetworkPing()).
+    pub network_ping: f64,
     /// Signal fires waiting to be dispatched: (instance, event, args, last
     /// connection id at fire time, deferred re-entrancy depth). Handlers
     /// connected later don't get it.
@@ -943,6 +945,7 @@ impl World {
             outbox: Vec::new(),
             time: 0.0,
             realtime: false,
+            network_ping: 0.0,
             events: Vec::new(),
             now: Vec::new(),
             defer_depth: 0,

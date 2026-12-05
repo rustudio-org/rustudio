@@ -21,7 +21,7 @@
 //! Play and never in the middle of a session.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::RwLock;
 use crate::time::Instant;
 
@@ -1605,6 +1605,35 @@ pub fn clients() -> usize {
         }
     }
     1
+}
+
+/// Simulated round-trip network latency in milliseconds (`--rtt MS` or
+/// `RUSTUDIO_RTT_MS`). Unset = 0 ms (instant in-process delivery).
+static CLI_RTT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub fn set_rtt_ms(ms: f64) {
+    let clamped = if ms.is_finite() && ms > 0.0 { ms } else { 0.0 };
+    CLI_RTT_MS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+pub fn rtt_ms() -> f64 {
+    let bits = CLI_RTT_MS.load(Ordering::Relaxed);
+    if bits != u64::MAX {
+        return f64::from_bits(bits);
+    }
+    if let Ok(v) = std::env::var("RUSTUDIO_RTT_MS") {
+        if let Ok(ms) = v.trim().parse::<f64>() {
+            if ms.is_finite() && ms > 0.0 {
+                return ms;
+            }
+        }
+    }
+    0.0
+}
+
+/// One-way simulated replication & remote lag in seconds (`rtt_ms() / 2000.0`).
+pub fn one_way_lag_s() -> f64 {
+    rtt_ms() / 2000.0
 }
 
 #[cfg(test)]

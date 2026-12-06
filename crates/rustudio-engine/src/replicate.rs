@@ -99,15 +99,20 @@ pub struct RepMap {
     /// `update_streaming` steps from re-enqueuing tens of thousands of
     /// duplicate `RepOp::Parent` ops while the backlog drains).
     queued_arrivals: rustc_hash::FxHashSet<Ref>,
-    /// Server → client remote calls waiting for the replication sent
-    /// before them (and any simulated one-way lag).
+    /// Server → client reliable remote calls waiting for the replication sent
+    /// before them (and any simulated server→client lag).
     held: VecDeque<(u64, f64, RemoteMsg)>,
-    /// Client → server remote calls held by simulated one-way lag.
+    /// Server → client unreliable remote calls held only by simulated lag
+    /// (UnreliableRemoteEvent never stalls behind reliable replication backlog).
+    unreliable_s2c_held: VecDeque<(f64, RemoteMsg)>,
+    /// Client → server remote calls held by simulated client→server lag.
     c2s_held: VecDeque<(f64, RemoteMsg)>,
     /// Accumulated Play simulation time (seconds), advanced by `begin_frame`.
     sim_time: f64,
-    /// Simulated one-way network latency (seconds; RTT / 2).
-    one_way_lag_s: f64,
+    /// Simulated server → client one-way latency (seconds).
+    s2c_lag_s: f64,
+    /// Simulated client → server one-way latency (seconds).
+    c2s_lag_s: f64,
     /// Client Ref properties whose server target hasn't reached the client
     /// yet: server target -> (client instance, property).
     pending_refs: rustc_hash::FxHashMap<Ref, Vec<(Ref, String)>>,
@@ -338,13 +343,28 @@ impl RepMap {
         }
     }
 
-    /// Sets simulated one-way network latency in seconds (RTT / 2).
+    /// Sets symmetric simulated one-way network latency in seconds (RTT / 2).
     pub fn set_one_way_lag(&mut self, secs: f64) {
-        self.one_way_lag_s = if secs.is_finite() && secs > 0.0 { secs } else { 0.0 };
+        self.set_network_lag(secs, secs);
+    }
+
+    /// Sets asymmetric simulated one-way network latency in seconds:
+    /// `s2c_secs` (server → client) and `c2s_secs` (client → server).
+    pub fn set_network_lag(&mut self, s2c_secs: f64, c2s_secs: f64) {
+        self.s2c_lag_s = if s2c_secs.is_finite() && s2c_secs > 0.0 { s2c_secs } else { 0.0 };
+        self.c2s_lag_s = if c2s_secs.is_finite() && c2s_secs > 0.0 { c2s_secs } else { 0.0 };
+    }
+
+    pub fn s2c_lag(&self) -> f64 {
+        self.s2c_lag_s
+    }
+
+    pub fn c2s_lag(&self) -> f64 {
+        self.c2s_lag_s
     }
 
     pub fn one_way_lag(&self) -> f64 {
-        self.one_way_lag_s
+        (self.s2c_lag_s + self.c2s_lag_s) * 0.5
     }
 
     /// Starts a frame's replication budget (`dt`: the frame's length).
@@ -403,8 +423,8 @@ impl RepMap {
                 }
             }
             self.seq += 1;
-            let deliver_at = if self.one_way_lag_s > 0.0 {
-                self.sim_time + self.one_way_lag_s
+            let deliver_at = if self.s2c_lag_s > 0.0 {
+                self.sim_time + self.s2c_lag_s
             } else {
                 0.0
             };
@@ -413,12 +433,12 @@ impl RepMap {
     }
 
     /// The client → server remote calls that may cross now (delayed by
-    /// `one_way_lag_s` when simulated RTT is enabled).
+    /// `c2s_lag_s` when simulated network latency is enabled).
     pub fn gate_client_remotes(&mut self, msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
-        if self.one_way_lag_s <= 0.0 && self.c2s_held.is_empty() {
+        if self.c2s_lag_s <= 0.0 && self.c2s_held.is_empty() {
             return msgs;
         }
-        let deliver_at = self.sim_time + self.one_way_lag_s;
+        let deliver_at = self.sim_time + self.c2s_lag_s;
         for m in msgs {
             self.c2s_held.push_back((deliver_at, m));
         }
@@ -432,22 +452,38 @@ impl RepMap {
         out
     }
 
-    /// The server → client remote calls that may go now: each waits until
-    /// the replication sent before it has been applied (and any simulated lag).
+    /// The server → client remote calls that may go now: reliable calls wait
+    /// until the replication sent before them has been applied (and any
+    /// simulated `s2c_lag_s`); `UnreliableRemoteEvent` calls obey `s2c_lag_s`
+    /// without stalling behind reliable replication backlog.
     pub fn gate_remotes(&mut self, msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
-        if self.one_way_lag_s <= 0.0 && self.queue.is_empty() && self.held.is_empty() {
+        if self.s2c_lag_s <= 0.0
+            && self.queue.is_empty()
+            && self.held.is_empty()
+            && self.unreliable_s2c_held.is_empty()
+        {
             return msgs;
         }
-        let deliver_at = if self.one_way_lag_s > 0.0 {
-            self.sim_time + self.one_way_lag_s
+        let deliver_at = if self.s2c_lag_s > 0.0 {
+            self.sim_time + self.s2c_lag_s
         } else {
             0.0
         };
         for m in msgs {
-            self.held.push_back((self.seq, deliver_at, m));
+            if matches!(m.kind, crate::runtime::RemoteKind::UnreliableEvent) {
+                self.unreliable_s2c_held.push_back((deliver_at, m));
+            } else {
+                self.held.push_back((self.seq, deliver_at, m));
+            }
         }
         let first_waiting = self.queue.front().map(|p| p.seq);
         let mut out = Vec::new();
+        while let Some((at, _)) = self.unreliable_s2c_held.front() {
+            if *at > self.sim_time + 1e-9 {
+                break;
+            }
+            out.push(self.unreliable_s2c_held.pop_front().unwrap().1);
+        }
         while let Some((seq, at, _)) = self.held.front() {
             if first_waiting.is_some_and(|w| w <= *seq) || *at > self.sim_time + 1e-9 {
                 break;
@@ -856,7 +892,7 @@ pub fn apply_immediate_with_deferred(
 pub fn apply_budgeted(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
     map.enqueue(ops);
     let realtime = client.world_mut().is_some_and(|w| w.realtime);
-    let respect_lag = map.one_way_lag_s > 0.0;
+    let respect_lag = map.s2c_lag_s > 0.0;
     drain(server, client, map, realtime && map.frame_budget.is_some(), respect_lag)
 }
 
@@ -1239,7 +1275,7 @@ fn stitch_arrive(server: &Document, client: &Runtime, map: &mut RepMap, r: Ref, 
         w.predicted.client_made.remove(&c);
     }
     if !inst.children().is_empty() {
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: map.sim_time, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
     }
     true
 }
@@ -2668,6 +2704,60 @@ mod tests {
         let after: Option<i64> = c.lua.load(r#"return game:GetService("ReplicatedStorage"):GetAttribute("PingCheck")"#).eval().unwrap();
         assert_eq!(after, Some(42));
         assert_eq!(map.gate_remotes(vec![]).len(), 1);
+        assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
+    }
+
+    /// Asymmetric inbound/outbound lag (`set_network_lag(s2c, c2s)`) delays each
+    /// direction independently, and `UnreliableRemoteEvent` obeys `s2c_lag`
+    /// without stalling behind a reliable replication barrier.
+    #[test]
+    fn asymmetric_lag_and_unreliable_remote_bypass_reliable_barrier() {
+        let (s, c, mut map) = pair();
+        // 20 ms server→client (2 frames at 60 Hz), 60 ms client→server (4 frames).
+        map.set_network_lag(0.02, 0.06);
+        assert!((map.one_way_lag() - 0.04).abs() < 1e-9);
+
+        let reliable = RemoteMsg {
+            inst: Ref::none(),
+            target: None,
+            kind: crate::runtime::RemoteKind::Event,
+            args: Vec::new(),
+        };
+        let unreliable = RemoteMsg {
+            inst: Ref::none(),
+            target: None,
+            kind: crate::runtime::RemoteKind::UnreliableEvent,
+            args: Vec::new(),
+        };
+
+        // Enqueue a replication op that will be held (un-drained) plus both remotes.
+        s.lua.load(r#"game:GetService("ReplicatedStorage"):SetAttribute("Barrier", 1)"#).exec().unwrap();
+        let o = ops(&s);
+        map.enqueue(o);
+        assert!(map.gate_remotes(vec![reliable.clone(), unreliable]).is_empty());
+        assert!(map.gate_client_remotes(vec![reliable]).is_empty());
+
+        // Advance 2 frames (33.3 ms >= 20 ms s2c, < 60 ms c2s) WITHOUT draining replication:
+        // - Unreliable remote releases immediately (not blocked by reliable replication queue).
+        // - Reliable s2c remote stays held behind the undrained replication op.
+        // - c2s remote stays held until 60 ms.
+        map.begin_frame(1.0 / 60.0);
+        map.begin_frame(1.0 / 60.0);
+        let released_s2c = map.gate_remotes(vec![]);
+        assert_eq!(released_s2c.len(), 1);
+        assert!(matches!(released_s2c[0].kind, crate::runtime::RemoteKind::UnreliableEvent));
+        assert!(map.gate_client_remotes(vec![]).is_empty());
+
+        // Draining replication now releases the reliable s2c remote; c2s still waits.
+        sync(&s, &c, &mut map, true);
+        let released_reliable = map.gate_remotes(vec![]);
+        assert_eq!(released_reliable.len(), 1);
+        assert!(matches!(released_reliable[0].kind, crate::runtime::RemoteKind::Event));
+        assert!(map.gate_client_remotes(vec![]).is_empty());
+
+        // Advance 2 more frames (66.7 ms >= 60 ms c2s): c2s remote releases.
+        map.begin_frame(1.0 / 60.0);
+        map.begin_frame(1.0 / 60.0);
         assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
     }
 }

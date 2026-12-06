@@ -61,6 +61,34 @@ mod rollback_tests;
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
 
+/// Resolves simulated `(s2c_lag_s, c2s_lag_s)` one-way latency in seconds.
+/// `--rtt MS` / `RUSTUDIO_RTT_MS` takes precedence (symmetric `RTT / 2`);
+/// otherwise Studio's `NetworkSettings` (`IncomingReplicationLag` plus
+/// `InboundNetworkMinDelayMs` / `OutboundNetworkMinDelayMs`) apply.
+fn configured_network_lag() -> (f64, f64) {
+    let cli_one_way = rustudio_core::rustudio_settings::one_way_lag_s();
+    if cli_one_way > 0.0 {
+        return (cli_one_way, cli_one_way);
+    }
+    let clamp_pos = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let incoming_lag = clamp_pos(rustudio_engine::runtime::domains::settings_host::num(
+        "NetworkSettings",
+        "IncomingReplicationLag",
+        0.0,
+    ));
+    let inbound_ms = clamp_pos(rustudio_engine::runtime::domains::settings_host::num(
+        "NetworkSettings",
+        "InboundNetworkMinDelayMs",
+        0.0,
+    ));
+    let outbound_ms = clamp_pos(rustudio_engine::runtime::domains::settings_host::num(
+        "NetworkSettings",
+        "OutboundNetworkMinDelayMs",
+        0.0,
+    ));
+    (incoming_lag + inbound_ms / 1000.0, incoming_lag + outbound_ms / 1000.0)
+}
+
 /// The player's character (refs are server-side).
 pub struct Character {
     pub model: Ref,
@@ -2090,9 +2118,9 @@ impl Game {
                 &server_doc,
                 format!("{} ({label}: {tag})", self.doc.title),
             );
-            let one_way_lag = rustudio_core::rustudio_settings::one_way_lag_s();
-            if one_way_lag > 0.0 {
-                map.set_one_way_lag(one_way_lag);
+            let (s2c_lag, c2s_lag) = configured_network_lag();
+            if s2c_lag > 0.0 || c2s_lag > 0.0 {
+                map.set_network_lag(s2c_lag, c2s_lag);
             }
             let cs = init_client_core_scripts(&mut cdoc);
             client_docs.push((cdoc, map, cs));
@@ -2108,9 +2136,15 @@ impl Game {
         // One collision-group table for the session: the server's scripts
         // set it, the client's queries and the physics read it. It starts
         // as the place's (a client's: as its server replicated them).
-        let one_way_lag = rustudio_core::rustudio_settings::one_way_lag_s();
-        if one_way_lag > 0.0 {
-            self.info(format!("Simulated RTT: {:.1} ms (one-way {:.1} ms)", one_way_lag * 2000.0, one_way_lag * 1000.0));
+        let (s2c_lag, c2s_lag) = configured_network_lag();
+        let one_way_lag = (s2c_lag + c2s_lag) * 0.5;
+        if s2c_lag > 0.0 || c2s_lag > 0.0 {
+            self.info(format!(
+                "Simulated network latency: RTT {:.1} ms (s2c {:.1} ms, c2s {:.1} ms)",
+                (s2c_lag + c2s_lag) * 1000.0,
+                s2c_lag * 1000.0,
+                c2s_lag * 1000.0,
+            ));
         }
         let groups = rustudio_core::collision_groups::shared_from_place(&self.doc);
         let avatar = if multi_client { None } else { self.account.avatar().cloned() };
@@ -2487,7 +2521,8 @@ impl Game {
             (num, num as u64, format!("Player{num}"), -(num as i64))
         };
         rustudio_engine::lua_bridge::seed_vm(&side.runtime.lua, 2 + client_id);
-        let one_way_lag = rustudio_core::rustudio_settings::one_way_lag_s();
+        let (s2c_lag, c2s_lag) = configured_network_lag();
+        let one_way_lag = (s2c_lag + c2s_lag) * 0.5;
         if let Some(w) = side.world.as_mut() {
             w.groups = groups;
             w.avatar = None;
@@ -2503,8 +2538,8 @@ impl Game {
             format!("{} (Play: {name})", self.doc.title),
             Some(Ref::none()),
         );
-        if one_way_lag > 0.0 {
-            map.set_one_way_lag(one_way_lag);
+        if s2c_lag > 0.0 || c2s_lag > 0.0 {
+            map.set_network_lag(s2c_lag, c2s_lag);
         }
         let cs = init_client_core_scripts(&mut cdoc);
         let new_idx = client_count;
@@ -3754,7 +3789,7 @@ impl Game {
                                 RemoteKind::Event if rustudio_engine::runtime::domains::gui_input::is_engine_msg(&msg.args) => {
                                     rustudio_engine::runtime::domains::gui_input::engine_message(rt, remote, player, &msg.args, &c2s)
                                 }
-                                RemoteKind::Event => rt.deliver_event(
+                                RemoteKind::Event | RemoteKind::UnreliableEvent => rt.deliver_event(
                                     remote,
                                     "OnServerEvent",
                                     Some(player),
@@ -3823,7 +3858,7 @@ impl Game {
                                         rustudio_engine::runtime::domains::web_social::engine_message(rt, remote, Ref::none(), &msg.args, &s2c);
                                     }
                                 }
-                                RemoteKind::Event => {
+                                RemoteKind::Event | RemoteKind::UnreliableEvent => {
                                     if let Some(remote) = m.s2c.get(&msg.inst).copied() {
                                         rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
                                     }

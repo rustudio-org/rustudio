@@ -122,6 +122,9 @@ pub enum Xfer {
 pub enum RemoteKind {
     /// FireServer (→ OnServerEvent) or FireClient/FireAllClients (→ OnClientEvent).
     Event,
+    /// UnreliableRemoteEvent FireServer / FireClient / FireAllClients (obeys
+    /// simulated latency but never stalls behind reliable replication backlog).
+    UnreliableEvent,
     /// InvokeServer with a reply id.
     Invoke(u64),
     /// The server's answer to an invoke: (id, ok).
@@ -6644,10 +6647,15 @@ fn call_method_routed(
             let payload: Vec<Xfer> = args.iter().skip(1).map(|v| export(v, 0)).collect();
             let mut w = world(lua)?;
             if w.has_peer {
+                let kind = if w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent") {
+                    RemoteKind::UnreliableEvent
+                } else {
+                    RemoteKind::Event
+                };
                 w.outbox.push(RemoteMsg {
                     inst: this,
                     target: None,
-                    kind: RemoteKind::Event,
+                    kind,
                     args: payload,
                 });
             }
@@ -6686,10 +6694,15 @@ fn call_method_routed(
                 true
             };
             if w.has_peer && has_recipient {
+                let kind = if w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent") {
+                    RemoteKind::UnreliableEvent
+                } else {
+                    RemoteKind::Event
+                };
                 w.outbox.push(RemoteMsg {
                     inst: this,
                     target,
-                    kind: RemoteKind::Event,
+                    kind,
                     args: payload,
                 });
             }

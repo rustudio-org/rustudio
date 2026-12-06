@@ -190,9 +190,6 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --audio              with --headless / --no-render: play sound (default silent)
   --fixed-dt DT        deterministic stepping: every frame advances the game by
                        exactly DT (1/60, 0.0166 or 60hz) and frames run as fast
-  --rtt MS             simulate round-trip network latency in milliseconds
-                       (one-way lag = MS/2 on replication and remotes; also
-                       RUSTUDIO_RTT_MS)
                        as the machine allows. Harness times (--key, --luau,
                        --shots, --seconds), os.clock, tick, os.time, time,
                        DateTime.now, task.wait, RunService deltas and
@@ -203,6 +200,9 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        assets arrive, table/function addresses in tostring,
                        GUIDs. tick / os.time / os.date / DateTime.now start at
                        2026-01-01 00:00 UTC (RUSTUDIO_EPOCH=SECONDS to change)
+  --rtt MS             simulate round-trip network latency in milliseconds
+                       (one-way lag = MS/2 on replication and remotes; also
+                       RUSTUDIO_RTT_MS)
   --screenshot FILE    draw ~120 frames, save the window as PNG, exit
   --self-test FILE     drive the editor with scripted input, write results, exit
   --shot-after S       with --screenshot: take it S seconds after start

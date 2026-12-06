@@ -86,7 +86,7 @@ fn configured_network_lag() -> (f64, f64) {
         "OutboundNetworkMinDelayMs",
         0.0,
     ));
-    (incoming_lag + inbound_ms / 1000.0, incoming_lag + outbound_ms / 1000.0)
+    (incoming_lag + inbound_ms / 1000.0, outbound_ms / 1000.0)
 }
 
 /// The player's character (refs are server-side).

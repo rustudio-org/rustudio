@@ -48,15 +48,20 @@ pub struct Outcome {
 pub fn window(ctx: &egui::Context, m: &mut Manage, custom: &mut CustomDevices) -> Outcome {
     let mut out = Outcome::default();
     let mut open = true;
+    let screen = ctx.content_rect();
+    let narrow = screen.width() < 650.0;
+    let win_w = if narrow { (screen.width() - 20.0).clamp(260.0, 620.0) } else { 620.0 };
+    let win_h = if narrow { (screen.height() - 40.0).clamp(260.0, 480.0) } else { 440.0 };
     egui::Window::new("Manage devices")
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
-        .default_size(vec2(620.0, 440.0))
+        .default_size(vec2(win_w, win_h))
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_min_size(vec2(620.0, 420.0));
-            ui.horizontal(|ui| {
+            ui.set_min_size(vec2(win_w, (win_h - 20.0).max(200.0)));
+            ui.set_max_size(vec2(win_w, win_h));
+            ui.horizontal_wrapped(|ui| {
                 for b in FORMS {
                     let text = format!("     {}", tab_label(b));
                     let r = ui.selectable_label(m.tab == b, text);
@@ -67,18 +72,27 @@ pub fn window(ctx: &egui::Context, m: &mut Manage, custom: &mut CustomDevices) -
                 }
             });
             ui.separator();
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(210.0);
-                    ui.set_min_height(360.0);
+            if narrow {
+                egui::ScrollArea::vertical().id_salt("devsim_manage_narrow").show(ui, |ui| {
+                    ui.set_width((win_w - 16.0).max(220.0));
                     left_lists(ui, m, custom, &mut out);
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.set_width(380.0);
+                    ui.separator();
                     right_form(ui, m, custom, &mut out);
                 });
-            });
+            } else {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(210.0);
+                        ui.set_min_height(360.0);
+                        left_lists(ui, m, custom, &mut out);
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_width(380.0);
+                        right_form(ui, m, custom, &mut out);
+                    });
+                });
+            }
         });
     if let Some(list) = m.adding.as_mut() {
         let mut keep = true;

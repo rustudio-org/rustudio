@@ -124,9 +124,10 @@ pub fn panel(ui: &mut egui::Ui, sim: &DeviceSim) -> Vec<String> {
     let headset = sim.current().is_some_and(|d| d.button() == FormButton::Headset);
     let layout = sim.pad_layout();
     // The top row: layout dropdown, Edit mappings.
-    let row = Rect::from_min_size(full.min + vec2(9.0, 7.0), vec2(full.width() - 18.0, 26.0));
+    let row = Rect::from_min_size(full.min + vec2(9.0, 7.0), vec2((full.width() - 18.0).max(80.0), 26.0));
     let mut top = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    egui::ComboBox::from_id_salt("devsim_pad_layout").selected_text(layout.label()).width(186.0).show_ui(&mut top, |ui| {
+    let combo_w = (full.width() - 135.0).clamp(110.0, 186.0);
+    egui::ComboBox::from_id_salt("devsim_pad_layout").selected_text(layout.label()).width(combo_w).show_ui(&mut top, |ui| {
         for l in [PadLayout::GenericGamepad, PadLayout::Xbox] {
             if ui.selectable_label(l == layout, l.label()).clicked() {
                 out.push(format!("device_pad_layout:{}", if l == PadLayout::Xbox { "xbox" } else { "generic" }));
@@ -142,8 +143,10 @@ pub fn panel(ui: &mut egui::Ui, sim: &DeviceSim) -> Vec<String> {
     });
     let sep = full.min.y + 39.0;
     ui.painter().hline(full.x_range(), sep, Stroke::new(1.0, theme::divider()));
-    // The gamepad, centred, scaled down when the panel is narrower.
-    let k = (full.width() / DESIGN_WIDTH).min(1.0);
+    // The gamepad, centred, scaled down when the panel is narrower or shorter.
+    let k = (full.width() / DESIGN_WIDTH)
+        .min(((full.height() - DIAGRAM_TOP - 8.0).max(80.0)) / 275.0)
+        .min(1.0);
     let origin = pos2(full.center().x - DESIGN_WIDTH * k / 2.0, full.min.y + DIAGRAM_TOP);
     let at = |p: [f32; 2]| origin + vec2(p[0], p[1] - DIAGRAM_TOP) * k;
     let p = ui.painter_at(full);

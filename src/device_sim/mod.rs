@@ -130,6 +130,7 @@ impl DeviceSim {
             "last_per_form": self.last_per_form,
         });
         rustudio_core::rustudio_settings::set(SETTINGS_KEY, Some(v));
+        rustudio_core::rustudio_settings::flush();
     }
 
     /// A preset or custom device by id.
@@ -268,7 +269,12 @@ impl crate::app::Editor {
             };
             match self.ui_rects.get(key).copied().filter(|_| self.device_sim.shown) {
                 Some(anchor) => {
-                    let (picked, close) = menus::show(ctx, &self.device_sim, anchor, panel.height() - 8.0);
+                    let max_h = if rustudio_core::rustudio_settings::mobile_ui() {
+                        (ctx.content_rect().max.y - anchor.max.y - 16.0).clamp(160.0, 420.0)
+                    } else {
+                        panel.height() - 8.0
+                    };
+                    let (picked, close) = menus::show(ctx, &self.device_sim, anchor, max_h);
                     if close {
                         self.device_sim.popup = None;
                     }
@@ -309,9 +315,17 @@ impl crate::app::Editor {
     pub(crate) fn device_sim_action(&mut self, a: &str) -> bool {
         if a == "device_controller" {
             // The bar's Virtual controller button: opens or closes the
-            // Controller Emulator panel; open, the controller is on.
+            // Controller Emulator panel (or Mobile Drawer); open, the controller is on.
             let on = self.device_sim.toggle_controller();
-            if !self.harness.run.no_ui {
+            if rustudio_core::rustudio_settings::mobile_ui() {
+                if !self.game.is_playing() {
+                    if on {
+                        self.mobile_open_controller_drawer();
+                    } else if self.mobile_ui.open_drawer == Some(crate::mobile_ui::MobileDrawer::Controller) {
+                        self.mobile_ui.open_drawer = None;
+                    }
+                }
+            } else if !self.harness.run.no_ui {
                 self.ui.panel_requests.push((crate::app::Tab::ControllerEmulator, Some(on)));
             }
             return true;
@@ -322,7 +336,12 @@ impl crate::app::Editor {
         }
         let sim = &mut self.device_sim;
         match a {
-            "device_simulator" => sim.shown = !sim.shown,
+            "device_simulator" => {
+                sim.shown = !sim.shown;
+                if !sim.shown {
+                    sim.popup = None;
+                }
+            }
             "device_rotate" => sim.rotate(),
             "device_calibrate" => sim.calibrating = Some(sim.dpi),
             "device_manage" => sim.manage = Some(manage::Manage::new(sim.form())),

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const SHARE_PREFIX: &str = "RSTUI1:";
 
 /// Current schema version.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// Safety caps enforced during import & sanitization.
 pub const MAX_SHARE_INPUT_BYTES: usize = 64 * 1024;
@@ -73,6 +73,7 @@ pub enum MobileAction {
     MultiSelectAdd,
     GridSnap,
     CycleSnapStep,
+    LocalSpace,
     Focus,
     ToggleFlyPad,
     // Quick editing actions
@@ -99,7 +100,9 @@ pub enum MobileAction {
     DrawerAssistant,
     DrawerRigs,
     DrawerProfiler,
+    DrawerController,
     // View / workflow / file
+    DeviceSimulator,
     ManagePlugins,
     ToggleGrid,
     CustomizeUi,
@@ -125,6 +128,7 @@ impl MobileAction {
         Self::MultiSelectAdd,
         Self::GridSnap,
         Self::CycleSnapStep,
+        Self::LocalSpace,
         Self::Focus,
         Self::ToggleFlyPad,
         Self::Duplicate,
@@ -149,6 +153,8 @@ impl MobileAction {
         Self::DrawerAssistant,
         Self::DrawerRigs,
         Self::DrawerProfiler,
+        Self::DrawerController,
+        Self::DeviceSimulator,
         Self::ManagePlugins,
         Self::ToggleGrid,
         Self::CustomizeUi,
@@ -174,6 +180,7 @@ impl MobileAction {
             Self::MultiSelectAdd => "Multi-Add",
             Self::GridSnap => "Grid Snap",
             Self::CycleSnapStep => "Snap Size",
+            Self::LocalSpace => "Local Space",
             Self::Focus => "Focus",
             Self::ToggleFlyPad => "Fly Pad",
             Self::Duplicate => "Duplicate",
@@ -198,6 +205,8 @@ impl MobileAction {
             Self::DrawerAssistant => "AI Assistant",
             Self::DrawerRigs => "Rig Builder",
             Self::DrawerProfiler => "MicroProfiler",
+            Self::DrawerController => "Controller Emulator",
+            Self::DeviceSimulator => "Device Simulator",
             Self::ManagePlugins => "Manage Plugins",
             Self::ToggleGrid => "Floor Grid",
             Self::CustomizeUi => "Customize UI",
@@ -215,6 +224,7 @@ impl MobileAction {
             Self::MultiSelectAdd => "Multi",
             Self::GridSnap => "Snap",
             Self::CycleSnapStep => "Step",
+            Self::LocalSpace => "Local",
             Self::ToggleFlyPad => "Fly",
             Self::Duplicate => "Dupe",
             Self::Intersect => "Isect",
@@ -231,6 +241,8 @@ impl MobileAction {
             Self::DrawerAssistant => "AI",
             Self::DrawerRigs => "Rigs",
             Self::DrawerProfiler => "Perf",
+            Self::DrawerController => "Gamepad",
+            Self::DeviceSimulator => "Device",
             Self::ManagePlugins => "Manage",
             Self::ToggleGrid => "Grid",
             Self::CustomizeUi => "Layout",
@@ -257,6 +269,7 @@ impl MobileAction {
             Self::MultiSelectAdd => "layers-union",
             Self::GridSnap => "magnet",
             Self::CycleSnapStep => "ruler-2",
+            Self::LocalSpace => "cube",
             Self::Focus => "focus-2",
             Self::ToggleFlyPad => "device-gamepad-2",
             Self::Duplicate => "copy",
@@ -281,6 +294,8 @@ impl MobileAction {
             Self::DrawerAssistant => "sparkles",
             Self::DrawerRigs => "user-plus",
             Self::DrawerProfiler => "activity",
+            Self::DrawerController => "rs-virtual-controller",
+            Self::DeviceSimulator => "device-mobile",
             Self::ManagePlugins => "plug",
             Self::ToggleGrid => "grid-dots",
             Self::CustomizeUi => "adjustments",
@@ -301,7 +316,8 @@ impl MobileAction {
             | Self::BoxSelect
             | Self::MultiSelectAdd
             | Self::GridSnap
-            | Self::CycleSnapStep => "Tools",
+            | Self::CycleSnapStep
+            | Self::LocalSpace => "Tools",
             Self::Duplicate
             | Self::Delete
             | Self::Anchor
@@ -326,10 +342,12 @@ impl MobileAction {
             | Self::DrawerAssets
             | Self::DrawerAssistant
             | Self::DrawerRigs
-            | Self::DrawerProfiler => "Panels",
+            | Self::DrawerProfiler
+            | Self::DrawerController => "Panels",
             Self::Focus | Self::ToggleFlyPad | Self::ToggleGrid => "Camera",
             Self::Menu
             | Self::Account
+            | Self::DeviceSimulator
             | Self::ManagePlugins
             | Self::CustomizeUi
             | Self::Save
@@ -755,6 +773,7 @@ impl MobileLayoutConfig {
                                     MobileAction::Separate,
                                 ],
                             },
+                            MenuItem::Action { action: MobileAction::LocalSpace },
                             MenuItem::Action { action: MobileAction::Delete },
                         ],
                     },
@@ -839,6 +858,7 @@ impl MobileLayoutConfig {
                             MobileAction::BoxSelect,
                             MobileAction::GridSnap,
                             MobileAction::CycleSnapStep,
+                            MobileAction::LocalSpace,
                         ],
                     },
                     MenuItem::Dropdown {
@@ -1326,6 +1346,44 @@ impl MobileLayoutConfig {
                 }
             }
         }
+        // v7 -> v8 upgrade: add Local / World Space toggle to the Selection Quick Bar
+        // (and Minimal Dropdowns' Tools dropdown) if the saved layout doesn't already place it.
+        if saved_version < 8
+            && !self.widgets.iter().any(|w| any_bar_contains_action(w, MobileAction::LocalSpace))
+        {
+            if let Some(sel_bar) = self.widget_mut("selection_bar") {
+                if let WidgetKind::Bar { items, .. } = &mut sel_bar.kind {
+                    if items.len() < MAX_ITEMS_PER_BAR {
+                        let insert_at = items
+                            .iter()
+                            .position(|it| matches!(it, MenuItem::Action { action: MobileAction::Delete }))
+                            .unwrap_or(items.len());
+                        items.insert(insert_at, MenuItem::Action { action: MobileAction::LocalSpace });
+                        changed = true;
+                    }
+                }
+            }
+            for w in &mut self.widgets {
+                if let WidgetKind::Bar { items, .. } = &mut w.kind {
+                    for it in items.iter_mut() {
+                        if let MenuItem::Dropdown { items: ditems, .. } = it {
+                            if ditems.contains(&MobileAction::GridSnap)
+                                && !ditems.contains(&MobileAction::LocalSpace)
+                                && ditems.len() < MAX_ITEMS_PER_DROPDOWN
+                            {
+                                let insert_at = ditems
+                                    .iter()
+                                    .position(|a| *a == MobileAction::CycleSnapStep || *a == MobileAction::GridSnap)
+                                    .map(|i| i + 1)
+                                    .unwrap_or(ditems.len());
+                                ditems.insert(insert_at, MobileAction::LocalSpace);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         changed
     }
 
@@ -1358,18 +1416,25 @@ impl MobileLayoutConfig {
     }
 }
 
-fn bar_contains_action(w: &HudWidget, target: MobileAction) -> bool {
-    let WidgetKind::Bar { items, only_when_selected, .. } = &w.kind else {
+fn any_bar_contains_action(w: &HudWidget, target: MobileAction) -> bool {
+    let WidgetKind::Bar { items, .. } = &w.kind else {
         return false;
     };
-    if *only_when_selected {
-        return false;
-    }
     items.iter().any(|it| match it {
         MenuItem::Action { action } => *action == target,
         MenuItem::Dropdown { items, .. } => items.contains(&target),
         MenuItem::Separator => false,
     })
+}
+
+fn bar_contains_action(w: &HudWidget, target: MobileAction) -> bool {
+    let WidgetKind::Bar { only_when_selected, .. } = &w.kind else {
+        return false;
+    };
+    if *only_when_selected {
+        return false;
+    }
+    any_bar_contains_action(w, target)
 }
 
 fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32, clamped: &mut usize) -> f32 {
@@ -1690,5 +1755,27 @@ mod tests {
         ] {
             assert!(bar_contains_action(d, act), "migrated missing {act:?}");
         }
+    }
+
+    #[test]
+    fn local_space_action_present_and_migrates_v7() {
+        let cfg = MobileLayoutConfig::default_ergonomic();
+        let sel = cfg.widget("selection_bar").expect("selection_bar");
+        assert!(any_bar_contains_action(sel, MobileAction::LocalSpace));
+
+        let min = MobileLayoutConfig::preset_minimal_dropdowns();
+        assert!(min.widgets.iter().any(|w| any_bar_contains_action(w, MobileAction::LocalSpace)));
+
+        let mut legacy = cfg.clone();
+        if let Some(sb) = legacy.widget_mut("selection_bar") {
+            if let WidgetKind::Bar { items, .. } = &mut sb.kind {
+                items.retain(|it| !matches!(it, MenuItem::Action { action: MobileAction::LocalSpace }));
+            }
+        }
+        assert!(legacy.migrate_saved(7));
+        let sel_after = legacy.widget("selection_bar").expect("selection_bar");
+        assert!(any_bar_contains_action(sel_after, MobileAction::LocalSpace));
+        // Running v7 migration again when LocalSpace is already present should be a no-op.
+        assert!(!legacy.migrate_saved(7));
     }
 }

@@ -1,6 +1,8 @@
 // This file is part of the Luau programming language and is licensed under MIT License; see LICENSE.txt for details
 #pragma once
 
+#include <stddef.h>
+
 // Can be used to reconfigure visibility/exports for public APIs
 #ifndef LUACODEGEN_API
 #define LUACODEGEN_API extern
@@ -21,3 +23,21 @@ LUACODEGEN_API void luau_codegen_compile(lua_State* L, int idx);
 // module is marked --!native or the function @native, as Roblox does
 // (CodeGen_OnlyNativeModules); a no-op for any other chunk
 LUACODEGEN_API void luau_codegen_compile_native(lua_State* L, int idx);
+
+// rustudio: optional C callback to annotate each bytecode instruction inside IR / native assembly.
+typedef const char* (*lua_CodegenAnnotatorFn)(void* context, int fid, int instpos, size_t* outlen);
+
+// rustudio: generate Luau CodeGen IR and/or native assembly text for the Lua
+// function at `idx` (including inner functions). Free with `luau_codegen_free`.
+LUACODEGEN_API char* luau_codegen_get_assembly(
+    lua_State* L,
+    int idx,
+    int target,
+    int include_ir,
+    int include_asm,
+    int include_ir_types,
+    lua_CodegenAnnotatorFn annotator,
+    void* annotator_ctx,
+    size_t* outsize
+);
+LUACODEGEN_API void luau_codegen_free(char* ptr);

@@ -63,7 +63,7 @@ pub fn mark(what: &str) {
 /// Play's start below) without the full trace.
 pub fn startup_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_os = "android") || cfg!(target_arch = "wasm32") || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some())
+    *ON.get_or_init(|| cfg!(any(target_os = "android", target_os = "ios")) || cfg!(target_arch = "wasm32") || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some())
 }
 
 /// Play's start under way: when it was asked, when the last step ended,

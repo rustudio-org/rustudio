@@ -96,3 +96,43 @@ typedef struct lua_ParseErrorItem
 
 typedef void (*lua_ParseErrorCallback)(void* userdata, const lua_ParseErrorItem* err);
 LUACODE_API void luau_parse_errors(const char* source, size_t size, lua_ParseErrorCallback cb, void* userdata);
+
+// rustudio: compile source into a BytecodeBuilder with dump flags enabled and return
+// the disassembled text, optional source remarks, raw bytecode bytes, and stats.
+enum lua_BytecodeDumpFlags
+{
+    LUAU_DUMP_CODE = 1 << 0,
+    LUAU_DUMP_LINES = 1 << 1,
+    LUAU_DUMP_SOURCE = 1 << 2,
+    LUAU_DUMP_LOCALS = 1 << 3,
+    LUAU_DUMP_REMARKS = 1 << 4,
+    LUAU_DUMP_TYPES = 1 << 5,
+    LUAU_DUMP_CONSTANTS = 1 << 6,
+};
+
+typedef struct lua_BytecodeDumpResult
+{
+    int ok;
+    char* dump;
+    size_t dumpSize;
+    char* remarks;
+    size_t remarksSize;
+    uint8_t* bytecode;
+    size_t bytecodeSize;
+    char* error;
+    size_t errorSize;
+    uint32_t errorLine;
+    uint32_t functionCount;
+    size_t instructionCount;
+    void* annotator;
+} lua_BytecodeDumpResult;
+
+LUACODE_API void luau_compile_dump(
+    const char* source,
+    size_t size,
+    lua_CompileOptions* options,
+    uint32_t dumpFlags,
+    lua_BytecodeDumpResult* out
+);
+LUACODE_API const char* luau_dump_annotate(void* annotator, int fid, int instpos, size_t* outlen);
+LUACODE_API void luau_free_dump(lua_BytecodeDumpResult* res);

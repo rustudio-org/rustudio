@@ -38,7 +38,7 @@ fn detect_locks() -> bool {
     if cfg!(target_os = "macos") || cfg!(target_arch = "wasm32") {
         return true;
     }
-    if cfg!(all(unix, not(target_os = "macos"))) {
+    if cfg!(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))) {
         return wayland_session(
             std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
             std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty()),

@@ -68,6 +68,7 @@ impl Editor {
             "get_tree" => self.mcp_get_tree(a).map(Into::into),
             "get_properties" => self.mcp_get_properties(a).map(Into::into),
             "get_source" => self.mcp_get_source(a).map(Into::into),
+            "get_bytecode" => self.mcp_get_bytecode(a).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
             "screenshot" => Ok(Step::Wait(
@@ -177,7 +178,15 @@ impl Editor {
         let project: Option<String> = None;
         ToolResult::json(&json!({
             "pid": me,
-            "platform": if cfg!(target_arch = "wasm32") { "web" } else { "desktop" },
+            "platform": if cfg!(target_arch = "wasm32") {
+                "web"
+            } else if cfg!(target_os = "ios") {
+                "ios"
+            } else if cfg!(target_os = "android") {
+                "android"
+            } else {
+                "desktop"
+            },
             "title": doc.title,
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
             "roblox_place": doc.cloud.as_ref().map(|o| {
@@ -316,6 +325,204 @@ impl Editor {
             out += &format!("{:5}\t{l}\n", i + 1);
         }
         Ok(ToolResult::text(out))
+    }
+
+    fn mcp_get_bytecode(&self, a: &J) -> R<ToolResult> {
+        use rustudio_engine::bytecode_dump::{self, BytecodeDumpOptions, NativeTarget};
+
+        let (script_label, chunk_name, src) = if let Some(inline) = s(a, "source") {
+            let label = s(a, "path").unwrap_or("<inline>").to_string();
+            let chunk = label.rsplit('.').next().unwrap_or("inline").to_string();
+            (label, chunk, inline.to_string())
+        } else {
+            let p = req(a, "path")?;
+            let r = self.mcp_resolve(p)?;
+            let doc = &self.game.doc;
+            let full = tree::path(doc, r);
+            let name = doc
+                .dom
+                .get_by_ref(r)
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| "Script".to_string());
+            let text = if let Some(buf) = self.scripts.bufs.get(&r) {
+                buf.text.clone()
+            } else if let Some(Variant::String(s)) = doc.prop(r, "Source") {
+                s
+            } else {
+                return Err(format!(
+                    "{full} has no Source (a {})",
+                    doc.class_of(r).map(|c| c.to_string()).unwrap_or_default()
+                ));
+            };
+            (full, name, text)
+        };
+
+        let mode = s(a, "mode").unwrap_or("bytecode");
+        if !matches!(mode, "bytecode" | "remarks" | "ir" | "asm" | "hex") {
+            return Err(format!(
+                "unknown mode \"{mode}\" (expected bytecode, remarks, ir, asm, or hex)"
+            ));
+        }
+
+        let opt_level = num(a, "opt_level").map_or(2, |n| (n.round() as i64).clamp(0, 2) as u8);
+        let debug_level = num(a, "debug_level").map_or(1, |n| (n.round() as i64).clamp(0, 2) as u8);
+        let type_info_level =
+            num(a, "type_info_level").map_or(1, |n| (n.round() as i64).clamp(0, 1) as u8);
+        let target = match s(a, "target").unwrap_or("host") {
+            "host" => NativeTarget::Host,
+            "x64_sysv" => NativeTarget::X64SystemV,
+            "x64_win" => NativeTarget::X64Windows,
+            "arm64" => NativeTarget::Arm64,
+            other => {
+                return Err(format!(
+                    "unknown target \"{other}\" (expected host, x64_sysv, x64_win, or arm64)"
+                ));
+            }
+        };
+
+        let opts = BytecodeDumpOptions {
+            opt_level,
+            debug_level,
+            type_info_level,
+            dump_code: true,
+            dump_lines: true,
+            dump_source: flag(a, "include_source", true),
+            dump_locals: flag(a, "include_locals", false),
+            dump_remarks: flag(a, "include_remarks", true),
+            dump_types: flag(a, "include_types", false),
+            dump_constants: flag(a, "include_constants", false),
+        };
+
+        let o0_insns = if opt_level > 0 {
+            let o0_opts = BytecodeDumpOptions {
+                opt_level: 0,
+                debug_level,
+                type_info_level,
+                dump_code: false,
+                dump_lines: false,
+                dump_source: false,
+                dump_locals: false,
+                dump_remarks: false,
+                dump_types: false,
+                dump_constants: false,
+            };
+            bytecode_dump::compile_dump(&src, &o0_opts)
+                .ok()
+                .map(|o| o.instruction_count)
+        } else {
+            None
+        };
+
+        let compiled = match mode {
+            "bytecode" => bytecode_dump::compile_dump(&src, &opts).map(|out| {
+                let text = out.dump.clone();
+                (out, text)
+            }),
+            "remarks" => {
+                let mut r_opts = opts;
+                r_opts.dump_source = true;
+                r_opts.dump_remarks = true;
+                bytecode_dump::compile_dump(&src, &r_opts).map(|out| {
+                    let text = out.remarks.clone();
+                    (out, text)
+                })
+            }
+            "hex" => bytecode_dump::compile_dump(&src, &opts).map(|out| {
+                let text = bytecode_dump::format_hex_dump(&out.bytecode);
+                (out, text)
+            }),
+            "ir" | "asm" => {
+                let include_ir = mode == "ir";
+                let include_asm = mode == "asm";
+                match bytecode_dump::compile_native_disasm_annotated(
+                    &src,
+                    &opts,
+                    &chunk_name,
+                    target,
+                    include_ir,
+                    include_asm,
+                    opts.dump_types || include_ir,
+                ) {
+                    Ok((out, Ok(text))) => Ok((out, text)),
+                    Ok((_, Err(err))) => return Err(err),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        let (out, raw_text) = match compiled {
+            Ok(v) => v,
+            Err(err) => {
+                return Ok(ToolResult::json(&json!({
+                    "ok": false,
+                    "script": script_label,
+                    "mode": mode,
+                    "opt_level": opt_level,
+                    "error": {
+                        "line": err.line,
+                        "message": err.message,
+                    }
+                })));
+            }
+        };
+
+        // Discover function headers and optionally slice to matching functions.
+        let is_header = |line: &str| {
+            line.starts_with("Function ") || line.starts_with("; function ")
+        };
+        let functions: Vec<&str> = raw_text.lines().filter(|l| is_header(l)).collect();
+
+        let filtered_lines: Vec<&str> = if let Some(fn_q) = s(a, "function").map(str::trim).filter(|q| !q.is_empty()) {
+            let needle = fn_q.to_ascii_lowercase();
+            let mut keep = false;
+            let mut acc = Vec::new();
+            for line in raw_text.lines() {
+                if is_header(line) {
+                    keep = line.to_ascii_lowercase().contains(&needle);
+                }
+                if keep {
+                    acc.push(line);
+                }
+            }
+            acc
+        } else {
+            raw_text.lines().collect()
+        };
+
+        let max_lines = num(a, "max_lines").map_or(400, |n| (n.round() as usize).clamp(1, 10000));
+        let total_lines = filtered_lines.len();
+        let truncated = total_lines > max_lines;
+        let output = filtered_lines
+            .into_iter()
+            .take(max_lines)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut stats = json!({
+            "bytecode_bytes": out.bytecode.len(),
+            "functions": out.function_count,
+            "instructions": out.instruction_count,
+            "compile_us": out.compile_us,
+        });
+        if let Some(o0) = o0_insns {
+            stats["o0_instructions"] = json!(o0);
+            stats["o0_delta"] = json!(out.instruction_count as isize - o0 as isize);
+        }
+
+        Ok(ToolResult::json(&json!({
+            "ok": true,
+            "script": script_label,
+            "mode": mode,
+            "opt_level": opt_level,
+            "debug_level": debug_level,
+            "target": if matches!(mode, "ir" | "asm") { Some(target.label()) } else { None },
+            "stats": stats,
+            "functions": functions,
+            "total_lines": total_lines,
+            "truncated": truncated,
+            "output": output,
+        })))
     }
 
     fn mcp_grep(&self, a: &J) -> R<ToolResult> {
@@ -741,7 +948,13 @@ impl Editor {
         let t = match s(a, "mode").unwrap_or("play") {
             "play" => RunType::Test,
             "run" => RunType::Run,
-            m => return Err(format!("mode must be play or run (not {m:?})")),
+            "server_clients" => {
+                if let Some(n) = a.get("clients").and_then(|v| v.as_u64()) {
+                    self.ui.server_client_count = n.min(8) as u8;
+                }
+                RunType::ServerClients
+            }
+            m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
         };
         self.start_run(t);
         Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
@@ -1951,5 +2164,44 @@ mod tests {
 
         assert!(super::collect_batch_upload_items(&json!({})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_get_bytecode_inline_filter_and_error() {
+        let ctx = egui::Context::default();
+        let app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let src = "--!native\nlocal function add(a: number, b: number): number\n    return a + b\nend\nreturn add(2, 3)\n";
+        let res = app
+            .ed
+            .mcp_get_bytecode(&json!({
+                "source": src,
+                "mode": "bytecode",
+                "opt_level": 2,
+                "function": "add",
+            }))
+            .expect("ok");
+        assert!(!res.is_error);
+        let body: serde_json::Value =
+            serde_json::from_str(res.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert!(body["stats"]["instructions"].as_u64().unwrap() > 0);
+        assert!(body["output"].as_str().unwrap().contains("Function 0 (add):"));
+
+        // Syntax error returns structured ok: false with line number
+        let err_res = app
+            .ed
+            .mcp_get_bytecode(&json!({ "source": "local x = 1\nlocal y = )\n" }))
+            .expect("structured err");
+        let err_body: serde_json::Value =
+            serde_json::from_str(err_res.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err_body["ok"], false);
+        assert_eq!(err_body["error"]["line"], 2);
     }
 }

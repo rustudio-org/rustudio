@@ -3,6 +3,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use rustudio_core::ios_dialog as rfd;
+
 use crate::app::Editor;
 use crate::project::FileKind;
 use crate::project_config::{kind_label, LineEndings, LuaExt, ProjectConfig, SyncRule, KINDS};
@@ -170,6 +173,7 @@ impl Editor {
                 opts.place_id = Some(c.place_id);
                 opts.game_id = Some(c.universe_id);
             }
+            self.game.sync_camera_to_doc();
             match crate::project_export::export(&self.game.doc, &dir, &opts) {
                 Ok(rep) => {
                     self.info(format!(

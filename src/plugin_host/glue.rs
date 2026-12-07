@@ -4,6 +4,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use rustudio_core::ios_dialog as rfd;
+
 use crate::app::{Editor, Level};
 use crate::file_dialog::{Kind, Purpose};
 use crate::plugin_host::native::{NativeHostCtx, NativePluginRequest, NativeViewportCtx};
@@ -81,12 +84,7 @@ impl Editor {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let _ = std::fs::create_dir_all(&dir);
-                        #[cfg(target_os = "macos")]
-                        let _ = std::process::Command::new("open").arg(&dir).spawn();
-                        #[cfg(target_os = "windows")]
-                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-                        #[cfg(all(unix, not(target_os = "macos")))]
-                        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                        let _ = rustudio_core::platform::open_path(&dir);
                     }
                     #[cfg(target_arch = "wasm32")]
                     let _ = dir;
@@ -722,6 +720,10 @@ impl Editor {
                 local_space: self.game.local_space,
                 collisions: self.collisions,
                 join_surfaces: self.join_surfaces,
+                physical_drag: self.physical_drag,
+                part_snap: self.part_snap,
+                use_bounding_boxes: self.use_bounding_boxes,
+                align_dragged: self.align_dragged,
             });
         }
         // GetSelectedRibbonTool reads the editor's tool; while a plugin is

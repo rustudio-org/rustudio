@@ -36,8 +36,23 @@ pub struct Handle {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExtraGizmoHandle {
+    pub touch_id: egui::TouchId,
+    pub handle: Handle,
+    pub start_param: f32,
+    pub last_angle: f32,
+    pub turned: f32,
+    pub start_ring_angle: f32,
+    pub amount: f32,
+    pub amount_base: f32,
+    pub last_good: f32,
+    pub last_pos: Pos2,
+}
+
+#[derive(Debug, Clone)]
 pub struct GizmoDrag {
     undo_parts: Option<Vec<(Ref, Xform, Vec3)>>,
+    undo_attachments: Option<Vec<(Ref, Xform, Xform)>>,
     undo_pivots: Option<Vec<crate::part_drag::PivotSnapshot>>,
     pivots: Vec<crate::part_drag::PivotSnapshot>,
     pub handle: Handle,
@@ -67,6 +82,54 @@ pub struct GizmoDrag {
     /// Collisions: the last amount that didn't overlap anything
     /// (`_lastGoodGeometricTransform`).
     last_good: f32,
+    /// True if any primary or secondary handle in this drag was `Tool::Scale`,
+    /// so `finish_drag` always records `Size` changes even if the Scale handle
+    /// was released before a companion Move/Rotate handle.
+    had_scale: bool,
+    /// Touch ID driving the primary `handle` (`None` for mouse-driven drags).
+    pub primary_touch: Option<egui::TouchId>,
+    /// Last screen position of the primary handle pointer/finger.
+    primary_last_pos: Pos2,
+    /// Optional second handle dragged simultaneously by a second touch finger
+    /// (e.g. both blue Scale handles at once, or two axes at once).
+    pub extra: Option<ExtraGizmoHandle>,
+    /// Physical mode (`DraggerMovementMode.Physical`) IK solver session for Move/Rotate handles.
+    ik: Option<crate::part_drag::IkSession>,
+    /// Original CFrames of all parts moved by IK (including pushed unanchored mechanisms).
+    ik_originals: std::collections::HashMap<Ref, Variant>,
+    /// Outsider joints broken / tracked at drag start (`PartMover._prepareJoints`).
+    prepared_joints: crate::part_drag::PreparedDragJoints,
+    /// Live Join Surfaces face highlights rendered during handle drag.
+    pub joint_highlights: Vec<crate::part_drag::JointHighlight>,
+    /// Studio `SoftSnapper` state for Move and Scale handles (`PartSnapEnabled`).
+    pub soft_snapper: crate::part_drag::SoftSnapper,
+    /// Rebased grid increment origin on Move/Scale handles: resets to the snapped
+    /// distance whenever a Snap-to-Parts soft snap engages so subsequent grid steps
+    /// advance in `move_inc` increments from the snapped position.
+    snap_origin: f32,
+    /// True once any drag motion actually modified a part or attachment.
+    moved: bool,
+}
+
+/// Two-finger pinch-to-scale gesture in main editing (replaces pinch-to-zoom).
+#[derive(Debug, Clone)]
+pub struct PinchScaleDrag {
+    pub touches: (egui::TouchId, egui::TouchId),
+    pub pos: (Pos2, Pos2),
+    pub start_dist: f32,
+    pub start_center: Pos2,
+    pub last_center: Pos2,
+    /// True once finger separation changed enough to lock into uniform scaling.
+    pub engaged: bool,
+    /// True once parallel 2-finger movement locked into camera panning instead.
+    pub locked_pan: bool,
+    pub origin: Vec3,
+    pub axes: Mat3,
+    pub base_extent: f32,
+    pub parts: Vec<(Ref, Xform, Vec3)>,
+    pub(crate) pivots: Vec<crate::part_drag::PivotSnapshot>,
+    pub last_good_factor: f32,
+    pub current_factor: f32,
 }
 
 pub fn fly_boost_at(held: f32) -> f32 {
@@ -274,6 +337,62 @@ struct HoverKey {
     draw_constraints_on_top: bool,
 }
 
+fn enter_obb_normal(
+    ray: &rustudio_core::math::Ray,
+    xf: &Xform,
+    size: Vec3,
+) -> Option<(f32, Vec3)> {
+    let t = ray.enter_obb(xf, size)?;
+    let p = ray.at(t);
+    let local = xf.rot.transpose() * (p - xf.pos);
+    let half = (size * 0.5).max(Vec3::splat(1e-6));
+    let i = (0..3)
+        .max_by(|a, b| (local[*a].abs() / half[*a]).total_cmp(&(local[*b].abs() / half[*b])))
+        .unwrap_or(1);
+    let n = xf.rot.col(i) * local[i].signum();
+    Some((t, n))
+}
+
+/// Exact raycast against a `ScenePart`'s true geometry (matching Studio's viewport
+/// picking: exact Wedge, CornerWedge, Ball, Cylinder, and loaded MeshPart/Union BVH
+/// instead of a full bounding box). Returns `(distance, world_normal)`.
+pub(crate) fn ray_scene_part(
+    doc: &rustudio_core::doc::Document,
+    ray: &rustudio_core::math::Ray,
+    sp: &rustudio_render::scene::ScenePart,
+) -> Option<(f32, Vec3)> {
+    let Some(class) = doc.class_of(sp.r) else {
+        return enter_obb_normal(ray, &sp.xf, sp.size);
+    };
+    if class == "MeshPart" || class.ends_with("Operation") {
+        let gxf = Xform {
+            pos: sp.xf.pos + sp.xf.rot * sp.draw_offset,
+            rot: sp.xf.rot,
+        };
+        ray.hit_obb(&gxf, sp.size)?;
+        if let Some(bvh) = sp
+            .mesh_asset
+            .as_ref()
+            .filter(|a| !a.id.is_empty())
+            .and_then(|a| rustudio_core::mesh_bvh::for_mesh(&a.id))
+        {
+            let inv = gxf.rot.transpose();
+            let size = sp.size.max(Vec3::splat(1e-4));
+            let o = (inv * (ray.origin - gxf.pos)) / size;
+            let dl = (inv * ray.dir) / size;
+            let (t, n) = bvh.ray_normal(o, dl)?;
+            let wn = (gxf.rot * (n / size)).normalize_or_zero();
+            return Some((t, wn));
+        }
+        return enter_obb_normal(ray, &gxf, sp.size);
+    }
+    let kind = rustudio_physics::query_shapes::kind_of(doc, sp.r, &class);
+    if kind != rustudio_physics::query_shapes::BOX {
+        return rustudio_physics::query_shapes::ray_part(&sp.xf, sp.size, kind, ray.origin, ray.dir);
+    }
+    enter_obb_normal(ray, &sp.xf, sp.size)
+}
+
 impl Editor {
     /// All ScreenGui GuiObjects drawn under `p` in the edit view, topmost first.
     pub(crate) fn screen_guis_at(&self, p: Pos2) -> Vec<Ref> {
@@ -326,6 +445,16 @@ impl Editor {
         fly_boost_at(self.fly_held)
     }
 
+    /// Exact raycast against a `ScenePart`'s true geometry (Block, Ball, Cylinder,
+    /// Wedge, CornerWedge, or loaded MeshPart/Union BVH), returning `(distance, world_normal)`.
+    pub(crate) fn ray_part(
+        &self,
+        ray: &rustudio_core::math::Ray,
+        sp: &rustudio_render::scene::ScenePart,
+    ) -> Option<(f32, Vec3)> {
+        ray_scene_part(&self.game.doc, ray, sp)
+    }
+
     /// Distance along a ray to the nearest visible part (locked ones count).
     pub fn ray_distance(&self, ray: &rustudio_core::math::Ray) -> Option<f32> {
         let mut best = f32::INFINITY;
@@ -333,7 +462,7 @@ impl Editor {
             if sp.draw.alpha <= 0.02 {
                 return max_t;
             }
-            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+            if let Some((t, _)) = self.ray_part(ray, sp) {
                 if t > 0.0 && t < max_t {
                     best = t;
                     return t;
@@ -379,7 +508,7 @@ impl Editor {
             if sp.locked {
                 return max_t;
             }
-            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+            if let Some((t, _)) = self.ray_part(&ray, sp) {
                 // Invisible FX volumes are editor targets, independent of physics.
                 // Prefer ordinary visible geometry so a large volume cannot
                 // intercept every click on the scene inside it.
@@ -416,7 +545,7 @@ impl Editor {
         let mut best: Option<(f32, Ref)> = None;
         let mut invisible_host: Option<(f32, Ref)> = None;
         self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
-            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+            if let Some((t, _)) = self.ray_part(&ray, sp) {
                 if sp.draw.alpha < 0.02 {
                     if rustudio_render::effects::is_emitter_host(&self.game.doc, sp.r)
                         && invisible_host.is_none_or(|(bt, _)| t < bt)
@@ -595,16 +724,24 @@ impl Editor {
         Some(((mn + mx) * 0.5, Mat3::IDENTITY, (mx - mn) * 0.5))
     }
 
-    /// Screen-space handle shapes for the active tool.
+    /// Screen-space handle shapes for the active tool, sorted back-to-front by
+    /// camera-space depth so closer handles always paint on top of farther ones
+    /// (never drawing a back-facing up/down handle over a closer horizontal handle).
     fn handles(&self, rect: Rect) -> Vec<(Handle, Vec<Pos2>)> {
-        if self.tool == Tool::Transform {
-            return [Tool::Move, Tool::Scale, Tool::Rotate].into_iter()
-                .flat_map(|tool| self.handles_for_tool(rect, tool)).collect();
-        }
-        self.handles_for_tool(rect, self.tool)
+        let mut with_depth = if self.tool == Tool::Transform {
+            [Tool::Move, Tool::Scale, Tool::Rotate]
+                .into_iter()
+                .flat_map(|tool| self.handles_for_tool_with_depth(rect, tool))
+                .collect()
+        } else {
+            self.handles_for_tool_with_depth(rect, self.tool)
+        };
+        // Farthest (largest depth along camera forward) first, closest last.
+        with_depth.sort_by(|a, b| b.2.total_cmp(&a.2));
+        with_depth.into_iter().map(|(h, pts, _)| (h, pts)).collect()
     }
 
-    fn handles_for_tool(&self, rect: Rect, tool: Tool) -> Vec<(Handle, Vec<Pos2>)> {
+    fn handles_for_tool_with_depth(&self, rect: Rect, tool: Tool) -> Vec<(Handle, Vec<Pos2>, f32)> {
         let mut out = Vec::new();
         if matches!(tool, Tool::Select | Tool::None | Tool::Lock) {
             return out;
@@ -617,6 +754,9 @@ impl Editor {
         let Some((origin, axes, half)) = self.gizmo_frame() else {
             return out;
         };
+        let cam_pos = self.game.cam.pos;
+        let cam_fwd = self.game.cam.forward();
+        let depth_of = |pt: Vec3| (pt - cam_pos).dot(cam_fwd);
         let wpp = self.game.cam.world_per_px(rect, origin);
         let bbox_move = tool == Tool::Move
             && crate::studio_settings::flag("Studio", "Use Bounding Box Move Handles", false);
@@ -635,7 +775,7 @@ impl Editor {
                         if let (Some(a), Some(b)) =
                             (self.game.cam.project(rect, base), self.game.cam.project(rect, tip))
                         {
-                            out.push((Handle { tool, axis, sign }, vec![a, b]));
+                            out.push((Handle { tool, axis, sign }, vec![a, b], depth_of(tip)));
                         }
                     }
                 }
@@ -646,7 +786,7 @@ impl Editor {
                         if let (Some(a), Some(b)) =
                             (self.game.cam.project(rect, base), self.game.cam.project(rect, tip))
                         {
-                            out.push((Handle { tool, axis, sign }, vec![a, b]));
+                            out.push((Handle { tool, axis, sign }, vec![a, b], depth_of(tip)));
                         }
                     }
                 }
@@ -668,6 +808,7 @@ impl Editor {
                                 sign: 1.0,
                             },
                             pts,
+                            depth_of(origin),
                         ));
                     }
                 }
@@ -678,9 +819,21 @@ impl Editor {
     }
 
     fn handle_at(&self, rect: Rect, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        self.handle_at_excluding(rect, handles, p, None)
+    }
+
+    fn handle_at_excluding(
+        &self,
+        rect: Rect,
+        handles: &[(Handle, Vec<Pos2>)],
+        p: Pos2,
+        exclude: Option<Handle>,
+    ) -> Option<Handle> {
+        let touch = cfg!(target_os = "android")
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
         let hit_px = if touch {
-            mech::GIZMO_HIT_PX.max(32.0)
+            mech::GIZMO_HIT_PX.max(43.2)
         } else {
             mech::GIZMO_HIT_PX
         };
@@ -696,31 +849,41 @@ impl Editor {
         // Tight hit half-width on Move arrow shafts (drawn 6 px wide) so
         // clicking the part body between arrows starts a free drag, while the
         // 24 px arrowhead keeps the full `hit_px` grab radius.
-        let shaft_hit_px = if touch { 18.0 } else { 8.0 };
-        let scale_bonus = if touch { 12.0 } else { 8.0 };
-        let mut best: Option<(f32, Handle)> = None;
-        for (h, pts) in handles {
-            let d = match h.tool {
+        let shaft_hit_px = if touch { 21.6 } else { 9.6 };
+        let scale_bonus = if touch { 14.4 } else { 9.6 };
+        // `handles` is sorted back-to-front (higher index = closer to camera).
+        // If the pointer is directly inside a handle's drawn visual, the frontmost
+        // such handle wins so tapping overlapping handles picks the one on top.
+        let mut best_direct: Option<Handle> = None;
+        let mut best: Option<(f32, usize, Handle)> = None;
+        for (idx, (h, pts)) in handles.iter().enumerate() {
+            if exclude == Some(*h) {
+                continue;
+            }
+            let (d, direct) = match h.tool {
                 Tool::Scale => {
-                    let dist = (pts[1] - p).length() - scale_bonus;
-                    if dist < hit_px { Some(dist) } else { None }
+                    let raw = (pts[1] - p).length();
+                    let dist = raw - scale_bonus;
+                    (if dist < hit_px { Some(dist) } else { None }, raw <= 15.0)
                 }
                 Tool::Move => {
                     if in_center_zone {
-                        None
+                        (None, false)
                     } else {
-                        move_handle_hit(pts[0], pts[1], p, shaft_hit_px, hit_px)
+                        let hit = move_handle_hit(pts[0], pts[1], p, shaft_hit_px, hit_px);
+                        let direct = move_handle_hit(pts[0], pts[1], p, 6.0, 14.0).is_some();
+                        (hit, direct)
                     }
                 }
                 Tool::Rotate => {
                     if in_center_zone {
-                        None
+                        (None, false)
                     } else {
                         let dist = pts
                             .windows(2)
                             .map(|w| dist_to_segment(p, w[0], w[1]))
                             .fold(f32::MAX, f32::min);
-                        if dist < hit_px { Some(dist) } else { None }
+                        (if dist < hit_px { Some(dist) } else { None }, dist <= 6.0)
                     }
                 }
                 _ => {
@@ -728,20 +891,66 @@ impl Editor {
                         .windows(2)
                         .map(|w| dist_to_segment(p, w[0], w[1]))
                         .fold(f32::MAX, f32::min);
-                    if dist < hit_px { Some(dist) } else { None }
+                    (if dist < hit_px { Some(dist) } else { None }, false)
                 }
             };
+            if direct {
+                best_direct = Some(*h);
+            }
             if let Some(d) = d {
-                if best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, *h));
+                // Prefer closer 2D distance; break near-ties (within 4 px) in
+                // favor of the handle closer to the camera (higher `idx`).
+                let better = match best {
+                    None => true,
+                    Some((bd, bidx, _)) => d < bd - 4.0 || ((d - bd).abs() <= 4.0 && idx > bidx),
+                };
+                if better {
+                    best = Some((d, idx, *h));
                 }
             }
         }
-        best.map(|b| b.1)
+        best_direct.or_else(|| best.map(|b| b.2))
     }
 
     pub(crate) fn start_drag(&mut self, rect: Rect, handle: Handle, p: Pos2) {
-        let Some((origin, axes, _)) = self.gizmo_frame() else {
+        self.start_drag_with_touch(rect, handle, p, None);
+    }
+
+    fn compute_ring_angle(&self, rect: Rect, origin: Vec3, axes: Mat3, handle: Handle, p: Pos2) -> f32 {
+        if handle.tool != Tool::Rotate {
+            return 0.0;
+        }
+        let ray = self.game.cam.ray(rect, p);
+        let axis = axes.col(handle.axis);
+        let u = axes.col((handle.axis + 1) % 3);
+        let v = axes.col((handle.axis + 2) % 3);
+        let denom = ray.dir.dot(axis);
+        if denom.abs() > 1e-4 {
+            let t = (origin - ray.origin).dot(axis) / denom;
+            let hit = ray.origin + ray.dir * t - origin;
+            hit.dot(v).atan2(hit.dot(u))
+        } else {
+            let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+            (0..96)
+                .filter_map(|i| {
+                    let a = i as f32 / 96.0 * std::f32::consts::TAU;
+                    let pt = self.game.cam.project(rect, origin + (u * a.cos() + v * a.sin()) * radius)?;
+                    Some((a, (pt - p).length_sq()))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(a, _)| a)
+                .unwrap_or(0.0)
+        }
+    }
+
+    pub(crate) fn start_drag_with_touch(
+        &mut self,
+        rect: Rect,
+        handle: Handle,
+        p: Pos2,
+        touch_id: Option<egui::TouchId>,
+    ) {
+        let Some((origin, axes, box_half)) = self.gizmo_frame() else {
             return;
         };
         crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
@@ -782,32 +991,34 @@ impl Editor {
         let start_param = ray.closest_on_line(origin, dir).unwrap_or(0.0);
         let center_px = self.game.cam.project(rect, origin).unwrap_or(p);
         let last_angle = (p.y - center_px.y).atan2(p.x - center_px.x);
-        let start_ring_angle = if handle.tool == Tool::Rotate {
-            let axis = axes.col(handle.axis);
-            let u = axes.col((handle.axis + 1) % 3);
-            let v = axes.col((handle.axis + 2) % 3);
-            let denom = ray.dir.dot(axis);
-            if denom.abs() > 1e-4 {
-                let t = (origin - ray.origin).dot(axis) / denom;
-                let hit = ray.origin + ray.dir * t - origin;
-                hit.dot(v).atan2(hit.dot(u))
-            } else {
-                let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
-                (0..96)
-                    .filter_map(|i| {
-                        let a = i as f32 / 96.0 * std::f32::consts::TAU;
-                        let pt = self.game.cam.project(rect, origin + (u * a.cos() + v * a.sin()) * radius)?;
-                        Some((a, (pt - p).length_sq()))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(a, _)| a)
-                    .unwrap_or(0.0)
-            }
+        let start_ring_angle = self.compute_ring_angle(rect, origin, axes, handle, p);
+        let part_refs_vec: Vec<Ref> = parts.iter().map(|(r, _, _)| *r).collect();
+        let use_ik = self.physical_drag
+            && matches!(handle.tool, Tool::Move | Tool::Rotate)
+            && !part_refs_vec.is_empty();
+        let prepared_joints = self.prepare_drag_joints(&part_refs_vec, !use_ik);
+        let ik = if use_ik {
+            Some(crate::part_drag::IkSession::new(
+                rustudio_physics::ik::IkDragger::new(&self.game.doc, &part_refs_vec, origin),
+            ))
         } else {
-            0.0
+            None
         };
+        let mut soft_snapper = crate::part_drag::SoftSnapper::default();
+        if matches!(handle.tool, Tool::Move | Tool::Scale) && !self.collisions && !parts.is_empty() {
+            let carried: std::collections::HashSet<Ref> = part_refs_vec.iter().copied().collect();
+            soft_snapper.snaps = self.compute_axis_soft_snaps(
+                origin,
+                axes,
+                box_half * 2.0,
+                dir,
+                &carried,
+                handle.tool == Tool::Scale,
+            );
+        }
         self.drag = Some(GizmoDrag {
             undo_parts: None,
+            undo_attachments: None,
             undo_pivots: None,
             pivots: crate::part_drag::selected_model_pivots(&self.game.doc),
             handle,
@@ -824,7 +1035,474 @@ impl Editor {
             amount_base: 0.0,
             scale_mods: None,
             last_good: 0.0,
+            had_scale: handle.tool == Tool::Scale,
+            primary_touch: touch_id,
+            primary_last_pos: p,
+            extra: None,
+            ik,
+            ik_originals: std::collections::HashMap::new(),
+            prepared_joints,
+            joint_highlights: Vec::new(),
+            soft_snapper,
+            snap_origin: 0.0,
+            moved: false,
         });
+    }
+
+    /// Rebase the active gizmo drag's working snapshot onto the live document
+    /// while preserving the original pre-drag undo baseline. Used when adding
+    /// or releasing a second simultaneous touch handle so transitions never jump.
+    fn rebase_drag_live(&mut self, rect: Rect) {
+        let live_frame = self.gizmo_frame();
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        if drag.undo_parts.is_none() {
+            drag.undo_parts = Some(drag.parts.clone());
+        }
+        if drag.undo_attachments.is_none() {
+            drag.undo_attachments = Some(drag.attachments.clone());
+        }
+        if drag.undo_pivots.is_none() {
+            drag.undo_pivots = Some(drag.pivots.clone());
+        }
+        for (r, xf, size) in &mut drag.parts {
+            if let Some(inst) = self.game.doc.dom.get_by_ref(*r) {
+                if let Some(Variant::CFrame(cf)) = inst.properties.get(&ustr("CFrame")) {
+                    *xf = Xform::from_cframe(cf);
+                }
+                if let Some(Variant::Vector3(v)) = inst.properties.get(&ustr("Size")) {
+                    *size = rustudio_core::math::v3(*v);
+                }
+            }
+        }
+        for (r, world, parent) in &mut drag.attachments {
+            if let Some(w) = rustudio_core::attachment::world(&self.game.doc, *r, true) {
+                *world = w;
+            }
+            if let Some(p) = rustudio_core::attachment::parent(&self.game.doc, *r, true) {
+                *parent = p;
+            }
+        }
+        drag.pivots = crate::part_drag::selected_model_pivots(&self.game.doc);
+        if let Some((origin, axes, _)) = live_frame {
+            drag.origin = origin;
+            drag.axes = axes;
+        }
+        let origin = drag.origin;
+        let axes = drag.axes;
+        let handle = drag.handle;
+        let p = drag.primary_last_pos;
+        let ray = self.game.cam.ray(rect, p);
+        let dir = axes.col(handle.axis) * handle.sign;
+        drag.start_param = ray.closest_on_line(origin, dir).unwrap_or(0.0);
+        drag.center_px = self.game.cam.project(rect, origin).unwrap_or(p);
+        drag.last_angle = (p.y - drag.center_px.y).atan2(p.x - drag.center_px.x);
+        drag.turned = 0.0;
+        drag.amount_base += drag.last_good;
+        drag.last_good = 0.0;
+        let ring = self.compute_ring_angle(rect, origin, axes, handle, p);
+        if let Some(drag) = self.drag.as_mut() {
+            drag.start_ring_angle = ring;
+        }
+    }
+
+    /// Attach a second simultaneous gizmo handle to the active drag (e.g. two
+    /// opposite blue Scale handles, or two axes at once).
+    pub(crate) fn attach_second_gizmo(
+        &mut self,
+        rect: Rect,
+        handle2: Handle,
+        touch_id: egui::TouchId,
+        p2: Pos2,
+    ) {
+        if self.drag.is_none() {
+            return;
+        }
+        self.rebase_drag_live(rect);
+        let Some((origin, axes, center_px)) = self
+            .drag
+            .as_ref()
+            .map(|d| (d.origin, d.axes, d.center_px))
+        else {
+            return;
+        };
+        let ray = self.game.cam.ray(rect, p2);
+        let dir = axes.col(handle2.axis) * handle2.sign;
+        let start_param = ray.closest_on_line(origin, dir).unwrap_or(0.0);
+        let last_angle = (p2.y - center_px.y).atan2(p2.x - center_px.x);
+        let start_ring_angle = self.compute_ring_angle(rect, origin, axes, handle2, p2);
+        if let Some(drag) = self.drag.as_mut() {
+            if handle2.tool == Tool::Scale {
+                drag.had_scale = true;
+            }
+            drag.extra = Some(ExtraGizmoHandle {
+                touch_id,
+                handle: handle2,
+                start_param,
+                last_angle,
+                turned: 0.0,
+                start_ring_angle,
+                amount: 0.0,
+                amount_base: 0.0,
+                last_good: 0.0,
+                last_pos: p2,
+            });
+        }
+        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+    }
+
+    /// Release one touch finger from a touch-driven gizmo drag; if another
+    /// gizmo finger is still down, seamlessly continue dragging with it.
+    pub(crate) fn release_gizmo_touch(&mut self, rect: Rect, touch_id: egui::TouchId) {
+        let Some((is_primary, is_extra)) = self.drag.as_ref().map(|d| {
+            (
+                d.primary_touch == Some(touch_id),
+                d.extra.as_ref().is_some_and(|e| e.touch_id == touch_id),
+            )
+        }) else {
+            return;
+        };
+        if is_extra {
+            if let Some(d) = self.drag.as_mut() {
+                d.extra = None;
+            }
+            self.rebase_drag_live(rect);
+        } else if is_primary {
+            let promoted = self.drag.as_mut().and_then(|d| {
+                let ex = d.extra.take()?;
+                d.handle = ex.handle;
+                d.primary_touch = Some(ex.touch_id);
+                d.primary_last_pos = ex.last_pos;
+                d.amount = ex.amount;
+                d.amount_base = ex.amount_base;
+                d.last_good = ex.last_good;
+                d.turned = ex.turned;
+                d.start_ring_angle = ex.start_ring_angle;
+                Some(())
+            });
+            if promoted.is_some() {
+                self.rebase_drag_live(rect);
+            } else {
+                self.finish_drag();
+            }
+        }
+    }
+
+    /// Update a simultaneous 2-gizmo touch drag using both fingers' live positions.
+    pub(crate) fn update_dual_gizmo_drag(
+        &mut self,
+        rect: Rect,
+        symmetric: bool,
+        uniform: bool,
+        no_snap: bool,
+    ) {
+        let move_inc = if self.game.snap_move && !no_snap && self.game.move_inc > 0.0 {
+            self.game.move_inc
+        } else {
+            0.0
+        };
+        let rotate_inc = if self.game.snap_rotate && !no_snap && self.game.rotate_inc > 0.0 {
+            self.game.rotate_inc
+        } else {
+            0.0
+        };
+        let Some((h1, p1, h2, p2, origin, axes, center_px)) = self.drag.as_ref().and_then(|d| {
+            let ex = d.extra.as_ref()?;
+            Some((d.handle, d.primary_last_pos, ex.handle, ex.last_pos, d.origin, d.axes, d.center_px))
+        }) else {
+            return;
+        };
+        let dir1 = axes.col(h1.axis) * h1.sign;
+        let dir2 = axes.col(h2.axis) * h2.sign;
+        let ray1 = self.game.cam.ray(rect, p1);
+        let ray2 = self.game.cam.ray(rect, p2);
+        let cam_pos = self.game.cam.pos;
+
+        let Some(drag) = self.drag.as_mut() else { return };
+        let wanted1 = match h1.tool {
+            Tool::Move => {
+                let Some(t) = ray1.closest_on_line(origin, dir1) else { return };
+                snap(t - drag.start_param, move_inc)
+            }
+            Tool::Scale => {
+                let Some(t) = ray1.closest_on_line(origin, dir1) else { return };
+                let raw_delta = t - drag.start_param;
+                if let Some(extent) = drag_scale_extent_for(drag, h1.axis, dir1, uniform) {
+                    crate::part_drag::snap_scale_delta(extent, raw_delta, move_inc, false)
+                } else {
+                    snap(raw_delta, move_inc)
+                }
+            }
+            Tool::Rotate => {
+                let a = (p1.y - center_px.y).atan2(p1.x - center_px.x);
+                let pi = std::f32::consts::PI;
+                drag.turned += (a - drag.last_angle + pi).rem_euclid(2.0 * pi) - pi;
+                drag.last_angle = a;
+                let axis = axes.col(h1.axis);
+                let mut deg = drag.turned.to_degrees();
+                if axis.dot(cam_pos - origin) > 0.0 {
+                    deg = -deg;
+                }
+                snap(deg, rotate_inc)
+            }
+            Tool::Select | Tool::None | Tool::Transform | Tool::Lock => return,
+        };
+        let ext2 = if h2.tool == Tool::Scale {
+            drag_scale_extent_for(drag, h2.axis, dir2, uniform)
+        } else {
+            None
+        };
+        let Some(ex) = drag.extra.as_mut() else { return };
+        let wanted2 = match h2.tool {
+            Tool::Move => {
+                let Some(t) = ray2.closest_on_line(origin, dir2) else { return };
+                snap(t - ex.start_param, move_inc)
+            }
+            Tool::Scale => {
+                let Some(t) = ray2.closest_on_line(origin, dir2) else { return };
+                let raw_delta = t - ex.start_param;
+                if let Some(extent) = ext2 {
+                    crate::part_drag::snap_scale_delta(extent, raw_delta, move_inc, false)
+                } else {
+                    snap(raw_delta, move_inc)
+                }
+            }
+            Tool::Rotate => {
+                let a = (p2.y - center_px.y).atan2(p2.x - center_px.x);
+                let pi = std::f32::consts::PI;
+                ex.turned += (a - ex.last_angle + pi).rem_euclid(2.0 * pi) - pi;
+                ex.last_angle = a;
+                let axis = axes.col(h2.axis);
+                let mut deg = ex.turned.to_degrees();
+                if axis.dot(cam_pos - origin) > 0.0 {
+                    deg = -deg;
+                }
+                snap(deg, rotate_inc)
+            }
+            Tool::Select | Tool::None | Tool::Transform | Tool::Lock => return,
+        };
+
+        let prev1 = drag.amount;
+        let prev2 = ex.amount;
+        let base1 = drag.amount_base;
+        let base2 = ex.amount_base;
+        let last1 = drag.last_good;
+        let last2 = ex.last_good;
+        let drag_snap = drag.clone();
+        let make = |d1: f32, d2: f32| gizmo_updates_pair(&drag_snap, h2, d1, d2, symmetric, uniform);
+
+        let (amount1, amount2) = if self.collisions {
+            let alpha = crate::part_drag::safe_amount(0.0, 1.0, 1e-3, |t| {
+                let d1 = last1 + (wanted1 - last1) * t;
+                let d2 = last2 + (wanted2 - last2) * t;
+                self.overlaps_others(&make(d1, d2))
+            });
+            (last1 + (wanted1 - last1) * alpha, last2 + (wanted2 - last2) * alpha)
+        } else {
+            (wanted1, wanted2)
+        };
+
+        let total1 = base1 + amount1;
+        let total2 = base2 + amount2;
+        let snapped1 = match h1.tool {
+            Tool::Move | Tool::Scale => move_inc > 0.0,
+            Tool::Rotate => rotate_inc > 0.0,
+            _ => false,
+        };
+        let snapped2 = match h2.tool {
+            Tool::Move | Tool::Scale => move_inc > 0.0,
+            Tool::Rotate => rotate_inc > 0.0,
+            _ => false,
+        };
+        if (snapped1 && (total1 - prev1).abs() > 1e-3) || (snapped2 && (total2 - prev2).abs() > 1e-3) {
+            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+        }
+        if let Some(d) = self.drag.as_mut() {
+            d.amount = total1;
+            d.last_good = amount1;
+            if let Some(e) = d.extra.as_mut() {
+                e.amount = total2;
+                e.last_good = amount2;
+            }
+        }
+        let updates = make(amount1, amount2);
+        let any_scale = h1.tool == Tool::Scale || h2.tool == Tool::Scale;
+        if !any_scale {
+            if let (Some((_, old, _)), Some((_, new, _))) = (drag_snap.parts.first(), updates.first()) {
+                let rot = new.rot * old.rot.transpose();
+                crate::part_drag::apply_model_pivots(
+                    &mut self.game.doc,
+                    &drag_snap.pivots,
+                    Xform { pos: new.pos - rot * old.pos, rot },
+                );
+            }
+        }
+        for (r, xf, size) in updates {
+            self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
+            if any_scale {
+                self.game.doc.set_prop_live(r, ustr("Size"), Variant::Vector3(rustudio_core::math::rv3(size)));
+            }
+        }
+        for (r, world) in gizmo_attachment_updates_pair(&drag_snap, h2, amount1, amount2) {
+            let Some((_, _, parent)) = drag_snap.attachments.iter().find(|(ar, _, _)| *ar == r) else {
+                continue;
+            };
+            let inv = parent.inverse();
+            let local = Xform { pos: inv.apply(world.pos), rot: inv.rot * world.rot };
+            self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(local.to_cframe()));
+        }
+    }
+
+    /// Begin a two-finger pinch-to-scale gesture on the selected part(s).
+    fn start_pinch_scale(&mut self, t1: (egui::TouchId, Pos2), t2: (egui::TouchId, Pos2)) {
+        let Some((origin, axes, half)) = self.gizmo_frame() else {
+            return;
+        };
+        let parts: Vec<(Ref, Xform, Vec3)> = self
+            .selected_parts()
+            .into_iter()
+            .filter_map(|r| self.game.scene.get(r).map(|sp| (r, sp.xf, sp.size)))
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let start_dist = (t2.1 - t1.1).length().max(24.0);
+        let start_center = Pos2::new((t1.1.x + t2.1.x) * 0.5, (t1.1.y + t2.1.y) * 0.5);
+        let base_extent = (half * 2.0).max_element().max(rustudio_core::mech::MIN_PART_SIZE);
+        self.pinch_scale = Some(PinchScaleDrag {
+            touches: (t1.0, t2.0),
+            pos: (t1.1, t2.1),
+            start_dist,
+            start_center,
+            last_center: start_center,
+            engaged: false,
+            locked_pan: false,
+            origin,
+            axes,
+            base_extent,
+            parts,
+            pivots: crate::part_drag::selected_model_pivots(&self.game.doc),
+            last_good_factor: 1.0,
+            current_factor: 1.0,
+        });
+    }
+
+    /// Update the active two-finger pinch-to-scale gesture (or 2-finger pan if
+    /// the fingers are moving parallel without changing separation).
+    fn update_pinch_scale(&mut self, p1: Pos2, p2: Pos2, no_snap: bool) {
+        let cur_dist = (p2 - p1).length().max(1.0);
+        let cur_center = Pos2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
+        let Some(ps) = self.pinch_scale.as_mut() else { return };
+        ps.pos = (p1, p2);
+        let prev_center = ps.last_center;
+        ps.last_center = cur_center;
+
+        if !ps.engaged && !ps.locked_pan {
+            let dist_delta = (cur_dist - ps.start_dist).abs();
+            let ratio_delta = (cur_dist / ps.start_dist - 1.0).abs();
+            let center_drift = (cur_center - ps.start_center).length();
+            if dist_delta >= 10.0 || ratio_delta >= 0.06 {
+                ps.engaged = true;
+                // Absorb the engagement deadzone so the first engaged frame
+                // starts smoothly near 1.0x without a sudden jump.
+                let sign = (cur_dist - ps.start_dist).signum();
+                ps.start_dist = (ps.start_dist + sign * (dist_delta * 0.75).min(8.0)).max(20.0);
+                crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+            } else if center_drift >= 14.0 && dist_delta < 8.0 {
+                ps.locked_pan = true;
+            } else {
+                return;
+            }
+        }
+
+        if ps.locked_pan {
+            let pan_delta = cur_center - prev_center;
+            if pan_delta != Vec2::ZERO {
+                self.game.cam.pan(pan_delta.x, pan_delta.y, &crate::studio_settings::camera_prefs());
+            }
+            return;
+        }
+
+        let ps_snap = ps.clone();
+        let raw_factor = (cur_dist / ps_snap.start_dist).clamp(0.05, 25.0);
+        let min_dim = ps_snap
+            .parts
+            .iter()
+            .map(|(_, _, s)| s.min_element())
+            .fold(f32::INFINITY, f32::min)
+            .max(1e-6);
+        let min_factor = rustudio_core::mech::MIN_PART_SIZE / min_dim;
+        let move_inc = if self.game.snap_move && !no_snap && self.game.move_inc > 0.0 {
+            self.game.move_inc
+        } else {
+            0.0
+        };
+        let wanted_factor = if move_inc > 0.0 {
+            let raw_half = ps_snap.base_extent * (raw_factor - 1.0) * 0.5;
+            let snapped_half =
+                crate::part_drag::snap_scale_delta(ps_snap.base_extent, raw_half, move_inc, true);
+            ((ps_snap.base_extent + 2.0 * snapped_half) / ps_snap.base_extent).max(min_factor)
+        } else {
+            raw_factor.max(min_factor)
+        };
+        let make = |f: f32| pinch_scale_updates(&ps_snap.parts, ps_snap.origin, f);
+        let factor = if self.collisions {
+            let eps = (mech::COLLISION_EPS / ps_snap.base_extent.max(1.0)).max(1e-4);
+            crate::part_drag::safe_amount(ps_snap.last_good_factor, wanted_factor, eps, |f| {
+                self.overlaps_others(&make(f))
+            })
+        } else {
+            wanted_factor
+        };
+        if move_inc > 0.0 && (factor - ps_snap.current_factor).abs() > 1e-3 {
+            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+        }
+        if let Some(ps) = self.pinch_scale.as_mut() {
+            ps.last_good_factor = factor;
+            ps.current_factor = factor;
+        }
+        for (r, xf, size) in make(factor) {
+            self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
+            self.game.doc.set_prop_live(r, ustr("Size"), Variant::Vector3(rustudio_core::math::rv3(size)));
+        }
+    }
+
+    /// Commit any engaged pinch-to-scale gesture as a single `Resize` undo step.
+    pub(crate) fn finish_pinch_scale(&mut self) {
+        let Some(ps) = self.pinch_scale.take() else { return };
+        if !ps.engaged {
+            return;
+        }
+        let mut changes = Vec::new();
+        for (r, xf, size) in &ps.parts {
+            let old_cf = Some(Variant::CFrame(xf.to_cframe()));
+            if let Some(new_cf) = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(*r)
+                .and_then(|i| i.properties.get(&ustr("CFrame")).cloned())
+            {
+                changes.push((*r, ustr("CFrame"), old_cf, new_cf));
+            }
+            if let Some(new_size) = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(*r)
+                .and_then(|i| i.properties.get(&ustr("Size")).cloned())
+            {
+                changes.push((
+                    *r,
+                    ustr("Size"),
+                    Some(Variant::Vector3(rustudio_core::math::rv3(*size))),
+                    new_size,
+                ));
+            }
+        }
+        changes.extend(crate::part_drag::pivot_changes(&self.game.doc, &ps.pivots));
+        self.game.doc.record_props("Resize", changes);
     }
 
     /// Rebase a Scale drag's working snapshot onto the current live part
@@ -854,6 +1532,7 @@ impl Editor {
         drag.amount_base += drag.last_good;
         drag.start_param = current_param;
         drag.last_good = 0.0;
+        drag.snap_origin = 0.0;
         drag.scale_mods = Some(mods);
     }
 
@@ -869,6 +1548,9 @@ impl Editor {
         uniform: bool,
         no_snap: bool,
     ) {
+        if let Some(d) = self.drag.as_mut() {
+            d.primary_last_pos = p;
+        }
         let Some((h, origin, axes, prev_scale_mods)) = self
             .drag
             .as_ref()
@@ -911,21 +1593,82 @@ impl Editor {
         } else {
             0.0
         };
-        // The wanted amount (studs or degrees), snapped.
+        let cam_pos = self.game.cam.pos;
+        let cam_fwd = self.game.cam.forward();
+        let cam_fov = self.game.cam.fov_deg;
+        let part_snap_on = self.part_snap && !no_snap;
+        // The wanted amount (studs or degrees), snapped (with SoftSnapper & increment rebasing).
         let wanted = match h.tool {
             Tool::Move => {
                 let Some(t) = ray.closest_on_line(drag.origin, dir) else {
                     return;
                 };
-                snap(t - drag.start_param, move_inc)
+                let raw_delta = t - drag.start_param;
+                let grid_val = if move_inc > 0.0 {
+                    drag.snap_origin + snap(raw_delta - drag.snap_origin, move_inc)
+                } else {
+                    raw_delta
+                };
+                if part_snap_on {
+                    let grid_err = (move_inc > 0.0).then(|| (grid_val - raw_delta).abs());
+                    if let Some(snap_d) = drag.soft_snapper.update_current_snap(
+                        raw_delta,
+                        grid_err,
+                        (move_inc > 0.0).then_some(move_inc),
+                        cam_pos,
+                        cam_fwd,
+                        cam_fov,
+                    ) {
+                        drag.snap_origin = snap_d;
+                        snap_d
+                    } else {
+                        grid_val
+                    }
+                } else {
+                    drag.soft_snapper.active = None;
+                    grid_val
+                }
             }
             Tool::Scale => {
                 let t = scale_t.unwrap();
                 let raw_delta = t - drag.start_param;
-                if let Some(extent) = drag_scale_extent(drag, dir, uniform) {
-                    crate::part_drag::snap_scale_delta(extent, raw_delta, move_inc, symmetric)
+                let min_d = min_scale_delta(drag, h.axis, dir, symmetric, uniform);
+                let clamp_min = |v: f32| min_d.map_or(v, |m| v.max(m));
+                let grid_val = if let Some(extent) = drag_scale_extent(drag, dir, uniform) {
+                    clamp_min(crate::part_drag::snap_scale_delta_from(
+                        extent,
+                        raw_delta,
+                        move_inc,
+                        symmetric,
+                        drag.snap_origin,
+                    ))
                 } else {
-                    snap(raw_delta, move_inc)
+                    let gv = if move_inc > 0.0 {
+                        drag.snap_origin + snap(raw_delta - drag.snap_origin, move_inc)
+                    } else {
+                        raw_delta
+                    };
+                    clamp_min(gv)
+                };
+                if part_snap_on {
+                    let grid_err = (move_inc > 0.0).then(|| (grid_val - raw_delta).abs());
+                    if let Some(snap_d) = drag.soft_snapper.update_current_snap(
+                        raw_delta,
+                        grid_err,
+                        (move_inc > 0.0).then_some(move_inc),
+                        cam_pos,
+                        cam_fwd,
+                        cam_fov,
+                    ) {
+                        let clamped = clamp_min(snap_d);
+                        drag.snap_origin = clamped;
+                        clamped
+                    } else {
+                        grid_val
+                    }
+                } else {
+                    drag.soft_snapper.active = None;
+                    grid_val
                 }
             }
             Tool::Rotate => {
@@ -947,7 +1690,99 @@ impl Editor {
         };
         let prev_amount = drag.amount;
         let amount_base = drag.amount_base;
+        let ik_session = drag.ik.clone();
         let drag = drag.clone();
+        let part_refs: Vec<Ref> = drag.parts.iter().map(|(r, _, _)| *r).collect();
+        let already_connected = drag.prepared_joints.already_connected.clone();
+
+        // Physical mode (`TransformHandlesImplementation._transformInverseKinematics`):
+        // Move & Rotate handles drive Studio's IK solver directly.
+        if let Some(ik_sess) = ik_session.filter(|_| matches!(h.tool, Tool::Move | Tool::Rotate)) {
+            let (target_delta, t_stiff, r_stiff) = match h.tool {
+                Tool::Move => (
+                    Xform { pos: dir * wanted, rot: Mat3::IDENTITY },
+                    mech::IK_MOVE_TRANSLATE_STIFFNESS,
+                    mech::IK_MOVE_ROTATE_STIFFNESS,
+                ),
+                Tool::Rotate => {
+                    let r = Mat3::from_axis_angle(drag.axes.col(h.axis), wanted.to_radians());
+                    (
+                        Xform { pos: drag.origin - r * drag.origin, rot: r },
+                        mech::IK_ROTATE_TRANSLATE_STIFFNESS,
+                        mech::IK_ROTATE_ROTATE_STIFFNESS,
+                    )
+                }
+                _ => unreachable!(),
+            };
+            let (achieved_delta, moved_parts, orig_cframes, anchored) = {
+                let Ok(mut ik) = ik_sess.0.lock() else { return };
+                if ik.is_anchored() {
+                    (Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }, Vec::new(), Vec::new(), true)
+                } else {
+                    let (delta, moved) = ik.move_to(target_delta, t_stiff, r_stiff, self.collisions);
+                    let origs: Vec<(Ref, Xform)> = moved
+                        .iter()
+                        .filter_map(|(r, _)| ik.original_cframes().get(r).map(|cf| (*r, *cf)))
+                        .collect();
+                    (delta, moved, origs, false)
+                }
+            };
+            if !anchored {
+                for (r, cf) in &moved_parts {
+                    self.game
+                        .doc
+                        .set_prop_live(*r, ustr("CFrame"), Variant::CFrame(cf.to_cframe()));
+                }
+                crate::part_drag::apply_model_pivots(&mut self.game.doc, &drag.pivots, achieved_delta);
+                let achieved_amount = match h.tool {
+                    Tool::Move => achieved_delta.pos.dot(dir),
+                    Tool::Rotate => {
+                        let q = glam::Quat::from_mat3(&achieved_delta.rot).normalize();
+                        let (ax, ang) = q.to_axis_angle();
+                        let sign = if ax.dot(drag.axes.col(h.axis)) >= 0.0 { 1.0 } else { -1.0 };
+                        ang.to_degrees() * sign
+                    }
+                    _ => wanted,
+                };
+                for (r, world) in gizmo_attachment_updates(&drag, dir, achieved_amount) {
+                    let Some((_, _, parent)) = drag.attachments.iter().find(|(ar, _, _)| *ar == r) else {
+                        continue;
+                    };
+                    let inv = parent.inverse();
+                    let local = Xform { pos: inv.apply(world.pos), rot: inv.rot * world.rot };
+                    self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(local.to_cframe()));
+                }
+                let joint_highlights = if self.join_surfaces {
+                    self.compute_joint_preview(&part_refs, &already_connected).highlights
+                } else {
+                    Vec::new()
+                };
+                let total_amount = amount_base + achieved_amount;
+                let snapped = match h.tool {
+                    Tool::Move => move_inc > 0.0,
+                    Tool::Rotate => rotate_inc > 0.0,
+                    _ => false,
+                };
+                if snapped && (total_amount - prev_amount).abs() > 1e-3 {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                }
+                if let Some(d) = self.drag.as_mut() {
+                    d.amount = total_amount;
+                    d.last_good = achieved_amount;
+                    d.joint_highlights = joint_highlights;
+                    for (r, orig_cf) in orig_cframes {
+                        d.ik_originals
+                            .entry(r)
+                            .or_insert_with(|| Variant::CFrame(orig_cf.to_cframe()));
+                    }
+                    d.moved |= achieved_delta.pos.length() > 1e-4
+                        || !achieved_delta.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5)
+                        || !moved_parts.is_empty();
+                }
+            }
+            return;
+        }
+
         let make = |d: f32| gizmo_updates(&drag, dir, d, symmetric, uniform);
         // Collisions: stop short of overlapping (TransformHandlesImplementation
         // ._safelyTransformParts / ExtrudeHandles._binarySearchForGoodPartSize).
@@ -966,10 +1801,6 @@ impl Editor {
         };
         if snapped && (total_amount - prev_amount).abs() > 1e-3 {
             crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
-        }
-        if let Some(d) = self.drag.as_mut() {
-            d.amount = total_amount;
-            d.last_good = amount;
         }
         let updates = make(amount);
         if h.tool != Tool::Scale {
@@ -996,6 +1827,17 @@ impl Editor {
             let local = Xform { pos: inv.apply(world.pos), rot: inv.rot * world.rot };
             self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(local.to_cframe()));
         }
+        let joint_highlights = if self.join_surfaces && !part_refs.is_empty() {
+            self.compute_joint_preview(&part_refs, &already_connected).highlights
+        } else {
+            Vec::new()
+        };
+        if let Some(d) = self.drag.as_mut() {
+            d.amount = total_amount;
+            d.last_good = amount;
+            d.joint_highlights = joint_highlights;
+            d.moved |= amount.abs() > 1e-4 || amount_base.abs() > 1e-4;
+        }
     }
 
     pub(crate) fn duplicate_handle_drag(&mut self, map: &std::collections::HashMap<Ref, Ref>) {
@@ -1014,10 +1856,28 @@ impl Editor {
             let Variant::Vector3(size) = props.get(&ustr("Size"))? else { return None };
             Some((*r, Xform::from_cframe(cf), rustudio_core::math::v3(*size)))
         }).collect());
+        d.prepared_joints = crate::part_drag::PreparedDragJoints::default();
+        d.joint_highlights.clear();
+        d.ik_originals.clear();
+        d.moved = false;
+        let rebuild_ik = d.ik.is_some().then(|| (d.parts.iter().map(|(r, _, _)| *r).collect::<Vec<_>>(), d.origin));
+        if let Some((part_refs, origin)) = rebuild_ik {
+            let new_ik = crate::part_drag::IkSession::new(
+                rustudio_physics::ik::IkDragger::new(&self.game.doc, &part_refs, origin),
+            );
+            if let Some(d) = self.drag.as_mut() {
+                d.ik = Some(new_ik);
+            }
+        }
     }
 
     pub(crate) fn finish_drag(&mut self) {
         let Some(drag) = self.drag.take() else { return };
+        if !drag.moved && drag.undo_parts.is_none() && drag.amount.abs() < 1e-4 {
+            self.restore_drag_joints(drag.prepared_joints);
+            return;
+        }
+        let mut seen_cf: std::collections::HashSet<Ref> = std::collections::HashSet::new();
         let mut changes = Vec::new();
         for (r, xf, size) in drag.undo_parts.as_ref().unwrap_or(&drag.parts) {
             let old_cf = Some(Variant::CFrame(xf.to_cframe()));
@@ -1027,9 +1887,10 @@ impl Editor {
                 .get_by_ref(*r)
                 .and_then(|i| i.properties.get(&ustr("CFrame")).cloned())
             {
+                seen_cf.insert(*r);
                 changes.push((*r, ustr("CFrame"), old_cf, new_cf));
             }
-            if drag.handle.tool == Tool::Scale {
+            if drag.handle.tool == Tool::Scale || drag.had_scale {
                 if let Some(new_size) = self.game
                     .doc
                     .dom
@@ -1045,8 +1906,22 @@ impl Editor {
                 }
             }
         }
+        for (r, old_cf) in &drag.ik_originals {
+            if !seen_cf.insert(*r) {
+                continue;
+            }
+            if let Some(new_cf) = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(*r)
+                .and_then(|i| i.properties.get(&ustr("CFrame")).cloned())
+            {
+                changes.push((*r, ustr("CFrame"), Some(old_cf.clone()), new_cf));
+            }
+        }
         // The Attachments the drag moved: their local CFrame before and now.
-        for (r, world, parent) in &drag.attachments {
+        for (r, world, parent) in drag.undo_attachments.as_ref().unwrap_or(&drag.attachments) {
             let inv = parent.inverse();
             let old_local = Xform { pos: inv.apply(world.pos), rot: inv.rot * world.rot };
             if let Some(new_cf) = self
@@ -1059,14 +1934,28 @@ impl Editor {
                 changes.push((*r, ustr("CFrame"), Some(Variant::CFrame(old_local.to_cframe())), new_cf));
             }
         }
-        let label = match drag.handle.tool {
-            Tool::Move => "Move",
-            Tool::Scale => "Resize",
-            Tool::Rotate => "Rotate",
-            Tool::Select | Tool::None | Tool::Transform | Tool::Lock => "Edit",
+        changes.extend(self.apply_motor6d_fixups(&drag.prepared_joints));
+        let part_refs: Vec<Ref> = drag.parts.iter().map(|(r, _, _)| *r).collect();
+        let created_joints = if self.join_surfaces && !part_refs.is_empty() {
+            let preview = self.compute_joint_preview(&part_refs, &drag.prepared_joints.already_connected);
+            self.create_preview_joints(&preview)
+        } else {
+            Vec::new()
+        };
+        let label = if drag.had_scale {
+            "Resize"
+        } else {
+            match drag.handle.tool {
+                Tool::Move => "Move",
+                Tool::Scale => "Resize",
+                Tool::Rotate => "Rotate",
+                Tool::Select | Tool::None | Tool::Transform | Tool::Lock => "Edit",
+            }
         };
         changes.extend(crate::part_drag::pivot_changes(&self.game.doc, drag.undo_pivots.as_ref().unwrap_or(&drag.pivots)));
-        self.game.doc.record_props(label, changes);
+        self.game
+            .doc
+            .record_drag_with_removed(label, changes, created_joints, drag.prepared_joints.broken);
     }
 
     pub fn viewport_ui(&mut self, ui: &mut egui::Ui) {
@@ -1079,20 +1968,32 @@ impl Editor {
 
     fn viewport_ui_inner(&mut self, ui: &mut egui::Ui, immersive: bool) {
         let full = ui.available_rect_before_wrap();
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
         // Test > Device Simulator: its bar over the view; the 3D view, its
         // tools and picking live in the simulated device's screen; the rest
         // of the panel is letterbox (presses there do nothing).
+        // On Mobile UI, the floating glass Device Simulator bar is drawn in
+        // `mobile_editor_ui` so it sits cleanly below the floating mobile HUD
+        // instead of underneath it.
         let mut sim_actions = Vec::new();
         let panel = if self.device_sim.shown && !immersive {
-            let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), mech::DEVICE_BAR_HEIGHT));
-            let playing = self.game.is_playing();
-            sim_actions = crate::device_sim::toolbar::toolbar(ui, bar, &self.device_sim, playing, &mut self.ui_rects);
-            Rect::from_min_max(egui::pos2(full.min.x, bar.max.y), full.max)
+            if mobile {
+                self.mobile_device_sim_panel(full, ui.ctx(), self.game.is_playing())
+            } else {
+                let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), mech::DEVICE_BAR_HEIGHT));
+                let playing = self.game.is_playing();
+                sim_actions = crate::device_sim::toolbar::toolbar(ui, bar, &self.device_sim, playing, &mut self.ui_rects);
+                Rect::from_min_max(egui::pos2(full.min.x, bar.max.y), full.max)
+            }
         } else {
             full
         };
         self.game.view_panel = panel;
-        let view_area = Rect::from_min_max(panel.min, egui::pos2(panel.max.x - mech::DEVICE_SCROLLBAR, panel.max.y));
+        let view_area = if mobile {
+            panel
+        } else {
+            Rect::from_min_max(panel.min, egui::pos2(panel.max.x - mech::DEVICE_SCROLLBAR, panel.max.y))
+        };
         self.game.device = if immersive { None } else { self.device_sim.view(view_area, ui.ctx().pixels_per_point()) };
         self.game.controller_on = !immersive && self.device_sim.controller;
         let frame_art = self.game.device.as_ref().and_then(|v| rustudio_core::devices::frame_art(&v.device.id));
@@ -1117,14 +2018,25 @@ impl Editor {
                     self.device_sim.scroll = scroll;
                     ui.ctx().request_repaint();
                 }
-                let p = ui.painter_at(panel);
-                crate::device_sim::frames::paint_letterbox(&p, panel, scroll.y, over.y);
-                if let Some(art) = &frame_art {
-                    crate::device_sim::frames::paint_body(&p, v, art);
+                if mobile {
+                    ui.painter_at(full).rect_filled(full, 0.0, theme::panel_dark());
+                    let p = ui.painter_at(panel);
+                    if over.y > 0.0 {
+                        crate::device_sim::frames::paint_letterbox(&p, panel, scroll.y, over.y);
+                    }
+                    if let Some(art) = &frame_art {
+                        crate::device_sim::frames::paint_body(&p, v, art);
+                    }
+                } else {
+                    let p = ui.painter_at(panel);
+                    crate::device_sim::frames::paint_letterbox(&p, panel, scroll.y, over.y);
+                    if let Some(art) = &frame_art {
+                        crate::device_sim::frames::paint_body(&p, v, art);
+                    }
                 }
                 v.screen_win
             }
-            None => panel,
+            None => if mobile { full } else { panel },
         };
         self.game.viewport_rect = rect;
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_dp(ui.ctx().pixels_per_point());
@@ -1144,6 +2056,9 @@ impl Editor {
             || self.mobile_ui.insert_open
             || self.mobile_ui.open_dropdown.is_some()
             || self.mobile_ui.context_popover.is_some()
+            || self.device_sim.popup.is_some()
+            || self.device_sim.calibrating.is_some()
+            || self.device_sim.manage.is_some()
             || self.ui.insert_popup.is_some()
             || self.ui.studio_settings.open
             || game_settings_open
@@ -1174,6 +2089,7 @@ impl Editor {
             )
         });
         let vp_drag_active = self.drag.is_some()
+            || self.pinch_scale.is_some()
             || self.part_drag.is_some()
             || self.marquee.is_some()
             || self.mobile_ui.look_touch.is_some();
@@ -1249,7 +2165,8 @@ impl Editor {
             {
                 // Don't orbit on the first frame of an Alt+handle drag (e.g.
                 // Alt+Scale), which starts later in this frame at `start_drag`.
-                let starting_on_handle = resp.drag_started_by(PointerButton::Primary)
+                let starting_on_handle = (ctx.input(|i| i.pointer.primary_pressed())
+                    || resp.drag_started_by(PointerButton::Primary))
                     && self.tool != Tool::None
                     && !self.native_plugins_own_viewport()
                     && ctx
@@ -1266,8 +2183,11 @@ impl Editor {
         }
         // WASD / Q / E fly the camera wherever the mouse is (Studio), except
         // while a text field or the script editor has the keyboard, a game
-        // TextBox is focused, the game has the input (Play), or Ctrl is held.
+        // TextBox is focused, the game has the input (Play), an in-app Client
+        // window is focused, or Ctrl is held.
+        let client_window_focused = self.game.is_multi_window() && self.game.focused_play_client().is_some();
         let keyboard_ok = !driving
+            && !client_window_focused
             && !context_menu_open
             && !ctx.egui_wants_keyboard_input()
             && !self.props.enum_popup_open
@@ -1398,7 +2318,9 @@ impl Editor {
         // nor on touchscreens where fingers don't hover and dragging the camera
         // would otherwise flash hover highlights over every part under the thumb.)
         let in_play = driving;
-        let touch_ui = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch_ui = cfg!(target_os = "android")
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
         let roblox_dragger_idle = !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID)
             && self.tool == Tool::None;
         self.hover = if hover_handle.is_none()
@@ -1435,6 +2357,7 @@ impl Editor {
             self.native_plugins_viewport_lines(&mut lines);
             if !self.clean_view && !driving {
                 self.append_light_guide_lines(&mut lines);
+                self.append_explosion_guide_lines(&mut lines);
                 self.append_debug_gizmo_lines(&mut lines);
             }
         }
@@ -1449,6 +2372,7 @@ impl Editor {
             self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started);
         }
         self.hud.viewport_drawn |= self.game.viewport_drawn;
+        self.hud.viewport_layer = Some(resp.layer_id);
 
         let playing = self.game.is_playing();
         let show_gui = self.ui.show_gui;
@@ -1510,7 +2434,9 @@ impl Editor {
         if let (Some(v), Some(art)) = (&self.game.device, &frame_art) {
             crate::device_sim::frames::paint_over(&ui.painter_at(panel), v, art);
         }
-        self.device_sim_windows(&ctx, panel, sim_actions);
+        if !mobile {
+            self.device_sim_windows(&ctx, panel, sim_actions);
+        }
 
         // Team Create collaborator camera name labels (Studio 0.748        // CloudEditAdornable): projected sphere center,
         // zero offset, centered X/Y, 14px, white text with black outline, no
@@ -1569,9 +2495,21 @@ impl Editor {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
 
-        let touch_look_mode =
-            cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
-        let plugin_on_pad = touch_look_mode
+        #[cfg(test)]
+        let mobile_on = gizmo_tests::test_mobile_ui_override()
+            .unwrap_or_else(rustudio_core::rustudio_settings::mobile_ui);
+        #[cfg(not(test))]
+        let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
+        let touch_dev = rustudio_core::rustudio_settings::touch_device();
+        let desktop_fly_pad = !mobile_on && rustudio_core::rustudio_settings::desktop_fly_pad();
+        let has_raw_touch = ctx.input(|i| {
+            i.any_touches() || i.events.iter().any(|ev| matches!(ev, egui::Event::Touch { .. }))
+        });
+        let touch_look_mode = cfg!(target_os = "android")
+            || mobile_on
+            || touch_dev
+            || (desktop_fly_pad && has_raw_touch);
+        let plugin_on_pad = (touch_look_mode || desktop_fly_pad)
             && (self.mobile_ui.joystick_active
                 || self.mobile_ui.altitude_touch.is_some()
                 || ptr_press_origin.or(pointer).is_some_and(|p| {
@@ -1607,8 +2545,19 @@ impl Editor {
                     self.rotate_part_drag(tilt);
                 }
             }
+        }
+        if self.part_drag.is_some() || self.drag.is_some() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H)) {
                 crate::part_drag::HOTKEY_HELP_HIDDEN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        // Studio Shift+C toggles Snap to Parts; Shift+X toggles Grid Snap (when not typing).
+        if !ctx.egui_wants_keyboard_input() && !driving {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::C)) {
+                self.part_snap = !self.part_snap;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::X)) {
+                self.game.snap_move = !self.game.snap_move;
             }
         }
         // -------------------------------------------------- select & gizmo
@@ -1621,13 +2570,179 @@ impl Editor {
             customizing || in_game || press_taken || brushing || picking_ref || self.tool == Tool::Lock,
         );
         let box_select_active = touch_look_mode && self.mobile_ui.box_select_mode;
-        let primary_drag = resp.dragged_by(PointerButton::Primary)
+
+        // Multi-touch gizmo routing: allows pressing 2 gizmos at once (e.g.
+        // scaling both opposite blue handles simultaneously, or two axes at once)
+        // and cleanly hands off when either finger lifts first.
+        // Copy touch events out of `ctx.input` first — calling `ctx.layer_id_at`
+        // inside `ctx.input` deadlocks egui's RwLock.
+        let raw_touch_events: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_look_mode {
+            ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|ev| match *ev {
+                        egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        let mut gizmo_touch_ids_used: Vec<egui::TouchId> = Vec::new();
+        if touch_look_mode
+            && !customizing
+            && !driving
+            && !over_selector
+            && !ui_popup_open
+            && !context_menu_open
+            && !brushing
+            && !picking_ref
+            && !gui_gizmo_took
+            && !self.gui_gizmo.is_dragging()
+            && !self.gui_gizmo.is_editing_text()
+            && !box_select_active
+            && !matches!(self.tool, Tool::None | Tool::Lock)
+        {
+            let stick_zone = self.mobile_ui.joystick_zone_rect;
+            let alt_zone = self.mobile_ui.altitude_zone_rect;
+            let in_pad_zone = |p: Pos2| stick_zone.contains(p) || alt_zone.contains(p);
+            let pad_ids = [
+                self.mobile_ui.joystick_touch.map(|(id, _, _)| id),
+                self.mobile_ui.altitude_touch.map(|(id, _)| id),
+            ];
+            let mut gizmo_touch_moved = false;
+            for &(id, phase, pos) in &raw_touch_events {
+                if pad_ids.contains(&Some(id)) {
+                    continue;
+                }
+                match phase {
+                    egui::TouchPhase::Start => {
+                        if !rect.contains(pos)
+                            || !is_viewport_layer(pos)
+                            || in_pad_zone(pos)
+                            || self.gui_gizmo_wants_pointer(rect, pos)
+                            || self.plugin_ui.core_gui_at(pos)
+                        {
+                            continue;
+                        }
+                        if self.drag.is_none() && self.pinch_scale.is_none() {
+                            if let Some(h) = self.handle_at(rect, &handles, pos) {
+                                self.mobile_ui.context_popover = None;
+                                self.mobile_ui.look_touch = None;
+                                self.mobile_ui.long_press = None;
+                                self.start_drag_with_touch(rect, h, pos, Some(id));
+                                gizmo_touch_ids_used.push(id);
+                            }
+                        } else if let Some((h1, primary_tid, has_extra)) = self
+                            .drag
+                            .as_ref()
+                            .map(|d| (d.handle, d.primary_touch, d.extra.is_some()))
+                        {
+                            if !has_extra && primary_tid != Some(id) {
+                                let live_handles = self.handles(rect);
+                                if let Some(h2) =
+                                    self.handle_at_excluding(rect, &live_handles, pos, Some(h1))
+                                {
+                                    self.mobile_ui.context_popover = None;
+                                    self.mobile_ui.look_touch = None;
+                                    self.mobile_ui.long_press = None;
+                                    self.attach_second_gizmo(rect, h2, id, pos);
+                                    gizmo_touch_ids_used.push(id);
+                                }
+                            }
+                        }
+                    }
+                    egui::TouchPhase::Move => {
+                        if let Some(d) = self.drag.as_mut() {
+                            if d.primary_touch == Some(id) {
+                                d.primary_last_pos = pos;
+                                gizmo_touch_moved = true;
+                                gizmo_touch_ids_used.push(id);
+                            } else if let Some(ex) = d.extra.as_mut().filter(|e| e.touch_id == id) {
+                                ex.last_pos = pos;
+                                gizmo_touch_moved = true;
+                                gizmo_touch_ids_used.push(id);
+                            }
+                        }
+                    }
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                        let owned = self.drag.as_ref().is_some_and(|d| {
+                            d.primary_touch == Some(id)
+                                || d.extra.as_ref().is_some_and(|e| e.touch_id == id)
+                        });
+                        if owned {
+                            gizmo_touch_ids_used.push(id);
+                            self.release_gizmo_touch(rect, id);
+                            if self.drag.is_none() && !self.mobile_ui.viewport_touches.is_empty() {
+                                self.mobile_ui.suppress_look_until_no_touches = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if gizmo_touch_moved {
+                if self.drag.as_ref().is_some_and(|d| d.extra.is_some()) {
+                    self.update_dual_gizmo_drag(rect, ctrl, alt, shift);
+                } else if let Some(pos) = self
+                    .drag
+                    .as_ref()
+                    .filter(|d| d.primary_touch.is_some())
+                    .map(|d| d.primary_last_pos)
+                {
+                    self.update_drag_with_modifiers(rect, pos, ctrl, alt, shift);
+                }
+            }
+            if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_some())
+                && ctx.input(|i| !i.any_touches() && !i.pointer.any_down())
+            {
+                self.finish_drag();
+            }
+        } else if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_some())
+            && (ui_popup_open || customizing || driving)
+        {
+            self.finish_drag();
+        }
+
+        let mouse_primary_active = (self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none())
+            || self.part_drag.is_some()
+            || self.marquee.is_some())
+            && ctx.input(|i| i.pointer.primary_down());
+        let primary_drag = (resp.dragged_by(PointerButton::Primary) || mouse_primary_active)
             && !customizing
             && !gui_gizmo_took
             && (!alt || self.drag.is_some() || self.part_drag.is_some() || self.marquee.is_some())
             && (!in_game || self.drag.is_some())
             && !brushing
             && !picking_ref;
+        // Grab gizmo handles immediately on LMB press (before egui's mouse-drag
+        // distance threshold) so clicking a handle and flying with WASD without
+        // moving the mouse first keeps the grab instead of losing the handle
+        // once the camera moves.
+        if pressed
+            && !has_raw_touch
+            && resp.is_pointer_button_down_on()
+            && !customizing
+            && !gui_gizmo_took
+            && !matches!(self.tool, Tool::None | Tool::Lock)
+            && !press_taken
+            && !brushing
+            && !picking_ref
+            && self.drag.is_none()
+            && self.pinch_scale.is_none()
+        {
+            let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
+            if let Some(p) = start {
+                let on_pad = self.mobile_ui.joystick_zone_rect.contains(p)
+                    || self.mobile_ui.altitude_zone_rect.contains(p);
+                if !(on_pad && (touch_look_mode || desktop_fly_pad) && !in_game) {
+                    if let Some(h) = self.handle_at(rect, &handles, p) {
+                        self.mobile_ui.context_popover = None;
+                        self.start_drag(rect, h, p);
+                    }
+                }
+            }
+        }
         if resp.drag_started_by(PointerButton::Primary)
             && !customizing
             && !gui_gizmo_took
@@ -1635,6 +2750,8 @@ impl Editor {
             && !press_taken
             && !brushing
             && !picking_ref
+            && self.drag.is_none()
+            && self.pinch_scale.is_none()
         {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(p) = start {
@@ -1642,7 +2759,7 @@ impl Editor {
                     || self.mobile_ui.altitude_zone_rect.contains(p);
                 // A handle takes the press even with Alt held (Alt = scale all axes),
                 // and even during Client Play view when a part is selected.
-                if on_pad && touch_look_mode && !in_game {
+                if on_pad && (touch_look_mode || desktop_fly_pad) && !in_game {
                     // Yield to the Edit fly joystick / altitude buttons.
                 } else if let Some(h) = self.handle_at(rect, &handles, p) {
                     self.mobile_ui.context_popover = None;
@@ -1657,8 +2774,22 @@ impl Editor {
                         Vec::new()
                     };
                 } else if touch_look_mode {
-                    // On touchscreens / Mobile UI, dragging the viewport outside gizmo
-                    // handles rotates the camera instead of box-selecting or dragging parts.
+                    // On touchscreens / Mobile UI, dragging an already-selected unlocked
+                    // part free-drags it across surfaces while locking camera orbit;
+                    // dragging anywhere else rotates the camera instead of box-selecting
+                    // or accidentally dragging unselected parts (like the Baseplate).
+                    let can_touch_drag_part = !self.mobile_ui.joystick_active
+                        && self.mobile_ui.altitude_touch.is_none()
+                        && self.mobile_ui.viewport_touches.len() <= 1
+                        && self.screen_gui_at(p).is_none()
+                        && matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
+                        && self.is_selected_draggable_at(rect, p);
+                    if can_touch_drag_part && self.start_part_drag(rect, p, false) {
+                        self.mobile_ui.context_popover = None;
+                        self.mobile_ui.look_touch = None;
+                        self.mobile_ui.long_press = None;
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                    }
                 } else if self.screen_gui_at(p).is_some() {
                     // A ScreenGui object under the pointer blocks 3D part drag /
                     // 3D marquee (UIEditor handles GUI dragging when active).
@@ -1675,8 +2806,15 @@ impl Editor {
             }
         }
         if primary_drag {
-            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                if self.drag.is_some() {
+            let drag_pos = self
+                .game
+                .look_grab
+                .as_ref()
+                .map(|g| g.start)
+                .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
+                .or_else(|| self.drag.as_ref().map(|d| d.primary_last_pos));
+            if let Some(p) = drag_pos {
+                if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none()) {
                     self.update_drag_with_modifiers(rect, p, ctrl, alt, shift);
                 } else if let Some(d) = self.part_drag.as_mut() {
                     // Shift held: no grid snapping (DraggerContext.shouldGridSnap).
@@ -1694,16 +2832,26 @@ impl Editor {
             }
         }
         let mut suppress_click_after_long_press = false;
-        // Touch / Mobile UI Edit camera look-around, pinch-zoom, 2-finger pan,
-        // and stationary long-press Quick Context Popover.
+        // Touch / Mobile UI Edit camera look-around, pinch-to-scale (main editing),
+        // 2-finger pan, and stationary long-press Quick Context Popover.
+        let plugin_adorn_dragging = self.plugin_ui.adorn_or_gui_taken;
         if ui_popup_open
             || native_plugin_dragging
+            || plugin_adorn_dragging
             || gui_gizmo_took
             || self.gui_gizmo.is_dragging()
             || self.gui_gizmo.is_editing_text()
         {
             self.mobile_ui.look_touch = None;
             self.mobile_ui.long_press = None;
+            self.mobile_ui.viewport_touches.clear();
+            if ctx.input(|i| !i.any_touches() && !i.pointer.any_down()) {
+                self.mobile_ui.suppress_look_until_no_touches = false;
+            }
+            self.finish_pinch_scale();
+            if self.part_drag.is_some() {
+                self.finish_part_drag();
+            }
         }
         if touch_look_mode
             && !customizing
@@ -1713,6 +2861,7 @@ impl Editor {
             && !context_menu_open
             && !terrain_brushing
             && !native_plugin_dragging
+            && !plugin_adorn_dragging
             && !gui_gizmo_took
             && !self.gui_gizmo.is_dragging()
             && !self.gui_gizmo.is_editing_text()
@@ -1730,7 +2879,8 @@ impl Editor {
             // the fly joystick, it stays Cancelled until lifted so pausing mid-camera-move
             // never opens the menu.
             use crate::mobile_ui::LongPressPhase;
-            if self.mobile_ui.layout.long_press_menu
+            if mobile_on
+                && self.mobile_ui.layout.long_press_menu
                 && !box_select_active
                 && !self.mobile_ui.hud_hidden
                 && !plugin_owns_viewport
@@ -1741,45 +2891,64 @@ impl Editor {
                     i.pointer.interact_pos(),
                     i.multi_touch().is_some(),
                 ));
-                let multi_active = multi_touch || self.mobile_ui.joystick_active || self.mobile_ui.look_touch.is_some();
-                let gesture_busy = multi_active || self.drag.is_some() || self.marquee.is_some() || press_taken;
+                // Note: do NOT treat `look_touch.is_some()` as `multi_active` here —
+                // every single-finger viewport touch starts a `look_touch` on TouchPhase::Start
+                // before any drag movement happens. Camera movement cancels long-press via the
+                // 12dp drift check below so stationary holds work reliably everywhere.
+                let multi_active = multi_touch
+                    || self.mobile_ui.viewport_touches.len() >= 2
+                    || raw_touch_events
+                        .iter()
+                        .filter(|&&(_, ph, _)| ph == egui::TouchPhase::Start)
+                        .count()
+                        >= 2
+                    || self.pinch_scale.is_some()
+                    || self.mobile_ui.joystick_active
+                    || self.mobile_ui.altitude_touch.is_some()
+                    || self.mobile_ui.suppress_look_until_no_touches;
+                let gesture_busy = multi_active
+                    || self.drag.is_some()
+                    || self.part_drag.is_some()
+                    || self.marquee.is_some()
+                    || press_taken;
                 if primary_down {
-                    if let Some((_, origin, phase)) = &mut self.mobile_ui.long_press {
-                        if gesture_busy || cur_pos.is_some_and(|p| (p - *origin).length() > 12.0) {
+                    if let Some((started_at, origin, phase)) = &mut self.mobile_ui.long_press {
+                        let origin = *origin;
+                        let drifted = cur_pos.is_some_and(|p| (p - origin).length() > 12.0);
+                        if gesture_busy || drifted {
                             if *phase == LongPressPhase::Pending {
                                 *phase = LongPressPhase::Cancelled;
                             }
                         } else if *phase == LongPressPhase::Pending {
-                            if let Some((started_at, _, phase)) = &mut self.mobile_ui.long_press {
-                                if started_at.elapsed().as_millis() >= 420 {
-                                    *phase = LongPressPhase::Fired;
-                                    if let Some(pos) = cur_pos {
-                                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Heavy);
-                                        let hit = self.pick(rect, pos, false);
-                                        if let Some(r) = hit {
-                                            if !self.game.doc.selection.contains(&r) {
-                                                self.game.doc.selection = vec![r];
-                                            }
-                                        }
-                                        let ray = self.game.cam.ray(rect, pos);
-                                        let dist = self.ray_distance(&ray).unwrap_or_else(|| {
-                                            if ray.dir.y.abs() > 1e-3 && (0.0 - ray.origin.y) / ray.dir.y > 0.0 {
-                                                ((0.0 - ray.origin.y) / ray.dir.y).min(80.0)
-                                            } else {
-                                                18.0
-                                            }
-                                        });
-                                        let world_pos = ray.origin + ray.dir * dist.clamp(4.0, 80.0);
-                                        self.mobile_ui.context_popover = Some(crate::mobile_ui::TouchContextPopover {
-                                            screen_pos: pos,
-                                            hit_part: hit,
-                                            world_pos,
-                                        });
-                                        log::info!("mobile_ctx: popover opened (hit={})", hit.is_some());
+                            if started_at.elapsed().as_millis() >= 420 {
+                                *phase = LongPressPhase::Fired;
+                                let pos = cur_pos.unwrap_or(origin);
+                                self.mobile_ui.look_touch = None;
+                                self.mobile_ui.suppress_look_until_no_touches = true;
+                                crate::android_bridge::haptic(crate::android_bridge::HapticKind::Heavy);
+                                let hit = self.pick(rect, pos, false);
+                                if let Some(r) = hit {
+                                    if !self.game.doc.selection.contains(&r) {
+                                        self.game.doc.selection = vec![r];
                                     }
-                                } else {
-                                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
                                 }
+                                let ray = self.game.cam.ray(rect, pos);
+                                let dist = self.ray_distance(&ray).unwrap_or_else(|| {
+                                    if ray.dir.y.abs() > 1e-3 && (0.0 - ray.origin.y) / ray.dir.y > 0.0 {
+                                        ((0.0 - ray.origin.y) / ray.dir.y).min(80.0)
+                                    } else {
+                                        18.0
+                                    }
+                                });
+                                let world_pos = ray.origin + ray.dir * dist.clamp(4.0, 80.0);
+                                self.mobile_ui.context_popover = Some(crate::mobile_ui::TouchContextPopover {
+                                    screen_pos: pos,
+                                    hit_part: hit,
+                                    world_pos,
+                                });
+                                log::info!("mobile_ctx: popover opened (hit={})", hit.is_some());
+                            } else {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(40));
                             }
                         }
                     } else if primary_pressed && !gesture_busy && resp.is_pointer_button_down_on() {
@@ -1788,6 +2957,7 @@ impl Editor {
                                 && is_viewport_layer(pos)
                                 && !in_pad_zone(pos)
                                 && !self.gui_gizmo_wants_pointer(rect, pos)
+                                && !self.plugin_ui.core_gui_at(pos)
                                 && self.handle_at(rect, &handles, pos).is_none()
                             {
                                 self.mobile_ui.long_press = Some((
@@ -1811,37 +2981,62 @@ impl Editor {
 
             let long_press_fired = suppress_click_after_long_press
                 || self.mobile_ui.long_press.is_some_and(|(_, _, phase)| phase == LongPressPhase::Fired);
+            let long_press_holding_still = self.mobile_ui.long_press.is_some_and(|(_, origin, phase)| {
+                phase == LongPressPhase::Pending
+                    && !self.mobile_ui.joystick_active
+                    && ptr_interact.is_none_or(|p| (p - origin).length() <= 5.0)
+            });
             let mut secondary_look_delta = Vec2::ZERO;
             let mut secondary_look_active = false;
-            // Copy touch events out of `ctx.input` first — calling `ctx.layer_id_at`
-            // inside `ctx.input` deadlocks egui's RwLock.
-            let touch_events: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|ev| match *ev {
-                        egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            for (id, phase, pos) in touch_events {
-                if pad_ids.contains(&Some(id)) {
+            for &(id, phase, pos) in &raw_touch_events {
+                if pad_ids.contains(&Some(id)) || gizmo_touch_ids_used.contains(&id) {
+                    continue;
+                }
+                let drag_owns = self.drag.as_ref().is_some_and(|d| {
+                    d.primary_touch == Some(id) || d.extra.as_ref().is_some_and(|e| e.touch_id == id)
+                });
+                if drag_owns {
                     continue;
                 }
                 match phase {
                     egui::TouchPhase::Start => {
-                        if self.mobile_ui.look_touch.is_none()
-                            && rect.contains(pos)
+                        if rect.contains(pos)
                             && is_viewport_layer(pos)
                             && !in_pad_zone(pos)
                             && !self.gui_gizmo_wants_pointer(rect, pos)
+                            && !self.plugin_ui.core_gui_at(pos)
                             && self.drag.is_none()
+                            && self.part_drag.is_none()
                             && self.handle_at(rect, &handles, pos).is_none()
                         {
-                            self.mobile_ui.look_touch = Some((id, pos));
+                            if let Some(slot) = self.mobile_ui.viewport_touches.iter_mut().find(|(tid, _)| *tid == id) {
+                                slot.1 = pos;
+                            } else {
+                                self.mobile_ui.viewport_touches.push((id, pos));
+                            }
+                            let on_selected_part = !in_game
+                                && !box_select_active
+                                && !self.mobile_ui.joystick_active
+                                && self.mobile_ui.altitude_touch.is_none()
+                                && matches!(
+                                    self.tool,
+                                    Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform
+                                )
+                                && self.screen_gui_at(pos).is_none()
+                                && self.is_selected_draggable_at(rect, pos);
+                            if self.mobile_ui.look_touch.is_none()
+                                && self.mobile_ui.viewport_touches.len() == 1
+                                && !self.mobile_ui.suppress_look_until_no_touches
+                                && !on_selected_part
+                            {
+                                self.mobile_ui.look_touch = Some((id, pos));
+                            }
                         }
                     }
                     egui::TouchPhase::Move => {
+                        if let Some(slot) = self.mobile_ui.viewport_touches.iter_mut().find(|(tid, _)| *tid == id) {
+                            slot.1 = pos;
+                        }
                         if let Some((lid, prev)) = &mut self.mobile_ui.look_touch {
                             if *lid == id {
                                 secondary_look_delta += pos - *prev;
@@ -1851,25 +3046,57 @@ impl Editor {
                         }
                     }
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                        self.mobile_ui.viewport_touches.retain(|(tid, _)| *tid != id);
                         if self.mobile_ui.look_touch.is_some_and(|(lid, _)| lid == id) {
                             self.mobile_ui.look_touch = None;
                         }
                     }
                 }
             }
-            if self.mobile_ui.look_touch.is_some()
-                && ctx.input(|i| !i.any_touches() && !i.pointer.any_down())
-            {
+            if ctx.input(|i| !i.any_touches() && !i.pointer.any_down()) {
                 self.mobile_ui.look_touch = None;
+                self.mobile_ui.viewport_touches.clear();
+                self.mobile_ui.suppress_look_until_no_touches = false;
             }
             let multi_touch = ctx.input(|i| i.multi_touch());
             let two_finger_viewport_gesture = !self.mobile_ui.joystick_active
                 && self.mobile_ui.altitude_touch.is_none()
+                && self.drag.is_none()
                 && multi_touch.is_some_and(|mt| is_viewport_layer(mt.center_pos));
             let split_cam = self.mobile_anim_split_active();
-            if two_finger_viewport_gesture {
-                // Two non-pad fingers on the viewport: pan & pinch-zoom.
-                if let Some(mt) = multi_touch {
+            let raw_two_fingers = !self.mobile_ui.joystick_active
+                && self.mobile_ui.altitude_touch.is_none()
+                && self.drag.is_none()
+                && !in_game
+                && !box_select_active
+                && self.mobile_ui.viewport_touches.len() >= 2;
+
+            if self.drag.is_some() || self.part_drag.is_some() {
+                // Active gizmo drag or touch free-part drag locks camera orbit & pinch-scale.
+                self.mobile_ui.look_touch = None;
+                self.finish_pinch_scale();
+            } else if !split_cam && raw_two_fingers {
+                // Main editing: replace pinch-to-zoom with intuitive pinch-to-scale
+                // when part(s) are selected; parallel 2-finger drag still pans.
+                self.mobile_ui.look_touch = None;
+                self.mobile_ui.long_press = None;
+                self.mobile_ui.context_popover = None;
+                let t1 = self.mobile_ui.viewport_touches[0];
+                let t2 = self.mobile_ui.viewport_touches[1];
+                let matches_existing = self
+                    .pinch_scale
+                    .as_ref()
+                    .is_some_and(|ps| ps.touches == (t1.0, t2.0));
+                if !matches_existing {
+                    self.finish_pinch_scale();
+                    if self.has_selected_parts() && !matches!(self.tool, Tool::None | Tool::Lock) {
+                        self.start_pinch_scale(t1, t2);
+                    }
+                }
+                if self.pinch_scale.is_some() {
+                    self.update_pinch_scale(t1.1, t2.1, shift);
+                } else if let Some(mt) = multi_touch {
+                    // No selected parts: allow 2-finger camera pan only (no pinch-to-zoom).
                     if mt.translation_delta != Vec2::ZERO {
                         self.game.cam.pan(
                             mt.translation_delta.x,
@@ -1877,82 +3104,108 @@ impl Editor {
                             &crate::studio_settings::camera_prefs(),
                         );
                     }
-                    if (mt.zoom_delta - 1.0).abs() > 1e-3 {
-                        if split_cam
-                            || self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit
-                        {
-                            // Zoom directly toward/away from the orbit pivot (`cam.focus`).
-                            self.game.cam.orbit_zoom(mt.zoom_delta);
-                        } else {
-                            let notches = (mt.zoom_delta - 1.0) * 14.0;
-                            let ray = self.game.cam.ray(rect, rect.center());
-                            self.game.cam.zoom_toward(ray.dir, notches, false, &crate::studio_settings::camera_prefs());
-                        }
+                }
+            } else {
+                if self.pinch_scale.is_some() {
+                    self.finish_pinch_scale();
+                    if !self.mobile_ui.viewport_touches.is_empty() {
+                        self.mobile_ui.suppress_look_until_no_touches = true;
+                        self.mobile_ui.look_touch = None;
                     }
                 }
-            } else if self.mobile_ui.look_touch.is_some() {
-                // Dedicated touch look finger: keep rotating smoothly whether the
-                // fly joystick is held, just released, or never touched (releasing
-                // the joystick drops egui's primary pointer, so relying on
-                // `resp.dragged_by(Primary)` would stall camera look mid-drag).
-                if secondary_look_active
-                    && secondary_look_delta != Vec2::ZERO
+                if two_finger_viewport_gesture {
+                    if let Some(mt) = multi_touch {
+                        if mt.translation_delta != Vec2::ZERO {
+                            self.game.cam.pan(
+                                mt.translation_delta.x,
+                                mt.translation_delta.y,
+                                &crate::studio_settings::camera_prefs(),
+                            );
+                        }
+                        // Only Animation Editor Split View keeps orbit pinch-to-zoom;
+                        // main editing removes pinch-to-zoom in favor of pinch-to-scale.
+                        if split_cam && (mt.zoom_delta - 1.0).abs() > 1e-3 {
+                            self.game.cam.orbit_zoom(mt.zoom_delta);
+                        }
+                    }
+                } else if self.mobile_ui.look_touch.is_some()
+                    && !self.mobile_ui.suppress_look_until_no_touches
+                {
+                    // Dedicated touch look finger: keep rotating smoothly whether the
+                    // fly joystick is held, just released, or never touched (releasing
+                    // the joystick drops egui's primary pointer, so relying on
+                    // `resp.dragged_by(Primary)` would stall camera look mid-drag).
+                    if secondary_look_active
+                        && secondary_look_delta != Vec2::ZERO
+                        && !long_press_fired
+                        && !long_press_holding_still
+                        && self.drag.is_none()
+                        && self.part_drag.is_none()
+                        && self.marquee.is_none()
+                        && !box_select_active
+                    {
+                        self.mobile_ui.context_popover = None;
+                        let prefs = crate::studio_settings::camera_prefs();
+                        if split_cam {
+                            if self.mobile_ui.split_cam_pan_default {
+                                self.game.cam.pan(secondary_look_delta.x, secondary_look_delta.y, &prefs);
+                            } else {
+                                self.game.cam.orbit(secondary_look_delta.x, secondary_look_delta.y, &prefs);
+                            }
+                        } else {
+                            self.game.cam.rotate(secondary_look_delta.x, secondary_look_delta.y, &prefs);
+                        }
+                    }
+                } else if !self.mobile_ui.joystick_active
+                    && !self.mobile_ui.suppress_look_until_no_touches
+                    && !over_ui_layer
+                    && !box_select_active
                     && !long_press_fired
+                    && !long_press_holding_still
+                    && resp.dragged_by(PointerButton::Primary)
+                    && !press_taken
                     && self.drag.is_none()
                     && self.part_drag.is_none()
                     && self.marquee.is_none()
-                    && !box_select_active
+                    && delta != Vec2::ZERO
                 {
-                    self.mobile_ui.context_popover = None;
-                    let prefs = crate::studio_settings::camera_prefs();
-                    if split_cam {
-                        if self.mobile_ui.split_cam_pan_default {
-                            self.game.cam.pan(secondary_look_delta.x, secondary_look_delta.y, &prefs);
+                    let press_on_pad = ptr_press_origin.is_some_and(in_pad_zone);
+                    let press_on_ui = ptr_press_origin.is_some_and(|p| !is_viewport_layer(p));
+                    let press_on_gui = ptr_press_origin.is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p));
+                    if !press_on_pad && !press_on_ui && !press_on_gui {
+                        self.mobile_ui.context_popover = None;
+                        let prefs = crate::studio_settings::camera_prefs();
+                        if split_cam {
+                            if self.mobile_ui.split_cam_pan_default {
+                                self.game.cam.pan(delta.x, delta.y, &prefs);
+                            } else {
+                                self.game.cam.orbit(delta.x, delta.y, &prefs);
+                            }
                         } else {
-                            self.game.cam.orbit(secondary_look_delta.x, secondary_look_delta.y, &prefs);
+                            self.game.cam.rotate(delta.x, delta.y, &prefs);
                         }
-                    } else {
-                        self.game.cam.rotate(secondary_look_delta.x, secondary_look_delta.y, &prefs);
-                    }
-                }
-            } else if !self.mobile_ui.joystick_active
-                && !over_ui_layer
-                && !box_select_active
-                && !long_press_fired
-                && resp.dragged_by(PointerButton::Primary)
-                && !press_taken
-                && self.drag.is_none()
-                && self.part_drag.is_none()
-                && self.marquee.is_none()
-                && delta != Vec2::ZERO
-            {
-                let press_on_pad = ptr_press_origin.is_some_and(in_pad_zone);
-                let press_on_ui = ptr_press_origin.is_some_and(|p| !is_viewport_layer(p));
-                let press_on_gui = ptr_press_origin.is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p));
-                if !press_on_pad && !press_on_ui && !press_on_gui {
-                    self.mobile_ui.context_popover = None;
-                    let prefs = crate::studio_settings::camera_prefs();
-                    if split_cam {
-                        if self.mobile_ui.split_cam_pan_default {
-                            self.game.cam.pan(delta.x, delta.y, &prefs);
-                        } else {
-                            self.game.cam.orbit(delta.x, delta.y, &prefs);
-                        }
-                    } else {
-                        self.game.cam.rotate(delta.x, delta.y, &prefs);
                     }
                 }
             }
+        } else if self.pinch_scale.is_some() {
+            self.finish_pinch_scale();
         }
-        if resp.drag_stopped_by(PointerButton::Primary)
-            || (!ctx.input(|i| i.pointer.primary_down())
-                && (self.drag.is_some() || self.marquee.is_some() || self.part_drag.is_some()))
-        {
-            if self.drag.is_some() {
+        let mouse_drag_active = self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none());
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let finished_gizmo_drag = !primary_down && mouse_drag_active;
+        // Only finish mouse drags when LMB is actually released (pressing RMB for
+        // camera rotation while holding LMB can fire `drag_stopped_by(Primary)` in
+        // egui even though LMB is still held down).
+        if !primary_down && (mouse_drag_active || self.marquee.is_some() || self.part_drag.is_some()) {
+            if mouse_drag_active {
                 self.finish_drag();
             }
             if self.part_drag.is_some() {
                 self.finish_part_drag();
+                if !self.mobile_ui.viewport_touches.is_empty() {
+                    self.mobile_ui.suppress_look_until_no_touches = true;
+                    self.mobile_ui.look_touch = None;
+                }
             }
             if let Some(start) = self.marquee.take() {
                 if let Some(end) = ctx.input(|i| i.pointer.interact_pos()) {
@@ -1960,7 +3213,7 @@ impl Editor {
                 }
             }
         }
-        if resp.clicked_by(PointerButton::Primary) && !suppress_click_after_long_press && !customizing && !in_game && !press_taken && !brushing && picking_ref {
+        if resp.clicked_by(PointerButton::Primary) && !finished_gizmo_drag && !suppress_click_after_long_press && !customizing && !in_game && !press_taken && !brushing && picking_ref {
             if let Some(p) = pointer {
                 let ray = self.game.cam.ray(rect, p);
                 let adorn_chosen = self
@@ -1983,6 +3236,7 @@ impl Editor {
                 }
             }
         } else if resp.clicked_by(PointerButton::Primary)
+            && !finished_gizmo_drag
             && !suppress_click_after_long_press
             && !customizing
             && self.tool == Tool::Lock
@@ -2000,6 +3254,7 @@ impl Editor {
                 }
             }
         } else if resp.clicked_by(PointerButton::Primary)
+            && !finished_gizmo_drag
             && !suppress_click_after_long_press
             && !customizing
             && !gui_gizmo_took
@@ -2070,9 +3325,9 @@ impl Editor {
             }
         }
 
-        // In touch / Mobile UI mode, long-press opens our touch Quick Context Popover
+        // In Mobile UI mode, long-press opens our touch Quick Context Popover
         // instead of egui's desktop right-click context_menu (which also triggers on touch long-press).
-        if !touch_look_mode {
+        if !mobile_on {
             self.viewport_context_menu(ui, &resp);
         }
 
@@ -2213,6 +3468,7 @@ impl Editor {
         } else if pre_handles_state.is_some_and(|pre| {
             !self.game.is_playing()
                 && self.drag.is_none()
+                && self.pinch_scale.is_none()
                 && self.part_drag.is_none()
                 && pre
                     == (
@@ -2244,19 +3500,36 @@ impl Editor {
                 )
             })
             .collect();
-        // Dragging a Move arrow: Studio draws only that arrow, a white guide
-        // along its axis through the pivot, and the distance by the arrow.
+        let extra_handle = self.drag.as_ref().and_then(|d| d.extra.as_ref().map(|e| e.handle));
+        let dual_drag_active = extra_handle.is_some();
+        // Dragging a Move arrow: Studio draws only the dragged arrow(s), a white
+        // guide along each active axis through the pivot, and the distance pill.
         let moving = self.drag.as_ref().filter(|d| d.handle.tool == Tool::Move).map(|d| (d.handle, d.origin, d.axes.col(d.handle.axis), d.amount));
-        // Dragging a Rotate ring: Studio draws only that ring, radial snap
+        let moving_extra = self.drag.as_ref().and_then(|d| {
+            let ex = d.extra.as_ref().filter(|e| e.handle.tool == Tool::Move)?;
+            Some((ex.handle, d.origin, d.axes.col(ex.handle.axis), ex.amount))
+        });
+        // Dragging a Scale ball: show the scale delta pill beside each dragged
+        // handle, matching Move's distance pill.
+        let scaling = self.drag.as_ref().filter(|d| d.handle.tool == Tool::Scale).map(|d| (d.handle, d.amount));
+        let scaling_extra = self.drag.as_ref().and_then(|d| {
+            let ex = d.extra.as_ref().filter(|e| e.handle.tool == Tool::Scale)?;
+            Some((ex.handle, ex.amount))
+        });
+        // Dragging a Rotate ring: Studio draws only the dragged ring(s), radial snap
         // increment ticks anchored at the grab angle, a swept sector wedge,
         // start/current spokes, and the rotated angle pill.
         let rotating = self.drag.as_ref().filter(|d| d.handle.tool == Tool::Rotate).map(|d| (d.handle, d.origin, d.axes, d.start_ring_angle, d.amount));
+        let rotating_extra = self.drag.as_ref().and_then(|d| {
+            let ex = d.extra.as_ref().filter(|e| e.handle.tool == Tool::Rotate)?;
+            Some((ex.handle, d.origin, d.axes, ex.start_ring_angle, ex.amount))
+        });
         let active_rotate_inc = if self.game.snap_rotate && !shift && self.game.rotate_inc > 0.0 {
             self.game.rotate_inc
         } else {
             0.0
         };
-        let idle_gizmo_frame = if rotating.is_none() && active_rotate_inc > 0.0 {
+        let idle_gizmo_frame = if rotating.is_none() && rotating_extra.is_none() && active_rotate_inc > 0.0 {
             self.gizmo_frame().map(|(o, axes, _)| (o, axes))
         } else {
             None
@@ -2264,17 +3537,32 @@ impl Editor {
         let active_dragger_color = crate::studio_settings::color("Studio", "DraggerActiveColor", HOVER_COLOR);
         let passive_dragger_color = crate::studio_settings::color("Studio", "DraggerPassiveColor", Color32::WHITE);
         let show_measurement = crate::studio_settings::flag("Studio", "DraggerShowMeasurement", true);
-        if let Some((_, o, axis, _)) = moving {
+        for mv in [moving, moving_extra].into_iter().flatten() {
+            let (_, o, axis, _) = mv;
             if let (Some(a), Some(b)) = (self.game.cam.project(rect, o - axis * 1000.0), self.game.cam.project(rect, o + axis * 1000.0)) {
                 painter.with_clip_rect(rect).line_segment([a, b], Stroke::new(1.0, passive_dragger_color));
             }
         }
+        let is_dragged_handle = |h: Handle| {
+            self.drag.as_ref().is_some_and(|d| {
+                d.handle == h || d.extra.as_ref().is_some_and(|e| e.handle == h)
+            })
+        };
         for (h, pts) in handles.iter().filter(|_| !self.clean_view) {
-            if moving.is_some_and(|(mh, ..)| mh != *h) || rotating.is_some_and(|(rh, ..)| rh != *h) {
+            if !dual_drag_active
+                && (moving.is_some_and(|(mh, ..)| mh != *h) || rotating.is_some_and(|(rh, ..)| rh != *h))
+            {
                 continue;
             }
-            let active =
-                hover_handle == Some(*h) && self.drag.is_none();
+            if dual_drag_active
+                && (moving.is_some() || moving_extra.is_some() || rotating.is_some() || rotating_extra.is_some())
+                && !is_dragged_handle(*h)
+                && h.tool != Tool::Scale
+            {
+                continue;
+            }
+            let active = (hover_handle == Some(*h) && self.drag.is_none())
+                || (dual_drag_active && is_dragged_handle(*h));
             let c = if active {
                 active_dragger_color
             } else {
@@ -2296,7 +3584,11 @@ impl Editor {
                     painter.circle_filled(pts[1], 14.0, c);
                 }
                 Tool::Rotate => {
-                    if let Some((_, origin, axes, start_angle, amount_deg)) = rotating {
+                    let matched_rot = [rotating, rotating_extra]
+                        .into_iter()
+                        .flatten()
+                        .find(|(rh, ..)| *rh == *h);
+                    if let Some((_, origin, axes, start_angle, amount_deg)) = matched_rot {
                         self.draw_rotate_protractor(
                             &painter,
                             rect,
@@ -2323,17 +3615,19 @@ impl Editor {
                     }
                     painter.add(egui::Shape::line(
                         pts.clone(),
-                        Stroke::new(if active || rotating.is_some() { 6.5 } else { 5.0 }, c),
+                        Stroke::new(if active || matched_rot.is_some() { 6.5 } else { 5.0 }, c),
                     ));
                 }
                 Tool::Select | Tool::None | Tool::Transform | Tool::Lock => {}
             }
         }
         if show_measurement {
-            if let Some((mh, ..)) = moving {
-                if let Some((_, pts)) = handles.iter().find(|(h, _)| *h == mh) {
-                    let amount = self.drag.as_ref().map(|d| d.amount).unwrap_or(0.0);
-                    let text = format!("{}", (amount * 1000.0).round() / 1000.0);
+            let draw_distance_pill = |handle: Handle, amount: f32| {
+                if self.clean_view {
+                    return;
+                }
+                if let Some((_, pts)) = handles.iter().find(|(h, _)| *h == handle) {
+                    let text = format_dragger_distance(amount);
                     let tip = pts[pts.len() - 1] + Vec2::new(-35.0, 30.0);
                     let galley = painter.layout_no_wrap(text, egui::FontId::proportional(15.0), Color32::WHITE);
                     let r = Rect::from_center_size(tip, galley.size() + Vec2::new(10.0, 8.0));
@@ -2341,8 +3635,18 @@ impl Editor {
                     painter.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_rgb(90, 90, 90)), egui::StrokeKind::Inside);
                     painter.galley(r.min + Vec2::new(5.0, 4.0), galley, Color32::WHITE);
                 }
+            };
+            for (mh, _, _, amount) in [moving, moving_extra].into_iter().flatten() {
+                draw_distance_pill(mh, amount);
             }
-            if let Some((rh, origin, axes, start_angle, amount_deg)) = rotating.filter(|_| !self.clean_view) {
+            for (sh, amount) in [scaling, scaling_extra].into_iter().flatten() {
+                draw_distance_pill(sh, amount);
+            }
+            for rot_info in [rotating, rotating_extra].into_iter().flatten() {
+                if self.clean_view {
+                    continue;
+                }
+                let (rh, origin, axes, start_angle, amount_deg) = rot_info;
                 let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
                 let u = axes.col((rh.axis + 1) % 3);
                 let v = axes.col((rh.axis + 2) % 3);
@@ -2365,6 +3669,31 @@ impl Editor {
                     painter.rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_rgb(90, 90, 90)), egui::StrokeKind::Inside);
                     painter.galley(r.min + Vec2::new(5.0, 4.0), galley, Color32::WHITE);
                 }
+            }
+            if let Some(ps) = self.pinch_scale.as_ref().filter(|p| p.engaged && !self.clean_view) {
+                let badge_pos = self
+                    .game
+                    .cam
+                    .project(rect, ps.origin)
+                    .map(|c| c + Vec2::new(0.0, -34.0))
+                    .unwrap_or(ps.last_center + Vec2::new(0.0, -34.0));
+                let pct = (ps.current_factor * 100.0).round() / 100.0;
+                let text = if ps.parts.len() == 1 {
+                    let (_, _, s0) = ps.parts[0];
+                    let s = s0 * ps.current_factor;
+                    let fmt = |v: f32| {
+                        let r = (v * 100.0).round() / 100.0;
+                        format!("{r}")
+                    };
+                    format!("{pct:.2}×  ({} × {} × {})", fmt(s.x), fmt(s.y), fmt(s.z))
+                } else {
+                    format!("{pct:.2}×")
+                };
+                let galley = painter.layout_no_wrap(text, egui::FontId::proportional(14.0), Color32::WHITE);
+                let r = Rect::from_center_size(badge_pos, galley.size() + Vec2::new(12.0, 8.0));
+                painter.rect_filled(r, 5.0, Color32::from_rgba_unmultiplied(24, 24, 28, 225));
+                painter.rect_stroke(r, 5.0, Stroke::new(1.0, active_dragger_color), egui::StrokeKind::Inside);
+                painter.galley(r.min + Vec2::new(6.0, 4.0), galley, Color32::WHITE);
             }
         }
         // The pivot: a white dot ringed in Select Color at the handles'
@@ -2449,6 +3778,7 @@ impl Editor {
         // compass or border; Server view and Run mode keep editing overlays.
         if !driving && !self.clean_view {
             let _s = rustudio_core::bench::scope("vp_view_selector");
+            self.draw_drag_overlays(&painter, rect);
             self.draw_viewport_hud(ui, rect);
             self.draw_drag_hotkeys(&painter, rect);
         }
@@ -2958,6 +4288,41 @@ impl Editor {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Appends wireframe BlastRadius spheres for selected `Explosion` instances.
+    pub(crate) fn append_explosion_guide_lines(&self, lines: &mut Vec<LineVertex>) {
+        use rustudio_core::doc::{f32_of, vec3_of};
+        let doc = &self.game.doc;
+        let push_circle = |lines: &mut Vec<LineVertex>, center: Vec3, u: Vec3, v: Vec3, r: f32, segs: usize, color: [f32; 4]| {
+            if r <= 1e-4 {
+                return;
+            }
+            let mut prev = center + u * r;
+            for i in 1..=segs {
+                let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let next = center + (u * a.cos() + v * a.sin()) * r;
+                lines.push(LineVertex { pos: prev.to_array(), color });
+                lines.push(LineVertex { pos: next.to_array(), color });
+                prev = next;
+            }
+        };
+        const COL: [f32; 4] = [1.0, 0.5, 0.15, 0.85];
+        for &r in &doc.selection {
+            if doc.class_of(r).as_deref() != Some("Explosion") {
+                continue;
+            }
+            let pos = vec3_of(doc.prop(r, "Position")).unwrap_or(Vec3::ZERO);
+            let radius = f32_of(doc.prop(r, "BlastRadius"))
+                .unwrap_or(4.0)
+                .clamp(0.0, mech::EXPLOSION_BLAST_RADIUS_MAX);
+            if radius <= 1e-3 {
+                continue;
+            }
+            push_circle(lines, pos, Vec3::X, Vec3::Y, radius, 48, COL);
+            push_circle(lines, pos, Vec3::X, Vec3::Z, radius, 48, COL);
+            push_circle(lines, pos, Vec3::Y, Vec3::Z, radius, 48, COL);
         }
     }
 
@@ -3501,6 +4866,10 @@ impl Editor {
 
     pub(crate) fn view_selector_rect(&self, ctx: &egui::Context, rect: Rect) -> Rect {
         if rustudio_core::rustudio_settings::mobile_ui() {
+            if self.device_sim.shown && self.game.device.is_some() {
+                let sz = (rect.width().min(rect.height()) * 0.22).clamp(44.0, 68.0);
+                return Rect::from_min_size(egui::pos2(rect.right() - sz - 8.0, rect.top() + 8.0), Vec2::splat(sz));
+            }
             let screen = ctx.content_rect();
             let portrait = screen.height() > screen.width();
             let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
@@ -3510,9 +4879,10 @@ impl Editor {
             } else {
                 0.0
             };
+            let devsim_shift = if self.device_sim.shown && !self.mobile_ui.hud_hidden { 42.0 } else { 0.0 };
             let bounds = [
                 screen.min.x + insets[0].max(4.0),
-                screen.min.y + insets[1].max(4.0),
+                screen.min.y + insets[1].max(4.0) + devsim_shift,
                 (screen.max.x - insets[2].max(4.0) - drawer_w).max(screen.min.x + 160.0),
                 screen.max.y - insets[3].max(4.0),
             ];
@@ -3714,7 +5084,13 @@ impl Editor {
                 (Vec2::new(0.0,40.0), -self.game.cam.up())] {
                 let c=center+offset;
                 let d=offset.normalized(); let t=Vec2::new(-d.y,d.x);
-                let hit_sz = if rustudio_core::rustudio_settings::mobile_ui() { 24.0 } else { 15.0 };
+                let hit_sz = if rustudio_core::rustudio_settings::mobile_ui()
+                    || rustudio_core::rustudio_settings::touch_device()
+                {
+                    24.0
+                } else {
+                    15.0
+                };
                 let r=Rect::from_center_size(c, Vec2::splat(hit_sz));
                 let response=ui.interact(r, egui::Id::new(("view-turn",offset.x as i32,offset.y as i32)),Sense::click());
                 p.add(egui::Shape::convex_polygon(vec![c+d*5.0,c-d*4.0+t*4.0,c-d*4.0-t*4.0],
@@ -3755,11 +5131,47 @@ fn gizmo_attachment_updates(drag: &GizmoDrag, dir: Vec3, d: f32) -> Vec<(Ref, Xf
 }
 
 fn drag_scale_extent(drag: &GizmoDrag, dir: Vec3, uniform: bool) -> Option<f32> {
+    drag_scale_extent_for(drag, drag.handle.axis, dir, uniform)
+}
+
+/// Minimum handle delta (<= 0) along `dir` before hitting `MIN_PART_SIZE`.
+fn min_scale_delta(
+    drag: &GizmoDrag,
+    axis: usize,
+    dir: Vec3,
+    symmetric: bool,
+    uniform: bool,
+) -> Option<f32> {
+    let extent = drag_scale_extent_for(drag, axis, dir, uniform)?;
+    let mult = if symmetric { 2.0 } else { 1.0 };
+    let min_extent = if uniform || drag.parts.len() > 1 {
+        let min_dim = drag
+            .parts
+            .iter()
+            .map(|(_, _, s)| s.min_element())
+            .fold(f32::INFINITY, f32::min);
+        extent * (rustudio_core::mech::MIN_PART_SIZE / min_dim.max(1e-6))
+    } else {
+        rustudio_core::mech::MIN_PART_SIZE
+    };
+    Some(-((extent - min_extent).max(0.0)) / mult)
+}
+
+/// Formats a Move/Scale dragger distance readout to 3 decimal places without `-0`.
+fn format_dragger_distance(amount: f32) -> String {
+    let mut rounded = (amount * 1000.0).round() / 1000.0;
+    if rounded == 0.0 {
+        rounded = 0.0;
+    }
+    format!("{rounded}")
+}
+
+fn drag_scale_extent_for(drag: &GizmoDrag, axis: usize, dir: Vec3, uniform: bool) -> Option<f32> {
     if drag.parts.is_empty() {
         return None;
     }
     if uniform || drag.parts.len() > 1 {
-        let ax = drag.axes.col(drag.handle.axis);
+        let ax = drag.axes.col(axis);
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
         for (_, xf, size) in &drag.parts {
             let c = (xf.pos - drag.origin).dot(ax);
@@ -3775,6 +5187,197 @@ fn drag_scale_extent(drag: &GizmoDrag, dir: Vec3, uniform: bool) -> Option<f32> 
             .unwrap_or(0);
         Some(size[k])
     }
+}
+
+/// Uniform pinch-to-scale updates for selected part(s) about `origin`.
+fn pinch_scale_updates(parts: &[(Ref, Xform, Vec3)], origin: Vec3, factor: f32) -> Vec<(Ref, Xform, Vec3)> {
+    let min_dim = parts
+        .iter()
+        .map(|(_, _, s)| s.min_element())
+        .fold(f32::INFINITY, f32::min)
+        .max(1e-6);
+    let f = factor.max(rustudio_core::mech::MIN_PART_SIZE / min_dim);
+    parts
+        .iter()
+        .map(|(r, xf, size)| {
+            (
+                *r,
+                Xform {
+                    pos: origin + (xf.pos - origin) * f,
+                    rot: xf.rot,
+                },
+                (*size * f).max(Vec3::splat(rustudio_core::mech::MIN_PART_SIZE)),
+            )
+        })
+        .collect()
+}
+
+/// Simultaneous 2-handle gizmo updates (e.g. scaling both opposite blue handles
+/// at once, scaling two axes at once, moving on two axes, or rotating two rings).
+fn gizmo_updates_pair(
+    drag: &GizmoDrag,
+    h2: Handle,
+    d1: f32,
+    d2: f32,
+    symmetric: bool,
+    uniform: bool,
+) -> Vec<(Ref, Xform, Vec3)> {
+    let h1 = drag.handle;
+    let dir1 = drag.axes.col(h1.axis) * h1.sign;
+    let dir2 = drag.axes.col(h2.axis) * h2.sign;
+    match (h1.tool, h2.tool) {
+        (Tool::Move, Tool::Move) => {
+            let delta = dir1 * d1 + dir2 * d2;
+            drag.parts
+                .iter()
+                .map(|(r, xf, size)| (*r, Xform { pos: xf.pos + delta, rot: xf.rot }, *size))
+                .collect()
+        }
+        (Tool::Rotate, Tool::Rotate) => {
+            let rot = Mat3::from_axis_angle(drag.axes.col(h2.axis), d2.to_radians())
+                * Mat3::from_axis_angle(drag.axes.col(h1.axis), d1.to_radians());
+            drag.parts
+                .iter()
+                .map(|(r, xf, size)| {
+                    let nx = Xform {
+                        pos: drag.origin + rot * (xf.pos - drag.origin),
+                        rot: rot * xf.rot,
+                    }
+                    .orthonormalized();
+                    (*r, nx, *size)
+                })
+                .collect()
+        }
+        (Tool::Scale, Tool::Scale) if !uniform && drag.parts.len() == 1 => {
+            let (r, xf, size) = drag.parts[0];
+            if h1.axis == h2.axis {
+                // Two opposite Scale handles on the same axis (e.g. both blue handles):
+                // each face independently tracks its own finger!
+                let axis_vec = drag.axes.col(h1.axis);
+                let (d_pos, d_neg) = if h1.sign >= 0.0 { (d1, d2) } else { (d2, d1) };
+                let k = (0..3)
+                    .max_by(|a, b| xf.rot.col(*a).dot(axis_vec).abs().total_cmp(&xf.rot.col(*b).dot(axis_vec).abs()))
+                    .unwrap_or(0);
+                let along = xf.rot.col(k) * xf.rot.col(k).dot(axis_vec).signum();
+                let raw_new = size[k] + d_pos + d_neg;
+                let (new_len, eff_pos, eff_neg) = if raw_new >= rustudio_core::mech::MIN_PART_SIZE {
+                    (raw_new, d_pos, d_neg)
+                } else {
+                    let excess = rustudio_core::mech::MIN_PART_SIZE - raw_new;
+                    (rustudio_core::mech::MIN_PART_SIZE, d_pos + excess * 0.5, d_neg + excess * 0.5)
+                };
+                let mut new_size = size;
+                new_size[k] = new_len;
+                let center_shift = along * ((eff_pos - eff_neg) * 0.5);
+                vec![(r, Xform { pos: xf.pos + center_shift, rot: xf.rot }, new_size)]
+            } else {
+                // Two Scale handles on different axes (e.g. blue + green):
+                // grow each local axis independently at the same time!
+                let mut new_size = size;
+                let mut pos = xf.pos;
+                for (dir, d) in [(dir1, d1), (dir2, d2)] {
+                    let k = (0..3)
+                        .max_by(|a, b| xf.rot.col(*a).dot(dir).abs().total_cmp(&xf.rot.col(*b).dot(dir).abs()))
+                        .unwrap_or(0);
+                    let along = xf.rot.col(k) * xf.rot.col(k).dot(dir).signum();
+                    let (s, grow) = crate::part_drag::scaled_size(new_size, k, d, symmetric, false);
+                    new_size = s;
+                    pos += along * grow * if symmetric { 0.0 } else { 0.5 };
+                }
+                vec![(r, Xform { pos, rot: xf.rot }, new_size)]
+            }
+        }
+        (Tool::Scale, Tool::Scale) => {
+            // Multi-part or uniform dual-handle scale.
+            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for (_, xf, size) in &drag.parts {
+                for a in 0..3 {
+                    let ax = drag.axes.col(a);
+                    let c = (xf.pos - drag.origin).dot(ax);
+                    let e: f32 = (0..3).map(|i| xf.rot.col(i).dot(ax).abs() * size[i] * 0.5).sum();
+                    lo[a] = lo[a].min(c - e);
+                    hi[a] = hi[a].max(c + e);
+                }
+            }
+            let min_dim = drag.parts.iter().map(|(_, _, s)| s.min_element()).fold(f32::INFINITY, f32::min);
+            let min_f = rustudio_core::mech::MIN_PART_SIZE / min_dim.max(1e-6);
+            let old_centre = drag.origin + drag.axes * ((lo + hi) * 0.5);
+            if h1.axis == h2.axis {
+                let a = h1.axis;
+                let extent = (hi[a] - lo[a]).max(1e-6);
+                let (d_pos, d_neg) = if h1.sign >= 0.0 { (d1, d2) } else { (d2, d1) };
+                let f = ((extent + d_pos + d_neg) / extent).max(min_f);
+                let actual_delta = extent * (f - 1.0);
+                let raw_delta = d_pos + d_neg;
+                let scale_shift = if raw_delta.abs() > 1e-5 {
+                    ((d_pos - d_neg) * 0.5) * (actual_delta / raw_delta).clamp(0.0, 1.0)
+                } else {
+                    (d_pos - d_neg) * 0.5
+                };
+                let new_centre = old_centre + drag.axes.col(a) * scale_shift;
+                drag.parts
+                    .iter()
+                    .map(|(r, xf, size)| (*r, Xform { pos: new_centre + (xf.pos - old_centre) * f, rot: xf.rot }, *size * f))
+                    .collect()
+            } else {
+                let ext1 = (hi[h1.axis] - lo[h1.axis]).max(1e-6);
+                let ext2 = (hi[h2.axis] - lo[h2.axis]).max(1e-6);
+                let f1 = ((ext1 + d1) / ext1).max(min_f);
+                let f2 = ((ext2 + d2) / ext2).max(min_f);
+                let f = (f1 * f2).sqrt().max(min_f);
+                let anchor = old_centre
+                    - dir1 * (ext1 * 0.5)
+                    - dir2 * (ext2 * 0.5);
+                drag.parts
+                    .iter()
+                    .map(|(r, xf, size)| (*r, Xform { pos: anchor + (xf.pos - anchor) * f, rot: xf.rot }, *size * f))
+                    .collect()
+            }
+        }
+        _ => {
+            // Mixed tools (e.g. Move + Scale or Move + Rotate in Transform mode):
+            // apply handle 1, then compose handle 2 on top.
+            let step1 = gizmo_updates(drag, dir1, d1, symmetric, uniform);
+            let mut mid = drag.clone();
+            mid.handle = h2;
+            mid.parts = step1;
+            if h1.tool == Tool::Move {
+                mid.origin += dir1 * d1;
+            }
+            gizmo_updates(&mid, dir2, d2, symmetric, uniform)
+        }
+    }
+}
+
+fn gizmo_attachment_updates_pair(
+    drag: &GizmoDrag,
+    h2: Handle,
+    d1: f32,
+    d2: f32,
+) -> Vec<(Ref, Xform)> {
+    let h1 = drag.handle;
+    let dir1 = drag.axes.col(h1.axis) * h1.sign;
+    let dir2 = drag.axes.col(h2.axis) * h2.sign;
+    let step1 = if h1.tool == Tool::Scale {
+        drag.attachments.iter().map(|(r, w, _)| (*r, *w)).collect()
+    } else {
+        gizmo_attachment_updates(drag, dir1, d1)
+    };
+    if h2.tool == Tool::Scale {
+        return if h1.tool == Tool::Scale { Vec::new() } else { step1 };
+    }
+    let mut mid = drag.clone();
+    mid.handle = h2;
+    if h1.tool == Tool::Move {
+        mid.origin += dir1 * d1;
+    }
+    mid.attachments = drag
+        .attachments
+        .iter()
+        .zip(step1.iter())
+        .map(|((r, _, parent), (_, w))| (*r, *w, *parent))
+        .collect();
+    gizmo_attachment_updates(&mid, dir2, d2)
 }
 
 fn gizmo_updates(drag: &GizmoDrag, dir: Vec3, d: f32, symmetric: bool, uniform: bool) -> Vec<(Ref, Xform, Vec3)> {
@@ -4818,6 +6421,7 @@ mod gizmo_tests {
     fn drag(handle: Handle, origin: Vec3, axes: Mat3, attachments: Vec<(Ref, Xform, Xform)>) -> GizmoDrag {
         GizmoDrag {
             undo_parts: None,
+            undo_attachments: None,
             undo_pivots: None,
             pivots: Vec::new(),
             handle,
@@ -4834,6 +6438,17 @@ mod gizmo_tests {
             amount_base: 0.0,
             scale_mods: None,
             last_good: 0.0,
+            had_scale: handle.tool == Tool::Scale,
+            primary_touch: None,
+            primary_last_pos: Pos2::ZERO,
+            extra: None,
+            ik: None,
+            ik_originals: std::collections::HashMap::new(),
+            prepared_joints: crate::part_drag::PreparedDragJoints::default(),
+            joint_highlights: Vec::new(),
+            soft_snapper: crate::part_drag::SoftSnapper::default(),
+            snap_origin: 0.0,
+            moved: false,
         }
     }
 
@@ -4899,20 +6514,19 @@ mod gizmo_tests {
         let dir = Vec3::Y;
         let extent = drag_scale_extent(&scale_drag, dir, false).unwrap();
         assert_eq!(extent, 1.2);
-        // Dragging down by -0.75 on a 1.2-tall part snaps cleanly to height 0.50
-        // resting at y = 0.25 (never 0.45 / y = 0.225).
+        // Studio ExtrudeHandles snaps the delta in 0.25 steps: 1.2 - 0.75 = 0.45.
         let d_down = crate::part_drag::snap_scale_delta(extent, -0.75, 0.25, false);
         let u_down = gizmo_updates(&scale_drag, dir, d_down, false, false);
-        assert_eq!(u_down[0].2, Vec3::new(4.0, 0.5, 2.0));
-        assert!((u_down[0].1.pos.y - 0.25).abs() < 1e-5);
+        assert!((u_down[0].2.y - 0.45).abs() < 1e-5, "got {:?}", u_down[0].2);
+        assert!((u_down[0].1.pos.y - 0.225).abs() < 1e-5);
 
-        // Dragging up by +4.25 snaps cleanly to 5.50 (never 5.45).
+        // Dragging up by +4.25 steps by +4.25 -> 5.45.
         let d_up = crate::part_drag::snap_scale_delta(extent, 4.25, 0.25, false);
         let u_up = gizmo_updates(&scale_drag, dir, d_up, false, false);
-        assert_eq!(u_up[0].2, Vec3::new(4.0, 5.5, 2.0));
-        assert!((u_up[0].1.pos.y - 2.75).abs() < 1e-5);
+        assert!((u_up[0].2.y - 5.45).abs() < 1e-5, "got {:?}", u_up[0].2);
+        assert!((u_up[0].1.pos.y - 2.725).abs() < 1e-5);
 
-        // Multi-part scale extent along Y snaps cleanly to 0.25 too.
+        // Multi-part scale extent along Y steps by exact delta +1.50 -> 2.70.
         let mut multi_drag = scale_drag.clone();
         multi_drag.parts.push((
             r,
@@ -4923,7 +6537,7 @@ mod gizmo_tests {
         assert!((m_ext - 1.2).abs() < 1e-5);
         let d_multi = crate::part_drag::snap_scale_delta(m_ext, 1.50, 0.25, false);
         let u_multi = gizmo_updates(&multi_drag, dir, d_multi, false, false);
-        assert!((u_multi[0].2.y - 2.75).abs() < 1e-4, "got {:?}", u_multi[0].2);
+        assert!((u_multi[0].2.y - 2.70).abs() < 1e-4, "got {:?}", u_multi[0].2);
     }
 
     fn scale_test_editor(size: Vec3, pos: Vec3) -> (crate::app::RustudioApp, Ref, Rect) {
@@ -5274,5 +6888,789 @@ mod gizmo_tests {
         assert!(ed.is_lock_target_locked(p1) && ed.is_lock_target_locked(p2));
         assert_eq!(ed.toggle_lock_on_target(model), Some(false));
         assert!(!ed.is_lock_target_locked(p1) && !ed.is_lock_target_locked(p2));
+    }
+
+    #[test]
+    fn gizmo_handles_sorted_back_to_front_and_frontmost_hit_wins() {
+        // Place a flat part at the origin and look from -X slightly downward
+        // (matching the Left/Top camera angle where -X is closer than -Y and
+        // +Y is closer than +X).
+        let (mut app, _part, rect) = scale_test_editor(Vec3::new(4.0, 1.5, 8.0), Vec3::ZERO);
+        let ed = &mut app.ed;
+        ed.tool = Tool::Scale;
+        ed.game.cam.pos = Vec3::new(-18.0, 9.0, 0.0);
+        ed.game.cam.yaw = -std::f32::consts::FRAC_PI_2;
+        ed.game.cam.pitch = -0.45;
+        let handles = ed.handles(rect);
+        let idx_of = |axis: usize, sign: f32| {
+            handles
+                .iter()
+                .position(|(h, _)| h.tool == Tool::Scale && h.axis == axis && h.sign == sign)
+                .expect("scale handle missing")
+        };
+        let pos_x = idx_of(0, 1.0);
+        let neg_x = idx_of(0, -1.0);
+        let pos_y = idx_of(1, 1.0);
+        let neg_y = idx_of(1, -1.0);
+        // Back-to-front: closer handles must appear AFTER farther handles.
+        assert!(
+            neg_x > neg_y,
+            "closer front red (-X, idx {neg_x}) must draw over farther bottom green (-Y, idx {neg_y})"
+        );
+        assert!(
+            pos_y > pos_x,
+            "closer top green (+Y, idx {pos_y}) must draw over farther back red (+X, idx {pos_x})"
+        );
+
+        // When two overlapping scale balls share a pixel, handle_at must pick
+        // the frontmost (later-drawn) handle.
+        let synthetic = vec![
+            (Handle { tool: Tool::Scale, axis: 1, sign: -1.0 }, vec![Pos2::new(100.0, 100.0), Pos2::new(100.0, 150.0)]),
+            (Handle { tool: Tool::Scale, axis: 0, sign: -1.0 }, vec![Pos2::new(100.0, 100.0), Pos2::new(104.0, 150.0)]),
+        ];
+        // Tap right on the overlap (slightly closer to the back ball's center,
+        // but still inside the front ball's 14px radius): front ball wins!
+        let picked = ed.handle_at(rect, &synthetic, Pos2::new(101.0, 150.0));
+        assert_eq!(picked, Some(Handle { tool: Tool::Scale, axis: 0, sign: -1.0 }));
+    }
+
+    #[test]
+    fn dual_gizmo_scales_both_blue_handles_and_multiple_axes() {
+        let r = Ref::none();
+        let start_xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let start_size = Vec3::new(4.0, 2.0, 6.0);
+
+        // 1) Both blue (+Z and -Z) scale handles pulled outward equally (+3 each):
+        //    size.z grows by 6, center stays at 0.
+        let mut d = drag(Handle { tool: Tool::Scale, axis: 2, sign: 1.0 }, Vec3::ZERO, Mat3::IDENTITY, Vec::new());
+        d.parts = vec![(r, start_xf, start_size)];
+        let h_neg_z = Handle { tool: Tool::Scale, axis: 2, sign: -1.0 };
+        let out = gizmo_updates_pair(&d, h_neg_z, 3.0, 3.0, false, false);
+        assert!((out[0].2 - Vec3::new(4.0, 2.0, 12.0)).length() < 1e-4);
+        assert!(out[0].1.pos.length() < 1e-4);
+
+        // 2) Both blue handles pulled asymmetrically (+5 on +Z, +1 on -Z):
+        //    +Z face moves from +3 to +8, -Z face moves from -3 to -4 ->
+        //    size.z = 12, center.z = +2.
+        let out = gizmo_updates_pair(&d, h_neg_z, 5.0, 1.0, false, false);
+        assert!((out[0].2 - Vec3::new(4.0, 2.0, 12.0)).length() < 1e-4);
+        assert!((out[0].1.pos - Vec3::new(0.0, 0.0, 2.0)).length() < 1e-4);
+
+        // 3) Clamping when pushing both blue handles inward past MIN_PART_SIZE.
+        let out = gizmo_updates_pair(&d, h_neg_z, -10.0, -10.0, false, false);
+        assert!((out[0].2.z - rustudio_core::mech::MIN_PART_SIZE).abs() < 1e-4);
+
+        // 4) Two orthogonal scale handles (+Z blue and +Y green) simultaneously.
+        let h_pos_y = Handle { tool: Tool::Scale, axis: 1, sign: 1.0 };
+        let out = gizmo_updates_pair(&d, h_pos_y, 4.0, 2.0, false, false);
+        assert!((out[0].2 - Vec3::new(4.0, 4.0, 10.0)).length() < 1e-4);
+        assert!((out[0].1.pos - Vec3::new(0.0, 1.0, 2.0)).length() < 1e-4);
+
+        // 5) Two Move handles (+X and +Z) simultaneously.
+        let mut dm = drag(Handle { tool: Tool::Move, axis: 0, sign: 1.0 }, Vec3::ZERO, Mat3::IDENTITY, Vec::new());
+        dm.parts = vec![(r, start_xf, start_size)];
+        let h_move_z = Handle { tool: Tool::Move, axis: 2, sign: 1.0 };
+        let out = gizmo_updates_pair(&dm, h_move_z, 3.0, -2.0, false, false);
+        assert!((out[0].1.pos - Vec3::new(3.0, 0.0, -2.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn pinch_scale_scales_parts_uniformly_about_origin() {
+        let r1 = Ref::none();
+        let r2 = Ref::none();
+        let parts = vec![
+            (r1, Xform { pos: Vec3::new(-2.0, 0.0, 0.0), rot: Mat3::IDENTITY }, Vec3::new(2.0, 4.0, 6.0)),
+            (r2, Xform { pos: Vec3::new(2.0, 0.0, 0.0), rot: Mat3::IDENTITY }, Vec3::new(2.0, 2.0, 2.0)),
+        ];
+        let out = pinch_scale_updates(&parts, Vec3::ZERO, 1.5);
+        assert!((out[0].1.pos - Vec3::new(-3.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((out[0].2 - Vec3::new(3.0, 6.0, 9.0)).length() < 1e-4);
+        assert!((out[1].1.pos - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((out[1].2 - Vec3::new(3.0, 3.0, 3.0)).length() < 1e-4);
+
+        // Pinching way down respects MIN_PART_SIZE without inverting.
+        let tiny = pinch_scale_updates(&parts, Vec3::ZERO, 0.0001);
+        assert!(tiny[0].2.min_element() >= rustudio_core::mech::MIN_PART_SIZE - 1e-5);
+        assert!(tiny[1].2.min_element() >= rustudio_core::mech::MIN_PART_SIZE - 1e-5);
+    }
+
+    #[test]
+    fn pick_skips_parts_containing_camera_to_hit_inner_parts() {
+        let (mut app, outer, rect) = scale_test_editor(Vec3::splat(40.0), Vec3::ZERO);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let inner = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("Inner", 1, Vec3::new(0.0, 0.0, -8.0), Vec3::splat(2.0), [200, 80, 80]),
+        );
+        // A second enclosing part that the camera is also inside, to test nested shells.
+        let _mid = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("Mid", 1, Vec3::ZERO, Vec3::splat(24.0), [80, 200, 80]),
+        );
+        ed.game.scene.sync(&mut ed.game.doc);
+
+        // Place the camera inside both `outer` and `mid`, looking directly at `inner`.
+        ed.game.cam.pos = Vec3::new(0.0, 0.0, 4.0);
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = 0.0;
+        let inner_pt = ed.game.cam.project(rect, Vec3::new(0.0, 0.0, -8.0)).unwrap();
+
+        assert_eq!(
+            ed.pick(rect, inner_pt, false),
+            Some(inner),
+            "clicking while inside enclosing parts must hit the inner part"
+        );
+        assert_eq!(
+            ed.pick_lock_target(rect, inner_pt, false),
+            Some(inner),
+            "Lock tool picking while inside enclosing parts must also hit the inner part"
+        );
+
+        // Looking away from `inner` into empty space inside `outer` should hit nothing.
+        ed.game.cam.yaw = std::f32::consts::PI;
+        assert_eq!(
+            ed.pick(rect, rect.center(), false),
+            None,
+            "clicking empty space while inside parts must not hit the enclosing parts"
+        );
+
+        // Once the camera moves outside `outer`, clicking hits `outer` normally.
+        ed.game.cam.pos = Vec3::new(0.0, 0.0, 40.0);
+        ed.game.cam.yaw = 0.0;
+        let outer_pt = ed.game.cam.project(rect, Vec3::ZERO).unwrap();
+        assert_eq!(ed.pick(rect, outer_pt, false), Some(outer));
+    }
+
+    #[test]
+    fn scale_drag_measurement_tracks_and_clamps_to_min_part_size() {
+        assert_eq!(format_dragger_distance(2.5), "2.5");
+        assert_eq!(format_dragger_distance(-0.0001), "0");
+        assert_eq!(format_dragger_distance(-3.95), "-3.95");
+
+        let orig_size = Vec3::new(4.0, 2.0, 2.0);
+        let orig_pos = Vec3::new(0.0, 4.0, 0.0);
+        let (mut app, r, rect) = scale_test_editor(orig_size, orig_pos);
+        let ed = &mut app.ed;
+        ed.game.snap_move = false;
+
+        let p0 = ed.game.cam.project(rect, orig_pos + Vec3::X * 2.0).unwrap();
+        let p_grow = ed.game.cam.project(rect, orig_pos + Vec3::X * 4.5).unwrap();
+        let p_past_min = ed.game.cam.project(rect, orig_pos - Vec3::X * 6.0).unwrap();
+
+        ed.start_drag(rect, Handle { tool: Tool::Scale, axis: 0, sign: 1.0 }, p0);
+        ed.update_drag_with_modifiers(rect, p_grow, false, false, false);
+        let grow_amount = ed.drag.as_ref().unwrap().amount;
+        assert!((grow_amount - 2.5).abs() < 0.05, "expected ~2.5, got {grow_amount}");
+
+        // Dragging well past the opposite face clamps both the part size and
+        // the readout amount to -(4.0 - MIN_PART_SIZE) = -3.95.
+        ed.update_drag_with_modifiers(rect, p_past_min, false, false, false);
+        let clamped_amount = ed.drag.as_ref().unwrap().amount;
+        let expected_min = -(orig_size.x - rustudio_core::mech::MIN_PART_SIZE);
+        assert!(
+            (clamped_amount - expected_min).abs() < 1e-4,
+            "expected {expected_min}, got {clamped_amount}"
+        );
+        let (s, _) = part_size_pos(ed, r);
+        assert!((s.x - rustudio_core::mech::MIN_PART_SIZE).abs() < 1e-4);
+    }
+
+    #[test]
+    fn move_and_scale_part_snap_rebases_grid_increment_origin() {
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(2.0, 2.0, 2.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let _neighbor = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("Neighbor", 1, Vec3::new(3.0, 4.0, 0.0), Vec3::new(2.0, 2.0, 2.0), [120, 120, 120]),
+        );
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.snap_move = true;
+        ed.game.move_inc = 2.0;
+        ed.part_snap = true;
+        ed.collisions = false;
+        ed.tool = Tool::Move;
+
+        let origin = Vec3::new(0.0, 4.0, 0.0);
+        let p0 = ed.game.cam.project(rect, origin).unwrap();
+        let p_snap = ed.game.cam.project(rect, origin + Vec3::X * 0.95).unwrap();
+        let p_next = ed.game.cam.project(rect, origin + Vec3::X * 2.85).unwrap();
+
+        ed.start_drag(rect, Handle { tool: Tool::Move, axis: 0, sign: 1.0 }, p0);
+        // Drag near +1.0: soft snap catches +1.0 (flush against Neighbor's left face at x=2.0)
+        // and rebases the increment origin to +1.0.
+        ed.update_drag_with_modifiers(rect, p_snap, false, false, false);
+        let (_, pos1) = part_size_pos(ed, r);
+        assert!((pos1.x - 1.0).abs() < 1e-3, "expected soft snap at x=1.0, got {pos1:?}");
+
+        // Continue dragging to +2.85: next +2 step from rebased origin +1.0 lands on +3.0!
+        ed.update_drag_with_modifiers(rect, p_next, false, false, false);
+        let (_, pos2) = part_size_pos(ed, r);
+        assert!((pos2.x - 3.0).abs() < 1e-3, "expected rebased step at x=3.0, got {pos2:?}");
+        ed.finish_drag();
+    }
+
+    #[test]
+    fn scale_16_5_at_8_studs_with_part_snap_off_steps_to_8_5_not_16() {
+        let (mut app, r, rect) = scale_test_editor(Vec3::splat(16.5), Vec3::new(0.0, 8.25, 0.0));
+        let ed = &mut app.ed;
+        ed.game.cam.pos = Vec3::new(0.0, 8.25, 40.0);
+        ed.game.snap_move = true;
+        ed.game.move_inc = 8.0;
+        ed.part_snap = false;
+        ed.collisions = false;
+        ed.tool = Tool::Scale;
+
+        let face = Vec3::new(8.25, 8.25, 0.0);
+        let p0 = ed.game.cam.project(rect, face).unwrap();
+        let p_small_in = ed.game.cam.project(rect, face - Vec3::X * 1.0).unwrap();
+        let p_one_step = ed.game.cam.project(rect, face - Vec3::X * 5.0).unwrap();
+
+        ed.start_drag(rect, Handle { tool: Tool::Scale, axis: 0, sign: 1.0 }, p0);
+        // Small inward drag (-1.0) must stay 16.5 (never jump to 16.0!).
+        ed.update_drag_with_modifiers(rect, p_small_in, false, false, false);
+        let (s0, _) = part_size_pos(ed, r);
+        assert!((s0.x - 16.5).abs() < 1e-4, "must stay 16.5 on small inward drag, got {}", s0.x);
+
+        // Past half-step (-5.0) snaps by -8.0 -> 8.5!
+        ed.update_drag_with_modifiers(rect, p_one_step, false, false, false);
+        let (s1, _) = part_size_pos(ed, r);
+        assert!((s1.x - 8.5).abs() < 1e-4, "expected 8.5, got {}", s1.x);
+        ed.finish_drag();
+    }
+
+    #[test]
+    fn move_handle_join_surfaces_breaks_old_weld_creates_new_weld_and_undoes_atomically() {
+        let (mut app, r, rect) = scale_test_editor(Vec3::splat(2.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let old_partner = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("OldPartner", 1, Vec3::new(-2.0, 4.0, 0.0), Vec3::splat(2.0), [120, 120, 120]),
+        );
+        let new_partner = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("NewPartner", 1, Vec3::new(4.0, 4.0, 0.0), Vec3::splat(2.0), [120, 120, 120]),
+        );
+        // Existing outsider Weld between `r` and `old_partner`.
+        let old_weld = ed.game.doc.dom.insert(
+            r,
+            rbx_dom_weak::InstanceBuilder::new("Weld")
+                .with_name("OldWeld")
+                .with_property("Part0", Variant::Ref(r))
+                .with_property("Part1", Variant::Ref(old_partner)),
+        );
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.doc.clear_history();
+        ed.game.snap_move = true;
+        ed.game.move_inc = 1.0;
+        ed.join_surfaces = true;
+        ed.physical_drag = false;
+        ed.part_snap = false;
+        ed.collisions = false;
+        ed.tool = Tool::Move;
+
+        let p0 = ed.game.cam.project(rect, Vec3::new(0.0, 4.0, 0.0)).unwrap();
+        let p1 = ed.game.cam.project(rect, Vec3::new(2.0, 4.0, 0.0)).unwrap();
+        ed.start_drag(rect, Handle { tool: Tool::Move, axis: 0, sign: 1.0 }, p0);
+        // Dragging breaks the outsider Weld while in Geometric mode.
+        assert!(ed.game.doc.dom.get_by_ref(old_weld).is_none(), "outsider Weld should be broken on Geometric drag start");
+        ed.update_drag_with_modifiers(rect, p1, false, false, false);
+        // Live preview highlights the touching face against NewPartner.
+        assert!(!ed.drag.as_ref().unwrap().joint_highlights.is_empty(), "live Join Surfaces face highlight expected");
+        ed.finish_drag();
+
+        // New Weld created to `new_partner`, old Weld gone.
+        let welded_to_new = ed.game.doc.dom.descendants().any(|i| {
+            i.class == "Weld"
+                && i.properties.get(&ustr("Part0")) == Some(&Variant::Ref(r))
+                && i.properties.get(&ustr("Part1")) == Some(&Variant::Ref(new_partner))
+        });
+        assert!(welded_to_new, "expected new Weld to NewPartner on Move handle release");
+        assert!(ed.game.doc.dom.get_by_ref(old_weld).is_none());
+
+        // ONE undo restores position, restores `old_weld`, and removes the new Weld.
+        assert!(ed.game.doc.undo().is_some());
+        let (_, pos_u) = part_size_pos(ed, r);
+        assert!((pos_u.x - 0.0).abs() < 1e-4, "undo should restore x=0, got {pos_u:?}");
+        assert!(ed.game.doc.dom.get_by_ref(old_weld).is_some(), "undo must restore broken outsider Weld");
+        let still_welded_to_new = ed.game.doc.dom.descendants().any(|i| {
+            i.class == "Weld"
+                && i.properties.get(&ustr("Part0")) == Some(&Variant::Ref(r))
+                && i.properties.get(&ustr("Part1")) == Some(&Variant::Ref(new_partner))
+        });
+        assert!(!still_welded_to_new, "undo must remove newly created Weld");
+    }
+
+    #[test]
+    fn physical_move_handle_pushes_unanchored_part_and_respects_collisions() {
+        let (mut app, r, rect) = scale_test_editor(Vec3::splat(2.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        ed.game.doc.set_prop_live(r, ustr("Anchored"), Variant::Bool(false));
+        let ws = ed.game.doc.workspace().unwrap();
+        let crate_r = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("Crate", 1, Vec3::new(3.0, 4.0, 0.0), Vec3::splat(2.0), [180, 140, 90]),
+        );
+        ed.game.doc.set_prop_live(crate_r, ustr("Anchored"), Variant::Bool(false));
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.doc.clear_history();
+        ed.game.snap_move = false;
+        ed.physical_drag = true;
+        ed.collisions = true;
+        ed.part_snap = false;
+        ed.join_surfaces = false;
+        ed.tool = Tool::Move;
+
+        let p0 = ed.game.cam.project(rect, Vec3::new(0.0, 4.0, 0.0)).unwrap();
+        let p1 = ed.game.cam.project(rect, Vec3::new(4.0, 4.0, 0.0)).unwrap();
+        ed.start_drag(rect, Handle { tool: Tool::Move, axis: 0, sign: 1.0 }, p0);
+        ed.update_drag_with_modifiers(rect, p1, false, false, false);
+        ed.finish_drag();
+
+        let (_, crate_pos) = part_size_pos(ed, crate_r);
+        assert!(crate_pos.x > 4.5, "Physical Move handle with Collisions ON must push unanchored Crate, got {crate_pos:?}");
+
+        // ONE undo restores BOTH the dragged part AND the pushed Crate!
+        assert!(ed.game.doc.undo().is_some());
+        let (_, crate_undo) = part_size_pos(ed, crate_r);
+        assert!((crate_undo.x - 3.0).abs() < 1e-3, "undo must restore pushed Crate to x=3.0, got {crate_undo:?}");
+    }
+
+    #[test]
+    fn pick_uses_exact_shape_for_corner_wedge_wedge_ball_and_cylinder() {
+        let (mut app, orig_r, _) = scale_test_editor(Vec3::splat(2.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        ed.game.doc.dom.destroy(orig_r);
+        let ws = ed.game.doc.workspace().unwrap();
+        let old: Vec<Ref> = ed.game.doc.dom.get_by_ref(ws).unwrap().children().to_vec();
+        for c in old {
+            if ed.game.doc.class_of(c).is_some_and(|k| rustudio_core::doc::is_a(k.as_str(), "BasePart") && k.as_str() != "Terrain") {
+                ed.game.doc.dom.destroy(c);
+            }
+        }
+        // Camera looking down -Z from (0, 2, 20) toward (0, 2, 0).
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        ed.game.cam = rustudio_render::camera::Camera::default();
+        ed.game.cam.pos = Vec3::new(0.0, 2.0, 20.0);
+        ed.game.cam.set_rotation(Mat3::IDENTITY);
+        ed.game.cam.fov_deg = 70.0;
+
+        // Backing wall behind all shapes at z = -6 so empty-bbox clicks fall through to it.
+        let back = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("BackWall", 1, Vec3::new(0.0, 2.0, -6.0), Vec3::new(40.0, 20.0, 1.0), [120, 120, 120]),
+        );
+
+        // CornerWedgePart at (0, 2, 0), size (4, 4, 4): apex is at (+2, +4, -2),
+        // so the upper-left-front corner (-1.5, 3.5, +1.5) is empty air inside its OBB,
+        // while the lower-right-back region (+1.2, 1.0, 0.0) is solid.
+        let cw = ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("CornerWedgePart")
+                .with_name("CornerWedge")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0)))
+                .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::new(0.0, 2.0, 0.0), rot: Mat3::IDENTITY }.to_cframe())),
+        );
+
+        // WedgePart at (-6, 2, 0), size (4, 4, 4): slope faces -Z, high back is at +Z?
+        // Wait: slope faces -Z (top-back edge at +Z, bottom-front at -Z). Rotate 90° around Y so
+        // slope faces -X (empty at (-7.5, 3.5, 0), solid at (-4.5, 1.0, 0)).
+        let wedge = ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("WedgePart")
+                .with_name("Wedge")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0)))
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(
+                        Xform {
+                            pos: Vec3::new(-6.0, 2.0, 0.0),
+                            rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                        }
+                        .to_cframe(),
+                    ),
+                ),
+        );
+
+        // Ball at (6, 2, 0), size (4, 4, 4): corner (7.8, 3.8, 0) is outside radius 2 sphere.
+        let ball = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("Ball", 0, Vec3::new(6.0, 2.0, 0.0), Vec3::splat(4.0), [200, 100, 100]),
+        );
+
+        // Cylinder at (12, 2, 0), size (4, 4, 4) rotated 90° around Y so axis is along Z;
+        // corner (13.8, 3.8, 0) is outside radius 2 cylinder.
+        let cyl = ed.game.doc.insert(
+            ws,
+            rustudio_core::doc::new_part("Cylinder", 2, Vec3::new(12.0, 2.0, 0.0), Vec3::splat(4.0), [100, 200, 100]),
+        );
+        ed.game.doc.set_prop_live(
+            cyl,
+            ustr("CFrame"),
+            Variant::CFrame(
+                Xform {
+                    pos: Vec3::new(12.0, 2.0, 0.0),
+                    rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                }
+                .to_cframe(),
+            ),
+        );
+
+        ed.game.scene.sync(&mut ed.game.doc);
+
+        let pick_at = |world: Vec3| {
+            let px = ed.game.cam.project(rect, world).unwrap();
+            ed.pick(rect, px, true)
+        };
+
+        // CornerWedge: empty upper-left OBB corner passes through to BackWall; solid lower-right hits CornerWedge.
+        assert_eq!(pick_at(Vec3::new(-1.5, 3.5, 0.0)), Some(back), "CornerWedge empty bbox space must not block clicks");
+        assert_eq!(pick_at(Vec3::new(1.2, 1.0, 0.0)), Some(cw), "CornerWedge solid body must be clickable");
+
+        // Wedge: empty upper-left OBB corner passes through to BackWall; solid lower-right hits Wedge.
+        assert_eq!(pick_at(Vec3::new(-7.5, 3.5, 0.0)), Some(back), "Wedge empty bbox space must not block clicks");
+        assert_eq!(pick_at(Vec3::new(-4.5, 1.0, 0.0)), Some(wedge), "Wedge solid body must be clickable");
+
+        // Ball: empty OBB corner passes through to BackWall; center hits Ball.
+        assert_eq!(pick_at(Vec3::new(7.8, 3.8, 0.0)), Some(back), "Ball empty bbox corner must not block clicks");
+        assert_eq!(pick_at(Vec3::new(6.0, 2.0, 0.0)), Some(ball), "Ball solid body must be clickable");
+
+        // Cylinder: empty front-top-right OBB corner (inside [10..14, 0..4, -2..2] but
+        // outside radius-2 cylinder) passes through to BackWall; center hits Cylinder.
+        assert_eq!(pick_at(Vec3::new(13.9, 3.9, 2.0)), Some(back), "Cylinder empty bbox corner must not block clicks");
+        assert_eq!(pick_at(Vec3::new(12.0, 2.0, 0.0)), Some(cyl), "Cylinder solid body must be clickable");
+    }
+
+    #[test]
+    fn clicking_gizmo_then_flying_with_wasd_keeps_grab_and_moves_part() {
+        let orig_pos = Vec3::new(0.0, 4.0, 0.0);
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 2.0, 2.0), orig_pos);
+        let ed = &mut app.ed;
+        ed.tool = Tool::Move;
+        ed.game.snap_move = false;
+        ed.game.fixed_dt = Some(0.05);
+
+        let handles = ed.handles(rect);
+        let (x_handle, x_pts) = handles
+            .iter()
+            .find(|(h, _)| h.tool == Tool::Move && h.axis == 0 && h.sign > 0.0)
+            .cloned()
+            .expect("+X move handle");
+        let grab_pt = x_pts[1];
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            ed.game.phys.ingest(&raw);
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.viewport_ui(ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+
+        // Frame 1: warm up viewport layout and hover the +X arrow handle.
+        run_frame(ed, vec![egui::Event::PointerMoved(grab_pt)]);
+
+        // Frame 2: press LMB on the +X arrow WITHOUT moving the mouse.
+        run_frame(
+            ed,
+            vec![egui::Event::PointerButton {
+                pos: grab_pt,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            ed.drag.as_ref().map(|d| d.handle),
+            Some(x_handle),
+            "clicking a gizmo handle must grab immediately before mouse-drag threshold"
+        );
+
+        // Frames 3-5: hold LMB still at `grab_pt` and fly right with D (WASD).
+        run_frame(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: Some(egui::Key::D),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(ed, vec![]);
+        run_frame(ed, vec![]);
+
+        assert_eq!(
+            ed.drag.as_ref().map(|d| d.handle),
+            Some(x_handle),
+            "flying with WASD while holding LMB must not drop the gizmo grab"
+        );
+        let (_, moved_pos) = part_size_pos(ed, r);
+        assert!(
+            moved_pos.x > orig_pos.x + 1.0,
+            "part must move along +X while flying right with WASD, got {moved_pos:?}"
+        );
+
+        // Frame 6: release D and LMB without ever having moved the mouse.
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::D,
+                    physical_key: Some(egui::Key::D),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: grab_pt,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(ed.drag.is_none(), "releasing LMB finishes the gizmo drag");
+        assert_eq!(
+            ed.game.doc.selection,
+            vec![r],
+            "releasing a stationary WASD gizmo drag must not fall through and deselect the part"
+        );
+        assert!(ed.game.doc.undo().is_some(), "WASD gizmo drag must record an undo step");
+    }
+
+    #[test]
+    fn gizmo_hitboxes_are_20_percent_larger_without_changing_center_deadzone() {
+        let (mut app, _r, rect) = scale_test_editor(Vec3::new(4.0, 2.0, 2.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+
+        // Scale ball: previously 16 + 8 = 24 px, now 19.2 + 9.6 = 28.8 px.
+        let scale_h = Handle { tool: Tool::Scale, axis: 0, sign: 1.0 };
+        let scale_handles = vec![(scale_h, vec![Pos2::new(200.0, 200.0), Pos2::new(260.0, 200.0)])];
+        assert_eq!(ed.handle_at(rect, &scale_handles, Pos2::new(287.0, 200.0)), Some(scale_h));
+        assert_eq!(ed.handle_at(rect, &scale_handles, Pos2::new(290.0, 200.0)), None);
+
+        // Move shaft: previously 8 px, now 9.6 px; Move arrowhead: previously 16 px, now 19.2 px.
+        let move_h = Handle { tool: Tool::Move, axis: 0, sign: 1.0 };
+        let move_handles = vec![(move_h, vec![Pos2::new(200.0, 200.0), Pos2::new(280.0, 200.0)])];
+        assert_eq!(ed.handle_at(rect, &move_handles, Pos2::new(240.0, 209.0)), Some(move_h));
+        assert_eq!(ed.handle_at(rect, &move_handles, Pos2::new(240.0, 211.0)), None);
+        assert_eq!(ed.handle_at(rect, &move_handles, Pos2::new(292.0, 218.0)), Some(move_h));
+        assert_eq!(ed.handle_at(rect, &move_handles, Pos2::new(292.0, 221.0)), None);
+
+        // Rotate ring: previously 16 px, now 19.2 px.
+        let rot_h = Handle { tool: Tool::Rotate, axis: 1, sign: 1.0 };
+        let rot_handles = vec![(rot_h, vec![Pos2::new(200.0, 200.0), Pos2::new(300.0, 200.0)])];
+        assert_eq!(ed.handle_at(rect, &rot_handles, Pos2::new(250.0, 218.0)), Some(rot_h));
+        assert_eq!(ed.handle_at(rect, &rot_handles, Pos2::new(250.0, 221.0)), None);
+    }
+
+    std::thread_local! {
+        static TEST_MOBILE_UI: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn test_mobile_ui_override() -> Option<bool> {
+        TEST_MOBILE_UI.with(|c| c.get())
+    }
+
+    #[test]
+    fn mobile_touch_stationary_long_press_opens_context_popover_and_camera_drag_cancels_it() {
+        struct MobileUiGuard(Option<bool>);
+        impl Drop for MobileUiGuard {
+            fn drop(&mut self) {
+                TEST_MOBILE_UI.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = MobileUiGuard(TEST_MOBILE_UI.with(|c| c.replace(Some(true))));
+
+        let part_pos = Vec3::new(0.0, 4.0, 0.0);
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), part_pos);
+        let ed = &mut app.ed;
+        ed.game.doc.selection.clear();
+        ed.mobile_ui.layout.long_press_menu = true;
+
+        let part_pt = ed.game.cam.project(rect, part_pos).expect("part on screen");
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.viewport_ui(ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+
+        let touch_id = egui::TouchId(1);
+        let dev_id = egui::TouchDeviceId(1);
+
+        // Warm up layout.
+        run_frame(ed, vec![]);
+
+        let yaw_before = ed.game.cam.yaw;
+        let pitch_before = ed.game.cam.pitch;
+
+        // Touch down on unselected part (simulates real Android/iOS touch: Touch + PointerButton).
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Touch {
+                    device_id: dev_id,
+                    id: touch_id,
+                    phase: egui::TouchPhase::Start,
+                    pos: part_pt,
+                    force: None,
+                },
+                egui::Event::PointerMoved(part_pt),
+                egui::Event::PointerButton {
+                    pos: part_pt,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            matches!(ed.mobile_ui.long_press, Some((_, _, crate::mobile_ui::LongPressPhase::Pending))),
+            "touch down must arm Pending long-press"
+        );
+        assert!(
+            ed.mobile_ui.look_touch.is_some(),
+            "single viewport touch on unselected part also registers look_touch"
+        );
+
+        // Next frame with slight 2dp thumb jitter: must stay Pending and NOT wobble camera.
+        let jitter_pt = part_pt + egui::vec2(2.0, 1.0);
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Touch {
+                    device_id: dev_id,
+                    id: touch_id,
+                    phase: egui::TouchPhase::Move,
+                    pos: jitter_pt,
+                    force: None,
+                },
+                egui::Event::PointerMoved(jitter_pt),
+            ],
+        );
+        assert!(
+            matches!(ed.mobile_ui.long_press, Some((_, _, crate::mobile_ui::LongPressPhase::Pending))),
+            "look_touch on a stationary single finger must NOT cancel long-press"
+        );
+        assert!(
+            (ed.game.cam.yaw - yaw_before).abs() < 1e-6 && (ed.game.cam.pitch - pitch_before).abs() < 1e-6,
+            "tiny jitter while holding still must not rotate camera"
+        );
+
+        // Hold stationary past 420ms threshold: popover must open on the part.
+        std::thread::sleep(std::time::Duration::from_millis(440));
+        run_frame(ed, vec![]);
+        let pop = ed
+            .mobile_ui
+            .context_popover
+            .as_ref()
+            .expect("stationary touch long-press must open context popover");
+        assert_eq!(pop.hit_part, Some(r));
+        assert_eq!(ed.game.doc.selection, vec![r]);
+        assert!(ed.mobile_ui.look_touch.is_none());
+
+        // Lift finger and close popover.
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Touch {
+                    device_id: dev_id,
+                    id: touch_id,
+                    phase: egui::TouchPhase::End,
+                    pos: jitter_pt,
+                    force: None,
+                },
+                egui::Event::PointerButton {
+                    pos: jitter_pt,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        ed.mobile_ui.context_popover = None;
+        run_frame(ed, vec![]);
+
+        // Now test camera drag (>12dp) followed by pausing still: must rotate camera and NEVER open popover.
+        let touch_id2 = egui::TouchId(2);
+        let start_pt = Pos2::new(100.0, 100.0);
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Touch {
+                    device_id: dev_id,
+                    id: touch_id2,
+                    phase: egui::TouchPhase::Start,
+                    pos: start_pt,
+                    force: None,
+                },
+                egui::Event::PointerMoved(start_pt),
+                egui::Event::PointerButton {
+                    pos: start_pt,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let dragged_pt = start_pt + egui::vec2(30.0, 0.0);
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Touch {
+                    device_id: dev_id,
+                    id: touch_id2,
+                    phase: egui::TouchPhase::Move,
+                    pos: dragged_pt,
+                    force: None,
+                },
+                egui::Event::PointerMoved(dragged_pt),
+            ],
+        );
+        assert!(
+            matches!(ed.mobile_ui.long_press, Some((_, _, crate::mobile_ui::LongPressPhase::Cancelled))),
+            "dragging >12dp must cancel long-press"
+        );
+        assert!(
+            (ed.game.cam.yaw - yaw_before).abs() > 1e-4,
+            "dragging look_touch must rotate camera"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(440));
+        run_frame(ed, vec![]);
+        assert!(
+            ed.mobile_ui.context_popover.is_none(),
+            "pausing after a camera drag must never open the long-press popover"
+        );
     }
 }

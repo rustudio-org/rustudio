@@ -38,14 +38,15 @@ pub fn window(ctx: &egui::Context, dpi: &mut f32) -> Outcome {
     let mut out = Outcome::Open;
     let mut open = true;
     let ppp = ctx.pixels_per_point();
+    let dialog_w = (ctx.content_rect().width() - 24.0).clamp(260.0, 460.0);
     egui::Window::new("Calibrate physical scaling")
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
-        .default_width(460.0)
+        .default_width(dialog_w)
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(dialog_w);
             ui.label(RichText::new(TEXT).size(12.5));
             ui.add_space(10.0);
             // the card between fixed dashed guides, in real screen pixels

@@ -55,6 +55,8 @@ pub enum Near {
     Below(&'static str, f32),
     /// A new group above this panel's group, taking `f` of it.
     Above(&'static str, f32),
+    /// A new group to the right of this panel's group, keeping `f` for it.
+    RightOf(&'static str, f32),
 }
 
 /// One panel's row: where it opens.
@@ -81,7 +83,7 @@ const fn float(key: &'static str, title: &'static str) -> Placement {
     Placement { key, title, spot: Spot::Bottom, near: &[], size: 0.3, floats: true }
 }
 
-use Near::{Above, Below, TabWith};
+use Near::{Above, Below, RightOf, TabWith};
 use Spot::{Bottom, BottomFull, Center, Left, Right};
 
 /// Studio's default dock spots, from app/STUDIO-PANELS.md. A panel with no
@@ -93,11 +95,13 @@ pub const PLACEMENTS: &[Placement] = &[
     // Documents: the centre group.
     row("viewport", "Viewport", Center, &[], 0.0),
     row("script", "Script", Center, &[], 0.0),
+    row("play_client", "Play Client", Center, &[], 0.0),
     row("object_browser", "Object Browser", Center, &[], 0.0),
     // Right: Explorer above Properties, two groups (not tabbed together).
     row("explorer", "Explorer", Right, &[Above("properties", 0.54)], 0.24),
     row("properties", "Properties", Right, &[Below("explorer", 0.46)], 0.24),
     row("file_sync", "File Sync", Right, &[TabWith("properties")], 0.24),
+    row("bytecode", "Bytecode", Right, &[RightOf("viewport", 0.56), TabWith("properties")], 0.30),
     row("assistant", "AI Assistant", Right, &[], 0.28),
     row("tag_editor", "Tag Editor", Right, &[], 0.2),
     row("collision_groups", "Collision Groups", Right, &[], 0.24),
@@ -203,6 +207,7 @@ impl Tab {
             Tab::Properties => "properties",
             Tab::Output => "output",
             Tab::Drafts => "drafts",
+            Tab::Bytecode => "bytecode",
             Tab::AvatarSettings => "avatar_settings",
             Tab::TerrainEditor => "terrain_editor",
             Tab::Toolbox => "toolbox",
@@ -212,6 +217,7 @@ impl Tab {
             Tab::ControllerEmulator => "controller_emulator",
             Tab::Profiler => "microprofiler",
             Tab::Script(_) => "script",
+            Tab::PlayClient(_) => "play_client",
             Tab::Plugin(n) => crate::plugin_host::widgets_ui::slot_key(*n),
             Tab::Addon(id) => crate::addons::intern_panel_tab_key(id),
         }
@@ -284,7 +290,7 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
     // Where it was last.
     match homes.get(key) {
         Some(Home::With(with)) => {
-            for k in with.iter().filter(|k| *k != "viewport" && *k != "script") {
+            for k in with.iter().filter(|k| *k != "viewport" && *k != "script" && *k != "play_client") {
                 if let Some(n) = node_of(tree, k) {
                     tree.set_focused_node(n);
                     tree.push_to_focused_leaf(tab);
@@ -348,6 +354,12 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
             Near::Above(k, f) => {
                 if let Some(n) = node_of(tree, k) {
                     tree.split_above(n, fraction_ok(f), vec![tab]);
+                    return;
+                }
+            }
+            Near::RightOf(k, f) => {
+                if let Some(n) = node_of(tree, k) {
+                    tree.split_right(n, fraction_ok(f), vec![tab]);
                     return;
                 }
             }
@@ -463,10 +475,14 @@ pub fn record_homes(dock: &DockState<Tab>, homes: &mut HashMap<String, Home>) {
         let Some(leaf) = node.get_leaf() else { continue };
         let keys: Vec<&'static str> = leaf.tabs().iter().map(|t| t.key()).collect();
         for &k in &keys {
-            if k == "viewport" || k == "script" {
+            if k == "viewport" || k == "script" || k == "play_client" {
                 continue;
             }
-            let others: Vec<String> = keys.iter().filter(|o| **o != k && **o != "script").map(|o| o.to_string()).collect();
+            let others: Vec<String> = keys
+                .iter()
+                .filter(|o| **o != k && **o != "script" && **o != "play_client")
+                .map(|o| o.to_string())
+                .collect();
             let home = if !others.is_empty() {
                 Home::With(others)
             } else if let Some(parent) = n.parent() {
@@ -501,7 +517,7 @@ fn subtree_keys(tree: &egui_dock::Tree<Tab>, at: NodeIndex) -> Vec<String> {
             Node::Leaf(l) => {
                 for t in l.tabs() {
                     let k = t.key();
-                    if k != "script" && !out.iter().any(|o| o == k) {
+                    if k != "script" && k != "play_client" && !out.iter().any(|o| o == k) {
                         out.push(k.to_string());
                     }
                 }
@@ -541,13 +557,15 @@ pub struct Popped {
     pub fails: u32,
     /// Hyprland was told this window's size and place before it opened.
     pub preplaced: bool,
+    /// Optional explicit window title (used for `Tab::PlayClient` OS windows).
+    pub title_override: Option<String>,
 }
 
 impl Popped {
     pub fn new(key: String, dock: DockState<Tab>, size: [f32; 2], pos: Option<[f32; 2]>) -> Self {
         let size = sane_size(size);
         let pos = pos.filter(|p| p.iter().all(|v| v.is_finite()));
-        Popped { key, dock, size, pos, open_size: size, open_pos: pos, focus: false, wm: None, wm_restore: None, fails: 0, preplaced: false }
+        Popped { key, dock, size, pos, open_size: size, open_pos: pos, focus: false, wm: None, wm_restore: None, fails: 0, preplaced: false, title_override: None }
     }
     /// The size and place the window asks for when it opens.
     pub(crate) fn reopen_at_last_geometry(&mut self) {
@@ -572,6 +590,9 @@ impl Popped {
     }
     /// The window title: the panel it was opened for.
     pub fn title(&self) -> String {
+        if let Some(t) = &self.title_override {
+            return t.clone();
+        }
         if let Some(t) = crate::addons::panel_title_for_tab_key(&self.key) {
             return format!("{t} — rustudio");
         }
@@ -1099,11 +1120,11 @@ mod tests {
     }
 }
 
-/// Script tabs belong to the replaced document; preserve all tool topology.
+/// Script and PlayClient tabs belong to the replaced document; preserve all tool topology.
 pub fn close_document_tabs(dock: &mut DockState<Tab>, panels: &mut Panels) {
-    retain_visible(dock, |t| !matches!(t, Tab::Script(_)));
+    retain_visible(dock, |t| !matches!(t, Tab::Script(_) | Tab::PlayClient(_)));
     for window in &mut panels.popped {
-        retain_visible(&mut window.dock, |t| !matches!(t, Tab::Script(_)));
+        retain_visible(&mut window.dock, |t| !matches!(t, Tab::Script(_) | Tab::PlayClient(_)));
     }
     panels.popped.retain(|w| w.dock.iter_all_tabs().next().is_some());
 }

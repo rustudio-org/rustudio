@@ -18,9 +18,9 @@ const MIN_MEMORY: usize = 1024;
 /// (a fighting game's 685 scripts, 7 MB of Luau, compiled again each
 /// launch otherwise): nearly everything the memory cache keeps goes to
 /// disk too (a few MB, one file a script, in the app's cache directory).
-const MIN_DISK: usize = if cfg!(target_os = "android") { 4 * 1024 } else { 256 * 1024 };
+const MIN_DISK: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 4 * 1024 } else { 256 * 1024 };
 /// Bytecode held in memory at most (later sources compile as before).
-const MEMORY_CAP: usize = if cfg!(any(target_os = "android", target_arch = "wasm32")) { 128 * 1024 * 1024 } else { 768 * 1024 * 1024 };
+const MEMORY_CAP: usize = if cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32")) { 128 * 1024 * 1024 } else { 768 * 1024 * 1024 };
 
 /// The compiler every script runs through: Studio's options (runtime.rs
 /// Runtime::new explains each).

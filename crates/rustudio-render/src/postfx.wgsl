@@ -69,29 +69,18 @@ fn vs_post(@builtin(vertex_index) vid: u32) -> PostOut {
 // ------------------------------------------------------------------ Helpers
 
 // Studio's scene target is R10G10B10A2_UNORM storing sqrt(clamp(L * exp * 0.25, 0, 1)).
-// Bilinearly filtering the encoded target (before decoding 4 * e^2) prevents bright Neon
+// Hardware bilinear filtering directly on the encoded target prevents bright Neon
 // pixels (> 4.0) from bleeding uncapped energy across texel edges into Bloom / Blur.
 fn sample_scene_encoded(uv: vec2<f32>) -> vec3<f32> {
-    let dim = vec2<i32>(textureDimensions(tex0));
-    let p = uv * vec2<f32>(dim) - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(p));
-    let f = fract(p);
-    var taps: array<vec3<f32>, 4>;
-    for (var i = 0; i < 4; i++) {
-        let q = clamp(base + vec2<i32>(i & 1, i >> 1), vec2<i32>(0), dim - vec2<i32>(1));
-        taps[i] = sqrt(clamp(max(textureLoad(tex0, q, 0).rgb, vec3<f32>(0.0)) * u.p0.x * 0.25, vec3<f32>(0.0), vec3<f32>(1.0)));
-    }
-    return mix(mix(taps[0], taps[1], f.x), mix(taps[2], taps[3], f.x), f.y);
+    return textureSampleLevel(tex0, samp_lin, uv, 0.0).rgb;
 }
 
 fn scene_post_exp_linear(rgb: vec3<f32>) -> vec3<f32> {
-    let encoded = sqrt(clamp(max(rgb, vec3<f32>(0.0)) * u.p0.x * 0.25, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return 4.0 * encoded * encoded;
+    return 4.0 * rgb * rgb;
 }
 
 fn scene_clamped_pre_exp(rgb: vec3<f32>) -> vec3<f32> {
-    let cap = vec3<f32>(4.0 / max(u.p0.x, 1e-4));
-    return min(max(rgb, vec3<f32>(0.0)), cap);
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn uv_clamp(uv: vec2<f32>, dims: vec2<f32>) -> vec2<f32> {
@@ -457,24 +446,22 @@ fn fs_dof_fixup_coc(in: PostOut) -> @location(0) vec4<f32> {
     let t = 1.0 / dims;
     let center = textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, dims), 0.0);
     let threshold = textureSampleLevel(tex1, samp_lin, uv_clamp(in.uv, dims), 0.0).r * 1.05;
-    let offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0, -1.0),
-        vec2<f32>(-1.0,  1.0),
-        vec2<f32>( 1.0,  1.0),
-    );
     var sum = center.rgb;
     var count = 1.0;
-    for (var i = 0; i < 4; i++) {
-        let uv = uv_clamp(in.uv + offsets[i] * t, dims);
-        let col = textureSampleLevel(tex0, samp_lin, uv, 0.0).rgb;
-        let mask = textureSampleLevel(tex1, samp_lin, uv, 0.0).r;
-        // Preserve exact Studio FixUpCoCFS register flow (index 1 tests col.r).
-        if (select(mask, col.r, i == 1) <= threshold) {
-            sum += col;
-            count += 1.0;
-        }
-    }
+    // Unrolled to avoid naga GLSL ES 3.00 `vec2[4]` array precision error (Mali S0032).
+    // Preserve exact Studio FixUpCoCFS register flow (index 1 tests col.r).
+    let uv0 = uv_clamp(in.uv + vec2<f32>(-1.0, -1.0) * t, dims);
+    let col0 = textureSampleLevel(tex0, samp_lin, uv0, 0.0).rgb;
+    if (textureSampleLevel(tex1, samp_lin, uv0, 0.0).r <= threshold) { sum += col0; count += 1.0; }
+    let uv1 = uv_clamp(in.uv + vec2<f32>(1.0, -1.0) * t, dims);
+    let col1 = textureSampleLevel(tex0, samp_lin, uv1, 0.0).rgb;
+    if (col1.r <= threshold) { sum += col1; count += 1.0; }
+    let uv2 = uv_clamp(in.uv + vec2<f32>(-1.0, 1.0) * t, dims);
+    let col2 = textureSampleLevel(tex0, samp_lin, uv2, 0.0).rgb;
+    if (textureSampleLevel(tex1, samp_lin, uv2, 0.0).r <= threshold) { sum += col2; count += 1.0; }
+    let uv3 = uv_clamp(in.uv + vec2<f32>(1.0, 1.0) * t, dims);
+    let col3 = textureSampleLevel(tex0, samp_lin, uv3, 0.0).rgb;
+    if (textureSampleLevel(tex1, samp_lin, uv3, 0.0).r <= threshold) { sum += col3; count += 1.0; }
     return vec4<f32>(sum / count, center.a);
 }
 
@@ -571,8 +558,9 @@ fn fs_image_process(in: PostOut) -> @location(0) vec4<f32> {
         return vec4<f32>(raw, 1.0);
     }
     if ((flags & 2u) != 0u) {
-        // Raw debug views: sqrt(clamp(raw * exposure, 0, 1))
-        let dbg = sqrt(clamp(max(raw, vec3<f32>(0.0)) * u.p0.x, vec3<f32>(0.0), vec3<f32>(1.0)));
+        // Raw debug views: scene stores sqrt(clamp(raw * exposure * 0.25, 0, 1)),
+        // so multiplying by 2 recovers sqrt(clamp(raw * exposure, 0, 1)).
+        let dbg = clamp(raw * 2.0, vec3<f32>(0.0), vec3<f32>(1.0));
         return vec4<f32>(dbg, 1.0);
     }
 

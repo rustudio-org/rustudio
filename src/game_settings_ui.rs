@@ -30,6 +30,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use rustudio_core::ios_dialog as rfd;
+
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 use rustudio_account::game_settings::{

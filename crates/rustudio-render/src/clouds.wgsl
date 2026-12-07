@@ -332,5 +332,5 @@ fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
     let a = c.w * c.w;
     let ed = sqrt(clamp(dst * e, vec3<f32>(0.0), vec3<f32>(1.0)));
     let o = ec * a + ed * (1.0 - a);
-    return vec4<f32>(o * o / max(e, 1e-6), 1.0);
+    return vec4<f32>(o, 1.0);
 }

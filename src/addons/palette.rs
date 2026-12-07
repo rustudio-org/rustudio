@@ -159,6 +159,12 @@ const BUILTIN_PALETTE_SPECS: &[BuiltinPaletteSpec] = &[
         editor_action: false,
     },
     BuiltinPaletteSpec {
+        id: "panel_bytecode",
+        title: "Panel: Bytecode",
+        description: "Toggle the Luau Bytecode inspector panel",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
         id: "file_sync",
         title: "Panel: File Sync",
         description: "Open the File Sync panel",

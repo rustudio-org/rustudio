@@ -14,6 +14,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use rustudio_core::ios_dialog as rfd;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PromptKind {
     /// StudioService:PromptImportFile(s): an Open dialog (`multi`: several

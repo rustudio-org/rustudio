@@ -15,10 +15,12 @@ base64 = "0.23"
 flate2 = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-keyring = "4"
 ureq = { version = "3", features = ["json"] }
 dirs = "6"
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+keyring = "4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"

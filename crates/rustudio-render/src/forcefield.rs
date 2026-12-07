@@ -387,6 +387,11 @@ fn scene_depth_fade(clip: vec4<f32>, fade_studs: f32) -> f32 {
     return clamp((z_scene - z_frag) / max(fade_studs, 1e-3), 0.0, 1.0);
 }
 
+fn ff_enc(c: vec3<f32>) -> vec3<f32> {
+    let k = max(p.cam_up.w, 1e-4);
+    return sqrt(clamp(max(c, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
 // ------------------------------------------------ Layer 1: Fresnel energy shell
 
 struct ShellVIn {
@@ -447,11 +452,11 @@ fn fs_shell(in: ShellVOut) -> @location(0) vec4<f32> {
     let deep_blue = vec3<f32>(0.018, 0.14, 0.62);
     let rim_cyan = vec3<f32>(0.18, 0.60, 1.08);
     let accent = vec3<f32>(0.22, 0.08, 0.28) * (wave_a * wave_b * fresnel * 0.22);
-    let rgb = (mix(deep_blue, rim_cyan, clamp(fresnel * 1.5, 0.0, 1.0)) * energy + accent) * depth_fade;
+    let rgb = mix(deep_blue, rim_cyan, clamp(fresnel * 1.5, 0.0, 1.0)) * energy + accent;
     // Low alpha keeps premultiplied blending mostly additive over bright skies
     // while giving a rich translucent blue dome against dark backdrops.
     let alpha = clamp(energy * 0.28, 0.0, 0.32) * depth_fade;
-    return vec4<f32>(rgb, alpha);
+    return vec4<f32>(ff_enc(rgb) * depth_fade, alpha);
 }
 
 // -------------------------------------------- Layer 2: Swirling vortex rings
@@ -516,9 +521,9 @@ fn fs_vortex(in: VortexVOut) -> @location(0) vec4<f32> {
     let bright_knot = vec3<f32>(0.92, 0.88, 1.08) * (rad_soft * knot * 0.68);
     let warm_glint = vec3<f32>(0.85, 0.32, 0.58) * (rad_soft * pow(clamp(0.5 - 0.5 * spiral_b, 0.0, 1.0), 6.0) * filaments * 0.28);
 
-    let rgb = (cyan_glow + bright_knot + warm_glint) * depth_fade;
+    let rgb = cyan_glow + bright_knot + warm_glint;
     let alpha = clamp((0.04 + 0.11 * ribbon) * rad_soft * depth_fade, 0.0, 0.18);
-    return vec4<f32>(rgb, alpha);
+    return vec4<f32>(ff_enc(rgb) * depth_fade, alpha);
 }
 
 // ----------------------------------------- Layer 3: Rising 4-point star sparkles
@@ -609,7 +614,7 @@ fn fs_sparkle(in: SparkleVOut) -> @location(0) vec4<f32> {
     let tint = mix(vec3<f32>(0.78, 0.90, 1.15), vec3<f32>(1.15, 0.72, 0.88), in.fade_tint.y);
     let col = mix(tint, vec3<f32>(1.35, 1.35, 1.40), clamp(core, 0.0, 1.0));
     // Purely additive premultiplied output (alpha = 0).
-    return vec4<f32>(col * intensity, 0.0);
+    return vec4<f32>(ff_enc(col) * intensity, 0.0);
 }
 "#;
 
@@ -821,6 +826,7 @@ impl ForceFieldPass {
         cam_up: Vec3,
         near: f32,
         time: f32,
+        exposure: f32,
         list: &[ForceFieldDraw],
     ) {
         if list.is_empty() {
@@ -856,7 +862,7 @@ impl ForceFieldPass {
             view_proj: view_proj.to_cols_array_2d(),
             cam_time: [cam_pos.x, cam_pos.y, cam_pos.z, time],
             cam_right_near: [cam_right.x, cam_right.y, cam_right.z, near],
-            cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.0],
+            cam_up: [cam_up.x, cam_up.y, cam_up.z, 0.25 * exposure.max(1e-4)],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 

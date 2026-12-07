@@ -1,8 +1,10 @@
 //! Map host controllers to stable Roblox gamepad slots during Play.
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use gilrs::{Axis, Button, Gamepad, GamepadId, Gilrs};
 use glam::{Vec2, Vec3};
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const BUTTONS: [(Button, &str); 16] = [
     (Button::South, "ButtonA"),
     (Button::East, "ButtonB"),
@@ -21,11 +23,13 @@ const BUTTONS: [(Button, &str); 16] = [
     (Button::DPadLeft, "DPadLeft"),
     (Button::DPadRight, "DPadRight"),
 ];
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const STICKS: [(&str, Axis, Axis); 2] = [
     ("Thumbstick1", Axis::LeftStickX, Axis::LeftStickY),
     ("Thumbstick2", Axis::RightStickX, Axis::RightStickY),
 ];
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub struct Gamepads {
     host: Option<Gilrs>,
@@ -39,6 +43,33 @@ pub struct Gamepads {
     moved: Option<(usize, usize)>,
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+#[derive(Default)]
+pub struct Gamepads {
+    reserved: Option<usize>,
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+impl Gamepads {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reserve(&mut self, on: bool) -> Option<usize> {
+        self.reserved = on.then_some(0);
+        self.reserved
+    }
+
+    pub fn poll(&mut self, _active: bool) -> Frame {
+        let mut frame = Frame::default();
+        if let Some(slot) = self.reserved {
+            frame.connected = 1 << slot;
+        }
+        frame
+    }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Copy, Default)]
 struct State {
     buttons: u32,
@@ -66,6 +97,7 @@ pub struct Frame {
     pub inputs: Vec<Input>,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Gamepads {
     pub fn new() -> Self {
         Self {
@@ -157,6 +189,7 @@ impl Gamepads {
 
 /// Moves whatever holds Gamepad1 to the first free slot; returns where it
 /// went (None: Gamepad1 was free, or all eight are full).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn vacate_first<T>(slots: &mut [Option<T>; 8]) -> Option<usize> {
     slots[0].as_ref()?;
     let to = slots.iter().skip(1).position(Option::is_none)? + 1;
@@ -165,10 +198,12 @@ fn vacate_first<T>(slots: &mut [Option<T>; 8]) -> Option<usize> {
 }
 
 /// The first slot a newly plugged-in host pad takes: never the simulated pad's.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn free_slot<T>(slots: &[Option<T>; 8], reserved: Option<usize>) -> Option<usize> {
     slots.iter().enumerate().position(|(i, s)| s.is_none() && reserved != Some(i))
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl State {
     fn read(pad: Gamepad<'_>) -> Self {
         let mut result = Self::default();
@@ -210,7 +245,7 @@ impl State {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 mod tests {
     use super::*;
 

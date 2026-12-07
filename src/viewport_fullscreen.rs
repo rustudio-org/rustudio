@@ -14,7 +14,7 @@ const HINT_TIME: Duration = Duration::from_secs(2);
 const RESTORE_TIMEOUT: Duration = Duration::from_millis(150);
 
 pub(crate) fn supported() -> bool {
-    !cfg!(any(target_arch = "wasm32", target_os = "android"))
+    !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
         && !rustudio_core::rustudio_settings::mobile_ui()
 }
 

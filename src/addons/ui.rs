@@ -13,6 +13,9 @@
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use rustudio_core::ios_dialog as rfd;
+
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Vec2,

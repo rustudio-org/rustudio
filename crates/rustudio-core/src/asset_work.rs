@@ -137,6 +137,11 @@ impl<T: Send + 'static> Jobs<T> {
         self.running.contains_key(key)
     }
 
+    /// A result is waiting to be taken.
+    pub fn finished(&self, key: &str) -> bool {
+        self.done.contains_key(key)
+    }
+
     /// A finished result, taken.
     pub fn take(&mut self, key: &str) -> Option<T> {
         self.done.remove(key)

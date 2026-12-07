@@ -482,22 +482,55 @@ pub fn wait_ready(id: &str, fidelity: u32, timeout: std::time::Duration) -> Look
 }
 
 /// A collider shape from unit-box hulls stretched to a part's size.
-pub fn shape_from_hulls(hulls: &[Vec<Vec3>], size: Vec3) -> Option<rp::SharedShape> {
-    let mut parts = Vec::new();
-    for h in hulls {
-        let pts: Vec<rp::Vector> = h
-            .iter()
-            .map(|p| rp::Vector::new(p.x * size.x, p.y * size.y, p.z * size.z))
-            .collect();
-        if let Some(s) = rp::SharedShape::convex_hull(&pts) {
-            parts.push((rp::Pose::IDENTITY, s));
-        }
-    }
+///
+/// Stretching a convex piece keeps its vertices and faces, so each piece is
+/// made once at unit size (`unit_pieces`) and a part's piece is a stretched
+/// copy (`ConvexPolyhedron::scaled`), not a new hull of the stretched
+/// points: a QuickHull per piece for every part size took 85-130 µs a
+/// MeshPart, 230 ms for a streamed batch of ~1,900.
+pub fn shape_from_hulls(hulls: &Hulls, size: Vec3) -> Option<rp::SharedShape> {
+    let s = rp::Vector::new(size.x, size.y, size.z);
+    let mut parts: Vec<(rp::Pose, rp::SharedShape)> = unit_pieces(hulls)
+        .iter()
+        .filter_map(|p| p.clone().scaled(s))
+        .map(|p| (rp::Pose::IDENTITY, rp::SharedShape::new(p)))
+        .collect();
     match parts.len() {
         0 => None,
         1 => parts.pop().map(|(_, s)| s),
         _ => Some(rp::SharedShape::compound(parts)),
     }
+}
+
+/// Each piece's convex hull at unit size (pieces with no volume left out),
+/// kept per hull set. The set is held with its entry, so its address isn't
+/// reused while listed.
+type UnitPieces = Arc<Vec<rapier3d::parry::shape::ConvexPolyhedron>>;
+fn unit_pieces(hulls: &Hulls) -> UnitPieces {
+    thread_local! {
+        static DONE: std::cell::RefCell<HashMap<usize, (Hulls, UnitPieces)>> = Default::default();
+    }
+    let key = Arc::as_ptr(hulls) as usize;
+    if let Some(out) = DONE.with(|m| m.borrow().get(&key).map(|(_, out)| out.clone())) {
+        return out;
+    }
+    let out: UnitPieces = Arc::new(
+        hulls
+            .iter()
+            .filter_map(|h| {
+                let pts: Vec<rp::Vector> = h.iter().map(|p| rp::Vector::new(p.x, p.y, p.z)).collect();
+                rapier3d::parry::shape::ConvexPolyhedron::from_convex_hull(&pts)
+            })
+            .collect(),
+    );
+    DONE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 4096 {
+            m.clear();
+        }
+        m.insert(key, (hulls.clone(), out.clone()));
+    });
+    out
 }
 
 /// A convex hull reduced to its extreme points along 50 fixed directions
@@ -569,14 +602,32 @@ fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
 }
 
 /// The mesh's own triangles stretched to a part's size (an anchored part's
-/// shape while its decomposition is being computed).
+/// shape while its decomposition is being computed). The mesh is welded
+/// and its tree built once at unit size; each size stretches a copy (a
+/// tree stretched per axis still bounds its triangles), where welding and
+/// building it again for every part size cost ~15-25 ms a streamed batch.
 pub fn trimesh(id: &str, size: Vec3) -> Option<rp::SharedShape> {
-    let (verts, faces) = mesh_geometry(id)?;
-    let verts: Vec<rp::Vector> = verts
-        .iter()
-        .map(|v| rp::Vector::new(v.x * size.x, v.y * size.y, v.z * size.z))
-        .collect();
-    rp::SharedShape::trimesh(verts, faces).ok()
+    use rapier3d::parry::shape::TriMesh;
+    thread_local! {
+        static UNIT: std::cell::RefCell<HashMap<String, TriMesh>> = Default::default();
+    }
+    let unit = match UNIT.with(|m| m.borrow().get(id).cloned()) {
+        Some(u) => u,
+        None => {
+            // (no entry while the bytes aren't here: asked again next time)
+            let (verts, faces) = mesh_geometry(id)?;
+            let u = TriMesh::new(verts, faces).ok()?;
+            UNIT.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 1024 {
+                    m.clear();
+                }
+                m.insert(id.to_string(), u.clone());
+            });
+            u
+        }
+    };
+    Some(rp::SharedShape::new(unit.scaled(rp::Vector::new(size.x, size.y, size.z))))
 }
 
 /// An L-shaped prism as OBJ text (our own geometry, for the tests): the
@@ -624,6 +675,74 @@ pub fn l_prism_obj() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part's shape from the pieces made once at unit size and stretched
+    /// (`shape_from_hulls`, `trimesh`) is the shape made from the stretched
+    /// points as it was: the same volume, box, inside and face normals.
+    #[test]
+    fn stretched_unit_shapes_match_shapes_of_stretched_points() {
+        let id = "rbxtemp://rustudio/test/l-shape-stretch.obj";
+        rustudio_core::assets::register_generated(id, l_prism_obj().into_bytes());
+        std::env::set_var("RUSTUDIO_CACHE_DIR", std::env::temp_dir().join("rustudio-collision-test"));
+        let Lookup::Ready(dec) = wait_ready(id, FIDELITY_PRECISE, std::time::Duration::from_secs(60)) else {
+            panic!("decomposition")
+        };
+        let iso = rp::Pose::IDENTITY;
+        for size in [Vec3::new(3.0, 1.0, 7.0), Vec3::new(0.2, 12.0, 1.5), Vec3::splat(2.0)] {
+            let s = rp::Vector::new(size.x, size.y, size.z);
+            let old: Vec<(rp::Pose, rp::SharedShape)> = dec
+                .iter()
+                .filter_map(|h| rp::SharedShape::convex_hull(&h.iter().map(|p| rp::Vector::new(p.x, p.y, p.z) * s).collect::<Vec<_>>()))
+                .map(|sh| (iso, sh))
+                .collect();
+            let old = rp::SharedShape::compound(old);
+            // Each stretched piece's face normals are its faces' own: the
+            // plane along a normal through the farthest point holds a face's
+            // three or more corners.
+            for unit in unit_pieces(&dec).iter() {
+                let stretched = unit.clone().scaled(s).unwrap();
+                for f in stretched.faces() {
+                    let d: Vec<f32> = stretched.points().iter().map(|p| p.dot(f.normal)).collect();
+                    let top = d.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let on = d.iter().filter(|x| **x > top - 1e-4 * size.max_element()).count();
+                    assert!(on >= 3, "{size}: face normal {} touches {on} corners", f.normal);
+                }
+            }
+            // (twice: the second from the kept pieces)
+            // QuickHull drops points within its epsilon of a face, which isn't
+            // the same set at unit size and stretched: the volumes agree to
+            // well under 1 % (the L's exact one is 0.75 × the box), and points
+            // clear of the surface are inside or out alike.
+            for _ in 0..2 {
+                let new = shape_from_hulls(&dec, size).unwrap();
+                let (va, vb) = (old.mass_properties(1.0).mass(), new.mass_properties(1.0).mass());
+                assert!((va - vb).abs() < 1e-2 * va, "{size}: volume {vb} vs {va}");
+                let (a, b) = (old.compute_local_aabb(), new.compute_local_aabb());
+                assert!((a.mins - b.mins).length() < 1e-4 && (a.maxs - b.maxs).length() < 1e-4, "{size}: box");
+                for k in 0..200u32 {
+                    let f = |i: u32| ((k * 7919 + i * 104729) % 1000) as f32 / 1000.0 - 0.5;
+                    let q = rp::Vector::new(f(1), f(2), f(3)) * s;
+                    if old.distance_to_local_point(q, true) < 0.05 * size.min_element() {
+                        continue;
+                    }
+                    assert_eq!(old.contains_local_point(q), new.contains_local_point(q), "{size}: {q}");
+                }
+            }
+            let (verts, faces) = mesh_geometry(id).unwrap();
+            let old = rp::SharedShape::trimesh(verts.iter().map(|v| *v * s).collect(), faces).unwrap();
+            for _ in 0..2 {
+                let new = trimesh(id, size).unwrap();
+                let (a, b) = (old.compute_local_aabb(), new.compute_local_aabb());
+                assert!((a.mins - b.mins).length() < 1e-4 && (a.maxs - b.maxs).length() < 1e-4, "{size}: mesh box");
+                for k in 0..50u32 {
+                    let f = |i: u32| ((k * 7919 + i * 104729) % 1000) as f32 / 1000.0 - 0.5;
+                    let ray = rp::Ray::new(rp::Vector::new(f(1), f(2), -1.0) * s, rp::Vector::new(0.0, 0.0, 1.0));
+                    let (ta, tb) = (old.cast_local_ray(&ray, 100.0, true), new.cast_local_ray(&ray, 100.0, true));
+                    assert!(ta.zip(tb).map_or(ta.is_none() && tb.is_none(), |(x, y)| (x - y).abs() < 1e-4), "{size}: ray {ta:?} vs {tb:?}");
+                }
+            }
+        }
+    }
 
     /// A moving sensor's touch hull: at most 50 points, the same extent
     /// along the axes, and inside the full hull.

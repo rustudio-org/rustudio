@@ -531,6 +531,7 @@ struct Presentation {
     client_frames: Vec<ClientWindowFrame>,
     mouse_behavior: u32,
     mouse_icon: bool,
+    camera_scriptable: bool,
     cursor_image: Option<String>,
     clickable: bool,
     kicked: Option<String>,
@@ -553,6 +554,9 @@ struct Publication {
     scopes: Vec<(&'static str, f64, u64)>,
     follow_local_input: bool,
     publish_ui: Option<Box<dyn FnOnce() + Send>>,
+    /// The coarse terrain levels' chunks the step changed, meshed on the
+    /// worker (`Game::terrain_lod`).
+    terrain_lod: Vec<rustudio_core::terrain::LodMesh>,
 }
 
 pub(crate) struct ThreadedPlay {
@@ -1104,6 +1108,7 @@ impl Publication {
                 time,
                 mouse_behavior,
                 mouse_icon,
+                camera_scriptable,
                 cursor_image,
                 clickable,
                 kicked,
@@ -1144,6 +1149,7 @@ impl Publication {
                     s.time,
                     s.mouse_behavior,
                     s.mouse_icon,
+                    s.camera_scriptable,
                     s.cursor_image.clone(),
                     s.game.clickable,
                     s.game.kicked.clone(),
@@ -1235,6 +1241,7 @@ impl Publication {
                 client_frames,
                 mouse_behavior,
                 mouse_icon,
+                camera_scriptable,
                 cursor_image,
                 clickable,
                 kicked,
@@ -1249,11 +1256,13 @@ impl Publication {
             scopes: rustudio_core::bench::take_sections(),
             follow_local_input: std::mem::take(&mut game.play_input_pose_due),
             publish_ui,
+            terrain_lod: game.mesh_terrain_lod(),
         }
     }
 
     fn apply(self, game: &mut Game, receiver: &mut SnapshotReceiver, host: &mut dyn GameHost) {
         game.append_play_output(self.log);
+        game.terrain_lod_meshes.extend(self.terrain_lod);
         for (name, amount, calls) in self.scopes {
             rustudio_core::bench::add(name, amount, calls);
         }
@@ -1343,6 +1352,7 @@ impl Publication {
             s.time = frame.time;
             s.mouse_behavior = frame.mouse_behavior;
             s.mouse_icon = frame.mouse_icon;
+            s.camera_scriptable = frame.camera_scriptable;
             s.cursor_image = frame.cursor_image;
             s.game.clickable = frame.clickable;
             s.game.kicked = frame.kicked;

@@ -396,6 +396,7 @@ impl Gui {
         let marks = d.marks_for(doc::Reader::Gui);
         self.cache_marks(d, &marks);
         let ws = d.workspace();
+        let cg = d.find_child(d.dom.root_ref(), "CoreGui");
         let layer = |d: &Document, r: Ref| {
             d.dom
                 .get_by_ref(r)
@@ -439,10 +440,11 @@ impl Gui {
                             });
                     }
                     for r in d.subtree(t) {
-                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| {
-                            doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase")
-                        });
-                        if adorn && ws.is_some_and(|w| d.is_ancestor(w, r)) {
+                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| super::adorn::is_adornment(&i.class));
+                        if adorn
+                            && (ws.is_some_and(|w| d.is_ancestor(w, r))
+                                || cg.is_some_and(|c| d.is_ancestor(c, r)))
+                        {
                             self.adorn_roots.insert(r);
                         } else {
                             self.adorn_roots.remove(&r);
@@ -510,15 +512,16 @@ impl Gui {
                     None => Vec::new(),
                 };
                 self.humanoid_roots_set = self.humanoid_roots.iter().copied().collect();
-                self.adorn_roots = match ws {
-                    Some(ws) => d
-                        .dom
-                        .descendants_of(ws)
-                        .filter(|i| doc::is_a(&i.class, "HandleAdornment") || doc::is_a(&i.class, "HandlesBase"))
-                        .map(|i| i.referent())
-                        .collect(),
-                    None => HashSet::new(),
-                };
+                self.adorn_roots = ws
+                    .into_iter()
+                    .chain(cg)
+                    .flat_map(|top| {
+                        d.dom
+                            .descendants_of(top)
+                            .filter(|i| super::adorn::is_adornment(&i.class))
+                            .map(|i| i.referent())
+                    })
+                    .collect();
                 self.root_boxes.clear();
                 self.layout.clear();
                 self.layout_from.clear();
@@ -1238,6 +1241,18 @@ impl Gui {
         self.hits.clear();
         self.world_batches.clear();
         super::note_text_pass(ctx);
+        let retry_epoch = inp.store.retry_epoch();
+        if retry_epoch != self.last_retry_epoch {
+            self.last_retry_epoch = retry_epoch;
+            let prev_img = self.images.len();
+            self.images.retain(|_, v| !matches!(v, Img::Failed));
+            self.fx_images.retain(|_, v| !matches!(v, FxImg::Failed));
+            if self.images.len() != prev_img {
+                self.memo.clear();
+                self.cache.clear();
+                self.clear_billboard_canvases();
+            }
+        }
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
         self.wake_image_waiters(inp.doc, &mut *inp.store, inp.doc_dir);
@@ -1923,7 +1938,7 @@ impl Gui {
                     drop(walk_scope);
                     let _mesh_scope = rustudio_core::bench::scope("gui_mesh");
                     let mut items = std::mem::take(&mut w.items);
-                    let hits = std::mem::take(&mut w.hits);
+                    let mut hits = std::mem::take(&mut w.hits);
                     let boxes = std::mem::take(&mut w.boxes);
                     if self.walk_sizes.len() > 1024 {
                         self.walk_sizes.clear();
@@ -2015,6 +2030,15 @@ impl Gui {
                     self.cache_own(g);
                     if global_z {
                         items.sort_by_key(|i| (i.z, i.seq));
+                        // The pointer hits what's drawn on top: a Global
+                        // root's objects by ZIndex across the whole GUI, then
+                        // in drawing order, so a close button at ZIndex 1000
+                        // takes the click from its title bar's full-width
+                        // button at 500 wherever each sits in the tree
+                        // [estimate: Roblox documents ZIndexBehavior as the
+                        // order rendering and input both follow; such a
+                        // window's close button works in the Roblox player].
+                        hits.sort_by_key(|h| h.z);
                     }
                     // Walking this root may have rasterized new glyphs and grown
                     // the font atlas taller mid-frame: refresh `tess` and rescale
@@ -2797,8 +2821,31 @@ impl Gui {
         let touching = self.touch_id.is_none()
             || ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed());
         let bounds = self.device.map_or(rect, |f| f.screen);
-        let pointer = self.pointer_override
-            .or(resp.hover_pos())
+        let (btn_event_pos, touch_event_pos): (Option<Pos2>, Option<Pos2>) = ctx.input(|i| {
+            let bp = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::PointerButton { pos, .. } => Some(pos),
+                _ => None,
+            });
+            let tp = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::Touch { pos, .. } => Some(pos),
+                _ => None,
+            });
+            (bp, tp)
+        });
+        let resp_layer = resp.layer_id;
+        let pointer = self
+            .pointer_override
+            .or_else(|| resp.hover_pos())
+            .or_else(|| resp.interact_pointer_pos().filter(|p| self.pointer_layer_ok(ctx, resp_layer, *p)))
+            .or_else(|| {
+                if resp.sense.interactive() {
+                    btn_event_pos
+                        .or(touch_event_pos)
+                        .filter(|p| rect.contains(*p) && self.pointer_layer_ok(ctx, resp_layer, *p))
+                } else {
+                    None
+                }
+            })
             .or_else(|| self.touch_id.and_then(|_| ctx.input(|i| i.pointer.latest_pos())))
             .map(|p| map.map_or(p, |m| m * p))
             .filter(|p| bounds.contains(*p) && touching);
@@ -3688,6 +3735,31 @@ impl Gui {
             .rev()
             .find(|h| {
                 h.painted
+                    && point_in_quad(&h.quad, p)
+                    && h.clip.is_none_or(|c| point_in_quad(&c, p))
+            })
+            .map(|h| h.r)
+    }
+
+    fn pointer_layer_ok(&self, ctx: &egui::Context, resp_layer: egui::LayerId, p: Pos2) -> bool {
+        ctx.layer_id_at(p).is_none_or(|l| {
+            l == resp_layer
+                || (resp_layer.order == egui::Order::Background && l.order == egui::Order::Background)
+                || (self.pass_through_layers.contains(&l) && self.core_hit_at(p).is_some())
+        })
+    }
+
+    /// Topmost painted or interactive (`GuiButton` / `TextBox` / `Active`)
+    /// `GuiObject` under screen point `p`. Used for plugin `CoreGui` overlays
+    /// (such as F3X toolbars) so transparent clickable buttons still capture
+    /// touches while empty non-active layout `Frame`s pass through.
+    pub fn core_hit_at(&self, p: Pos2) -> Option<Ref> {
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| {
+                (h.painted || h.button || h.textbox || h.sink)
                     && point_in_quad(&h.quad, p)
                     && h.clip.is_none_or(|c| point_in_quad(&c, p))
             })
@@ -4668,15 +4740,7 @@ impl SurfaceSpec {
         let host = self.host;
         let xf = xform_of(d, host)?;
         let h = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
-        // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5 → (normal, canvas right, canvas up).
-        let (n, right, up) = match self.face {
-            0 => (Vec3::X, -Vec3::Z, Vec3::Y),
-            1 => (Vec3::Y, Vec3::X, -Vec3::Z),
-            2 => (Vec3::Z, Vec3::X, Vec3::Y),
-            3 => (-Vec3::X, Vec3::Z, Vec3::Y),
-            4 => (-Vec3::Y, Vec3::X, Vec3::Z),
-            _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
-        };
+        let (n, right, up) = surface_face_axes(self.face);
         let (wr, hu) = ((right * h).length(), (up * h).length());
         let centre = n * (n * h).length() + n * mech::GUI_SURFACE_LIFT;
         let mid = xf.apply(centre);
@@ -4873,14 +4937,7 @@ impl SurfaceGeo {
         let host = spec.host;
         let xf = xform_of(d, host)?;
         let h = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
-        let (n, right, up) = match spec.face {
-            0 => (Vec3::X, -Vec3::Z, Vec3::Y),
-            1 => (Vec3::Y, Vec3::X, -Vec3::Z),
-            2 => (Vec3::Z, Vec3::X, Vec3::Y),
-            3 => (-Vec3::X, Vec3::Z, Vec3::Y),
-            4 => (-Vec3::Y, Vec3::X, Vec3::Z),
-            _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
-        };
+        let (n, right, up) = surface_face_axes(spec.face);
         let (wr, hu) = ((right * h).length(), (up * h).length());
         let centre = n * (n * h).length() + n * mech::GUI_SURFACE_LIFT;
         let mid = xf.apply(centre);
@@ -4897,6 +4954,22 @@ impl SurfaceGeo {
             bl: xf.apply(centre - right * wr - up * hu),
             canvas,
         })
+    }
+}
+
+/// A SurfaceGui's face (Enum.NormalId: Right 0, Top 1, Back 2, Left 3,
+/// Bottom 4, Front 5) in the part's own axes: (outward normal, canvas
+/// right, canvas up) [verified: matches Roblox]. Top and Bottom both run
+/// the canvas's right along −Z, with its top toward −X on Top and +X on
+/// Bottom.
+pub(crate) fn surface_face_axes(face: u32) -> (Vec3, Vec3, Vec3) {
+    match face {
+        0 => (Vec3::X, -Vec3::Z, Vec3::Y),
+        1 => (Vec3::Y, -Vec3::Z, -Vec3::X),
+        2 => (Vec3::Z, Vec3::X, Vec3::Y),
+        3 => (-Vec3::X, Vec3::Z, Vec3::Y),
+        4 => (-Vec3::Y, -Vec3::Z, Vec3::X),
+        _ => (-Vec3::Z, -Vec3::X, Vec3::Y),
     }
 }
 
@@ -5041,6 +5114,38 @@ mod surface_spec_tests {
         d.dom.destroy(part);
         assert!(!spec.current(&d));
         assert_eq!(SurfaceSpec::read(&d, sg).map(|s| s.host), Some(other));
+    }
+
+    /// Top and Bottom canvases lie as Roblox puts
+    /// them: right along −Z on both, the canvas's top toward −X on Top and
+    /// +X on Bottom; the sides keep their upright canvases.
+    #[test]
+    fn top_and_bottom_canvases_turn_like_studio() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = d.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(4.0, 2.0, 6.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())));
+        let l = mech::GUI_SURFACE_LIFT;
+        let mut corners = |face: u32, eye: Vec3| {
+            let sg = d.insert(part, InstanceBuilder::new("SurfaceGui")
+                .with_property("Face", rbx_dom_weak::types::Enum::from_u32(face)));
+            let spec = SurfaceSpec::read(&d, sg).unwrap();
+            let mut cam = Camera::default();
+            cam.pos = eye;
+            let Some((Target::Surface { tl, tr, bl }, _, _)) = spec.place(&d, &cam) else { panic!("face {face}") };
+            [tl, tr, bl]
+        };
+        let near = |a: [Vec3; 3], b: [Vec3; 3]| a.iter().zip(b).all(|(a, b)| (*a - b).length() < 1e-4);
+        let top = corners(1, Vec3::new(0.0, 10.0, 0.0));
+        assert!(near(top, [Vec3::new(-2.0, 1.0 + l, 3.0), Vec3::new(-2.0, 1.0 + l, -3.0), Vec3::new(2.0, 1.0 + l, 3.0)]), "{top:?}");
+        let bottom = corners(4, Vec3::new(0.0, -10.0, 0.0));
+        assert!(near(bottom, [Vec3::new(2.0, -1.0 - l, 3.0), Vec3::new(2.0, -1.0 - l, -3.0), Vec3::new(-2.0, -1.0 - l, 3.0)]), "{bottom:?}");
+        let right = corners(0, Vec3::new(10.0, 0.0, 0.0));
+        assert!(near(right, [Vec3::new(2.0 + l, 1.0, 3.0), Vec3::new(2.0 + l, 1.0, -3.0), Vec3::new(2.0 + l, -1.0, 3.0)]), "{right:?}");
+        let back = corners(2, Vec3::new(0.0, 0.0, 10.0));
+        assert!(near(back, [Vec3::new(-2.0, 1.0, 3.0 + l), Vec3::new(2.0, 1.0, 3.0 + l), Vec3::new(-2.0, -1.0, 3.0 + l)]), "{back:?}");
     }
 }
 
@@ -5490,6 +5595,82 @@ mod device_screen_tests {
         );
     }
 
+    /// A Global ScreenGui's pointer hits follow its drawing order, ZIndex
+    /// across the whole GUI: a window's close button (ZIndex 1000, in a
+    /// Folder under a ZIndex 102 frame) takes the press from the title
+    /// bar's full-width button (ZIndex 500). Under Sibling the close frame
+    /// sits below that button, which takes it.
+    #[test]
+    fn global_zindex_orders_pointer_hits() {
+        let hit_at = |behavior: u32| {
+            let mut d = Document::new_place();
+            let root = d.dom.root_ref();
+            let players = d.find_child(root, "Players").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+            let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+            d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+            let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            let sg = d.insert(
+                pg,
+                InstanceBuilder::new("ScreenGui")
+                    .with_name("Window")
+                    .with_property("ZIndexBehavior", Enum::from_u32(behavior)),
+            );
+            let px = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+            let topbar = d.insert(
+                sg,
+                InstanceBuilder::new("Frame").with_name("Topbar").with_property("Size", px(200, 40)).with_property("ZIndex", 100),
+            );
+            let bar = d.insert(
+                topbar,
+                InstanceBuilder::new("TextButton").with_name("Bar").with_property("Size", px(200, 40)).with_property("ZIndex", 500),
+            );
+            let buttons = d.insert(topbar, InstanceBuilder::new("Folder").with_name("Buttons"));
+            let close = d.insert(
+                buttons,
+                InstanceBuilder::new("Frame")
+                    .with_name("Close")
+                    .with_property("Position", px(160, 0))
+                    .with_property("Size", px(40, 40))
+                    .with_property("ZIndex", 102),
+            );
+            let hit = d.insert(
+                close,
+                InstanceBuilder::new("TextButton").with_name("Hit").with_property("Size", px(40, 40)).with_property("ZIndex", 1000),
+            );
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: &d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            let p = Pos2::new(180.0, mech::GUI_TOP_INSET + 20.0);
+            (gui.object_at(p), bar, hit)
+        };
+        let (got, _, hit) = hit_at(0);
+        assert_eq!(got, Some(hit), "Global: the ZIndex 1000 close button is on top");
+        let (got, bar, _) = hit_at(1);
+        assert_eq!(got, Some(bar), "Sibling: the ZIndex 500 title bar button is on top");
+    }
+
     #[test]
     fn humanoid_overhead_nameplate_draws_and_skips_local_player() {
         let mut d = Document::new_place();
@@ -5846,6 +6027,81 @@ mod device_screen_tests {
         assert_eq!(inline_res.text.as_deref(), Some("Hey"));
         assert!(out5.platform_output.ime.is_some());
         gui.blur_inline_edit(lbl);
+    }
+
+    #[test]
+    fn core_gui_tap_passes_through_joystick_overlay_layer() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let cg = d.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let sg = d.insert(cg, InstanceBuilder::new("ScreenGui").with_name("F3XPanel"));
+        let btn = d.insert(
+            sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("LocalBtn")
+                .with_property("BackgroundTransparency", Variant::Float32(1.0))
+                .with_property("Text", Variant::String(String::new()))
+                .with_property("Position", Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                    rbx_dom_weak::types::UDim::new(0.0, 60),
+                    rbx_dom_weak::types::UDim::new(0.0, 260),
+                )))
+                .with_property("Size", Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                    rbx_dom_weak::types::UDim::new(0.0, 80),
+                    rbx_dom_weak::types::UDim::new(0.0, 32),
+                ))),
+        );
+        let mut gui = Gui::default();
+        gui.input_inset = Some(0.0);
+        let joy_id = egui::Id::new("edit_fly_joystick_area");
+        gui.pass_through_layers.push(egui::LayerId::new(egui::Order::Middle, joy_id));
+        let mut store = AssetStore::default();
+        let cam = rustudio_render::camera::Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 480.0));
+        let tap_pos = Pos2::new(90.0, 275.0);
+        let ctx = egui::Context::default();
+        let touch_dev = egui::TouchDeviceId(1);
+        let touch_id = egui::TouchId(7);
+
+        let mut raw0 = egui::RawInput::default();
+        raw0.screen_rect = Some(rect);
+        let mut out0 = ctx.run_ui(raw0, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            gui.draw(ui.ctx(), &painter, DrawIn {
+                render_state: None, doc: &d, cam: &cam, rect,
+                store: &mut store, doc_dir: None, playing: false,
+                fixed_step: true, roots: Roots::CoreGui,
+            });
+            let _ = gui.input(ui.ctx(), &resp, rect);
+            egui::Area::new(joy_id)
+                .order(egui::Order::Middle)
+                .fixed_pos(Pos2::new(0.0, 200.0))
+                .show(ui.ctx(), |ui| {
+                    let _ = ui.allocate_exact_size(egui::vec2(260.0, 260.0), egui::Sense::click_and_drag());
+                });
+        });
+        out0.textures_delta.clear();
+        assert_eq!(gui.core_hit_at(tap_pos), Some(btn), "core_hit_at must find transparent TextButton");
+
+        let mut raw1 = egui::RawInput::default();
+        raw1.screen_rect = Some(rect);
+        raw1.events = vec![
+            egui::Event::Touch { device_id: touch_dev, id: touch_id, phase: egui::TouchPhase::Start, pos: tap_pos, force: None },
+            egui::Event::PointerButton { pos: tap_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ];
+        let mut took1 = false;
+        let mut out1 = ctx.run_ui(raw1, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            gui.draw(ui.ctx(), &painter, DrawIn {
+                render_state: None, doc: &d, cam: &cam, rect,
+                store: &mut store, doc_dir: None, playing: false,
+                fixed_step: true, roots: Roots::CoreGui,
+            });
+            took1 = gui.input(ui.ctx(), &resp, rect);
+        });
+        out1.textures_delta.clear();
+        assert!(took1, "CoreGui button tap must pass through idle joystick overlay layer on frame 1");
     }
 }
 

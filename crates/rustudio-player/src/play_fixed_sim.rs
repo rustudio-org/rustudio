@@ -916,15 +916,10 @@ impl Game {
         }
         for idx in 0..client_count {
             self.swap_client(idx);
-            if let Some((model, seat, seat_root)) = self
-                .play
-                .as_ref()
-                .and_then(|s| s.character.as_ref())
-                .and_then(|c| c.seat.map(|seat| (c.model, seat)))
-                .and_then(|(m, seat)| self.seat_root_xform().map(|xf| (m, seat, xf)))
-            {
+            let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+            if let Some((model, hold)) = model.zip(self.character_hold()) {
                 if let Some(s) = self.play.as_mut() {
-                    s.physics.seat_humanoid(model, Some((seat, seat_root)));
+                    s.physics.seat_humanoid(model, Some(hold));
                 }
             }
         }

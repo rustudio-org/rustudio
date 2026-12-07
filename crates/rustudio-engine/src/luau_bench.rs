@@ -94,6 +94,8 @@ l.Name = "L"
 l.Size = UDim2.new(0, 100, 0, 20)
 l.Parent = f
 g.Parent = game:GetService("StarterGui")
+-- A map's ground: 1024 × 16 × 1024 studs of terrain (256 × 4 × 256 cells).
+workspace.Terrain:FillBlock(CFrame.new(0, -8, 0), Vector3.new(1024, 16, 1024), Enum.Material.Grass)
 "#;
 
 /// Pure Luau and API cases: name, then `function(n)` that does n ops.
@@ -121,6 +123,16 @@ local gui = game:GetService("StarterGui").G
 local lbl = gui.F.L
 local sizes = {UDim2.new(0, 100, 0, 20), UDim2.new(0, 120, 0, 24)}
 local c = {}
+-- A loaded list of 100 instances and of 100 numbers (an LOD module's
+-- "loaded" set): table.find of a value that isn't there compares all 100.
+local inst_list, num_list = {}, {}
+for i = 1, 100 do inst_list[i] = Instance.new("Folder") num_list[i] = i end
+local other = m.P2
+local TS = game:GetService("TweenService")
+local fade = TweenInfo.new(0.5, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+local fade_goal = {Transparency = 1}
+local T = workspace.Terrain
+local R16 = Region3.new(Vector3.new(0, -16, 0), Vector3.new(16, 0, 16))
 
 c.empty_loop = function(n) for i = 1, n do end end
 c.arith = function(n) local s = 0 for i = 1, n do s = s + i * 0.5 - (i % 7) end sink = s end
@@ -174,6 +186,11 @@ c.wait_for_child_present = function(n) local x for i = 1, n do x = m:WaitForChil
 c.get_children_10 = function(n) local x for i = 1, n do x = m:GetChildren() end sink = x end
 c.get_descendants_10 = function(n) local x for i = 1, n do x = m:GetDescendants() end sink = x end
 c.is_a = function(n) local x for i = 1, n do x = p:IsA("BasePart") end sink = x end
+c.instance_eq = function(n) local x for i = 1, n do x = p == other end sink = x end
+c.table_find_100_instances = function(n) local x for i = 1, n do x = table.find(inst_list, p) end sink = x end
+c.table_find_100_numbers = function(n) local x for i = 1, n do x = table.find(num_list, 0.5) end sink = x end
+c.tween_create = function(n) local x for i = 1, n do x = TS:Create(p, fade, fade_goal) end sink = x end
+c.read_voxels_4x4x4 = function(n) local x for i = 1, n do x = T:ReadVoxels(R16, 4) end sink = x end
 c.get_attribute = function(n) local x for i = 1, n do x = p:GetAttribute("A") end sink = x end
 c.set_attribute = function(n) for i = 1, n do p:SetAttribute("B", i) end end
 c.get_pivot = function(n) local x for i = 1, n do x = m:GetPivot() end sink = x end
@@ -368,6 +385,8 @@ fn luau_bench() {
 
     let rt = fresh();
     load(&rt, &format!("{SETUP} return {{}}"));
+    // (The terrain SETUP filled is saved, as a place's terrain is.)
+    rt.step(1.0 / 60.0);
     for src in [CASES, NATIVE] {
         let cases = load(&rt, src);
         let mut list: Vec<(String, Function)> = cases.pairs::<String, Function>().map(Result::unwrap).collect();

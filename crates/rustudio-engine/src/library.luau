@@ -1631,6 +1631,13 @@ function __rs_seat(humanoid, seat, root)
     w.C0 = c0
     w.C1 = c1
     w.Parent = seat
+    __rs_seated(humanoid, seat)
+end
+-- A SeatWeld already under the seat holds the humanoid (one a script or
+-- the server made): what a Seat does for any Weld named SeatWeld
+-- added under it whose Part1 is a humanoid's body part: Occupant, SeatPart
+-- and Sit [verified: matches Roblox: the name "SeatWeld", IsA Weld].
+function __rs_seated(humanoid, seat)
     __rs_set_raw(seat, "Occupant", humanoid)
     __rs_set_raw(humanoid, "SeatPart", seat)
     humanoid.Sit = true

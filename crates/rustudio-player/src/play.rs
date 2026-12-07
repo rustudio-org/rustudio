@@ -117,6 +117,8 @@ pub struct Character {
     /// starts touching it, not whoever stands on it).
     seat_seen: HashSet<Ref>,
     pub state: State,
+    /// A jump was asked for this step (Humanoid.Jump set by the controls).
+    pub jump_request: bool,
     landed_for: f32,
     last_speed: f32,
     /// Where the controller last put the HumanoidRootPart (a script moving
@@ -555,6 +557,10 @@ struct ClientSlot {
     mouse_icon: bool,
     cursor_image: Option<String>,
     camera_relative: bool,
+    camera_scriptable: bool,
+    vehicle_keys: Option<(Ref, f32, f32)>,
+    gui_character: Option<Ref>,
+    owner_sent: HashMap<(Ref, &'static str), Variant>,
     own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
     client_tag: String,
     sa_input_queue: std::collections::VecDeque<(u64, rustudio_engine::input_stream::InputFrame)>,
@@ -774,6 +780,8 @@ pub struct PlaySession {
     handover: HashMap<Ref, rustudio_physics::physics::hum_body::Handover>,
     pub time: f64,
     keys_prev: HashSet<String>,
+    /// The driver's key throttle / steer last written to its seat.
+    vehicle_keys: Option<(Ref, f32, f32)>,
     /// Keys whose InputBegan was game-processed (pressed into a TextBox):
     /// their InputEnded is too.
     keys_processed: HashSet<String>,
@@ -824,6 +832,9 @@ pub struct PlaySession {
     /// 2 LockCurrentPosition) and MouseIconEnabled, read after its scripts ran.
     pub mouse_behavior: u32,
     pub mouse_icon: bool,
+    /// The client's CurrentCamera is Scriptable: a right press then doesn't
+    /// start the engine's right-mouse pan (game_view `update_game_mouse`).
+    pub camera_scriptable: bool,
     /// The game's cursor image: UserInputService.MouseIcon, else the
     /// PlayerMouse's Icon (None = the system arrow).
     pub cursor_image: Option<String>,
@@ -835,6 +846,12 @@ pub struct PlaySession {
     /// The client refs of the physics skip set (play_game.rs `own_parts`),
     /// with the fingerprint of the set and map sizes it was mapped from.
     pub(crate) own_client: std::cell::RefCell<Option<((u64, usize, u64), rustc_hash::FxHashSet<Ref>)>>,
+    /// The model the client last saw as its Player.Character (server ref)
+    /// (`reset_client_player_gui`).
+    gui_character: Option<Ref>,
+    /// The owner-sent properties' client values last seen
+    /// (`replicate_owner_props`): (server ref, property) → value.
+    owner_sent: HashMap<(Ref, &'static str), Variant>,
     /// Number of clients in this session (`0` for Run, `1` for Play Solo,
     /// `1..=8` for Server & Clients).
     pub client_count: usize,
@@ -891,11 +908,24 @@ pub struct PlaySession {
     pub(crate) bg_server_accum_s: f32,
 }
 
+/// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
+/// float rounded half away from zero, clamped to ±1 (the ints are views of
+/// the floats) [verified: matches Roblox].
+pub(crate) fn vehicle_seat_int(f: f32) -> i32 {
+    if f.abs() >= 0.5 {
+        f.signum() as i32
+    } else {
+        0
+    }
+}
+
 impl PlaySession {
     pub(super) fn new(mode: RunMode, saved_doc: Document, saved_cam: Camera, saved_sel: Vec<Ref>) -> Self {
         Self {
             npcs: Default::default(),
             own_client: Default::default(),
+            gui_character: None,
+            owner_sent: HashMap::new(),
             mode,
             authority: Default::default(),
             fixed: None,
@@ -934,6 +964,7 @@ impl PlaySession {
             handover: HashMap::default(),
             time: 0.0,
             keys_prev: HashSet::new(),
+            vehicle_keys: None,
             keys_processed: HashSet::new(),
             window_focused: true,
             gamepads: Default::default(),
@@ -959,6 +990,7 @@ impl PlaySession {
             wheel_processed: false,
             mouse_behavior: 0,
             mouse_icon: true,
+            camera_scriptable: false,
             cursor_image: None,
             camera_relative: false,
             client_count: if mode == RunMode::Play { 1 } else { 0 },
@@ -1029,6 +1061,10 @@ impl PlaySession {
             mouse_icon: std::mem::replace(&mut self.mouse_icon, incoming.mouse_icon),
             cursor_image: std::mem::replace(&mut self.cursor_image, incoming.cursor_image),
             camera_relative: std::mem::replace(&mut self.camera_relative, incoming.camera_relative),
+            camera_scriptable: std::mem::replace(&mut self.camera_scriptable, incoming.camera_scriptable),
+            vehicle_keys: std::mem::replace(&mut self.vehicle_keys, incoming.vehicle_keys),
+            gui_character: std::mem::replace(&mut self.gui_character, incoming.gui_character),
+            owner_sent: std::mem::replace(&mut self.owner_sent, incoming.owner_sent),
             own_client: std::mem::replace(&mut self.own_client, incoming.own_client),
             client_tag: std::mem::replace(&mut self.client_tag, incoming.client_tag),
             sa_input_queue: std::mem::replace(&mut self.sa_input_queue, incoming.sa_input_queue),
@@ -1588,13 +1624,47 @@ impl Game {
         }
     }
 
+    /// Other characters' pose LOD for a client: Roblox's animation LOD
+    /// (`client_joints::lod_stride`), except in fixed-step runs (every rig
+    /// every frame, deterministic) and for a multi-window Play's unfocused
+    /// background client.
+    fn client_lod(fixed_dt: bool, multi_window: bool, focused: bool) -> rustudio_physics::client_joints::Lod {
+        use rustudio_physics::client_joints::Lod;
+        match (fixed_dt, multi_window && !focused) {
+            (true, _) => Lod::Off,
+            (false, true) => Lod::Background,
+            (false, false) => Lod::Roblox,
+        }
+    }
+
+    /// A client's `Workspace.CurrentCamera` (or its `Camera`).
+    fn doc_camera(cd: &Document) -> Option<Ref> {
+        let ws = cd.workspace()?;
+        match cd.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) if cd.exists(r) => Some(r),
+            _ => cd.find_child(ws, "Camera"),
+        }
+    }
+
+    /// The camera other characters' animation LOD measures from: the shown
+    /// client's camera (its CFrame and FieldOfView) over the viewport.
+    pub(super) fn lod_view(&self) -> Option<rustudio_physics::client_joints::LodView> {
+        let cd = self.play.as_ref()?.other_doc.as_ref()?;
+        let cam = Self::doc_camera(cd)?;
+        let xf = rustudio_render::scene::xform_of(cd, cam)?;
+        let fov = f32_of(cd.prop(cam, "FieldOfView")).unwrap_or(mech::FOV_DEG);
+        let r = self.viewport_rect;
+        Some(rustudio_physics::client_joints::LodView {
+            pos: xf.pos,
+            rot: xf.rot,
+            fov_y: fov.to_radians(),
+            aspect_hw: if r.width() > 0.0 { r.height() / r.width() } else { 9.0 / 16.0 },
+        })
+    }
+
     /// Reads a client's `Workspace.CurrentCamera` into a render `Camera`.
     pub(crate) fn camera_from_doc(cd: &Document) -> Option<Camera> {
-        let ws = cd.workspace()?;
-        let cam = match cd.prop(ws, "CurrentCamera") {
-            Some(Variant::Ref(r)) if cd.exists(r) => r,
-            _ => cd.find_child(ws, "Camera")?,
-        };
+        let cam = Self::doc_camera(cd)?;
         let xf = rustudio_render::scene::xform_of(cd, cam)?;
         let fov = f32_of(cd.prop(cam, "FieldOfView")).unwrap_or(mech::FOV_DEG);
         let ortho = (rustudio_render::scene::enum_u32(cd.prop(cam, "ProjectionType")) == Some(1)).then(|| {
@@ -2209,6 +2279,10 @@ impl Game {
                 mouse_icon: true,
                 cursor_image: None,
                 camera_relative: false,
+                camera_scriptable: false,
+                vehicle_keys: None,
+                gui_character: None,
+                owner_sent: HashMap::new(),
                 own_client: Default::default(),
                 client_tag: if multi_client {
                     client_names[slot_idx].clone()
@@ -2570,6 +2644,10 @@ impl Game {
                 s.mouse_icon = true;
                 s.cursor_image = None;
                 s.camera_relative = false;
+                s.camera_scriptable = false;
+                s.vehicle_keys = None;
+                s.gui_character = None;
+                s.owner_sent.clear();
                 s.own_client = Default::default();
                 s.client_tag = name.clone();
                 s.sa_input_queue.clear();
@@ -2613,6 +2691,10 @@ impl Game {
                     mouse_icon: true,
                     cursor_image: None,
                     camera_relative: false,
+                    camera_scriptable: false,
+                    vehicle_keys: None,
+                    gui_character: None,
+                    owner_sent: HashMap::new(),
                     own_client: Default::default(),
                     client_tag: name.clone(),
                     sa_input_queue: std::collections::VecDeque::new(),
@@ -2799,6 +2881,10 @@ impl Game {
                 s.mouse_icon = true;
                 s.cursor_image = None;
                 s.camera_relative = false;
+                s.camera_scriptable = false;
+                s.vehicle_keys = None;
+                s.gui_character = None;
+                s.owner_sent.clear();
                 s.own_client = Default::default();
                 s.sa_input_queue.clear();
                 s.sa_client_inputs.clear();
@@ -3206,6 +3292,15 @@ impl Game {
             player,
             InstanceBuilder::new("Backpack").with_name("Backpack"),
         );
+        // A streaming server pauses a joining player in integrity modes 2
+        // and 3 until its client is ready (replicate_streaming
+        // `pauses_at_join`; the client's clear comes back by
+        // `replicate_owner_props`).
+        if self.play.as_ref().is_some_and(|s| s.map.streaming()) && replicate::pauses_at_join(&self.doc) {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
+                inst.properties.insert(ustr("GameplayPaused"), Variant::Bool(true));
+            }
+        }
         let gui = self.doc.dom.insert(
             player,
             InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
@@ -3692,6 +3787,106 @@ impl Game {
             });
         }
         self.swap_client(prev_active);
+    }
+
+    /// The driver's seat inputs to the server, after the client's scripts
+    /// (the PlayerModule's VehicleController, a game's own): a client's
+    /// `VehicleSeat.ThrottleFloat` / `SteerFloat` are the seat properties a
+    /// Roblox server takes from it (accepted from any client with no
+    /// ownership check), and the server's Throttle / Steer follow them
+    /// [verified: matches Roblox].
+    fn replicate_vehicle_seat(&mut self, seat: Ref, cseat: Ref) {
+        let floats = |d: &Document, r: Ref| {
+            let f = |k: &str| match d.prop(r, k) {
+                Some(Variant::Float32(f)) => f,
+                Some(Variant::Int32(n)) => n as f32,
+                _ => 0.0,
+            };
+            [f("ThrottleFloat"), f("SteerFloat")]
+        };
+        let Some(client) = self.with_side(Side::Client, |rt, _, _| rt.world_mut().map(|w| floats(w.d(), cseat))).flatten() else {
+            return;
+        };
+        let server = floats(&self.doc, seat);
+        let changed: Vec<(&'static str, f32)> = ["ThrottleFloat", "SteerFloat"]
+            .into_iter()
+            .zip(client)
+            .zip(server)
+            .filter(|((_, c), s)| (c - s).abs() > 1e-4)
+            .map(|(c, _)| c)
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            for (name, f) in &changed {
+                rt.apply_prop(seat, name, Variant::Float32(*f));
+                let int = if *name == "ThrottleFloat" { "Throttle" } else { "Steer" };
+                rt.apply_prop(seat, int, Variant::Int32(vehicle_seat_int(*f)));
+            }
+            rt.dispatch();
+        });
+    }
+
+    /// The properties a Roblox server takes from the client that owns them,
+    /// sent as that client changes them, after its scripts: its character
+    /// Humanoid's MoveDirection (as MoveDirectionInternal, whose setter
+    /// raises MoveDirection's Changed on the server), Jump (as
+    /// JumpReplicate, which raises Jump's) and Sit [verified: matches
+    /// Roblox; the API dump tags MoveDirection and Jump NotReplicated, so
+    /// the hidden twins are their only way over]; and its Player's
+    /// GameplayPaused, which the client
+    /// sets as its streaming pause starts and ends (replicate_streaming
+    /// `pauses_at_join` has the evidence). A server script reading the
+    /// player's `Humanoid.MoveDirection` saw zero while it walked. Only a
+    /// value the client's copy changed to is sent (one replicated to it is
+    /// the server's own, and is skipped), and none comes back to it.
+    fn replicate_owner_props(&mut self) {
+        let Some(s) = self.play.as_ref() else { return };
+        let Some(cd) = s.other_doc.as_ref() else { return };
+        let mut keys: Vec<(Ref, &'static str)> = Vec::new();
+        let mut jumped = false;
+        if let Some(ch) = s.character.as_ref().filter(|c| !c.dead) {
+            keys.extend(OWNER_HUMANOID_PROPS.iter().map(|p| (ch.humanoid, *p)));
+            jumped = ch.jump_request;
+        }
+        if s.player.is_some() {
+            keys.push((s.player, "GameplayPaused"));
+        }
+        let now: Vec<((Ref, &'static str), Variant)> = keys
+            .into_iter()
+            .filter_map(|k| {
+                let c = *s.map.s2c.get(&k.0)?;
+                let v = cd.prop(c, k.1).unwrap_or_else(|| owner_prop_default(k.1));
+                // A Jump set and cleared again within the frame (the
+                // PlayerModule writes it every RenderStepped) still went:
+                // JumpReplicate goes with each set. This step's jump request
+                // stands for it.
+                let v = if k.1 == "Jump" && jumped { Variant::Bool(true) } else { v };
+                cd.exists(c).then_some((k, v))
+            })
+            .collect();
+        let mut sends = Vec::new();
+        let mut seen = HashMap::with_capacity(now.len());
+        for (k, v) in now {
+            let moved = s.owner_sent.get(&k).is_some_and(|last| *last != v);
+            if moved && self.doc.prop(k.0, k.1).unwrap_or_else(|| owner_prop_default(k.1)) != v {
+                sends.push((k, v.clone()));
+            }
+            seen.insert(k, v);
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.owner_sent = seen;
+        }
+        if sends.is_empty() {
+            return;
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            for ((r, name), v) in sends {
+                rt.apply_prop_from_client(r, name, v);
+            }
+            rt.dispatch();
+        });
     }
 
     /// Legacy button input can reach server Scripts in the player's
@@ -4225,6 +4420,7 @@ impl Game {
             touch_pairs: Default::default(),
             seat_seen: HashSet::new(),
             state: State::Freefall,
+            jump_request: false,
             landed_for: 0.0,
             last_speed: -1.0,
             last_root: None,
@@ -4327,6 +4523,9 @@ impl Game {
                     .unwrap_or_default()
             })
             .unwrap_or_default();
+        // The Character change has reached the client: its own PlayerGui
+        // resets now, before its CharacterAdded.
+        self.reset_client_player_gui(player, m);
         let (cplayer, cmodel) = match self.play.as_ref() {
             Some(s) => (s.map.s2c.get(&player).copied(), s.map.s2c.get(&m).copied()),
             None => (None, None),
@@ -4406,11 +4605,12 @@ impl Game {
         }
         // StarterGui into PlayerGui after CharacterAdded on both sides (Studio:
         // StarterGui's LocalScripts start after the client's CharacterAdded
-        // and the deferred work it queued).
+        // and the deferred work it queued). The client's PlayerGui was reset
+        // when the Character change reached it (`reset_client_player_gui`).
         let gui_copies = self.reset_player_gui(player, first);
         self.replicate_now();
         if let Some(cp) = cplayer {
-            self.start_client_gui(cp, &gui_copies, first);
+            self.start_client_gui(cp, &gui_copies);
         }
         // Then the new character's (and its tools') LocalScripts: Studio Play's
         // client runs Added → the new GUI LocalScript → the new character
@@ -4475,24 +4675,31 @@ impl Game {
         copies
     }
 
-    /// The client's side of a PlayerGui reset, after its CharacterAdded:
-    /// what it made there goes too unless kept (the server's went by replication),
-    /// then the replicated StarterGui copies' LocalScripts start.
-    fn start_client_gui(&mut self, cplayer: Ref, copies: &[Ref], first: bool) {
-        let Some((gone, local)) = self.play.as_ref().and_then(|s| {
+    /// The client's own PlayerGui reset, done as a Roblox client does it:
+    /// the moment the server's Player.Character change reaches it, before
+    /// its CharacterAdded fires: from the second character on, while
+    /// StarterGui.ResetPlayerGuiOnSpawn is on, it destroys every child that
+    /// isn't a LayerCollector with ResetOnSpawn false [verified: matches
+    /// Roblox]. What a CharacterAdded handler
+    /// or a GUI script puts in PlayerGui from then on stays; done after
+    /// CharacterAdded, the reset destroyed a HUD such a handler had just
+    /// cloned in.
+    fn reset_client_player_gui(&mut self, player: Ref, m: Ref) {
+        let Some(s) = self.play.as_mut() else { return };
+        match s.gui_character.replace(m) {
+            Some(seen) if seen != m => {}
+            _ => return,
+        }
+        let root = self.doc.dom.root_ref();
+        let reset = !self
+            .doc
+            .find_child(root, "StarterGui")
+            .is_some_and(|sg| matches!(self.doc.prop(sg, "ResetPlayerGuiOnSpawn"), Some(Variant::Bool(false))));
+        let Some(gone) = self.play.as_ref().filter(|_| reset).and_then(|s| {
             let cd = s.other_doc.as_ref()?;
-            let pg = cd.find_child(cplayer, "PlayerGui")?;
-            let ccopies: Vec<Ref> = copies.iter().filter_map(|c| s.map.s2c.get(c).copied()).collect();
-            let gone: Vec<Ref> = cd
-                .dom
-                .get_by_ref(pg)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| !first && !ccopies.contains(c) && !kept_on_spawn(cd, *c))
-                .collect();
-            let under: Vec<Option<Ref>> = ccopies.into_iter().map(Some).collect();
-            Some((gone, client_scripts(cd, &under)))
+            let pg = cd.find_child(*s.map.s2c.get(&player)?, "PlayerGui")?;
+            let children = cd.dom.get_by_ref(pg)?.children().to_vec();
+            Some(children.into_iter().filter(|c| !kept_on_spawn(cd, *c)).collect::<Vec<Ref>>())
         }) else {
             return;
         };
@@ -4500,6 +4707,23 @@ impl Game {
             for c in gone {
                 rt.apply_destroy(c);
             }
+            rt.dispatch();
+        });
+    }
+
+    /// The client's side of a spawn's GUI, after its CharacterAdded: the
+    /// replicated StarterGui copies' LocalScripts start (its PlayerGui was
+    /// reset before, `reset_client_player_gui`).
+    fn start_client_gui(&mut self, cplayer: Ref, copies: &[Ref]) {
+        let Some(local) = self.play.as_ref().and_then(|s| {
+            let cd = s.other_doc.as_ref()?;
+            cd.find_child(cplayer, "PlayerGui")?;
+            let under: Vec<Option<Ref>> = copies.iter().map(|c| s.map.s2c.get(c).copied()).filter(Option::is_some).collect();
+            Some(client_scripts(cd, &under))
+        }) else {
+            return;
+        };
+        self.with_side(Side::Client, |rt, _, _| {
             for r in local {
                 rt.start_collected(r);
             }
@@ -4932,6 +5156,13 @@ impl Game {
     fn read_client_input_state(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         if let Some(cd) = s.other_doc.as_ref() {
+            s.camera_scriptable = cd
+                .workspace()
+                .and_then(|ws| match cd.prop(ws, "CurrentCamera") {
+                    Some(Variant::Ref(r)) if cd.exists(r) => Some(r),
+                    _ => None,
+                })
+                .is_some_and(|cam| rustudio_render::scene::enum_u32(cd.prop(cam, "CameraType")) == Some(6));
             if let Some(u) = cd.find_child(cd.dom.root_ref(), "UserInputService") {
                 let inst = cd.dom.get_by_ref(u);
                 s.mouse_behavior = match inst.and_then(|i| i.properties.get(&ustr("MouseBehavior")))
@@ -5069,19 +5300,13 @@ impl Game {
                 seen,
             )
         };
-        let usable = |doc: &Document, r: Ref| {
+        let seat_part = |doc: &Document, r: Ref| {
             doc.class_of(r)
                 .is_some_and(|c| c == "Seat" || c == "VehicleSeat")
                 && doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
-                && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
         };
-        // Seat:Sit seats a character in a Disabled seat too, and it stays
-        // seated there (Disabled stops touch-sitting only): Studio 0.749,
-        // measured (a racing template keeps its driver's seat Disabled and
-        // seats its driver with Sit).
-        let sit_usable = |doc: &Document, r: Ref| {
-            doc.class_of(r).is_some_and(|c| c == "Seat" || c == "VehicleSeat")
-                && doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
+        let usable = |doc: &Document, r: Ref| {
+            seat_part(doc, r) && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
         };
         // The client's Sit going from true to false (its LocalScript stood up).
         let client_sit = matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
@@ -5090,7 +5315,11 @@ impl Game {
             ch.map(|c| std::mem::replace(&mut c.client_sit, client_sit) && !client_sit).unwrap_or(false)
         };
         if let Some(seat) = seat {
-            let gone = !sit_usable(&self.doc, seat)
+            // (a seat filled by someone else's SeatWeld may stay Disabled:
+            // Roblox ejects when Disabled is set, not while it is true)
+            let by_weld = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.dynamic.seat_by_weld);
+            let held = if by_weld { seat_part(&self.doc, seat) } else { usable(&self.doc, seat) };
+            let gone = !held
                 || self.doc.find_named(seat, "SeatWeld").is_none()
                 || client_stood
                 || matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(false)));
@@ -5130,6 +5359,27 @@ impl Game {
         if dead || seat_off {
             return None;
         }
+        // A SeatWeld someone else made holding the root (a script's, or the
+        // server's from its Seat:Sit) seats the humanoid, a
+        // Disabled seat too: Roblox's Seat takes any Weld named SeatWeld added
+        // under it whose Part1 is a humanoid's body part, checking neither
+        // Disabled nor Occupant [verified: matches Roblox]. Seats disabled for
+        // touch and filled by the server's Sit had the character standing
+        // in its car, and a VehicleSeat never got its Throttle and Steer.
+        if let Some(seat) = self.seat_weld_holding(root) {
+            self.with_side(Side::Server, |rt, _, _| {
+                rt.spawn_global("__rs_seated", vec![rt.inst(humanoid), rt.inst(seat)]);
+                rt.dispatch();
+            });
+            if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                ch.seat = Some(seat);
+                ch.dynamic.seat_by_weld = true;
+            }
+            return Some(SeatChange {
+                active: true,
+                seat: Some(seat),
+            });
+        }
         let empty = |doc: &Document, r: Ref| match doc.prop(r, "Occupant") {
             Some(Variant::Ref(o)) => o.is_none() || o == humanoid,
             _ => true,
@@ -5166,7 +5416,13 @@ impl Game {
                 (None, None) => None,
             }
         };
-        let pick = asked.filter(|r| sit_usable(&self.doc, *r)).or(touched)?;
+        // Seat:Sit takes a Disabled seat too: it checks the humanoid (alive,
+        // with a torso, in Workspace), the seat's Occupant and SeatWeld,
+        // never Disabled [verified: matches Roblox]; a game that disables its car
+        // seats for touch seats its driver with Sit from a prompt.
+        let asked = asked.filter(|r| seat_part(&self.doc, *r));
+        let by_sit = asked.is_some_and(|r| !usable(&self.doc, r));
+        let pick = asked.or(touched)?;
         self.with_side(Side::Server, |rt, _, _| {
             rt.spawn_global(
                 "__rs_seat",
@@ -5176,6 +5432,8 @@ impl Game {
         });
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
             ch.seat = Some(pick);
+            // (held like a weld's: Disabled was already true when it sat)
+            ch.dynamic.seat_by_weld = by_sit;
         }
         // Mirror the character's new seated CFrames onto the client document
         // right away so that when SeatWeld replicates to the client,
@@ -5199,6 +5457,24 @@ impl Game {
         Some(SeatChange {
             active: true,
             seat: Some(pick),
+        })
+    }
+
+    /// The Seat / VehicleSeat holding `root` by a Weld named SeatWeld under
+    /// it whose Part1 is `root` (as Roblox matches it: the name, then IsA
+    /// Weld).
+    fn seat_weld_holding(&self, root: Ref) -> Option<Ref> {
+        let joints = rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.joints_of(root));
+        joints.into_iter().find_map(|j| {
+            let inst = self.doc.dom.get_by_ref(j)?;
+            if inst.name != "SeatWeld" || !doc::is_a(&inst.class, "Weld") {
+                return None;
+            }
+            if !matches!(self.doc.prop(j, "Part1"), Some(Variant::Ref(p)) if p == root) {
+                return None;
+            }
+            let seat = inst.parent();
+            self.doc.class_of(seat).is_some_and(|c| c == "Seat" || c == "VehicleSeat").then_some(seat)
         })
     }
 
@@ -6033,18 +6309,14 @@ impl Game {
                 }
             }
             // If `sync` rebuilt a vehicle assembly (e.g. on the frame SeatWeld was
-            // created), re-attach any seated character's FixedJoint to the live seat body.
+            // created, or a car became this client's), re-attach any seated or
+            // welded-on character's FixedJoint to the live body (`character_hold`).
             for idx in 0..client_count {
                 self.swap_client(idx);
-                if let Some((model, seat, seat_root)) = self
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.character.as_ref())
-                    .and_then(|c| c.seat.map(|seat| (c.model, seat)))
-                    .and_then(|(m, seat)| self.seat_root_xform().map(|xf| (m, seat, xf)))
-                {
+                let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+                if let Some((model, hold)) = model.zip(self.character_hold()) {
                     if let Some(s) = self.play.as_mut() {
-                        s.physics.seat_humanoid(model, Some((seat, seat_root)));
+                        s.physics.seat_humanoid(model, Some(hold));
                     }
                 }
             }
@@ -6064,6 +6336,29 @@ impl Game {
             let _pose = rustudio_core::bench::scope("p2_npc_pose");
             self.npc_pose();
             self.server_pose_rigs();
+        }
+        // The Animator stepped after PreAnimation (p2b) and wrote the next
+        // frame's Transforms; the frame is published before the world steps
+        // (which solves the joints again, p6a). The client's joints place the
+        // limbs from them now, so a published limb is where its joint puts
+        // it: other players' limbs were drawn where the last solve (p6d) put
+        // them under the Animator's newer Transforms, a mean 0.04 studs and
+        // up to 1.6 for running characters [measured: limb vs joint in the
+        // published frame, 60 s with ~30 other players' characters].
+        // Each client in multi-client Play solves its own.
+        {
+            let _cj = rustudio_core::bench::scope("p2c_client_joints");
+            let active = self.play.as_ref().map_or(0, |s| s.active_client);
+            for idx in 0..client_count {
+                self.swap_client(idx);
+                if let Some(s) = self.play.as_mut() {
+                    if let Some(cd) = s.other_doc.as_mut() {
+                        s.client_joints.solve(cd, &s.map.c2s);
+                    }
+                }
+                self.pose_client_rejoined();
+            }
+            self.swap_client(active);
         }
 
         drop(sc);
@@ -6845,25 +7140,16 @@ impl Game {
                 }
                 (seat, cseat, tf, sf)
             });
-        let mut vehicle_changed: Option<(Ref, i32, f32, i32, f32)> = None;
+        let vehicle_seat = vehicle_input.map(|(seat, cseat, _, _)| (seat, cseat));
         {
             let _cj = rustudio_core::bench::scope("p6a_client_joints");
-            let cam_pos = self
-                .play
-                .as_ref()
-                .and_then(|s| s.other_doc.as_ref())
-                .and_then(Self::camera_from_doc)
-                .map(|c| c.pos)
-                .unwrap_or(self.cam.pos);
+            let view = self.lod_view();
+            let cam_pos = view.map_or(self.cam.pos, |v| v.pos);
             rustudio_engine::runtime::domains::anim::anim_tracks::set_camera_pos(cam_pos);
             if let Some(s) = self.play.as_mut() {
-                s.client_joints.set_camera_pos(cam_pos);
-                let lod_mode = if self.fixed_dt.is_none() && s.multi_window && s.client_count > 1 {
-                    if is_focused { 1 } else { 2 }
-                } else {
-                    0
-                };
-                s.client_joints.set_lod_mode(lod_mode);
+                s.client_joints.set_view(view);
+                s.client_joints.set_own_root(s.character.as_ref().and_then(|c| s.map.s2c.get(&c.rig.root).copied()));
+                s.client_joints.set_lod(Self::client_lod(self.fixed_dt.is_some(), s.multi_window && s.client_count > 1, is_focused));
                 if let Some(cd) = s.other_doc.as_mut() {
                     s.client_joints.solve(cd, &s.map.c2s);
                 }
@@ -6875,10 +7161,19 @@ impl Game {
         }
         let lua_sc = rustudio_core::bench::scope("p6b_lua");
         let server_doc_id = self.doc.id;
+        // The keys' throttle / steer go to the seat when they change, so a
+        // script's own write between key changes is what the server hears
+        // (the PlayerModule's VehicleController writes them on
+        // RenderStepped, before a Heartbeat script's write replicates;
+        // here the keys are read before the frame's scripts run).
+        let keys_now = vehicle_input.map(|(seat, _, tf, sf)| (seat, tf, sf));
+        let key_write = vehicle_input.filter(|_| self.play.as_ref().is_some_and(|s| s.vehicle_keys != keys_now));
+        if let Some(s) = self.play.as_mut() {
+            s.vehicle_keys = keys_now;
+        }
         self.with_side(Side::Client, |rt, _, _| {
-            if let Some((seat, cseat, tf, sf)) = vehicle_input {
-                let ti = if tf > 0.0 { 1 } else if tf < 0.0 { -1 } else { 0 };
-                let si = if sf > 0.0 { 1 } else if sf < 0.0 { -1 } else { 0 };
+            if let Some((_, cseat, tf, sf)) = key_write {
+                let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
                 let (cur_t, cur_tf, cur_s, cur_sf) = rt
                     .world_mut()
                     .map(|w| {
@@ -6909,7 +7204,6 @@ impl Game {
                     if (cur_sf - sf).abs() > 1e-4 {
                         rt.apply_prop(cseat, "SteerFloat", Variant::Float32(sf));
                     }
-                    vehicle_changed = Some((seat, ti, tf, si, sf));
                 }
             }
             if let Some(mut w) = rt.world_mut() {
@@ -7230,15 +7524,10 @@ impl Game {
             }
         });
         drop(lua_sc);
-        if let Some((seat, ti, tf, si, sf)) = vehicle_changed {
-            self.with_side(Side::Server, |rt, _, _| {
-                rt.apply_prop(seat, "Throttle", Variant::Int32(ti));
-                rt.apply_prop(seat, "ThrottleFloat", Variant::Float32(tf));
-                rt.apply_prop(seat, "Steer", Variant::Int32(si));
-                rt.apply_prop(seat, "SteerFloat", Variant::Float32(sf));
-                rt.dispatch();
-            });
+        if let Some((seat, cseat)) = vehicle_seat {
+            self.replicate_vehicle_seat(seat, cseat);
         }
+        self.replicate_owner_props();
         self.fire_server_gui_buttons(server_buttons);
         let req = rustudio_core::bench::scope("p6c_requests");
         self.game_requests(Side::Client);
@@ -7551,6 +7840,18 @@ fn feel_trace() -> bool {
 fn script_enabled(d: &Document, r: Ref) -> bool {
     !matches!(d.prop(r, "Disabled"), Some(Variant::Bool(true)))
         && !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)))
+}
+
+/// The player's character Humanoid properties its client sends to the
+/// server (`Game::replicate_owner_props`).
+const OWNER_HUMANOID_PROPS: &[&str] = &["MoveDirection", "Jump", "Sit"];
+
+/// What an owner-sent property reads before anything set it.
+fn owner_prop_default(name: &str) -> Variant {
+    match name {
+        "MoveDirection" => Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+        _ => Variant::Bool(false),
+    }
 }
 
 /// LocalScripts (and RunContext=Client Scripts) under the given client instances.
@@ -8027,6 +8328,51 @@ mod client_start_order_tests {
         .clear();
         assert!(game.game_grab.is_none());
         assert!(!game.cursor_log.iter().any(|c| c.starts_with("game-grab")), "{:?}", game.cursor_log);
+    }
+
+    /// A right press over the game view that no GUI takes holds the mouse
+    /// while MouseBehavior stays Default (the engine's right-mouse pan) and
+    /// lets go when the button comes up; a Scriptable camera gets no pan.
+    #[test]
+    fn right_press_pans_with_default_mouse_behavior() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 5);
+        game.play.as_mut().unwrap().mouse_behavior = 0;
+        let ctx = egui::Context::default();
+        let at = egui::pos2(200.0, 200.0);
+        let frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, egui::Vec2::ZERO, &[]);
+            })
+            .textures_delta
+            .clear();
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut game, vec![egui::Event::PointerMoved(at)]);
+        assert!(game.game_grab.is_none());
+        frame(&mut game, vec![button(true)]);
+        assert!(game.game_grab.is_some(), "the right press holds the mouse: {:?}", game.cursor_log);
+        frame(&mut game, vec![]);
+        assert!(game.game_grab.is_some(), "held while the button is down");
+        frame(&mut game, vec![button(false)]);
+        assert!(game.game_grab.is_none(), "let go with the button");
+        game.play.as_mut().unwrap().camera_scriptable = true;
+        frame(&mut game, vec![button(true)]);
+        assert!(game.game_grab.is_none(), "a Scriptable camera gets no pan");
+        frame(&mut game, vec![button(false)]);
     }
 
     /// A Play started with a device already chosen: the first client script
@@ -9172,6 +9518,41 @@ mod client_start_order_tests {
         );
     }
 
+    /// What a client's CharacterAdded handler puts in PlayerGui survives the
+    /// respawn: the client's own PlayerGui reset runs as the Character
+    /// change reaches it, before CharacterAdded fires (as in Roblox), not
+    /// after it. It used to run after, and took
+    /// the HUD such a handler had just cloned in.
+    #[test]
+    fn character_added_gui_survives_the_respawn_reset() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local lp = game:GetService("Players").LocalPlayer
+                _G.adds = 0
+                lp.CharacterAdded:Connect(function()
+                    _G.adds += 1
+                    local g = Instance.new("ScreenGui"); g.Name = "Hud" .. _G.adds; g.Parent = lp.PlayerGui
+                end)
+                local old = Instance.new("ScreenGui"); old.Name = "Old"; old.Parent = lp.PlayerGui
+            "#),
+            None
+        );
+        assert_eq!(game.run_luau(Side::Server, "game:GetService('Players'):GetPlayers()[1]:LoadCharacter()"), None);
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local pg = game:GetService("Players").LocalPlayer.PlayerGui
+                assert(_G.adds == 1, "CharacterAdded " .. _G.adds)
+                assert(pg:FindFirstChild("Hud1"), "the HUD CharacterAdded made went")
+                assert(pg:FindFirstChild("Old") == nil, "the old GUI survived")
+            "#),
+            None
+        );
+    }
+
     #[test]
     fn chat_modules_folder_added_when_load_default_chat_enabled() {
         let mut game = Game::new(None);
@@ -9227,6 +9608,102 @@ mod character_weld_and_fall_tests {
             .with_property("Size", rbx_dom_weak::types::Vector3::new(200.0, 2.0, 200.0))
             .with_property("CFrame", rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
         game
+    }
+
+    /// Another character, moved by the server, that the client's Animator
+    /// animates: in the published frame (the client's DataModel when the
+    /// step ends) every limb is where its joint puts it. With the world's
+    /// step a job beside the gameplay thread (a networked client's, physics.rs
+    /// `start_frame`), a step finishes the last frame (its client half,
+    /// whose joints solve ends after RenderStepped) and then begins the next
+    /// one up to the world's step: PreAnimation, the Animator, Stepped. The
+    /// Animator's new Transforms were published with the limbs the last
+    /// solve placed (up to 1.6 studs off for a running character).
+    #[test]
+    fn animated_limbs_are_published_where_their_joints_put_them() {
+        use rbx_dom_weak::types::Variant;
+        use rustudio_core::math::Xform;
+        let mut game = with_floor();
+        game.start_play_joined();
+        // A networked client's world: the server's parts fixed colliders it
+        // moves, its step a job the next step takes (taken here before each
+        // step).
+        game.server_front();
+        let s = game.play.as_mut().unwrap();
+        s.physics.make_all_external(&mut game.doc);
+        game.shown_front();
+        let step = |game: &mut Game| {
+            game.wait_for_play_physics();
+            tick(game, 1);
+            assert!(
+                game.play.as_ref().unwrap().pending_frame.as_ref().is_some_and(|p| p.job.is_some()),
+                "the world's step is not a job"
+            );
+        };
+        for _ in 0..10 {
+            step(&mut game);
+        }
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local m = Instance.new("Model")
+            m.Name = "Other"
+            Instance.new("Animator", Instance.new("Humanoid", m))
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"; root.Anchored = true; root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(10, 5, 0); root.Parent = m
+            local head = Instance.new("Part")
+            head.Name = "Head"; head.Size = Vector3.new(2, 1, 1); head.CanCollide = false
+            head.CFrame = root.CFrame * CFrame.new(0, 1.5, 0); head.Parent = m
+            local neck = Instance.new("Motor6D")
+            neck.Name = "Neck"; neck.Part0 = root; neck.Part1 = head; neck.C0 = CFrame.new(0, 1.5, 0)
+            neck.Parent = root
+            m.PrimaryPart = root
+            m.Parent = workspace
+        "#), None);
+        for _ in 0..10 {
+            step(&mut game);
+        }
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local seq = Instance.new("KeyframeSequence")
+            seq.Loop = true
+            for _, t in {0, 1} do
+                local k = Instance.new("Keyframe", seq); k.Time = t
+                local p = Instance.new("Pose", k); p.Name = "HumanoidRootPart"
+                local head = Instance.new("Pose", p); head.Name = "Head"
+                head.CFrame = CFrame.new(3 * t, 0, 0) * CFrame.Angles(0, t, 0)
+            end
+            local a = Instance.new("Animation")
+            a.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+            workspace.Other.Humanoid.Animator:LoadAnimation(a):Play(0)
+        "#), None);
+        // (An unset C1 / Transform is the identity.)
+        let frame = |doc: &rustudio_core::doc::Document, r, k: &str| match doc.prop(r, k) {
+            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
+            None => Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            other => panic!("{k}: {other:?}"),
+        };
+        let then = |a: Xform, b: Xform| Xform { pos: a.apply(b.pos), rot: a.rot * b.rot };
+        let mut animated = false;
+        for n in 0..30 {
+            assert_eq!(
+                game.run_luau(Side::Server, "workspace.Other.HumanoidRootPart.CFrame += Vector3.new(0.25, 0, 0)"),
+                None
+            );
+            step(&mut game);
+            game.server_front();
+            let cd = game.play.as_ref().and_then(|s| s.other_doc.as_ref()).expect("client DataModel");
+            let ws = cd.workspace().expect("workspace");
+            let model = cd.find_named(ws, "Other").expect("the character reached the client");
+            let root = cd.find_named(model, "HumanoidRootPart").unwrap();
+            let head = cd.find_named(model, "Head").unwrap();
+            let neck = cd.find_named(root, "Neck").unwrap();
+            let transform = frame(cd, neck, "Transform");
+            animated |= transform.pos.x > 0.1;
+            let want = then(then(frame(cd, root, "CFrame"), frame(cd, neck, "C0")), then(transform, frame(cd, neck, "C1").inverse()));
+            let off = (want.pos - frame(cd, head, "CFrame").pos).length();
+            game.shown_front();
+            assert!(off < 1e-3, "step {n}: the Head is {off} studs off its Neck (Transform {:?})", transform.pos);
+        }
+        assert!(animated, "the Animator never moved the Neck");
     }
 
     /// A part a server script welds onto the character after it spawned
@@ -9668,6 +10145,473 @@ mod respawn_gui_tests {
         );
     }
 
+    /// A SeatWeld a server script makes under a Disabled VehicleSeat (how a
+    /// car game seats its driver) seats the humanoid: Occupant, SeatPart
+    /// and Sit, as a Roblox Seat does for any Weld named SeatWeld.
+    #[test]
+    fn a_scripted_seat_weld_seats_the_humanoid() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("DriveSeat")
+                .with_property("Disabled", Variant::Bool(true))
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(2.0, 1.0, 2.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(30.0, 1.5, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(0.0, 0.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local root = game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("HumanoidRootPart")
+                local seat = workspace.DriveSeat
+                local w = Instance.new("Weld")
+                w.Name = "SeatWeld"
+                w.Part0 = seat
+                w.Part1 = root
+                w.C0 = CFrame.new(0, 0.5, 0)
+                w.C1 = CFrame.new(0, -1.5, 0)
+                w.Parent = seat
+            "#),
+            None
+        );
+        tick(&mut game, 15);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                local seat = workspace.DriveSeat
+                assert(seat.Occupant == hum, "Occupant: " .. tostring(seat.Occupant))
+                assert(hum.SeatPart == seat, "SeatPart: " .. tostring(hum.SeatPart))
+                assert(hum.Sit, "Sit")
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local cam = workspace.CurrentCamera
+                assert(cam.CameraSubject == workspace.DriveSeat, "CameraSubject: " .. tostring(cam.CameraSubject))
+            "#),
+            None
+        );
+    }
+
+    /// The driver's client sets its seat's ThrottleFloat / SteerFloat each
+    /// frame (as the PlayerModule's VehicleController does) and the server's
+    /// seat follows, its Throttle / Steer the floats rounded half away from
+    /// zero (a Roblox server takes those two floats from a client).
+    #[test]
+    fn a_drivers_seat_floats_reach_the_server() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        for (name, class, pos, size) in [
+            ("DriveSeat", "VehicleSeat", rbx_types::Vector3::new(30.0, 1.5, 0.0), rbx_types::Vector3::new(2.0, 1.0, 2.0)),
+            ("Floor", "Part", rbx_types::Vector3::new(0.0, 0.0, 0.0), rbx_types::Vector3::new(200.0, 2.0, 200.0)),
+        ] {
+            game.doc.dom.insert(
+                ws,
+                InstanceBuilder::new(class)
+                    .with_name(name)
+                    .with_property("Size", Variant::Vector3(size))
+                    .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(pos, rbx_types::Matrix3::identity())))
+                    .with_property("Anchored", Variant::Bool(true)),
+            );
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid")
+                workspace.DriveSeat:Sit(hum)
+            "#),
+            None
+        );
+        tick(&mut game, 15);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local seat = workspace.DriveSeat
+                -- after the PlayerModule's VehicleController, which writes
+                -- the seat each render step from the (idle) keys
+                game:GetService("RunService"):BindToRenderStep("Drive", Enum.RenderPriority.Last.Value, function()
+                    seat.ThrottleFloat = 0.7
+                    seat.SteerFloat = -0.3
+                end)
+            "#),
+            None
+        );
+        tick(&mut game, 3);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local seat = workspace.DriveSeat
+                local hum = game:GetService("Players").LocalPlayer.Character.Humanoid
+                assert(hum.SeatPart == seat, "client SeatPart " .. tostring(hum.SeatPart))
+                assert(math.abs(seat.ThrottleFloat - 0.7) < 1e-4, "client ThrottleFloat " .. seat.ThrottleFloat)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local seat = workspace.DriveSeat
+                assert(math.abs(seat.ThrottleFloat - 0.7) < 1e-4, "ThrottleFloat " .. seat.ThrottleFloat)
+                assert(math.abs(seat.SteerFloat + 0.3) < 1e-4, "SteerFloat " .. seat.SteerFloat)
+                assert(seat.Throttle == 1, "Throttle " .. seat.Throttle)
+                assert(seat.Steer == 0, "Steer " .. seat.Steer)
+            "#),
+            None
+        );
+    }
+
+    /// The seated driver's client simulates its car with its own values: a
+    /// LocalScript setting the car's HingeConstraint motors drives it,
+    /// though the server's motors never change (the client owns the whole
+    /// mechanism, the wheels on their hinges included).
+    #[test]
+    fn a_drivers_client_motors_drive_its_car() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let cf = |x: f32, y: f32, z: f32| Variant::CFrame(rbx_types::CFrame::new(rbx_types::Vector3::new(x, y, z), rbx_types::Matrix3::identity()));
+        let v3 = |x: f32, y: f32, z: f32| Variant::Vector3(rbx_types::Vector3::new(x, y, z));
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", v3(400.0, 2.0, 400.0))
+                .with_property("CFrame", cf(0.0, 0.0, 0.0))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        let car = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Car"));
+        let chassis = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("Part")
+                .with_name("Chassis")
+                .with_property("Size", v3(6.0, 1.0, 10.0))
+                .with_property("CFrame", cf(30.0, 3.0, 0.0))
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let seat = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("DriveSeat")
+                .with_property("Size", v3(2.0, 1.0, 2.0))
+                .with_property("CFrame", cf(30.0, 4.0, 1.0))
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(
+            seat,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(chassis))
+                .with_property("Part1", Variant::Ref(seat)),
+        );
+        for (x, z) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
+            let a0 = game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("Attachment").with_property("CFrame", cf(x, -0.5, z)),
+            );
+            let wheel = game.doc.dom.insert(
+                car,
+                InstanceBuilder::new("Part")
+                    .with_name("Wheel")
+                    .with_property("Shape", Variant::Enum(rbx_types::Enum::from_u32(2)))
+                    .with_property("Size", v3(1.0, 3.0, 3.0))
+                    .with_property("CFrame", cf(30.0 + x, 2.5, z))
+                    .with_property("Anchored", Variant::Bool(false)),
+            );
+            let a1 = game.doc.dom.insert(wheel, InstanceBuilder::new("Attachment").with_property("CFrame", cf(0.0, 0.0, 0.0)));
+            game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("HingeConstraint")
+                    .with_name("Motor")
+                    .with_property("Attachment0", Variant::Ref(a0))
+                    .with_property("Attachment1", Variant::Ref(a1))
+                    .with_property("ActuatorType", Variant::Enum(rbx_types::Enum::from_u32(1)))
+                    .with_property("MotorMaxTorque", Variant::Float32(20000.0))
+                    .with_property("AngularVelocity", Variant::Float32(0.0)),
+            );
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid")
+                workspace.Car.DriveSeat:Sit(hum)
+            "#),
+            None
+        );
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                for _, h in workspace.Car.Chassis:GetChildren() do
+                    if h:IsA("HingeConstraint") then h.AngularVelocity = -10 end
+                end
+            "#),
+            None
+        );
+        tick(&mut game, 90);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local car = workspace.Car
+                assert(car.DriveSeat.Occupant ~= nil, "seated")
+                assert(car.Chassis.Motor.AngularVelocity == 0, "the server's motors stay")
+                assert(car.Chassis.Position.Z < -4, "the car drove forward: " .. tostring(car.Chassis.Position))
+            "#),
+            None
+        );
+    }
+
+    /// A car driven by legacy BodyMovers its driver's LocalScript sets each
+    /// frame (a BodyForce pushing the chassis, a BodyAngularVelocity turning
+    /// it), its wheels on free CylindricalConstraints with springs: the
+    /// seated driver's client drives it with its own values.
+    #[test]
+    fn a_drivers_client_body_movers_drive_its_car() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let cf = |x: f32, y: f32, z: f32| Variant::CFrame(rbx_types::CFrame::new(rbx_types::Vector3::new(x, y, z), rbx_types::Matrix3::identity()));
+        let v3 = |x: f32, y: f32, z: f32| Variant::Vector3(rbx_types::Vector3::new(x, y, z));
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", v3(400.0, 2.0, 400.0))
+                .with_property("CFrame", cf(0.0, 0.0, 0.0))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        let car = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Car"));
+        let chassis = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("Part")
+                .with_name("Chassis")
+                .with_property("Size", v3(6.0, 1.0, 10.0))
+                .with_property("CFrame", cf(30.0, 4.0, 0.0))
+                .with_property("CanCollide", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(chassis, InstanceBuilder::new("BodyForce"));
+        game.doc.dom.insert(
+            chassis,
+            InstanceBuilder::new("BodyAngularVelocity")
+                .with_property("MaxTorque", v3(0.0, 400000.0, 0.0))
+                .with_property("AngularVelocity", v3(0.0, 0.0, 0.0)),
+        );
+        let seat = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("DriveSeat")
+                .with_property("Size", v3(2.0, 1.0, 2.0))
+                .with_property("CFrame", cf(30.0, 5.0, 1.0))
+                .with_property("CanCollide", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(
+            seat,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(chassis))
+                .with_property("Part1", Variant::Ref(seat)),
+        );
+        let knuckle = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("Part")
+                .with_name("Knuckle")
+                .with_property("Size", v3(1.0, 1.0, 1.0))
+                .with_property("CFrame", cf(30.0, 5.0, -4.0))
+                .with_property("CanCollide", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(
+            chassis,
+            InstanceBuilder::new("Weld")
+                .with_name("KnuckleWeld")
+                .with_property("Part0", Variant::Ref(chassis))
+                .with_property("Part1", Variant::Ref(knuckle))
+                .with_property("C0", cf(0.0, 1.0, -4.0)),
+        );
+        // The slider runs down Attachment0's X; InclinationAngle 90 turns
+        // the wheel about Attachment0's Y, the axle.
+        let down = rbx_types::Matrix3::new(
+            rbx_types::Vector3::new(0.0, 1.0, 0.0),
+            rbx_types::Vector3::new(-1.0, 0.0, 0.0),
+            rbx_types::Vector3::new(0.0, 0.0, 1.0),
+        );
+        for (x, z) in [(-3.5, -3.5), (3.5, -3.5), (-3.5, 3.5), (3.5, 3.5)] {
+            let a0 = game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("Attachment")
+                    .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(rbx_types::Vector3::new(x, -0.5, z), down))),
+            );
+            let wheel = game.doc.dom.insert(
+                car,
+                InstanceBuilder::new("Part")
+                    .with_name("Wheel")
+                    .with_property("Shape", Variant::Enum(rbx_types::Enum::from_u32(0)))
+                    .with_property("Size", v3(3.0, 3.0, 3.0))
+                    .with_property("CFrame", cf(30.0 + x, 1.5, z)),
+            );
+            let a1 = game.doc.dom.insert(wheel, InstanceBuilder::new("Attachment").with_property("CFrame", cf(0.0, 0.0, 0.0)));
+            game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("CylindricalConstraint")
+                    .with_property("Attachment0", Variant::Ref(a0))
+                    .with_property("Attachment1", Variant::Ref(a1))
+                    .with_property("InclinationAngle", Variant::Float32(90.0))
+                    .with_property("LimitsEnabled", Variant::Bool(true))
+                    .with_property("LowerLimit", Variant::Float32(1.0))
+                    .with_property("UpperLimit", Variant::Float32(3.0)),
+            );
+            game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("SpringConstraint")
+                    .with_property("Attachment0", Variant::Ref(a0))
+                    .with_property("Attachment1", Variant::Ref(a1))
+                    .with_property("Stiffness", Variant::Float32(20000.0))
+                    .with_property("Damping", Variant::Float32(500.0))
+                    .with_property("FreeLength", Variant::Float32(3.5)),
+            );
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid")
+                workspace.Car.DriveSeat:Sit(hum)
+            "#),
+            None
+        );
+        // Long enough to settle asleep on its springs.
+        tick(&mut game, 240);
+        let at = |game: &mut Game| {
+            game.run_luau(Side::Server, "error(tostring(workspace.Car.Chassis.Position))").unwrap_or_default()
+        };
+        eprintln!("seated at {}", at(&mut game));
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local c = workspace.Car.Chassis
+                _G.push = -2000
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    c.BodyForce.Force = Vector3.new(0, 0, _G.push)
+                end)
+            "#),
+            None
+        );
+        for _ in 0..4 {
+            tick(&mut game, 15);
+            eprintln!("driving at {}", at(&mut game));
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local car = workspace.Car
+                assert(car.DriveSeat.Occupant ~= nil, "seated")
+                assert(car.Chassis.Position.Z < -4, "the car drove forward: " .. tostring(car.Chassis.Position))
+            "#),
+            None
+        );
+        // The client turns it with its BodyAngularVelocity, and swings its
+        // knuckle by the weld's C1: both act for the server too.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                _G.push = 0
+                local c = workspace.Car.Chassis
+                c.BodyAngularVelocity.AngularVelocity = Vector3.new(0, 1, 0)
+                c.KnuckleWeld.C1 = CFrame.Angles(0, math.rad(30), 0)
+            "#),
+            None
+        );
+        tick(&mut game, 60);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local car = workspace.Car
+                local look = car.Chassis.CFrame.LookVector
+                assert(look.X < -0.3, "the car turned left: " .. tostring(look))
+                local rel = car.Chassis.CFrame:ToObjectSpace(car.Knuckle.CFrame)
+                local _, y = rel:ToOrientation()
+                assert(math.abs(math.deg(y) + 30) < 1, "the knuckle turned by the client's C1: " .. math.deg(y))
+                assert(car.Chassis.KnuckleWeld.C1 == CFrame.new(), "the server's C1 stays")
+            "#),
+            None
+        );
+    }
+
+    /// Seat:Sit seats a humanoid in a Disabled seat, and it stays seated
+    /// (as in Roblox, which never reads Disabled there).
+    #[test]
+    fn sit_takes_a_disabled_seat() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        for (name, class, size, pos) in [
+            ("Seat", "Seat", (2.0, 1.0, 2.0), (20.0, 1.5, 0.0)),
+            ("Floor", "Part", (200.0, 2.0, 200.0), (0.0, 0.0, 0.0)),
+        ] {
+            let b = InstanceBuilder::new(class)
+                .with_name(name)
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(size.0, size.1, size.2)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(pos.0, pos.1, pos.2),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true));
+            game.doc.dom.insert(ws, if class == "Seat" { b.with_property("Disabled", Variant::Bool(true)) } else { b });
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                workspace.Seat:Sit(game:GetService("Players"):GetPlayers()[1].Character:WaitForChild("Humanoid"))
+            "#),
+            None
+        );
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(workspace.Seat.Disabled, "still disabled")
+                assert(hum.SeatPart == workspace.Seat, "SeatPart " .. tostring(hum.SeatPart))
+                assert(workspace.Seat.Occupant == hum, "Occupant " .. tostring(workspace.Seat.Occupant))
+            "#),
+            None
+        );
+    }
+
     /// A seated character stays in its seat when it jumps with its Jumping
     /// state disabled or with a JumpHeight of 0, and gets up once it can
     /// jump again (Studio 0.749: a car game's Space as a handbrake).
@@ -9756,6 +10700,155 @@ mod respawn_gui_tests {
         );
         jump(&mut game, "hum.JumpHeight = 7.2");
         assert!(seated(&mut game).is_some(), "a jump that can happen gets the character up");
+    }
+
+    /// A client's Humanoid:ChangeState(Dead) kills its character (a game's
+    /// reset button): Roblox queues Dead like any
+    /// other state. It used to be ignored, so the character stood on and
+    /// its server never heard of a death.
+    #[test]
+    fn change_state_dead_kills_the_character() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                "game.Players.LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.Dead)"
+            ),
+            None
+        );
+        tick(&mut game, 5);
+        assert!(game.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.dead), "the character died");
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(hum.Health == 0, "server Health " .. hum.Health)
+            "#),
+            None
+        );
+    }
+
+    /// The server sees its player's Humanoid as the client drives it: the
+    /// client's MoveDirection and Jump reach the server's Humanoid, with
+    /// Changed there (MoveDirectionInternal / JumpReplicate), and the client
+    /// keeps its own. The server's MoveDirection used to read zero.
+    #[test]
+    fn the_server_hears_the_clients_move_direction_and_jump() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                _G.moves, _G.jumps = 0, {}
+                hum:GetPropertyChangedSignal("MoveDirection"):Connect(function() _G.moves += 1 end)
+                hum:GetPropertyChangedSignal("Jump"):Connect(function() table.insert(_G.jumps, hum.Jump) end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character.Humanoid
+                game:GetService("RunService").RenderStepped:Connect(function() hum:Move(Vector3.new(1, 0, 0)) end)
+                hum.Jump = true
+            "#),
+            None
+        );
+        tick(&mut game, 5);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(hum.MoveDirection.X > 0.99, "server MoveDirection " .. tostring(hum.MoveDirection))
+                assert(_G.moves >= 1, "no MoveDirection Changed on the server")
+                assert(_G.jumps[1] == true, "server Jump changes: " .. #_G.jumps)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game.Players.LocalPlayer.Character.Humanoid
+                assert(hum.MoveDirection.X > 0.99, "client MoveDirection " .. tostring(hum.MoveDirection))
+            "#),
+            None
+        );
+    }
+
+    /// In streaming integrity mode PauseOutsideLoadedArea a player joins
+    /// with GameplayPaused set by the server, and its client clears it once
+    /// its first stream is in; the server's copy follows the client's.
+    /// Before, the server's copy never changed and the client's was never
+    /// set at the join.
+    #[test]
+    fn gameplay_paused_is_set_at_the_join_and_cleared_by_the_client() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let ws = game.doc.workspace().unwrap();
+        if let Some(i) = game.doc.dom.get_by_ref_mut(ws) {
+            i.properties.insert(rbx_dom_weak::ustr("StreamingEnabled"), Variant::Bool(true));
+            i.properties.insert(rbx_dom_weak::ustr("StreamingIntegrityMode"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)));
+        }
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+        game.doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", r#"
+            _G.paused = {}
+            game:GetService("Players").PlayerAdded:Connect(function(p)
+                table.insert(_G.paused, "join " .. tostring(p.GameplayPaused))
+                p:GetPropertyChangedSignal("GameplayPaused"):Connect(function()
+                    table.insert(_G.paused, tostring(p.GameplayPaused))
+                end)
+            end)
+        "#.to_string()));
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..120 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local log = table.concat(_G.paused, ",")
+                assert(log == "join true,false", "server saw " .. log)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, "assert(game.Players.LocalPlayer.GameplayPaused == false, 'client still paused')"),
+            None
+        );
     }
 
     /// Custom StarterPlayer.StarterCharacter models keep their authored Motor6D

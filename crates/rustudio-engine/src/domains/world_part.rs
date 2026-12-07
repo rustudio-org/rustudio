@@ -331,13 +331,14 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     if let Some(a) = members.iter().find(|r| anchored(d, **r)) {
         return (*a, true);
     }
-    // Studio Section 4 oracle: Anchored > non-Massless > RootPriority > bounding volume.
+    // Studio: Anchored > non-Massless > RootPriority > largest face with the
+    // seat / HumanoidRootPart / Torso multipliers (`physics::root_weight`).
     let key = |r: Ref| {
         let s = v3p(d, r, "Size").unwrap_or(Vec3::ONE);
         (
             !boolp(d, r, "Massless", false),
             rustudio_render::scene::f32_of(d.prop(r, "RootPriority")).unwrap_or(0.0) as i32,
-            s.x * s.y * s.z,
+            rustudio_physics::physics::root_weight(d, r),
             s.max_element(),
         )
     };
@@ -446,8 +447,9 @@ impl Graph {
                     }
                     if structural_prop(n) {
                         self.touch(d, r, &mut dj, &mut dp);
-                    } else if n == "Size" && self.in_multi(r) {
-                        // the root pick weighs bounding volume among joined parts
+                    } else if (n == "Size" || n == "Name") && self.in_multi(r) {
+                        // the root pick weighs each joined part's largest face,
+                        // and its name (HumanoidRootPart, Torso)
                         dp.insert(r);
                     }
                 }

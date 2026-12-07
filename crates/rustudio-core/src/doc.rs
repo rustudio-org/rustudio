@@ -451,6 +451,13 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("WeldConstraint", "State") => Some(Variant::Int32(3)),
         ("Script" | "LocalScript" | "BaseScript", "Enabled") => Some(Variant::Bool(true)),
         ("Player", "CanLoadCharacterAppearance") => Some(Variant::Bool(true)),
+        // A new Player's TeamColor is 1 (White) and its Neutral
+        // true [verified: matches Roblox]. A networked
+        // server leaves them out of a new Player at those values: players on
+        // a White team arrived with no TeamColor [verified: a networked
+        // session].
+        ("Player", "TeamColor") => Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::White)),
+        ("Player", "Neutral") => Some(Variant::Bool(true)),
         ("BubbleChatMessageProperties", "TailVisible") => Some(Variant::Bool(true)),
         // Fire / Smoke constructor defaults (
         // Fire ctor, Smoke ctor ).
@@ -476,6 +483,15 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Smoke", "TimeScale") => Some(Variant::Float32(1.0)),
         ("Smoke", "Enabled") => Some(Variant::Bool(true)),
         ("Smoke", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
+        // Explosion constructor defaults.
+        ("Explosion", "Position") => Some(Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0))),
+        ("Explosion", "BlastPressure") => Some(Variant::Float32(500_000.0)),
+        ("Explosion", "BlastRadius") => Some(Variant::Float32(4.0)),
+        ("Explosion", "DestroyJointRadiusPercent") => Some(Variant::Float32(1.0)),
+        ("Explosion", "ExplosionType") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
+        ("Explosion", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
+        ("Explosion", "TimeScale") => Some(Variant::Float32(1.0)),
+        ("Explosion", "Visible") => Some(Variant::Bool(true)),
         ("Sparkles" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
         _ => None,
     }
@@ -2274,10 +2290,11 @@ impl Document {
         let xml = (head.starts_with(b"<roblox") && !head.starts_with(b"<roblox!"))
             || head.starts_with(b"<?xml");
         if xml {
-            match rbx_xml::from_reader_default(Cursor::new(head)) {
+            let clean = strip_invalid_xml_char_refs(head);
+            match rbx_xml::from_reader_default(Cursor::new(clean.as_ref())) {
                 Ok(dom) => Ok(dom),
                 Err(first_err) => {
-                    if let Some(fixed) = normalize_xml_struct_properties(head) {
+                    if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
                         if let Ok(dom) = rbx_xml::from_reader_default(Cursor::new(&fixed)) {
                             return Ok(dom);
                         }
@@ -2570,11 +2587,22 @@ impl Document {
     }
 
     pub fn encode(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {
+        // (a shared terrain grid's stand-in is saved as its voxels)
+        let copied;
+        let (dom, refs) = if crate::terrain_store::has_stand_in(&self.dom) {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let roots = self.dom.clone_multiple_into_external(refs, &mut dom);
+            crate::terrain_store::materialize(&mut dom);
+            copied = (dom, roots);
+            (&copied.0, copied.1.as_slice())
+        } else {
+            (&self.dom, refs)
+        };
         let mut out = Vec::new();
         if xml {
-            rbx_xml::to_writer_default(&mut out, &self.dom, refs).map_err(|e| e.to_string())?;
+            rbx_xml::to_writer_default(&mut out, dom, refs).map_err(|e| e.to_string())?;
         } else {
-            binary_to_writer(&mut out, &self.dom, refs).map_err(|e| e.to_string())?;
+            binary_to_writer(&mut out, dom, refs).map_err(|e| e.to_string())?;
         }
         Ok(out)
     }
@@ -2591,6 +2619,7 @@ impl Document {
     pub fn save_snapshot(&self) -> (WeakDom, Vec<Ref>) {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = self.dom.clone_multiple_into_external(&self.save_roots(), &mut dom);
+        crate::terrain_store::materialize(&mut dom);
         (dom, roots)
     }
 
@@ -5557,6 +5586,17 @@ mod studio_defaults_tests {
         assert_eq!(d.prop(btn, "Position"), Some(Variant::UDim2(pos1)));
     }
 
+    /// A Player nobody set TeamColor or Neutral on reads Roblox's defaults:
+    /// White, Neutral.
+    #[test]
+    fn player_team_defaults_are_white_and_neutral() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player"));
+        assert_eq!(d.prop(p, "TeamColor"), Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::White)));
+        assert_eq!(d.prop(p, "Neutral"), Some(Variant::Bool(true)));
+    }
+
     #[test]
     fn enabled_defaults_true_for_welds_and_similar_classes() {
         let mut d = Document::new_place();
@@ -5728,6 +5768,122 @@ mod studio_defaults_tests {
         assert_eq!(inst.name, "Idle");
         assert_eq!(inst.children().len(), 1);
     }
+
+    #[test]
+    fn decode_strips_invalid_xml_char_refs() {
+        let xml = concat!(
+            "<roblox version=\"4\">\n",
+            "  <Item class=\"HumanoidDescription\" referent=\"RBX0\">\n",
+            "    <Properties>\n",
+            "      <string name=\"Name\">Desc</string>\n",
+            "      <string name=\"EmotesDataInternal\">a&#24;b&#1;c&#x18;d&#0;e&#9;f&#127;g</string>\n",
+            "    </Properties>\n",
+            "    <Item class=\"Script\" referent=\"RBX1\">\n",
+            "      <Properties>\n",
+            "        <string name=\"Name\">TestScript</string>\n",
+            "        <ProtectedString name=\"Source\"><![CDATA[print(\"&#24;\")]]></ProtectedString>\n",
+            "      </Properties>\n",
+            "    </Item>\n",
+            "  </Item>\n",
+            "</roblox>\n",
+        );
+        let decoded = Document::decode(xml.as_bytes())
+            .expect("XML with Roblox control-char references must decode");
+        let child = decoded.root().children().first().copied().expect("decoded item must exist");
+        let inst = decoded.get_by_ref(child).unwrap();
+        assert_eq!(inst.class, "HumanoidDescription");
+        assert_eq!(inst.name, "Desc");
+        match inst.properties.get(&"EmotesDataInternal".into()) {
+            Some(rbx_types::Variant::String(s)) => assert_eq!(s, "abcde\tf\x7fg"),
+            other => panic!("unexpected EmotesDataInternal property: {other:?}"),
+        }
+        let script_ref = inst.children().first().copied().expect("script child must exist");
+        let script = decoded.get_by_ref(script_ref).unwrap();
+        match script.properties.get(&"Source".into()) {
+            Some(rbx_types::Variant::String(s)) => assert_eq!(s, "print(\"&#24;\")"),
+            other => panic!("unexpected Source property: {other:?}"),
+        }
+    }
+}
+
+/// Strips XML 1.0-invalid numeric character references (such as `&#24;` from
+/// Roblox's XML writer in `EmotesDataInternal` or `Text` properties) outside
+/// CDATA sections so `rbx_xml`'s strict XML 1.0 parser can decode `.rbxlx`
+/// files produced by Roblox Studio. Borrows without copying when none exist.
+fn strip_invalid_xml_char_refs(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end_rel) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") {
+                i = i + 9 + end_rel + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'#') {
+            if let Some((end, valid)) = parse_xml_char_ref(bytes, i) {
+                if !valid {
+                    let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+                    buf.extend_from_slice(&bytes[copied..i]);
+                    copied = end;
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.extend_from_slice(&bytes[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+fn parse_xml_char_ref(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut pos = start + 2;
+    let (radix, first_digit) = match bytes.get(pos) {
+        Some(b'x' | b'X') => {
+            pos += 1;
+            (16u32, pos)
+        }
+        _ => (10u32, pos),
+    };
+    let mut cp: u32 = 0;
+    let mut overflow = false;
+    while let Some(&b) = bytes.get(pos) {
+        if b == b';' {
+            if pos == first_digit {
+                return None;
+            }
+            let valid = !overflow
+                && matches!(
+                    cp,
+                    0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+                );
+            return Some((pos + 1, valid));
+        }
+        let digit = match (radix, b) {
+            (10, b'0'..=b'9') => (b - b'0') as u32,
+            (16, b'0'..=b'9') => (b - b'0') as u32,
+            (16, b'a'..=b'f') => (b - b'a' + 10) as u32,
+            (16, b'A'..=b'F') => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        if !overflow {
+            match cp.checked_mul(radix).and_then(|v| v.checked_add(digit)) {
+                Some(v) => cp = v,
+                None => overflow = true,
+            }
+        }
+        pos += 1;
+    }
+    None
 }
 
 /// Strips Roblox `HASH` and `SIGN` chunks from a binary `.rbxm`/`.rbxl` buffer

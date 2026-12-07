@@ -378,7 +378,6 @@ pub fn fallback_font_files() -> &'static [&'static str] {
                     .collect();
                 if found.is_empty() {
                     found.push("/System/Library/Fonts/Core/AppleSymbols.ttf");
-                    found.push("/System/Library/Fonts/Core/SFUI.ttf");
                 }
                 found
             })
@@ -494,6 +493,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // An iOS path: on a Windows host `std::path::absolute` puts a drive in
+    // front of it (`C:\var\mobile\...`), which no iOS build ever sees.
+    #[cfg(unix)]
     #[test]
     fn shared_documents_url_percent_encodes_spaces() {
         let u = ios_shared_documents_url(Path::new("/var/mobile/Application Support/My Place"));

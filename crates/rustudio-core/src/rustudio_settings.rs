@@ -1268,7 +1268,7 @@ pub fn bool_default(key: &str) -> bool {
     if key == "live_data" {
         return cfg!(target_arch = "wasm32");
     }
-    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging")
+    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y" | "debug_logging" | "setup_done")
 }
 
 /// The dialog writes a value: defaults are removed from the file.
@@ -1811,6 +1811,11 @@ mod tests {
         assert_eq!(saved("debug_logging"), Some(json!(true)));
         set_bool("debug_logging", false);
         assert_eq!(saved("debug_logging"), None);
+        assert!(!bool_default("setup_done"));
+        set_bool("setup_done", true);
+        assert_eq!(saved("setup_done"), Some(json!(true)));
+        set_bool("setup_done", false);
+        assert_eq!(saved("setup_done"), None);
     }
 
     #[test]

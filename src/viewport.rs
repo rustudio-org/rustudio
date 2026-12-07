@@ -2357,6 +2357,7 @@ impl Editor {
             self.native_plugins_viewport_lines(&mut lines);
             if !self.clean_view && !driving {
                 self.append_light_guide_lines(&mut lines);
+                self.append_explosion_guide_lines(&mut lines);
                 self.append_debug_gizmo_lines(&mut lines);
             }
         }
@@ -2621,6 +2622,7 @@ impl Editor {
                             || !is_viewport_layer(pos)
                             || in_pad_zone(pos)
                             || self.gui_gizmo_wants_pointer(rect, pos)
+                            || self.plugin_ui.core_gui_at(pos)
                         {
                             continue;
                         }
@@ -2955,6 +2957,7 @@ impl Editor {
                                 && is_viewport_layer(pos)
                                 && !in_pad_zone(pos)
                                 && !self.gui_gizmo_wants_pointer(rect, pos)
+                                && !self.plugin_ui.core_gui_at(pos)
                                 && self.handle_at(rect, &handles, pos).is_none()
                             {
                                 self.mobile_ui.long_press = Some((
@@ -3001,6 +3004,7 @@ impl Editor {
                             && is_viewport_layer(pos)
                             && !in_pad_zone(pos)
                             && !self.gui_gizmo_wants_pointer(rect, pos)
+                            && !self.plugin_ui.core_gui_at(pos)
                             && self.drag.is_none()
                             && self.part_drag.is_none()
                             && self.handle_at(rect, &handles, pos).is_none()
@@ -4284,6 +4288,41 @@ impl Editor {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Appends wireframe BlastRadius spheres for selected `Explosion` instances.
+    pub(crate) fn append_explosion_guide_lines(&self, lines: &mut Vec<LineVertex>) {
+        use rustudio_core::doc::{f32_of, vec3_of};
+        let doc = &self.game.doc;
+        let push_circle = |lines: &mut Vec<LineVertex>, center: Vec3, u: Vec3, v: Vec3, r: f32, segs: usize, color: [f32; 4]| {
+            if r <= 1e-4 {
+                return;
+            }
+            let mut prev = center + u * r;
+            for i in 1..=segs {
+                let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let next = center + (u * a.cos() + v * a.sin()) * r;
+                lines.push(LineVertex { pos: prev.to_array(), color });
+                lines.push(LineVertex { pos: next.to_array(), color });
+                prev = next;
+            }
+        };
+        const COL: [f32; 4] = [1.0, 0.5, 0.15, 0.85];
+        for &r in &doc.selection {
+            if doc.class_of(r).as_deref() != Some("Explosion") {
+                continue;
+            }
+            let pos = vec3_of(doc.prop(r, "Position")).unwrap_or(Vec3::ZERO);
+            let radius = f32_of(doc.prop(r, "BlastRadius"))
+                .unwrap_or(4.0)
+                .clamp(0.0, mech::EXPLOSION_BLAST_RADIUS_MAX);
+            if radius <= 1e-3 {
+                continue;
+            }
+            push_circle(lines, pos, Vec3::X, Vec3::Y, radius, 48, COL);
+            push_circle(lines, pos, Vec3::X, Vec3::Z, radius, 48, COL);
+            push_circle(lines, pos, Vec3::Y, Vec3::Z, radius, 48, COL);
         }
     }
 

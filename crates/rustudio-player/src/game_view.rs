@@ -419,6 +419,23 @@ impl Game {
         let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
         let menu = (self.show_core_gui && menu) || core_menu || ctx.memory(|m| m.top_modal_layer()).is_some();
         let (behavior, icon) = if menu { (0, true) } else { (behavior, icon) };
+        // The engine's right-mouse pan: a right press over the game view
+        // that no GUI took holds the mouse (its motion reported as Delta)
+        // until the button comes up, whatever MouseBehavior says, unless the
+        // camera is Scriptable. Cameras that keep MouseBehavior at Default
+        // while they turn (older PlayerModule copies) rely on it [verified:
+        // matches Roblox; the right-button lock is read ahead of
+        // MouseBehavior and of a shown Modal button].
+        let (rmb_pressed, rmb_down) =
+            ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down()));
+        let scriptable = self.play.as_ref().is_some_and(|s| s.camera_scriptable);
+        if !rmb_down || menu {
+            self.right_pan = false;
+        }
+        if rmb_pressed && rmb_down && !menu && !scriptable && resp.hovered() && !self.gui.pointer_over_sink() {
+            self.right_pan = true;
+        }
+        let behavior = if behavior == 0 && self.right_pan { 2 } else { behavior };
         // A simulated touch device never takes the cursor (the bar and the
         // frame stay reachable): touch has no mouse lock.
         let touch = self.touch_mode();
@@ -768,6 +785,9 @@ impl Game {
         if regen && !layered && !cfg!(target_arch = "wasm32") {
             self.lighting.lightgrid_dirty = true;
         }
+        // (a material layer put off by the renderer's per-frame budget: the
+        // parts waiting on it try again)
+        let regen = regen || self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
         if !changes.full
             && changes.changed.is_empty()
             && changes.removed.is_empty()
@@ -775,12 +795,13 @@ impl Game {
             && changes.restyled.is_empty()
             && changes.reposed.is_empty()
             && !regen
-            && self.draw_cache.deferred.is_empty()
+            && self.draw_cache.deferred_set.is_empty()
         {
             return;
         }
         self.draws_asset_gen = self.asset_gen;
         let cam_pos = self.cam.pos;
+        let playing = self.is_playing();
         let doc_dir = self
             .doc
             .path
@@ -885,36 +906,40 @@ impl Game {
             }
             rustudio_core::bench::add("count: sd_reposed", changes.reposed.len() as f64, 1);
         }
-        // What the last frame's budget left goes first. (Per cause, for
-        // --bench: why parts are resolved again.)
+        // (Per cause, for --bench: why parts are resolved again.)
         let redo = |name: &'static str, n: usize| {
             if n > 0 {
                 rustudio_core::bench::add(name, n as f64, 1);
             }
         };
-        let mut todo: Vec<Ref> = std::mem::take(&mut draw_cache.deferred);
-        redo("count: sd_redo_deferred", todo.len());
+        let queue_scope = rustudio_core::bench::scope("sd_queue");
+        let mut fresh: Vec<Ref> = Vec::new();
         redo("count: sd_redo_repose", repose_full.len());
-        todo.extend(repose_full);
+        fresh.extend(repose_full);
         if changes.full {
-            todo.extend(scene.parts.iter().map(|p| p.r));
+            fresh.extend(scene.parts.iter().map(|p| p.r));
         } else {
             redo("count: sd_redo_changed", changes.changed.len());
-            todo.extend(changes.changed);
+            fresh.extend(changes.changed);
         }
         redo("count: sd_redo_restyle", restyle_full.len());
-        todo.extend(restyle_full);
+        fresh.extend(restyle_full);
         if regen {
-            // A part waiting only on textures is redone when one of them can
-            // get further (downloaded, decoded or failed), not each time any
-            // asset arrives: Place B's first minute re-resolved ~150 parts a
-            // frame that way while its textures streamed in.
+            // A part waiting only on its mesh or textures is redone when one
+            // of them can get further (downloaded, parsed, decoded or
+            // failed), not each time any asset arrives: Place B's first
+            // minute re-resolved ~150 parts a frame that way while its
+            // textures streamed in, and a streamed map's parts waiting on
+            // their meshes were redone every frame, using up the budget.
             let ready: Vec<Ref> = draw_cache
                 .waiting
                 .iter()
                 .copied()
-                .filter(|r| match draw_cache.wait_tex.get(r) {
-                    Some(ids) => ids.iter().any(|id| textures.can_progress(id, assets)),
+                .filter(|r| match draw_cache.wait_ids.get(r) {
+                    Some(w) => {
+                        w.mesh.as_deref().is_some_and(|id| meshes.can_progress(id, assets))
+                            || w.textures.iter().any(|id| textures.can_progress(id, assets))
+                    }
                     None => true,
                 })
                 .collect();
@@ -922,11 +947,11 @@ impl Game {
                 draw_cache.waiting.remove(r);
             }
             redo("count: sd_redo_ready", ready.len());
-            todo.extend(ready);
+            fresh.extend(ready);
         }
         // A layered garment is drawn by a body part: what redraws the
         // garment (its SurfaceAppearance's Color, say) redraws that part.
-        let drawers: Vec<Ref> = todo
+        let drawers: Vec<Ref> = fresh
             .iter()
             .filter(|r| rustudio_render::wrap::is_layered_handle(&self.doc, **r))
             .filter_map(|r| {
@@ -938,42 +963,32 @@ impl Game {
             })
             .collect();
         redo("count: sd_redo_drawers", drawers.len());
-        todo.extend(drawers);
-        let mut seen = std::collections::HashSet::new();
-        todo.retain(|r| seen.insert(*r));
-        // When a large map replicates or loads at once, sync parts nearest the
-        // camera first so the immediate room renders and queues its meshes and
-        // textures ahead of thousands of distant props.
-        if todo.len() > 128 && cam_pos.is_finite() {
-            let mut keyed: Vec<(f32, Ref)> = todo
-                .into_iter()
-                .map(|r| {
-                    let d2 = scene
-                        .get(r)
-                        .map_or(f32::INFINITY, |sp| sp.xf.pos.distance_squared(cam_pos));
-                    (d2, r)
-                })
-                .collect();
-            keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            todo = keyed.into_iter().map(|(_, r)| r).collect();
-        }
-        let mut refresh_skin_deps: Vec<Ref> = Vec::new();
-        // A whole new scene resolves at once; otherwise at most a budget's
-        // worth a frame (characters and their meshes, textures and
-        // clothing arriving together took tens of ms of one frame), the
-        // rest next frame, as Roblox streams such parts in.
-        // Runs on the simulated clock (--fixed-dt captures) resolve all.
-        let budget = (!changes.full && !rustudio_core::sim_clock::on())
+        fresh.extend(drawers);
+        // At most a budget's worth a frame (characters and their meshes,
+        // textures and clothing arriving together took tens of ms of one
+        // frame; a whole streamed scene, seconds), the rest on later
+        // frames, nearest the camera first, as Roblox streams parts in
+        // [verified: matches Roblox, its FIntGfxPartInvalidationBudgetMs =
+        // 4]. The
+        // editor still resolves a whole new scene at once (its shots wait
+        // on `waiting` only); runs on the simulated clock (--fixed-dt
+        // captures) resolve all.
+        let budget = (!rustudio_core::sim_clock::on() && (!changes.full || playing))
             .then(|| std::time::Duration::from_secs_f32(rustudio_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
+        let (queued, waiting_turn) = draw_cache.queue(fresh, scene, cam_pos, budget.is_some());
+        draw_cache.follow(&waiting_turn, scene, renderer);
+        redo("count: sd_queued", queued.len());
+        drop(queue_scope);
+        let mut refresh_skin_deps: Vec<Ref> = Vec::new();
         let started = rustudio_core::time::Instant::now();
-        let mut todo = todo.into_iter();
-        while let Some(r) = todo.next() {
+        let mut todo = queued.into_iter();
+        while let Some((pos, r)) = todo.next() {
             if budget.is_some_and(|b| started.elapsed() >= b) {
-                draw_cache.deferred.push(r);
-                draw_cache.deferred.extend(todo);
-                rustudio_core::bench::add("count: sd_deferred", draw_cache.deferred.len() as f64, 1);
+                let put_off: Vec<Ref> = std::iter::once((pos, r)).chain(todo).map(|(pos, r)| draw_cache.put_off(pos, r)).collect();
+                draw_cache.follow(&put_off, scene, renderer);
                 break;
             }
+            draw_cache.deferred_set.remove(&r);
             let Some(sp) = scene.get(r) else { continue };
             renderer.set_layer(r, sp.layer);
             // Layered garments are drawn with the body parts they fit.
@@ -989,9 +1004,10 @@ impl Game {
             // the part's own: what a restyle patches with.
             let mut color_mul = [1.0f32; 3];
             let mut alpha_forced = false;
-            // Textures still on their way (the part is redone when one can
-            // get further); `waiting` is for everything else.
+            // Textures and the mesh still on their way (the part is redone
+            // when one can get further); `waiting` is for everything else.
             let mut tex_wait: Vec<String> = Vec::new();
+            let mut mesh_wait: Option<String> = None;
             // A file mesh with no mesh id (an empty SpecialMesh FileMesh):
             // nothing to draw, as in Studio (Place B's striped ground cover, round 23).
             // An empty MeshPart draws Studio's 4×4-stud checkerboard box.
@@ -1035,9 +1051,7 @@ impl Game {
                 let mesh_id = shown.as_deref().or(hsr_id.as_deref()).unwrap_or(&asset.id);
                 rustudio_engine::runtime::editable::live_user(mesh_id, sp.r);
                 let got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
-                    meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p, n, u, c, planes, lods| {
-                        renderer.add_mesh_lods(&device, p, n, u, c, planes, lods)
-                    })
+                    meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p| renderer.add_mesh_prepared(&device, p))
                 });
                 drop(sd);
                 if let Some(m) = got {
@@ -1135,9 +1149,10 @@ impl Game {
                     // the download, or it doesn't parse): Studio draws such a
                     // part as nothing until its mesh is in (tools/fidelity
                     // Place B), not a striped box. A pending one is redone when
-                    // it arrives.
-                    if matches!(meshes.state(&asset.id), Some(Err(_))) {
-                        waiting = false;
+                    // its mesh can get further (`wait_ids`).
+                    waiting = false;
+                    if !matches!(meshes.state(&asset.id), Some(Err(_))) {
+                        mesh_wait = Some(mesh_id.to_string());
                     }
                     d.alpha = 0.0;
                     d.placeholder = false;
@@ -1639,6 +1654,7 @@ impl Game {
             // Studio (per-face UVs, slopes included; normal / roughness /
             // metalness maps). Its six ColorMap decals stay only as the
             // fallback when the pack can't be built.
+            let sd_variant = rustudio_core::bench::scope("sd_variant");
             let variant_maps = match sp.variant_pack {
                 Some((pack, _)) if d.texture.is_none() && !d.placeholder && d.material < 0.5 => {
                     match rustudio_render::matpack::pack_maps(pack, 0xffff_ffff) {
@@ -1653,6 +1669,7 @@ impl Game {
                 }
                 _ => None,
             };
+            drop(sd_variant);
             // LocalTransparencyModifier fades a part's Decals and Textures too
             // (Studio: the first-person camera hides the head's face this way),
             // while the part's own Transparency leaves them showing.
@@ -2015,6 +2032,7 @@ impl Game {
                 renderer.set_material_params(&queue, d.mat_layer, [[-1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]]);
             }
             // Material texture packs (matpack.rs) on untextured parts.
+            let sd_matpack = rustudio_core::bench::scope("sd_matpack");
             if d.texture.is_none() && !d.placeholder && !sp.variant && d.material < 0.5 {
                 if let Some(e) = rustudio_render::matpack::entry(d.material_id, use2022) {
                     if e.pack == 0 && e.detail != 0 {
@@ -2168,6 +2186,7 @@ impl Game {
                     }
                 }
             }
+            drop(sd_matpack);
             let flags = [
                 (sp.mesh_asset.is_some() && d.custom_mesh.is_some()) as u32,
                 matches!(
@@ -2185,14 +2204,14 @@ impl Game {
             // body moved: ~8 such parts a frame with a few dozen layered
             // avatars about, 0.2–0.35 ms)
             draw_cache.skin.insert(r, recipe);
-            draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty());
-            let tex_only = !waiting && !tex_wait.is_empty();
-            if tex_only {
-                draw_cache.wait_tex.insert(r, tex_wait);
+            draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty() || mesh_wait.is_some());
+            let ids_only = !waiting && (!tex_wait.is_empty() || mesh_wait.is_some());
+            if ids_only {
+                draw_cache.wait_ids.insert(r, WaitIds { textures: tex_wait, mesh: mesh_wait });
             } else {
-                draw_cache.wait_tex.remove(&r);
+                draw_cache.wait_ids.remove(&r);
             }
-            if extra.is_empty() && !waiting && !tex_only && sp.clothing.is_none() {
+            if extra.is_empty() && !waiting && !ids_only && sp.clothing.is_none() {
                 draw_cache.style.insert(r, (color_mul, alpha_forced));
             } else {
                 draw_cache.style.remove(&r);
@@ -2206,6 +2225,7 @@ impl Game {
         for r in refresh_skin_deps {
             scene.refresh_skin_deps(&self.doc, r);
         }
+        redo("count: sd_deferred", draw_cache.deferred_set.len());
         self.draw_stats = self.draw_cache.totals();
         let msgs: Vec<String> = std::mem::take(&mut self.meshes.messages)
             .into_iter()
@@ -2274,19 +2294,56 @@ impl Game {
             self.terrain_drawn = Some((self.doc.id, terrain_ref, voxels));
             return;
         }
-        let (voxels, brushed) = match brushed {
-            Some((v, dirty, water)) => (Some(v), Some((dirty, water))),
-            None => match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
-                Some(Ok(v)) => (Some(v), None),
-                Some(Err(e)) => {
-                    self.warn(format!("Terrain couldn't be read: {e}"));
-                    return;
+        if self.renderer.is_none() || self.render_state.is_none() {
+            return;
+        }
+        // A shared grid's stand-in (rustudio_core::terrain_store): the drawn
+        // copy takes only the chunks that changed since it last looked, and
+        // only their meshes are built again.
+        let shared = brushed
+            .is_none()
+            .then(|| rustudio_core::terrain::Voxels::smooth_grid_bytes(&self.doc.dom))
+            .flatten()
+            .and_then(Result::ok)
+            .and_then(rustudio_core::terrain_store::resolve)
+            .and_then(Result::ok);
+        let mut followed = None;
+        if let (Some(shared), Some((id, r, drawn)), Some((held, synced))) =
+            (&shared, self.terrain_drawn.as_mut(), self.terrain_shared.as_mut())
+        {
+            if *id == self.doc.id && Some(*r) == terrain && held.id() == shared.id() {
+                let _p = rustudio_core::bench::scope("terrain_chunks");
+                let update = shared.update(drawn, synced);
+                followed = Some((std::mem::replace(drawn, rustudio_core::terrain::Voxels::empty()), update));
+            }
+        }
+        let (voxels, brushed, followed) = match (followed, brushed) {
+            (Some((v, update)), _) => (Some(v), None, Some(update)),
+            (None, Some((v, dirty, water))) => {
+                self.terrain_shared = None;
+                (Some(v), Some((dirty, water)), None)
+            }
+            (None, None) => match &shared {
+                Some(shared) => {
+                    let (v, rev) = shared.snapshot();
+                    self.terrain_shared = Some((shared.clone(), rev));
+                    (Some(v), None, None)
                 }
-                // A Terrain that was never drawn on has no SmoothGrid yet
-                // (every new place): it is empty terrain, which the Terrain
-                // Editor's brushes draw into. Without it they did nothing.
-                None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None),
-                None => (None, None),
+                None => {
+                    self.terrain_shared = None;
+                    match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
+                        Some(Ok(v)) => (Some(v), None, None),
+                        Some(Err(e)) => {
+                            self.warn(format!("Terrain couldn't be read: {e}"));
+                            return;
+                        }
+                        // A Terrain that was never drawn on has no SmoothGrid yet
+                        // (every new place): it is empty terrain, which the Terrain
+                        // Editor's brushes draw into. Without it they did nothing.
+                        None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None, None),
+                        None => (None, None, None),
+                    }
+                }
             },
         };
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
@@ -2297,6 +2354,9 @@ impl Game {
         let queue = rs.queue.clone();
         let (Some(terrain), Some(voxels)) = (terrain, voxels) else {
             renderer.clear_terrain();
+            // (no terrain, no distant terrain: its levels go with the rest)
+            self.terrain_lod = Default::default();
+            self.terrain_lod_meshes.clear();
             if let Some((_, old, _)) = self.terrain_drawn.take() {
                 renderer.remove_item(old);
             }
@@ -2337,52 +2397,45 @@ impl Game {
         renderer.set_terrain_water_look(&queue, water_rgb, transparency, reflectance);
         self.terrain_water_look = Some((water_rgb, transparency, reflectance));
 
-        let any_dirty = match (&brushed, old.as_ref()) {
-            (Some((dirty, _water)), _) => {
-                for k in renderer
-                    .terrain_stream
-                    .solid
-                    .apply_dirty(dirty, |k| voxels.has_solid_near(k))
-                {
+        // The chunks whose solid and water surfaces to mesh again: those a
+        // shared grid listed, a brush stroke's, or a comparison with what was
+        // drawn; None to mesh it all.
+        use rustudio_core::terrain_store::Update;
+        // (a shared grid's chunks changed with no one waiting on them: those
+        // still drawn are meshed again at the streaming rate, nearest first)
+        let streamed = matches!(followed, Some(Update::Chunks(_)));
+        let dirty = match (followed, &brushed, old.as_ref()) {
+            (Some(Update::Same), ..) => Some((Vec::new(), Vec::new())),
+            (Some(Update::Chunks(c)), ..) => Some((c.solid, c.water)),
+            (Some(Update::Whole), ..) => None,
+            (None, Some((dirty, _water)), _) => Some((dirty.clone(), dirty.clone())),
+            (None, None, Some(old_v)) if same => Some((
+                rustudio_core::terrain::dirty_solid_chunks(old_v, &voxels),
+                rustudio_core::terrain::dirty_water_chunks(old_v, &voxels),
+            )),
+            _ => None,
+        };
+        let any_dirty = match dirty {
+            Some((dirty_s, dirty_w)) => {
+                let solid = &mut renderer.terrain_stream.solid;
+                let has_solid = |k| voxels.has_solid_near(k);
+                let cleared = if streamed { solid.apply_stale(&dirty_s, has_solid) } else { solid.apply_dirty(&dirty_s, has_solid) };
+                for k in cleared {
                     renderer.set_terrain_chunk(&device, k, &[]);
                     self.terrain_grass_chunks.remove(&k);
                     if self.terrain_grass_built.remove(&k) {
                         renderer.set_terrain_grass(&device, k, &[]);
                     }
                 }
-                for k in renderer
-                    .terrain_stream
-                    .water
-                    .apply_dirty(dirty, |k| voxels.has_water_near(k))
-                {
-                    renderer.set_terrain_water_chunk(&device, k, None);
-                }
-                !dirty.is_empty()
-            }
-            (None, Some(old_v)) if same => {
-                let dirty_s = rustudio_core::terrain::dirty_solid_chunks(old_v, &voxels);
-                let dirty_w = rustudio_core::terrain::dirty_water_chunks(old_v, &voxels);
-                for k in renderer
-                    .terrain_stream
-                    .solid
-                    .apply_dirty(&dirty_s, |k| voxels.has_solid_near(k))
-                {
-                    renderer.set_terrain_chunk(&device, k, &[]);
-                    self.terrain_grass_chunks.remove(&k);
-                    if self.terrain_grass_built.remove(&k) {
-                        renderer.set_terrain_grass(&device, k, &[]);
-                    }
-                }
-                for k in renderer
-                    .terrain_stream
-                    .water
-                    .apply_dirty(&dirty_w, |k| voxels.has_water_near(k))
-                {
+                let water = &mut renderer.terrain_stream.water;
+                let has_water = |k| voxels.has_water_near(k);
+                let cleared = if streamed { water.apply_stale(&dirty_w, has_water) } else { water.apply_dirty(&dirty_w, has_water) };
+                for k in cleared {
                     renderer.set_terrain_water_chunk(&device, k, None);
                 }
                 !dirty_s.is_empty() || !dirty_w.is_empty()
             }
-            _ => {
+            None => {
                 let solid_cands = voxels.solid_surface_chunks();
                 let water_cands = voxels.water_surface_chunks();
                 for k in renderer.terrain_stream.solid.reset_all(solid_cands) {
@@ -2682,6 +2735,33 @@ impl Game {
         self.terrain_params_gen = generation;
     }
 
+    /// The coarse terrain levels' changed chunks, meshed (`Game::terrain_lod`).
+    pub(crate) fn mesh_terrain_lod(&mut self) -> Vec<rustudio_core::terrain::LodMesh> {
+        if self.terrain_lod.dirty.is_empty() {
+            return Vec::new();
+        }
+        let _p = rustudio_core::bench::scope("terrain_lod_mesh");
+        let use2022 = scene::use_2022_materials(&self.doc);
+        rustudio_core::terrain::set_use2022(use2022);
+        let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
+        self.terrain_lod.take_meshes(&cube)
+    }
+
+    /// Hands the coarse terrain levels' changed chunks to the renderer: this
+    /// Game's, and those the gameplay worker meshed.
+    fn sync_terrain_lod(&mut self) {
+        let mut meshes = std::mem::take(&mut self.terrain_lod_meshes);
+        meshes.extend(self.mesh_terrain_lod());
+        let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
+            self.terrain_lod_meshes = meshes;
+            return;
+        };
+        for m in meshes {
+            renderer.set_terrain_lod_chunk(&rs.device, m.level, m.key, &m.solid);
+            renderer.set_terrain_lod_water_chunk(&rs.device, m.level, m.key, m.water.as_ref());
+        }
+    }
+
     /// The part (resolved to its top-level Model unless Alt is held) under a point.
 
     pub fn sync_view_draws(&mut self, ctx: &egui::Context) {
@@ -2698,6 +2778,7 @@ impl Game {
             self.sync_terrain();
         }
         let terrain_more = self.sync_terrain_stream();
+        self.sync_terrain_lod();
         self.sync_terrain_params();
         let grass_more = self.sync_terrain_grass();
         if terrain_more || grass_more {
@@ -4410,17 +4491,20 @@ pub struct DrawCache {
     pub xf: std::collections::HashMap<Ref, Xform>,
     /// Parts with a mesh or texture still loading.
     pub waiting: std::collections::HashSet<Ref>,
-    /// Parts to resolve that the last frame's budget (`DRAW_SYNC_BUDGET_MS`)
-    /// left for the next one, oldest first.
-    deferred: Vec<Ref>,
+    /// Parts to resolve that earlier frames' budgets (`DRAW_SYNC_BUDGET_MS`)
+    /// left, each with where it was when put off (what orders them nearest
+    /// the camera first). Entries not in `deferred_set` are stale (resolved
+    /// or removed since) and dropped as they come up.
+    deferred: Vec<(Vec3, Ref)>,
+    deferred_set: std::collections::HashSet<Ref>,
     /// Per part: (loaded mesh, textured, decals, clothed) for the self-test.
     flags: std::collections::HashMap<Ref, [u32; 4]>,
     /// Parts drawn as one instance a restyle can patch: the factor from the
     /// part's colour to the drawn one, and whether the drawn opacity is
     /// forced (0 while a mesh is missing) rather than the part's.
     style: std::collections::HashMap<Ref, ([f32; 3], bool)>,
-    /// Waiting parts held up only by these textures.
-    wait_tex: std::collections::HashMap<Ref, Vec<String>>,
+    /// Waiting parts held up only by these assets.
+    wait_ids: std::collections::HashMap<Ref, WaitIds>,
     /// How each skinned part's skinned copies were made: what a re-pose
     /// (`SceneChanges::reposed`) does again.
     skin: std::collections::HashMap<Ref, SkinRecipe>,
@@ -4437,6 +4521,64 @@ impl DrawCache {
         }
         self.skin.clear();
     }
+
+    /// This frame's parts to resolve, nearest the camera first: `fresh`
+    /// (changed, ready …) with, when `budgeted`, the nearest
+    /// `DRAW_SYNC_WINDOW` put off by earlier frames (all of them otherwise).
+    /// Choosing that window is linear in what is put off, so a streamed
+    /// map's ten thousand far parts waiting their turn no longer cost a
+    /// sort, a dedup and a layered-garment check each every frame. Also
+    /// the fresh parts that keep their place among those put off (to
+    /// `follow`).
+    fn queue(&mut self, fresh: Vec<Ref>, scene: &rustudio_render::scene::Scene, cam: Vec3, budgeted: bool) -> (Vec<(Vec3, Ref)>, Vec<Ref>) {
+        // (stale entries go as they come up; all at once only when they
+        // outnumber the live ones)
+        if self.deferred.len() > 2 * self.deferred_set.len() + 1024 {
+            let deferred_set = &self.deferred_set;
+            self.deferred.retain(|(_, r)| deferred_set.contains(r));
+        }
+        let d2 = |p: &Vec3| if cam.is_finite() { p.distance_squared(cam) } else { 0.0 };
+        let window = rustudio_core::mech::DRAW_SYNC_WINDOW;
+        let take = if budgeted && self.deferred.len() > window {
+            self.deferred.select_nth_unstable_by(window, |a, b| d2(&a.0).total_cmp(&d2(&b.0)));
+            window
+        } else {
+            self.deferred.len()
+        };
+        let deferred_set = &self.deferred_set;
+        let mut queue: Vec<(Vec3, Ref)> = self.deferred.drain(..take).filter(|(_, r)| deferred_set.contains(r)).collect();
+        let mut seen = std::collections::HashSet::with_capacity(fresh.len());
+        let mut waiting_turn = Vec::new();
+        for r in fresh {
+            if !seen.insert(r) {
+                continue;
+            }
+            // (one put off already keeps its place)
+            if self.deferred_set.contains(&r) {
+                waiting_turn.push(r);
+                continue;
+            }
+            let pos = scene.get(r).map_or(Vec3::splat(f32::INFINITY), |sp| sp.xf.pos);
+            queue.push((pos, r));
+        }
+        queue.sort_by(|a, b| d2(&a.0).total_cmp(&d2(&b.0)));
+        (queue, waiting_turn)
+    }
+
+    /// Puts `r` off to a later frame (where it is now: `pos`).
+    fn put_off(&mut self, pos: Vec3, r: Ref) -> Ref {
+        self.deferred_set.insert(r);
+        self.deferred.push((pos, r));
+        r
+    }
+}
+
+/// What a waiting part waits on when nothing else holds it up (`wait_ids`):
+/// it is redone when one of these can get further.
+struct WaitIds {
+    textures: Vec<String>,
+    /// Its mesh's id (as `MeshCache::get_colored` was asked for it).
+    mesh: Option<String>,
 }
 
 /// A part's skinned copies (its mesh, its R15 clothing mesh, its skinned
@@ -4539,6 +4681,20 @@ fn repose(
 }
 
 impl DrawCache {
+    /// What waits for a later frame's budget keeps its last draws until
+    /// then, but where its part is now: a part re-read as it moved (an
+    /// animated limb) was otherwise drawn where it last was, apart from the
+    /// parts moved beside it, for as long as the budget kept it waiting.
+    fn follow(&mut self, put_off: &[Ref], scene: &rustudio_render::scene::Scene, renderer: &mut rustudio_render::render::Renderer) {
+        for &r in put_off {
+            let (Some(sp), Some(old)) = (scene.get(r), self.xf.get(&r).copied()) else { continue };
+            if (sp.xf.pos.abs_diff_eq(old.pos, 1e-5) && sp.xf.rot.abs_diff_eq(old.rot, 1e-6)) || !renderer.move_item(r, old, sp.xf) {
+                continue;
+            }
+            self.xf.insert(r, sp.xf);
+        }
+    }
+
     fn set(&mut self, r: Ref, xf: Xform, flags: [u32; 4], waiting: bool) {
         if let Some(old) = self.flags.insert(r, flags) {
             for i in 0..4 {
@@ -4565,7 +4721,8 @@ impl DrawCache {
         self.xf.remove(&r);
         self.waiting.remove(&r);
         self.style.remove(&r);
-        self.wait_tex.remove(&r);
+        self.wait_ids.remove(&r);
+        self.deferred_set.remove(&r);
         self.skin.remove(&r);
     }
 
@@ -5433,26 +5590,8 @@ impl Game {
             }
         }
 
-        // 5. Explosion flashes & kick banner over this Client's viewport.
-        for f in flashes {
-            let age = ((now - f.born) as f32 / mech::EXPLOSION_FLASH_S).clamp(0.0, 1.0);
-            if let (Some(c), Some(edge)) = (
-                self.cam.project(rect, f.pos),
-                self.cam.project(rect, f.pos + self.cam.right() * f.radius.max(1.0) * (0.6 + age)),
-            ) {
-                let a = ((1.0 - age) * 200.0) as u8;
-                painter.circle_filled(
-                    c,
-                    (edge - c).length(),
-                    Color32::from_rgba_unmultiplied(255, 150, 40, a / 2),
-                );
-                painter.circle_stroke(
-                    c,
-                    (edge - c).length(),
-                    egui::Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 220, 120, a)),
-                );
-            }
-        }
+        // 5. Kick banner over this Client's viewport (3D Explosion visuals render in effects.rs).
+        let _ = (flashes, now);
         if let Some(msg) = kicked {
             crate::play::game::draw_kicked(&painter, rect, &msg);
         }
@@ -5780,6 +5919,72 @@ mod sky_turn_tests {
             "terrain water must survive a full scene rebuild on the same document"
         );
         assert_water_height(&game);
+    }
+
+    /// A part whose redraw the frame's draw budget put off
+    /// (`DrawCache::put_off`) is drawn where its part is now: a walking
+    /// character's limbs, re-read as they moved, were drawn where they had
+    /// been while the rest of the body went on.
+    #[test]
+    fn a_part_waiting_for_its_redraw_is_drawn_where_it_is() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let at = |x: f32| {
+            Variant::CFrame(Xform { pos: glam::Vec3::new(x, 5.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe())
+        };
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().expect("Workspace");
+        let limb = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("LeftLowerLeg").with_property("CFrame", at(0.0)));
+        let mut game = Game::new(Some(rs));
+        game.doc = doc;
+        game.renderer = Some(renderer);
+        let ctx = egui::Context::default();
+        game.scene.sync(&mut game.doc);
+        game.sync_view_draws(&ctx);
+        let drawn_x = |game: &Game| {
+            game.renderer.as_ref().unwrap().item_draws(limb).and_then(|d| d.first()).map(|d| d.xf.pos.x).expect("drawn")
+        };
+        assert!(drawn_x(&game).abs() < 1e-4);
+
+        // A frame re-reads the limb (a property besides its CFrame changed)
+        // as it moves 4 studs, and the budget puts its redraw off.
+        game.doc.set_prop_live(limb, rbx_dom_weak::ustr("Size"), Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 2.0, 1.0)));
+        game.doc.set_prop_live(limb, rbx_dom_weak::ustr("CFrame"), at(4.0));
+        game.scene.sync(&mut game.doc);
+        assert!(game.scene.take_changes().changed.contains(&limb));
+        let put_off = game.draw_cache.put_off(glam::Vec3::new(4.0, 5.0, 0.0), limb);
+        game.draw_cache.follow(&[put_off], &game.scene, game.renderer.as_mut().unwrap());
+        assert!((drawn_x(&game) - 4.0).abs() < 1e-4, "drawn at x {}", drawn_x(&game));
     }
 
     /// Solid terrain and water chunks must stream only the chunks nearest to the

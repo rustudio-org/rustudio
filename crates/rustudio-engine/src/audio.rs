@@ -1018,12 +1018,12 @@ impl Audio {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::thread::sleep;
 
     /// 16-bit mono PCM WAV of `secs` seconds (a quiet square wave).
-    fn wav(secs: f64, rate: u32) -> Arc<Vec<u8>> {
+    pub(crate) fn wav(secs: f64, rate: u32) -> Arc<Vec<u8>> {
         let n = (secs * rate as f64).round() as u32;
         let data_len = n * 2;
         let mut b = Vec::with_capacity(44 + data_len as usize);

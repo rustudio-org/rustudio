@@ -645,15 +645,30 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     // `pending`: the copy holds unflushed edits. Read-only calls and failed
     // calls restore `terrain_edit` only when `pending` is true, so reads never
     // dirty SmoothGrid and errors never drop earlier edits from the same step.
+    // A read-only call with no pending edit reads the grid the world queries
+    // keep decoded (`terrain_state`: once per SmoothGrid change) instead of
+    // decoding the whole grid per call: a game's scripts call ReadVoxels
+    // every frame, and a decode of a big map's terrain took ~2 ms.
+    let read_only = matches!(
+        name,
+        "ReadVoxels" | "ReadVoxelChannels" | "CopyRegion" | "WorldToCellPreferSolid" | "WorldToCellPreferEmpty"
+    );
     let (mut voxels, pending) = {
         let mut w = world(lua)?;
         match w.terrain_edit.take() {
-            Some((r, v)) if r == this => (v, true),
+            Some((r, v)) if r == this => (Grid::Own(v), true),
             other => {
                 w.terrain_edit = other;
-                match Voxels::from_dom(&w.d().dom) {
-                    Some(Ok(v)) => (v, false),
-                    _ => (Voxels::empty(), false),
+                if read_only {
+                    drop(w);
+                    query_parts(lua)?;
+                    let shared = terrain_state(lua)?.map(|(_, v, _)| v);
+                    (shared.map_or_else(|| Grid::Own(Voxels::empty()), Grid::Shared), false)
+                } else {
+                    match Voxels::from_dom(&w.d().dom) {
+                        Some(Ok(v)) => (Grid::Own(v), false),
+                        _ => (Grid::Own(Voxels::empty()), false),
+                    }
                 }
             }
         }
@@ -1099,15 +1114,47 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     match res {
         Ok((mutated, val)) => {
             if mutated || pending {
-                world(lua)?.terrain_edit = Some((this, voxels));
+                if let Grid::Own(v) = voxels {
+                    world(lua)?.terrain_edit = Some((this, v));
+                }
             }
             Ok(val)
         }
         Err(e) => {
-            if pending {
-                world(lua)?.terrain_edit = Some((this, voxels));
+            if let (true, Grid::Own(v)) = (pending, voxels) {
+                world(lua)?.terrain_edit = Some((this, v));
             }
             Err(e)
+        }
+    }
+}
+
+/// The grid a Terrain call works on: its own copy (an edit, or the pending
+/// edits of this step), or the decoded grid the world queries share, which
+/// only the read-only calls get.
+enum Grid {
+    Own(GridVoxels),
+    Shared(std::sync::Arc<GridVoxels>),
+}
+
+use rustudio_core::terrain::Voxels as GridVoxels;
+
+impl std::ops::Deref for Grid {
+    type Target = GridVoxels;
+    fn deref(&self) -> &GridVoxels {
+        match self {
+            Grid::Own(v) => v,
+            Grid::Shared(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Grid {
+    fn deref_mut(&mut self) -> &mut GridVoxels {
+        match self {
+            Grid::Own(v) => v,
+            // (`terrain_call` hands the shared grid to read-only calls only.)
+            Grid::Shared(_) => unreachable!("a Terrain edit on the shared read-only grid"),
         }
     }
 }
@@ -1402,6 +1449,13 @@ struct QueryCache {
     /// across journal invalidations so unrelated changes do not discard meshes.
     terrain: Option<TerrainQuery>,
     terrain_source: Option<Vec<u8>>,
+    /// The shared grid `terrain` copies (`rustudio_core::terrain_store`) and
+    /// the revision the copy is at, when the SmoothGrid stands for one.
+    terrain_shared: Option<(std::sync::Arc<rustudio_core::terrain_store::Shared>, u64)>,
+    /// The voxel bounds of each chunk of `terrain` while it follows a shared
+    /// grid: an update rescans only the chunks that changed for the grid's
+    /// bounds, not every voxel of the grid.
+    terrain_chunk_bounds: rustc_hash::FxHashMap<[i32; 3], ([i32; 3], [i32; 3])>,
     terrain_valid: bool,
     /// The material of the last ray that hit terrain (for its RaycastResult).
     terrain_material: Option<u8>,
@@ -2868,17 +2922,66 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
     let terrain = match lua.app_data_mut::<QueryCache>() {
         Some(c) if c.terrain_valid => c.terrain.clone(),
         Some(mut c) => {
-            use rustudio_core::terrain::Voxels;
+            use rustudio_core::terrain::{bounds_union, voxel_bounds_to_world, Voxels};
+            use rustudio_core::terrain_store::{resolve, Update};
+            let all_bounds = |v: &Voxels| v.chunk_keys().filter_map(|k| Some((k, v.chunk_bounds(k)?))).collect();
+            let c = &mut *c;
             let w = world(lua)?;
             let d = w.d();
             let r = d.workspace().and_then(|ws| d.find_child(ws, "Terrain"));
             let source = Voxels::smooth_grid_bytes(&d.dom).and_then(Result::ok);
-            if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
-                c.terrain = match (r, source) {
-                    (Some(r), Some(bytes)) => Voxels::decode(bytes).ok().filter(|v| v.count() > 0).map(|v| {
-                        let bounds = v.world_bounds();
-                        (r, std::sync::Arc::new(v), bounds)
-                    }),
+            let shared = source.and_then(resolve).and_then(Result::ok);
+            // A shared grid's stand-in: the copy takes the chunks that
+            // changed and only their meshes are dropped.
+            let follows = shared.as_ref().is_some_and(|s| c.terrain_shared.as_ref().is_some_and(|(h, _)| h.id() == s.id()))
+                && c.terrain.as_ref().map(|t| t.0) == r;
+            if let (true, Some(shared), Some((_, synced)), Some(t)) = (follows, &shared, c.terrain_shared.as_mut(), c.terrain.as_mut()) {
+                let voxels = std::sync::Arc::make_mut(&mut t.1);
+                let bounds = &mut c.terrain_chunk_bounds;
+                match shared.update(voxels, synced) {
+                    Update::Same => {}
+                    Update::Chunks(changed) => {
+                        for k in changed.solid.iter().chain(&changed.water) {
+                            c.terrain_tris.remove(k);
+                            c.terrain_water.remove(k);
+                            c.terrain_index.remove(k);
+                            match voxels.chunk_bounds(*k) {
+                                Some(b) => bounds.insert(*k, b),
+                                None => bounds.remove(k),
+                            };
+                        }
+                    }
+                    Update::Whole => {
+                        c.terrain_tris.clear();
+                        c.terrain_water.clear();
+                        c.terrain_index.clear();
+                        *bounds = all_bounds(&*voxels);
+                    }
+                }
+                t.2 = bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world);
+                c.terrain_source = source.map(<[u8]>::to_vec);
+            } else if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
+                let decoded = match &shared {
+                    Some(s) => {
+                        let (v, rev) = s.snapshot();
+                        c.terrain_shared = Some((s.clone(), rev));
+                        c.terrain_chunk_bounds = all_bounds(&v);
+                        Ok(v)
+                    }
+                    None => {
+                        c.terrain_shared = None;
+                        c.terrain_chunk_bounds.clear();
+                        source.map_or(Err(String::new()), Voxels::decode)
+                    }
+                };
+                c.terrain = match (r, decoded) {
+                    (Some(r), Ok(v)) if v.count() > 0 || shared.is_some() => {
+                        let bounds = match &shared {
+                            Some(_) => c.terrain_chunk_bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world),
+                            None => v.world_bounds(),
+                        };
+                        Some((r, std::sync::Arc::new(v), bounds))
+                    }
                     _ => None,
                 };
                 c.terrain_source = source.map(<[u8]>::to_vec);
@@ -5359,11 +5462,18 @@ fn layout_props() -> &'static rustc_hash::FxHashSet<rbx_dom_weak::Ustr> {
 }
 
 /// Non-GUI properties with overlapping names (such as Part.Size and
-/// Attachment.Position) cannot change a screen layout.
+/// Attachment.Position) cannot change a screen layout. A Name changes one
+/// only through `name_sorts_siblings`.
 fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::FxHashSet<Ref>) {
     let props = layout_props();
     for mark in marks {
         let (r, tree) = match *mark {
+            doc::Mark::Prop(r, name) if name.as_str() == "Name" => {
+                if let Some(p) = name_sorts_siblings(d, r) {
+                    roots.insert(p);
+                }
+                continue;
+            }
             doc::Mark::Prop(r, name) if props.contains(&name) => (r, false),
             doc::Mark::Tree(r) => (r, true),
             _ => continue,
@@ -5382,6 +5492,24 @@ fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::
             roots.insert(r);
         }
     }
+}
+
+/// The parent whose children a renamed GUI object `r` moves among: one
+/// whose UIListLayout / UIGridLayout / UIPageLayout / UITableLayout sorts
+/// them by Name (SortOrder Name; the walk's `place_children` reads Name for
+/// nothing else). A game renaming its hidden inventory items every few
+/// seconds re-read ~1,500 undrawn boxes under them each time (~20 ms).
+fn name_sorts_siblings(d: &Document, r: Ref) -> Option<Ref> {
+    let i = d.dom.get_by_ref(r)?;
+    if !doc::is_a(&i.class, "GuiBase2d") {
+        return None;
+    }
+    let p = i.parent();
+    let sorted = d.dom.get_by_ref(p)?.children().iter().any(|&k| {
+        d.dom.get_by_ref(k).is_some_and(|k| doc::is_a(&k.class, "UIGridStyleLayout"))
+            && rustudio_render::scene::enum_u32(d.prop(k, "SortOrder")).unwrap_or(2) == 0
+    });
+    sorted.then_some(p)
 }
 
 fn layout_ancestor_dirty(d: &Document, roots: &rustc_hash::FxHashSet<Ref>, mut r: Ref) -> bool {
@@ -5795,6 +5923,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
     let mut view_fire = None;
     let topbar_due;
     {
+        let _s = rustudio_core::bench::scope("lc_scan");
         let mut w = world(lua)?;
         let view = w.input.view_size;
         topbar_due = view[0] > 0.0;
@@ -5822,6 +5951,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             // Every box scaled from the screen may have moved.
             all = true;
         }
+        let scope = rustudio_core::bench::scope("lc_marks");
         let mut layout_marks = Vec::new();
         let need_marks = !all && !(w.gui_listening.is_empty() && w.layout_listening.is_empty());
         let props = layout_props();
@@ -5855,6 +5985,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         if !all && !layout_marks.is_empty() {
             mark_layout_roots(w.d(), &layout_marks, &mut roots);
         }
+        drop(scope);
         // When the player tracks `gui_layout_gen` (>0), an idle frame with no
         // new drawn layout, no layout-relevant marks, and no new listeners has
         // nothing to check. Tests that insert into `gui_layout` directly leave
@@ -5877,12 +6008,22 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // walking up from each GUI read every one of its ancestors from the
         // tree (13 % of that game's gameplay thread). Roots too large to walk
         // within that many refs fall back to shared upward walks.
+        let scope = rustudio_core::bench::scope("lc_under");
         let under = if all || roots.is_empty() {
             None
         } else {
             under_roots(w.d(), &roots, w.gui_listening.len())
         };
+        drop(scope);
         let mut dirty_memo = AncestorDirty::default();
+        // Undrawn boxes are worked out one by one (`abs_now`, and TextBounds
+        // measured in them): at most GUI_UNDRAWN_READS_PER_PASS a pass, the
+        // rest in the next passes (`listen_new`), their Changed as many
+        // frames late. A game's ~2,200 listened GUIs at its start, every one
+        // new, took 75-135 ms in one pass.
+        let mut undrawn_left = mech::GUI_UNDRAWN_READS_PER_PASS;
+        let mut deferred = Vec::new();
+        let scope = rustudio_core::bench::scope("lc_listening");
         rustudio_core::bench::add("count: abs_listening", w.gui_listening.len() as f64, 1);
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
@@ -5903,6 +6044,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                         None => dirty_memo.check(w.d(), &roots, r),
                     }
                 {
+                    if undrawn_left == 0 {
+                        deferred.push(r);
+                        continue;
+                    }
+                    undrawn_left -= 1;
                     boxes.push((r, None));
                     if w.text_listening.contains(&r) {
                         texts.push(r);
@@ -5910,7 +6056,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        drop(scope);
+        rustudio_core::bench::add("count: lc_deferred", deferred.len() as f64, 1);
         w.abs_laid = laid;
+        w.listen_new.extend(deferred);
+        let scope = rustudio_core::bench::scope("lc_boxes");
         let mut changed_boxes: rustc_hash::FxHashSet<Ref> = Default::default();
         for (r, drawn) in boxes {
             // A seeded zero box waits until it is inside a LayerCollector.
@@ -5937,6 +6087,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 changed_boxes.insert(r);
             }
         }
+        drop(scope);
+        let scope = rustudio_core::bench::scope("lc_texts");
         // TextBounds: Roblox fires its Changed / GetPropertyChangedSignal when
         // the text, font or box re-measures it (a pill sized from TextBounds
         // after a Text change stayed at its first width).
@@ -5950,6 +6102,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 fires.push((r, "TextBounds"));
             }
         }
+        drop(scope);
 
         // ScrollingFrame.AbsoluteCanvasSize / AbsoluteWindowSize: Studio fires
         // Changed / GetPropertyChangedSignal when CanvasSize, AutomaticCanvasSize,
@@ -5959,6 +6112,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // Strict ancestors of every layout root and changed box, built at most
         // once (testing each ScrollingFrame against each of them walked
         // ancestor chains per pair: scroll frames × changed boxes).
+        let scope = rustudio_core::bench::scope("lc_scroll");
         let mut above: Option<rustc_hash::FxHashSet<Ref>> = None;
         let scroll_frames: Vec<Ref> = w.gui_listening.iter().copied()
             .filter(|r| {
@@ -6005,6 +6159,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        drop(scope);
+        let scope = rustudio_core::bench::scope("lc_layouts");
         let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
             let (parent, children) = layout_parent_and_children(w.d(), *r);
             all || roots.contains(r) || w.layout_content.get(r)
@@ -6022,6 +6178,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 fires.push((r, "AbsoluteContentSize"));
             }
         }
+        drop(scope);
         // (nothing kept for instances gone or no longer listened to)
         if w.abs_seen.len() > w.listening.len() {
             let World { abs_seen, listening, .. } = &mut *w;
@@ -6044,8 +6201,10 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         }
     }
     if topbar_due {
+        let _s = rustudio_core::bench::scope("lc_topbar");
         crate::runtime::domains::gui_input::step_topbar(lua);
     }
+    rustudio_core::bench::add("count: lc_fires", fires.len() as f64, 1);
     let mut w = world(lua)?;
     for (r, name) in &fires {
         let pname = Value::String(lua.create_string(name)?);
@@ -6656,7 +6815,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if key == "LocalTransparencyModifier"
         && (doc::is_a(class, "BasePart")
-            || matches!(class, "Fire" | "Smoke" | "Sparkles" | "ParticleEmitter" | "Beam" | "Trail"))
+            || matches!(
+                class,
+                "Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail"
+            ))
     {
         // Client-only (never saved): 0 until a script sets it.
         let v = rustudio_render::scene::f32_of(
@@ -7158,6 +7320,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             return none();
                         }
                     }
+                    // With Roblox's CoreScripts running, every SetCore name is
+                    // one a CoreScript registers; until it has, SetCore fails
+                    // (games retry it in a pcall loop until it succeeds)
+                    // [verified: matches Roblox's error "SetCore: %s has
+                    // not been registered by the CoreScripts"]. Without them
+                    // the engine answers the names it knows itself.
+                    if !world(lua)?.core_scripts.scripts.is_empty() {
+                        return Err(rt_err(format!("SetCore: {ks} has not been registered by the CoreScripts")));
+                    }
                     if ks == "TopbarEnabled" {
                         let on = matches!(arg(args, 2), Value::Boolean(true));
                         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
@@ -7218,7 +7389,69 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetNetworkOwner" => one(Value::Nil),
         "CanSetNetworkOwnership" => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
-        "Resize" | "CanCollideWith" => one(Value::Boolean(true)),
+        "CanCollideWith" => one(Value::Boolean(true)),
+        "Resize" => {
+            // BasePart:Resize(normalId, deltaAmount) -> bool
+            // Grows or shrinks the part along the local axis of `normalId` by
+            // `deltaAmount`, shifting its CFrame by half the delta along that
+            // face normal so the opposite face stays fixed (matching Studio).
+            let normal_val = match opt_ud::<LEnumItem>(&arg(args, 1)) {
+                Some(e) if e.enum_type == "NormalId" => e.value,
+                _ => match arg(args, 1) {
+                    Value::Integer(n) if (0..=5).contains(&n) => n as u32,
+                    Value::Number(n) if (0.0..=5.0).contains(&n) => n as u32,
+                    _ => return Err(rt_err("Unable to cast value to Enum.NormalId")),
+                },
+            };
+            let delta = match arg(args, 2) {
+                Value::Number(n) => n as f32,
+                Value::Integer(n) => n as f32,
+                other => return Err(rt_err(format!("Unable to cast {} to float", other.type_name()))),
+            };
+            let (class, size, xf) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let cls = d.class_of(this).unwrap_or_default();
+                let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+                let cf = rustudio_render::scene::xform_of(d, this).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+                (cls, sz, cf)
+            };
+            let min_dim = if class == "TrussPart" { 2.0 } else { 0.05 };
+            // Enum.NormalId: Right=0 (+X), Top=1 (+Y), Back=2 (+Z), Left=3 (-X), Bottom=4 (-Y), Front=5 (-Z)
+            let (axis_idx, sign, local_n) = match normal_val {
+                0 => (0, 1.0_f32, Vec3::X),
+                1 => (1, 1.0_f32, Vec3::Y),
+                2 => (2, 1.0_f32, Vec3::Z),
+                3 => (0, -1.0_f32, -Vec3::X),
+                4 => (1, -1.0_f32, -Vec3::Y),
+                5 => (2, -1.0_f32, -Vec3::Z),
+                _ => return one(Value::Boolean(false)),
+            };
+            let mut new_size = size;
+            let cur = match axis_idx {
+                0 => size.x,
+                1 => size.y,
+                _ => size.z,
+            };
+            let target = cur + delta;
+            if !target.is_finite() || target < min_dim - 1e-4 {
+                return one(Value::Boolean(false));
+            }
+            let actual_delta = target.max(min_dim) - cur;
+            match axis_idx {
+                0 => new_size.x = cur + actual_delta,
+                1 => new_size.y = cur + actual_delta,
+                _ => new_size.z = cur + actual_delta,
+            }
+            let _ = sign;
+            let new_xf = Xform {
+                pos: xf.pos + xf.rot * (local_n * (actual_delta * 0.5)),
+                rot: xf.rot,
+            };
+            store_prop(lua, this, "Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(new_size.x, new_size.y, new_size.z)))?;
+            store_prop(lua, this, "CFrame", Variant::CFrame(new_xf.to_cframe()))?;
+            one(Value::Boolean(true))
+        }
         "GetVelocityAtPosition" => {
             let v = world(lua)?
                 .velocities
@@ -8048,14 +8281,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, kids)?))
         }
         "GetPlayers" => {
-            // Team:GetPlayers(): players whose Team is this one.
+            // Team:GetPlayers(): the players on its TeamColor, not Neutral
+            // [verified: matches Roblox].
             let found: Vec<Ref> = {
                 let w = world(lua)?;
                 let d = w.d();
                 let players = d.find_child(d.dom.root_ref(), "Players");
                 players
                     .and_then(|p| d.dom.get_by_ref(p))
-                    .map(|i| i.children().iter().copied().filter(|p| matches!(d.prop(*p, "Team"), Some(Variant::Ref(t)) if t == this)).collect())
+                    .map(|i| i.children().iter().copied().filter(|p| domains::players_chat::on_team(d, *p, this)).collect())
                     .unwrap_or_default()
             };
             one(Value::Table(list(lua, found)?))
@@ -9591,6 +9825,106 @@ mod tests {
         exec(r#"assert(table.concat(contents, ",") == "10,40,0")"#);
     }
 
+    /// A renamed GUI object moves only among siblings a layout sorts by
+    /// Name: renaming one of many listened items in a LayoutOrder list
+    /// re-reads none of their boxes; in a Name-sorted list its siblings
+    /// move and fire.
+    #[test]
+    fn renaming_moves_only_name_sorted_siblings() {
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        // (a host-numbered drawn layout, as Play hands over: reads are kept)
+        w.input.gui_layout_gen = 1;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let exec = |source: &str| lua.load(source).exec().unwrap();
+        let pass = || {
+            world(lua).unwrap().input.gui_layout_gen += 1;
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        };
+        let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
+        exec(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            list = Instance.new("Frame", screen)
+            list.Size = UDim2.fromOffset(200, 600)
+            layout = Instance.new("UIListLayout", list)
+            layout.SortOrder = Enum.SortOrder.LayoutOrder
+            items, moved = {}, 0
+            for i = 1, 40 do
+                local item = Instance.new("Frame")
+                item.Name = string.format("Item%02d", i)
+                item.Size = UDim2.fromOffset(200, 10)
+                item.LayoutOrder = i
+                item.Parent = list
+                local icon = Instance.new("ImageLabel", item)
+                icon.Size = UDim2.fromScale(1, 1)
+                icon:GetPropertyChangedSignal("AbsolutePosition"):Connect(function() moved += 1 end)
+                items[i] = item
+            end
+        "#);
+        pass();
+        pass();
+        exec("moved = 0");
+        worked_out();
+        exec(r#"items[5].Name = "Renamed""#);
+        pass();
+        assert_eq!(worked_out(), 0, "a rename in a LayoutOrder list re-reads no box");
+        exec("assert(moved == 0, moved)");
+        exec("layout.SortOrder = Enum.SortOrder.Name");
+        pass();
+        exec(r#"
+            moved = 0
+            items[1].Name = "Last"
+        "#);
+        pass();
+        // (Item02..Item40 move up a slot, Item01 moves down to before "Renamed")
+        exec("assert(moved == 39, moved)");
+    }
+
+    /// A pass works out at most GUI_UNDRAWN_READS_PER_PASS undrawn listened
+    /// boxes; the rest are worked out in the next passes, and each fires its
+    /// first layout once.
+    #[test]
+    fn undrawn_reads_spread_over_passes() {
+        let per_pass = mech::GUI_UNDRAWN_READS_PER_PASS;
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let pass = || {
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        };
+        let fired = || -> (i64, i64) { lua.load("return count, twice").eval().unwrap() };
+        lua.load(format!(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            count, twice = 0, 0
+            local seen = {{}}
+            for i = 1, {} do
+                local f = Instance.new("Frame", screen)
+                f.Size = UDim2.fromOffset(10, 10)
+                f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                    if seen[f] then twice += 1 end
+                    seen[f] = true
+                    count += 1
+                end)
+            end
+        "#, per_pass + 50)).exec().unwrap();
+        pass();
+        assert_eq!(fired(), (per_pass as i64, 0), "the first pass");
+        pass();
+        assert_eq!(fired(), (per_pass as i64 + 50, 0), "the rest in the next");
+        pass();
+        assert_eq!(fired(), (per_pass as i64 + 50, 0), "each once");
+    }
+
     /// Terrain's chunk triangle index answers rays and swept boxes exactly
     /// as a scan of every triangle in order does (nearest hit, the first
     /// triangle among equal distances; the same candidates in order).
@@ -10025,6 +10359,39 @@ print("corner", f(workspace:Raycast(Vector3.new(-3, 3, 3), Vector3.new(1, -1, -1
             "corner CollideNoQuery 3.464 -0.58,0.58,0.58",
         ] {
             assert!(out.iter().any(|l| l.starts_with(want)), "{want} not in\n{text}");
+        }
+    }
+
+    /// Read-only Terrain calls read the grid the world queries keep decoded
+    /// (not a decode per call): they see this step's pending edits, the
+    /// saved grid after the flush, and a later edit once it is saved.
+    #[test]
+    fn terrain_reads_follow_edits_through_the_shared_grid() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", r#"
+local t = workspace.Terrain
+local R = Region3.new(Vector3.new(0, 0, 0), Vector3.new(4, 4, 4))
+local function at() return t:ReadVoxels(R, 4)[1][1][1].Name end
+print("empty", at())
+t:FillBlock(CFrame.new(2, 2, 2), Vector3.new(4, 4, 4), Enum.Material.Rock)
+print("pending", at())
+task.wait()
+print("saved", at(), at(), tostring(t:WorldToCellPreferSolid(Vector3.new(2, 2, 2))))
+t:FillBlock(CFrame.new(2, 2, 2), Vector3.new(4, 4, 4), Enum.Material.Grass)
+task.wait()
+print("changed", at(), t:ReadVoxelChannels(R, 4, {"SolidMaterial"}).SolidMaterial[1][1][1].Name)
+"#.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
+        for want in ["empty Air", "pending Rock", "saved Rock Rock 0, 0, 0", "changed Grass Grass"] {
+            assert!(out.iter().any(|l| l.starts_with(&format!("{want} "))), "{want} not in {out:?}");
         }
     }
 

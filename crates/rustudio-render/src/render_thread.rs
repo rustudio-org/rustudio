@@ -99,10 +99,12 @@ pub fn is_inline() -> bool {
 /// (here, now, without one).
 pub fn run(job: impl FnOnce() + Send + 'static) {
     if INLINE.load(Ordering::Acquire) {
+        let _p = rustudio_core::bench::scope("render_inline_perform");
         job();
         return;
     }
     let Some(t) = THREAD.as_ref() else {
+        let _p = rustudio_core::bench::scope("render_inline_perform");
         job();
         return;
     };

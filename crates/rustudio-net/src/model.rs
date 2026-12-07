@@ -93,6 +93,11 @@ pub enum PreparedOp {
     Services(Vec<(u64, String)>),
     /// A remote event fired on an instance (`Class.Event` and its args).
     Event { id: u64, name: String, args: Vec<PropValue> },
+    /// The server's streaming progress (`RepOp::StreamInfo`): for the client's
+    /// streaming integrity, nothing in the DataModel.
+    StreamInfo { region: [i32; 3], radius: i32 },
+    /// Streaming regions completed (`RepOp::StreamRegions`).
+    StreamRegions(Vec<[i32; 3]>),
     /// Nothing for the DataModel (the join's start, presence, terrain,
     /// undecoded items).
     Other,
@@ -117,6 +122,8 @@ pub fn prepare(op: RepOp) -> PreparedOp {
         RepOp::NetAsset { key, data } => PreparedOp::NetAsset { key, asset: rbx_types::NetAssetRef::new(data) },
         RepOp::Services(list) => PreparedOp::Services(list),
         RepOp::Event { id, name, args } => PreparedOp::Event { id, name, args },
+        RepOp::StreamInfo { region, radius } => PreparedOp::StreamInfo { region, radius },
+        RepOp::StreamRegions(regions) => PreparedOp::StreamRegions(regions),
         RepOp::JoinDataBegin | RepOp::Presence { .. } | RepOp::Unhandled { .. } | RepOp::Terrain { .. } => PreparedOp::Other,
     }
 }
@@ -402,7 +409,7 @@ impl LiveModel {
                     self.service_instance(id);
                 }
             }
-            PreparedOp::Event { .. } | PreparedOp::Other => {}
+            PreparedOp::Event { .. } | PreparedOp::StreamInfo { .. } | PreparedOp::StreamRegions(_) | PreparedOp::Other => {}
         }
     }
 

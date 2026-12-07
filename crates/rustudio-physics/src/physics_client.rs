@@ -65,8 +65,14 @@ pub struct ClientSim {
     local_unanchored: HashSet<Ref>,
 }
 
+/// Read in place (a missing Anchored is the class default, false): the
+/// client world's first scan asks this of every replicated part.
+fn anchored_inst(i: &rbx_dom_weak::Instance) -> bool {
+    matches!(i.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true)))
+}
+
 fn is_anchored(doc: &Document, r: Ref) -> bool {
-    matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)))
+    doc.dom.get_by_ref(r).is_some_and(anchored_inst)
 }
 
 fn is_local_unanchored(
@@ -76,7 +82,7 @@ fn is_local_unanchored(
     c: Ref,
 ) -> bool {
     c2s.get(&c).is_some_and(|&s| {
-        cd.exists(c) && sd.exists(s) && !is_anchored(cd, c) && is_anchored(sd, s)
+        cd.dom.get_by_ref(c).is_some_and(|i| !anchored_inst(i)) && sd.dom.get_by_ref(s).is_some_and(anchored_inst)
     })
 }
 

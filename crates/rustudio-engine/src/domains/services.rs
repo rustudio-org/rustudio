@@ -2368,6 +2368,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "get_core",
         lua.create_function(|lua, key: Value| crate::runtime::ext::get_core_native(lua, &key))?,
     )?;
+    // Whether Roblox's CoreScripts run in this DataModel (services.luau
+    // LM.GetCore: then an unregistered name fails).
+    rs.set(
+        "core_scripts_running",
+        lua.create_function(|lua, ()| Ok(!world(lua)?.core_scripts.scripts.is_empty()))?,
+    )?;
     rs.set(
         "fire_sync",
         lua.create_function(|lua, args: MultiValue| {
@@ -2406,6 +2412,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 _ => (Level::Info, format!("{text}  —  ")),
             };
             emit(lua, lv, t)
+        })?,
+    )?;
+    // A diagnostic for whoever runs rustudio (stderr), not the game's Output:
+    // what an engine error's own text leaves out (QueryDescendants' selector).
+    rs.set(
+        "diag",
+        lua.create_function(|_, text: String| {
+            eprintln!("rustudio: {text}");
+            Ok(())
         })?,
     )?;
     rs.set(

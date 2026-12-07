@@ -39,16 +39,101 @@ struct RigEdge {
     next: [usize; 2],
 }
 
+/// One rig's pose's working buffers (one set per thread solving rigs).
 #[derive(Default)]
-struct RigPoseScratch {
+struct PoseBufs {
     edges: Vec<RigEdge>,
     placed: rustc_hash::FxHashSet<Ref>,
     queue: VecDeque<(Ref, Xform)>,
+}
+
+/// A rig `pose_rigs_with` poses this frame: its model (its `RigStatic`),
+/// root and the root's CFrame, and whether it was kept as posed
+/// (RUSTUDIO_CJ_CHECK poses those too).
+struct PoseJob {
+    model: Ref,
+    root: Ref,
+    at: Xform,
+    kept: bool,
+}
+
+#[derive(Default)]
+struct RigPoseScratch {
+    bufs: PoseBufs,
+    jobs: Vec<PoseJob>,
     /// The rigs a frame's marks reached (`rig_marks`).
     hit: Vec<Ref>,
     writes: Vec<(Ref, Xform)>,
     /// Per write: from a rig kept as posed (RUSTUDIO_CJ_CHECK only).
     kept: Vec<bool>,
+}
+
+/// Places a rig's unanchored parts from `at` (its root's CFrame) outward
+/// through its joints: each part Part1 = Part0 · C0 · Transform · C1⁻¹ (or
+/// the inverse from the Part1 side), appended to `out` in traversal order.
+/// Reads the document only.
+fn pose_rig(cd: &Document, st: &RigStatic, root: Ref, at: Xform, bufs: &mut PoseBufs, out: &mut Vec<(Ref, Xform)>) {
+    let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
+    bufs.edges.clear();
+    bufs.edges.extend(st.edges.iter().map(|e| {
+        let t = cd.dom.get_by_ref(e.joint).map_or(ident, |joint| joint_transform(joint, ident));
+        RigEdge { parts: e.parts, frames: [compose(&e.c0, &t), e.c1], next: e.next }
+    }));
+    bufs.placed.clear();
+    bufs.placed.insert(root);
+    bufs.queue.clear();
+    bufs.queue.push_back((root, at));
+    while let Some((p, at)) = bufs.queue.pop_front() {
+        let mut link = *st.heads.get(&p).unwrap_or(&usize::MAX);
+        while link != usize::MAX {
+            let edge = &bufs.edges[link / 2];
+            let side = link % 2;
+            link = edge.next[side];
+            let other_side = 1 - side;
+            let other = edge.parts[other_side];
+            // Anchored parts stay anchored for the whole read-only
+            // traversal, so an already tested endpoint needs no revisit.
+            if !bufs.placed.insert(other) || anchored(cd, other) {
+                continue;
+            }
+            let xf = compose(&compose(&at, &edge.frames[side]), &edge.frames[other_side].inverse());
+            bufs.queue.push_back((other, xf));
+            out.push((other, xf));
+        }
+    }
+}
+
+/// The threads rigs are posed on when a frame poses at least
+/// `mech::POSE_PARALLEL_MIN_RIGS` (fewer stay on the calling thread: waking
+/// workers costs more than a few rigs' poses). None on wasm32.
+fn pose_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPool> {
+    if cfg!(target_arch = "wasm32") || rigs < rustudio_core::mech::POSE_PARALLEL_MIN_RIGS {
+        return None;
+    }
+    static POOL: std::sync::LazyLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+        // (RUSTUDIO_POSE_THREADS=1 poses on the calling thread, for comparison.)
+        let want = std::env::var("RUSTUDIO_POSE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(want.unwrap_or(rustudio_core::mech::POSE_THREADS)));
+        if threads == 1 {
+            return None;
+        }
+        rapier3d::rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("rustudio-poses-{i}"))
+            .build()
+            .ok()
+    });
+    POOL.as_ref()
+}
+
+/// A rig's offset in the LOD's frame count (`lod_skips`), from its model,
+/// so rigs posed every n frames spread over those frames.
+fn stagger(model: Ref) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    model.hash(&mut h);
+    h.finish()
 }
 
 /// RUSTUDIO_CJ_CHECK=1: rigs kept as posed are posed anyway and every part
@@ -106,24 +191,34 @@ pub struct ClientJoints {
     /// over the whole map: a third of the rig posing in a large lobby.
     /// Dropped by a sweep (it removes the entries of poses not live).
     last_reads: rustc_hash::FxHashMap<Ref, (u64, Vec<Ref>)>,
-    /// `rig_controllers` as last walked, and whether a tree change since
-    /// then had a Humanoid / AnimationController in it.
+    /// The Humanoids and AnimationControllers under Workspace: walked in
+    /// document order when the document is new (or wholly changed), then
+    /// kept from the tree changes that have one in them (`note_controller`).
     controllers: Vec<Ref>,
+    controller_set: HashSet<Ref>,
     controllers_dirty: bool,
+    /// A tree change had a HumanoidRootPart in it, or a PrimaryPart was
+    /// written: the rigs' roots (`rig_roots`) are looked up again at the
+    /// next pose instead of within 60 frames. A character whose root
+    /// arrived after its Humanoid (or came back after streaming out) was
+    /// left unposed until then: its limbs where the server last put them,
+    /// up to 140 studs from its root for as long as a second after a
+    /// respawn [measured: limb vs joint after the client's solve, three
+    /// 90 s runs in a networked game].
+    roots_dirty: bool,
     /// Per rig: whether its reads are tracked (`posed`), and how often it was
     /// dirty again by its next pose. A rig animating every frame (a test place's
     /// NPCs) gains nothing from tracking and pays for it; after a few dirty
     /// poses in a row it is posed untracked (every frame, as before) for a
     /// while, then tried again.
     tracks: rustc_hash::FxHashMap<Ref, RigTrack>,
-    /// Camera position used to distance-LOD distant animated NPC rigs
-    /// (`wasm32` or multi-window clients whose 3D scene is rendered from the
-    /// server DataModel).
-    cam_pos: Option<glam::Vec3>,
-    /// Distance-LOD mode: `0` = off (full rate), `1` = focused multi-window /
-    /// wasm32 (full within 100 studs, 1/4 at 100..220, 1/8 beyond), `2` =
-    /// unfocused multi-window background client (1/2 within 80 studs, 1/6 beyond).
-    lod_mode: u8,
+    /// The camera the animation LOD measures distances and screen coverage
+    /// from (`set_view`).
+    view: Option<LodView>,
+    /// Which LOD applies to the rigs posed here (`set_lod`).
+    lod: Lod,
+    /// The rig this peer simulates itself (`set_own_root`): never skipped.
+    own_root: Option<Ref>,
     /// Rigs that have been posed at least once (so LOD never leaves a distant rig in T-pose).
     posed_once: HashSet<Ref>,
     /// Joints and parts read by `solve_rest`: when no journal mark touches any
@@ -185,6 +280,9 @@ struct RigStatic {
     reads: Vec<Ref>,
     /// What it was read from (`static_by`).
     keys: Vec<(Ref, StaticRead)>,
+    /// Half the largest side of the box its parts fill in the rest pose
+    /// (`rest_radius`): the sphere the animation LOD measures.
+    radius: f32,
 }
 
 /// `solve_rest`'s joints without their Transforms: per joint with parts,
@@ -217,6 +315,130 @@ struct RigTrack {
     tracked: bool,
     dirty_streak: u8,
     untracked_until: u64,
+}
+
+/// Which distance LOD poses the rigs (`ClientJoints::set_lod`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Lod {
+    /// Every rig every frame (fixed-step runs, the server's rigs: Roblox's
+    /// server never throttles its Animators).
+    #[default]
+    Off,
+    /// Roblox's animation LOD for rigs simulated elsewhere (`lod_stride`).
+    Roblox,
+    /// A multi-window Play's unfocused background client: 1/2 within 80
+    /// studs, 1/6 beyond (estimated: background windows are not watched).
+    Background,
+}
+
+/// The camera an animation LOD measures from (`ClientJoints::set_view`).
+#[derive(Clone, Copy, Debug)]
+pub struct LodView {
+    pub pos: glam::Vec3,
+    /// The camera's rotation (it looks along −Z, +Y up).
+    pub rot: glam::Mat3,
+    /// Vertical field of view, radians.
+    pub fov_y: f32,
+    /// Viewport height / width.
+    pub aspect_hw: f32,
+}
+
+impl LodView {
+    /// Whether a sphere is in the view's frustum (its near and four side
+    /// planes; nothing is too far).
+    fn sees(&self, center: glam::Vec3, radius: f32) -> bool {
+        let p = self.rot.transpose() * (center - self.pos);
+        let (sa, ca) = (self.fov_y * 0.5).sin_cos();
+        let half_x = ((self.fov_y * 0.5).tan() / self.aspect_hw.max(1e-6)).atan();
+        let (sb, cb) = half_x.sin_cos();
+        let planes = [
+            glam::Vec3::new(0.0, -ca, -sa),
+            glam::Vec3::new(0.0, ca, -sa),
+            glam::Vec3::new(-cb, 0.0, -sb),
+            glam::Vec3::new(cb, 0.0, -sb),
+        ];
+        -p.z + radius >= rustudio_core::mech::NEAR && planes.iter().all(|n| n.dot(p) >= -radius)
+    }
+
+    /// The share of the screen a sphere covers, as Roblox's animation LOD
+    /// estimates it: π r² · (height / width) / ((z² − r²) · tan²(fov / 2)),
+    /// z its depth along the view, at most 1 [verified: matches Roblox].
+    fn coverage(&self, center: glam::Vec3, radius: f32) -> f32 {
+        let z = (center - self.pos).dot(-self.rot.z_axis);
+        let r2 = radius * radius;
+        let tan = (self.fov_y * 0.5).tan();
+        let q = (z * z - r2) * tan * tan / r2;
+        if q < 1e-6 {
+            return 1.0;
+        }
+        (self.aspect_hw * std::f32::consts::PI / q).clamp(0.0, 1.0)
+    }
+}
+
+/// How many frames apart a rig simulated elsewhere is posed under Roblox's
+/// animation LOD (1: every frame) [verified: matches Roblox]:
+/// - Its LOD proportion is its squared distance d² from the camera against
+///   the LOD distances L0 and L1 (`mech::ANIM_LOD_DISTANCE`): d² / L0²
+///   inside L0, else 1 + (d² − L0²) / (L1² − L0²).
+/// - In the view, the smaller of that and its screen coverage c measured
+///   the same way: v = 1/c − 1 against `mech::ANIM_LOD_INVERSE_VISIBILITY`.
+///   Out of the view (beyond `mech::ANIM_LOD_OUTSIDE_VIEW_DIST2`) it is 2.
+/// - Clamped to 0..3, a proportion p skips ⌊(p − 1) / 2 · 8⌋ frames
+///   (`mech::ANIM_LOD_MAX_FRAMES_TO_SKIP`); fewer than 2 is every frame.
+/// So a character in view is posed every frame to ~350 studs on a 16:9
+/// screen, every 8th at the farthest; one out of view every 4th.
+/// (Roblox also biases the proportion by up to ±3 when animation runs over
+/// its time budget; that adjustment is not modelled: it is 0 here.)
+pub fn lod_stride(view: &LodView, center: glam::Vec3, radius: f32) -> u64 {
+    use rustudio_core::mech;
+    let ramp = |x: f32, [l0, l1]: [f32; 2]| if x < l0 { x / l0 } else { 1.0 + (x - l0) / (l1 - l0) };
+    let [l0, l1] = mech::ANIM_LOD_DISTANCE;
+    let d2 = (center - view.pos).length_squared();
+    let near = ramp(d2, [l0 * l0, l1 * l1]);
+    let radius = radius.max(1e-3);
+    let p = if !view.sees(center, radius) {
+        if d2 > mech::ANIM_LOD_OUTSIDE_VIEW_DIST2 { 2.0 } else { near }
+    } else {
+        let v = 1.0 / view.coverage(center, radius) - 1.0;
+        near.min(ramp(v, mech::ANIM_LOD_INVERSE_VISIBILITY))
+    };
+    let skip = ((p.clamp(0.0, 3.0) - 1.0) * 0.5 * mech::ANIM_LOD_MAX_FRAMES_TO_SKIP) as i64;
+    if skip < 2 { 1 } else { skip as u64 }
+}
+
+/// Half the largest side of the box a rig's parts fill in the rest pose:
+/// placed outward from its root by C0 · C1⁻¹ alone, as Roblox's LOD takes
+/// half the largest side of the model's box. (From the rest pose, not the
+/// parts' CFrames: a rig's limbs can be far from its root until its first
+/// pose.)
+fn rest_radius(cd: &Document, st: &RigStatic) -> f32 {
+    let half = |p: Ref| match cd.prop_key(p, ukey!("Size")) {
+        Some(Variant::Vector3(s)) => glam::Vec3::new(s.x, s.y, s.z) * 0.5,
+        _ => glam::Vec3::ZERO,
+    };
+    let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
+    let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+    let mut placed: HashSet<Ref> = HashSet::default();
+    let mut queue = VecDeque::from([(st.root, ident)]);
+    placed.insert(st.root);
+    while let Some((p, at)) = queue.pop_front() {
+        let ext = glam::Mat3::from_cols(at.rot.x_axis.abs(), at.rot.y_axis.abs(), at.rot.z_axis.abs()) * half(p);
+        lo = lo.min(at.pos - ext);
+        hi = hi.max(at.pos + ext);
+        let mut link = *st.heads.get(&p).unwrap_or(&usize::MAX);
+        while link != usize::MAX {
+            let edge = &st.edges[link / 2];
+            let side = link % 2;
+            link = edge.next[side];
+            let other = edge.parts[1 - side];
+            if !placed.insert(other) {
+                continue;
+            }
+            let frames = [edge.c0, edge.c1];
+            queue.push_back((other, compose(&compose(&at, &frames[side]), &frames[1 - side].inverse())));
+        }
+    }
+    ((hi - lo).max_element() * 0.5).max(0.0)
 }
 
 fn is_joint(cd: &Document, r: Ref) -> bool {
@@ -303,14 +525,48 @@ fn is_rig_or_joint_mark(m: &doc::Mark) -> bool {
 }
 
 impl ClientJoints {
-    pub fn set_camera_pos(&mut self, pos: glam::Vec3) {
-        self.cam_pos = Some(pos);
+    /// The camera the next solves measure the animation LOD from.
+    pub fn set_view(&mut self, view: Option<LodView>) {
+        self.view = view;
     }
 
-    /// Configures distance-LOD for server-owned rigs (`0` = off, `1` = focused
-    /// multi-window client, `2` = unfocused background multi-window client).
-    pub fn set_lod_mode(&mut self, mode: u8) {
-        self.lod_mode = mode;
+    /// Which distance LOD the rigs posed here get (`Lod`).
+    pub fn set_lod(&mut self, lod: Lod) {
+        self.lod = lod;
+    }
+
+    /// The root of the rig this peer simulates itself (its own character),
+    /// which the LOD never skips: Roblox throttles only Animators whose
+    /// root another peer simulates [verified: matches Roblox].
+    pub fn set_own_root(&mut self, root: Option<Ref>) {
+        self.own_root = root;
+    }
+
+    /// Whether this frame skips posing a rig under the LOD (`Lod`), staggered
+    /// across rigs by their model. A rig is posed the first time it is seen
+    /// whatever the LOD (never left in its rest pose), and in full whenever
+    /// it is posed.
+    fn lod_skips(&mut self, model: Ref, root: Ref, at: glam::Vec3) -> bool {
+        // (wasm32 runs the Roblox LOD whatever was asked: its frames are
+        // short of time.)
+        let lod = if cfg!(target_arch = "wasm32") && self.lod == Lod::Off { Lod::Roblox } else { self.lod };
+        let Some(view) = self.view.filter(|_| lod != Lod::Off && self.own_root != Some(root)) else {
+            return false;
+        };
+        if self.posed_once.insert(model) {
+            return false;
+        }
+        let stride = match lod {
+            Lod::Off => 1,
+            Lod::Roblox => match self.rig_static.get(&model) {
+                Some(st) => lod_stride(&view, at, st.radius),
+                None => 1,
+            },
+            Lod::Background => {
+                if (at - view.pos).length_squared() > 80.0 * 80.0 { 6 } else { 2 }
+            }
+        };
+        stride > 1 && (self.frame + stagger(model)) % stride != 0
     }
 
     /// Places the client-only parts of `cd` (the client's DataModel) from
@@ -374,17 +630,52 @@ impl ClientJoints {
         }
         match marks {
             doc::Marks::Some(list) => {
+                let ws = cd.workspace();
                 for m in list {
-                    if let doc::Mark::Tree(t) = *m {
-                        // (A removed subtree is read from limbo.)
-                        if cd.subtree(t).into_iter().any(|r| cd.class_any(r).is_some_and(|c| is_rig_controller(c.as_str()))) {
-                            self.controllers_dirty = true;
-                            return;
+                    match *m {
+                        doc::Mark::Tree(t) => {
+                            // (A removed subtree is read from limbo.)
+                            for r in cd.subtree(t) {
+                                let Some(i) = cd.instance_any(r) else { continue };
+                                if is_rig_controller(i.class.as_str()) {
+                                    self.note_controller(cd, ws, r);
+                                }
+                                // A rig's root arriving or going (`rig_roots`).
+                                self.roots_dirty |= i.name == "HumanoidRootPart";
+                            }
                         }
+                        doc::Mark::Prop(_, key) => self.roots_dirty |= key == ukey!("PrimaryPart"),
                     }
                 }
             }
             doc::Marks::All => self.controllers_dirty = true,
+        }
+    }
+
+    /// A Humanoid / AnimationController a tree change reached: listed while
+    /// it is under Workspace, dropped when it left. (Walking all of
+    /// Workspace again for each one that streamed in was ~15 ms a time in a
+    /// large streamed game [measured: a recorded drive through a busy streamed
+    /// map, the client's and the server's lists].) New ones are listed last.
+    fn note_controller(&mut self, cd: &Document, ws: Option<Ref>, r: Ref) {
+        let inside = ws.is_some_and(|ws| {
+            let mut cur = cd.dom.get_by_ref(r).map(|i| i.parent());
+            while let Some(p) = cur.filter(|p| p.is_some()) {
+                if p == ws {
+                    return true;
+                }
+                cur = cd.dom.get_by_ref(p).map(|i| i.parent());
+            }
+            false
+        });
+        if inside {
+            if self.controller_set.insert(r) {
+                self.controllers.push(r);
+                self.roots_dirty = true;
+            }
+        } else if self.controller_set.remove(&r) {
+            self.controllers.retain(|c| *c != r);
+            self.roots_dirty = true;
         }
     }
 
@@ -873,6 +1164,7 @@ impl ClientJoints {
             heads: rustc_hash::FxHashMap::default(),
             reads: vec![root],
             keys: Vec::new(),
+            radius: 0.0,
         };
         for &j in joints {
             st.reads.push(j);
@@ -919,11 +1211,13 @@ impl ClientJoints {
         // parts lists them alike (`last_reads`).
         let mut seen = HashSet::default();
         st.reads.retain(|r| seen.insert(*r));
+        st.radius = rest_radius(cd, &st);
         st
     }
 
     /// `rig_structure` for a rig, with what it read registered (`static_by`).
     fn new_rig_structure(&mut self, cd: &Document, model: Ref, root: Ref) -> RigStatic {
+        let _s = rustudio_core::bench::scope("cj_rig_structure");
         let joints = self.rig_joints.get(&model).cloned().unwrap_or_default();
         let st = self.rig_structure(cd, root, &joints);
         for &(r, kind) in &st.keys {
@@ -961,28 +1255,36 @@ impl ClientJoints {
     /// moves. Studio animates NPCs on every peer; without this a server
     /// NPC's limbs stayed in the rest pose on the client.
     fn pose_rigs_with(&mut self, cd: &mut Document, include_rig: impl Fn(Ref, Ref) -> bool) {
-        if self.controllers_dirty || self.frame % 60 == 0 || cd.id != self.doc_id {
-            // The controllers in document order move only by a tree change
-            // that has one in it (`note_rig_trees`); otherwise only the roots
-            // are looked up again (a full walk of a large test place's client Workspace
-            // every 60 frames was ~2% of the Play step).
+        let lists = rustudio_core::bench::scope("cj_rig_lists");
+        if self.controllers_dirty || self.roots_dirty || self.frame % 60 == 0 || cd.id != self.doc_id {
+            // The controllers are kept from the tree changes that have one in
+            // them (`note_rig_trees`); the roots are looked up again at once
+            // when a root came or went, else every 60 frames (a full walk of
+            // a large test place's client Workspace every 60 frames was ~2%
+            // of the Play step).
             if self.controllers_dirty || cd.id != self.doc_id {
                 self.controllers = rig_controllers(cd);
+                self.controller_set = self.controllers.iter().copied().collect();
                 self.controllers_dirty = false;
             } else if check_kept() {
-                let live: Vec<Ref> = self.controllers.iter().copied().filter(|c| cd.dom.get_by_ref(*c).is_some()).collect();
-                if live != rig_controllers(cd) {
+                let live: HashSet<Ref> = self.controllers.iter().copied().filter(|c| cd.dom.get_by_ref(*c).is_some()).collect();
+                let walked: HashSet<Ref> = rig_controllers(cd).into_iter().collect();
+                if live != walked {
                     rustudio_core::bench::add("cj_check_controllers", 0.0, 1);
                     eprintln!("CJ_CHECK rig controllers differ from a walk at frame {}", self.frame);
                 }
             }
             self.rigs = rig_roots(cd, &self.controllers);
+            self.roots_dirty = false;
             if self.tracks.len() > self.rigs.len() * 2 + 64 {
                 self.tracks.clear();
             }
+        } else if check_kept() && self.rigs != rig_roots(cd, &self.controllers) {
+            rustudio_core::bench::add("cj_check_roots", 0.0, 1);
+            eprintln!("CJ_CHECK rig roots differ from a lookup at frame {}", self.frame);
         }
+        drop(lists);
         self.frame += 1;
-        let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
         let mut scratch = std::mem::take(&mut self.pose_scratch);
         let rigs = std::mem::take(&mut self.rigs);
         let (mut kept_count, mut joint_count) = (0u64, 0u64);
@@ -1000,35 +1302,8 @@ impl ClientJoints {
                 continue;
             }
             let Some(at) = cframe(cd, root, ukey!("CFrame")) else { continue };
-            // Distance-LOD distant animated NPC rigs on `wasm32` and on
-            // multi-window clients (whose 3D meshes are rendered from the
-            // server DataModel) so distant mobs don't pose + replicate hundreds
-            // of DOM CFrames into every client every frame.
-            let lod = if cfg!(target_arch = "wasm32") {
-                self.lod_mode.max(1)
-            } else {
-                self.lod_mode
-            };
-            if lod > 0 {
-                if let Some(cam) = self.cam_pos {
-                    if self.posed_once.contains(&model) {
-                        let d2 = (at.pos - cam).length_squared();
-                        let stride: u64 = if lod >= 2 {
-                            if d2 > 80.0 * 80.0 { 6 } else { 2 }
-                        } else if d2 > 220.0 * 220.0 {
-                            8
-                        } else if d2 > 100.0 * 100.0 {
-                            4
-                        } else {
-                            1
-                        };
-                        if stride > 1 && (self.frame + rig_idx as u64) % stride != 0 {
-                            continue;
-                        }
-                    } else {
-                        self.posed_once.insert(model);
-                    }
-                }
+            if self.lod_skips(model, root, at.pos) {
+                continue;
             }
             let kept = self.posed.get(&model).map(|p| p.root) == Some(root);
             if kept {
@@ -1102,24 +1377,10 @@ impl ClientJoints {
                     self.new_rig_structure(cd, model, root)
                 }
             };
-            scratch.edges.clear();
-            for e in &st.edges {
-                let Some(joint) = cd.dom.get_by_ref(e.joint) else {
-                    scratch.edges.clear();
-                    break;
-                };
-                let t = joint_transform(joint, ident);
-                scratch.edges.push(RigEdge { parts: e.parts, frames: [compose(&e.c0, &t), e.c1], next: e.next });
-            }
-            if scratch.edges.len() != st.edges.len() {
+            if st.edges.iter().any(|e| cd.dom.get_by_ref(e.joint).is_none()) {
                 self.rig_static.insert(model, st);
                 self.drop_static(model);
                 st = self.new_rig_structure(cd, model, root);
-                scratch.edges.clear();
-                scratch.edges.extend(st.edges.iter().map(|e| {
-                    let t = cd.dom.get_by_ref(e.joint).map_or(ident, |joint| joint_transform(joint, ident));
-                    RigEdge { parts: e.parts, frames: [compose(&e.c0, &t), e.c1], next: e.next }
-                }));
             }
             joint_count += st.joints as u64;
             if track {
@@ -1166,35 +1427,56 @@ impl ClientJoints {
                     self.read_entries = self.read_live;
                 }
             }
-            scratch.placed.clear();
-            scratch.placed.insert(root);
-            scratch.queue.push_back((root, at));
-            while let Some((p, at)) = scratch.queue.pop_front() {
-                let mut link = *st.heads.get(&p).unwrap_or(&usize::MAX);
-                while link != usize::MAX {
-                    let edge = &scratch.edges[link / 2];
-                    let side = link % 2;
-                    link = edge.next[side];
-                    let other_side = 1 - side;
-                    let other = edge.parts[other_side];
-                    // Anchored parts stay anchored for the whole read-only
-                    // traversal, so an already tested endpoint needs no revisit.
-                    if !scratch.placed.insert(other) || anchored(cd, other) {
-                        continue;
+            self.rig_static.insert(model, st);
+            scratch.jobs.push(PoseJob { model, root, at, kept });
+        }
+        // Each rig's pose reads only the document (its structure, its
+        // joints' Transforms, which parts are anchored) and nothing another
+        // rig's pose writes (the writes land below, after every rig): the
+        // rigs are solved apart, in parallel when there are enough, and
+        // their writes kept in rig order, so the result is the serial one.
+        let jobs = std::mem::take(&mut scratch.jobs);
+        rustudio_core::bench::add("cj_rigs_posed", 0.0, jobs.len() as u64);
+        {
+            let _solve = rustudio_core::bench::scope("cj_rig_solve");
+            let statics = &self.rig_static;
+            let doc: &Document = cd;
+            match pose_pool(jobs.len()) {
+                Some(pool) => {
+                    use rapier3d::rayon::prelude::*;
+                    let solved: Vec<Vec<(Ref, Xform)>> = pool.install(|| {
+                        jobs.par_iter()
+                            .map_init(PoseBufs::default, |bufs, job| {
+                                let mut out = Vec::new();
+                                pose_rig(doc, &statics[&job.model], job.root, job.at, bufs, &mut out);
+                                out
+                            })
+                            .collect()
+                    });
+                    for (job, out) in jobs.iter().zip(solved) {
+                        if check {
+                            scratch.kept.extend(std::iter::repeat_n(job.kept, out.len()));
+                        }
+                        scratch.writes.extend(out);
                     }
-                    let xf = compose(&compose(&at, &edge.frames[side]), &edge.frames[other_side].inverse());
-                    scratch.queue.push_back((other, xf));
-                    scratch.writes.push((other, xf));
-                    if check {
-                        scratch.kept.push(kept);
+                }
+                None => {
+                    for job in &jobs {
+                        let before = scratch.writes.len();
+                        pose_rig(doc, &statics[&job.model], job.root, job.at, &mut scratch.bufs, &mut scratch.writes);
+                        if check {
+                            scratch.kept.extend(std::iter::repeat_n(job.kept, scratch.writes.len() - before));
+                        }
                     }
                 }
             }
-            self.rig_static.insert(model, st);
         }
+        scratch.jobs = jobs;
+        scratch.jobs.clear();
         rustudio_core::bench::add("cj_rigs_kept", 0.0, kept_count);
         rustudio_core::bench::add("cj_rig_joints", 0.0, joint_count);
         rustudio_core::bench::add("cj_rig_writes", 0.0, scratch.writes.len() as u64);
+        let _write = rustudio_core::bench::scope("cj_rig_write");
         let mut kept = std::mem::take(&mut scratch.kept).into_iter();
         for (p, xf) in scratch.writes.drain(..) {
             let cframe = ukey!("CFrame");
@@ -1223,11 +1505,6 @@ impl ClientJoints {
     }
 }
 
-/// Root parts of the animated rigs under Workspace.
-fn find_rigs(cd: &Document) -> Vec<Ref> {
-    rig_roots(cd, &rig_controllers(cd))
-}
-
 fn is_rig_controller(class: &str) -> bool {
     class == "Humanoid" || class == "AnimationController"
 }
@@ -1244,15 +1521,19 @@ fn rig_controllers(cd: &Document) -> Vec<Ref> {
 /// model's PrimaryPart), once each, in the controllers' order.
 fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
     let mut out = Vec::new();
+    let mut seen: HashSet<Ref> = HashSet::default();
     for &c in controllers {
         let Some(i) = cd.dom.get_by_ref(c) else { continue };
         let model = i.parent();
-        let root = cd.find_named(model, "HumanoidRootPart").filter(|r| {
-            cd.dom.get_by_ref(*r).is_some_and(|p| p.parent() == model)
+        // (Its children only: a model without one, an AnimationController
+        // rig's or a controller in Workspace itself, walked all its
+        // descendants for each lookup.)
+        let root = cd.dom.get_by_ref(model).and_then(|m| {
+            m.children().iter().copied().find(|r| cd.dom.get_by_ref(*r).is_some_and(|p| p.name == "HumanoidRootPart"))
         });
         let root = root.or_else(|| part_ref(cd, model, ukey!("PrimaryPart")));
         if let Some(r) = root {
-            if !out.contains(&r) {
+            if seen.insert(r) {
                 out.push(r);
             }
         }
@@ -1535,6 +1816,59 @@ mod tests {
         assert!((pos(hrp) - Vec3::new(10.0, 3.0, 9000.0)).length() < 1e-4);
     }
 
+    /// A character whose root arrives after its Humanoid (a networked
+    /// game's replication, a respawn, the root streaming back in) is posed
+    /// from that root at once. It was left unposed until the rigs' roots
+    /// were looked up again, within 60 frames: its limbs stayed where they
+    /// had been made, up to 140 studs from its root.
+    #[test]
+    fn a_root_arriving_after_its_humanoid_poses_the_rig_at_once() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let humanoid = d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        let mut replicated: rustudio_core::RefMap = [(humanoid, humanoid)].into_iter().collect();
+        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated);
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", at(0.0, 5.0, 100.0)),
+        );
+        let torso = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let joint = d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("C0", at(0.0, -1.0, 0.0))
+                .with_property("Transform", at(0.5, 0.0, 0.0)),
+        );
+        for r in [root, torso, joint] {
+            replicated.insert(r, r);
+        }
+        d.mark_tree(root);
+        d.mark_tree(torso);
+        cj.solve(&mut d, &replicated);
+        let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, torso) - Vec3::new(0.5, 4.0, 100.0)).length() < 1e-4, "torso at {:?}", pos(&d, torso));
+
+        // A new root in place of the old one (the old one's rig is gone).
+        d.dom.destroy(root);
+        d.mark_tree(root);
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", at(0.0, 5.0, -50.0)),
+        );
+        d.dom.get_by_ref_mut(joint).unwrap().properties.insert(ustr("Part0"), Variant::Ref(root));
+        replicated.insert(root, root);
+        d.mark_tree(root);
+        d.mark_prop(joint, ustr("Part0"));
+        cj.solve(&mut d, &replicated);
+        assert!((pos(&d, torso) - Vec3::new(0.5, 4.0, -50.0)).length() < 1e-4, "torso at {:?}", pos(&d, torso));
+    }
+
     /// A rig's kept joints (`RigStatic`) stay what a full read finds: a
     /// Transform poses it again from them, a C1 or an attachment written
     /// reads them again.
@@ -1644,5 +1978,222 @@ mod tests {
         cj.solve(&mut d, &none);
         assert_eq!(pos(&d, body), Vec3::new(1.0, 20.0, -3.0));
         assert_eq!(pos(&d, sight), Vec3::new(1.0, 24.0, -3.0));
+    }
+
+    fn turned(x: f32, y: f32, z: f32, yaw: f32, pitch: f32) -> CFrame {
+        Xform { pos: Vec3::new(x, y, z), rot: glam::Mat3::from_rotation_y(yaw) * glam::Mat3::from_rotation_x(pitch) }.to_cframe()
+    }
+
+    /// A character the server simulates: Humanoid, HumanoidRootPart at
+    /// `root_at`, a Torso and four limbs on Motor6Ds whose Transforms
+    /// depend on `seed`, and an anchored part jointed to a limb (a pose
+    /// never moves it). Returns its root, its joints and its parts.
+    fn character(d: &mut Document, root_at: CFrame, seed: f32) -> (Ref, Vec<Ref>, Vec<Ref>) {
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let part = |d: &mut Document, name: &str, size: Vector3| {
+            d.dom.insert(
+                model,
+                InstanceBuilder::new("Part").with_name(name).with_property("Size", size).with_property("CFrame", at(0.0, 0.0, 0.0)),
+            )
+        };
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Size", Vector3::new(2.0, 2.0, 1.0))
+                .with_property("CFrame", root_at),
+        );
+        let torso = part(d, "Torso", Vector3::new(2.0, 2.0, 1.0));
+        let mut joints = Vec::new();
+        let mut parts = vec![torso];
+        let motor = |d: &mut Document, p0: Ref, p1: Ref, c0: CFrame, c1: CFrame, t: CFrame| {
+            d.dom.insert(
+                p1,
+                InstanceBuilder::new("Motor6D")
+                    .with_property("Part0", p0)
+                    .with_property("Part1", p1)
+                    .with_property("C0", c0)
+                    .with_property("C1", c1)
+                    .with_property("Transform", t),
+            )
+        };
+        joints.push(motor(d, root, torso, at(0.0, 0.0, 0.0), at(0.0, 0.0, 0.0), turned(0.0, 0.0, 0.0, seed, 0.0)));
+        for (i, (name, x, y)) in [("Left Arm", -1.5, 0.5), ("Right Arm", 1.5, 0.5), ("Left Leg", -0.5, -1.0), ("Right Leg", 0.5, -1.0)].into_iter().enumerate() {
+            let limb = part(d, name, Vector3::new(1.0, 2.0, 1.0));
+            let t = turned(0.0, 0.0, 0.0, 0.1 * i as f32, seed * (i as f32 + 1.0));
+            joints.push(motor(d, torso, limb, at(x, y, 0.0), at(0.0, 1.0, 0.0), t));
+            parts.push(limb);
+        }
+        let post = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part").with_property("Anchored", true).with_property("CFrame", at(0.0, -50.0, 0.0)),
+        );
+        d.dom.insert(
+            post,
+            InstanceBuilder::new("Weld").with_property("Part0", parts[1]).with_property("Part1", post).with_property("C0", at(0.0, -1.0, 0.0)),
+        );
+        parts.push(post);
+        (root, joints, parts)
+    }
+
+    fn replicated(d: &Document) -> rustudio_core::RefMap {
+        d.dom.descendants_of(d.dom.root_ref()).map(|i| (i.referent(), i.referent())).collect()
+    }
+
+    /// Forty characters posed at once (on the pose threads) land exactly
+    /// where each one posed alone (on the calling thread) puts it, bit for
+    /// bit, frame after frame as their Transforms change.
+    #[test]
+    fn rigs_posed_in_parallel_match_a_serial_solve() {
+        let count = 40;
+        assert!(count >= rustudio_core::mech::POSE_PARALLEL_MIN_RIGS);
+        let place = |i: usize| turned(i as f32 * 7.0, 3.0, -(i as f32) * 3.0, i as f32 * 0.3, 0.0);
+        let mut all = Document::new_place();
+        let rigs: Vec<_> = (0..count).map(|i| character(&mut all, place(i), i as f32 * 0.05)).collect();
+        let mut alone: Vec<(Document, (Ref, Vec<Ref>, Vec<Ref>))> = (0..count)
+            .map(|i| {
+                let mut d = Document::new_place();
+                let rig = character(&mut d, place(i), i as f32 * 0.05);
+                (d, rig)
+            })
+            .collect();
+        let all_map = replicated(&all);
+        all.mark_all();
+        let mut cj = ClientJoints::default();
+        let mut alone_cj: Vec<ClientJoints> = (0..count).map(|_| ClientJoints::default()).collect();
+        for frame in 0..6 {
+            if frame > 0 {
+                let t = turned(0.0, 0.0, 0.0, 0.2 * frame as f32, -0.1 * frame as f32);
+                for (i, (_, joints, _)) in rigs.iter().enumerate() {
+                    let j = joints[1 + i % 4];
+                    all.dom.get_by_ref_mut(j).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(t));
+                    all.mark_prop(j, ustr("Transform"));
+                    let (d, (_, aj, _)) = &mut alone[i];
+                    let j = aj[1 + i % 4];
+                    d.dom.get_by_ref_mut(j).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(t));
+                    d.mark_prop(j, ustr("Transform"));
+                }
+            }
+            cj.solve(&mut all, &all_map);
+            for (i, (d, (_, _, parts))) in alone.iter_mut().enumerate() {
+                if frame == 0 {
+                    d.mark_all();
+                }
+                let map = replicated(d);
+                alone_cj[i].solve(d, &map);
+                for (k, &p) in parts.iter().enumerate() {
+                    let got = all.dom.get_by_ref(rigs[i].2[k]).unwrap().properties.get(&ustr("CFrame"));
+                    let want = d.dom.get_by_ref(p).unwrap().properties.get(&ustr("CFrame"));
+                    assert_eq!(got, want, "rig {i} part {k} frame {frame}");
+                }
+            }
+        }
+        // (the limbs moved: a pose happened)
+        let limb = cframe(&all, rigs[0].2[1], ukey!("CFrame")).unwrap().pos;
+        assert!(limb.length() > 1.0, "{limb:?}");
+        // (the anchored part stayed)
+        assert_eq!(cframe(&all, rigs[0].2[5], ukey!("CFrame")).unwrap().pos, Vec3::new(0.0, -50.0, 0.0));
+    }
+
+    fn view() -> LodView {
+        LodView { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY, fov_y: 70f32.to_radians(), aspect_hw: 9.0 / 16.0 }
+    }
+
+    /// Roblox's animation LOD rates for a character-sized rig (radius 2.5)
+    /// on a 16:9 screen at the default FieldOfView 70, the camera looking
+    /// along −Z: in view it is posed every frame until its screen coverage
+    /// drops (to ~350 studs), then every n-th frame up to every 8th; out of
+    /// view every 4th, unless the camera is within √10 studs.
+    #[test]
+    fn lod_strides_follow_roblox() {
+        let v = view();
+        let ahead = |d: f32| lod_stride(&v, Vec3::new(0.0, 0.0, -d), 2.5);
+        assert_eq!(ahead(50.0), 1);
+        assert_eq!(ahead(150.0), 1);
+        assert_eq!(ahead(300.0), 1);
+        // 600 studs: coverage 6.3e-5 → 1/c − 1 ≈ 15,970 → proportion 2.66 → every 6th.
+        assert_eq!(ahead(600.0), 6);
+        assert_eq!(ahead(3000.0), 8);
+        let behind = |d: f32| lod_stride(&v, Vec3::new(0.0, 0.0, d), 2.5);
+        assert_eq!(behind(1.0), 1);
+        assert_eq!(behind(50.0), 4);
+        assert_eq!(behind(150.0), 4);
+        // (beside the view's edge, out of it)
+        assert_eq!(lod_stride(&v, Vec3::new(200.0, 0.0, -20.0), 2.5), 4);
+        // A tiny rig in view is measured by distance: the LOD distances
+        // 100 and 200 studs (squared ramp) — every 2nd frame at ~158,
+        // every 4th at 200, every 8th from ~265.
+        let small = |d: f32| lod_stride(&v, Vec3::new(0.0, 0.0, -d), 0.01);
+        assert_eq!(small(100.0), 1);
+        assert_eq!(small(170.0), 2);
+        assert_eq!(small(201.0), 4);
+        assert_eq!(small(300.0), 8);
+    }
+
+    /// A character out of view 50 studs behind the camera, its Transform
+    /// changing every frame, is posed every 4th frame (after its first
+    /// pose); the peer's own character is posed every frame wherever it is.
+    #[test]
+    fn far_rigs_are_posed_at_the_lod_rate() {
+        let posed_frames = |own: bool| {
+            let mut d = Document::new_place();
+            let (root, joints, parts) = character(&mut d, at(0.0, 0.0, 50.0), 0.0);
+            let map = replicated(&d);
+            d.mark_all();
+            let mut cj = ClientJoints::default();
+            cj.set_lod(Lod::Roblox);
+            cj.set_view(Some(view()));
+            cj.set_own_root(own.then_some(root));
+            cj.solve(&mut d, &map);
+            let limb = |d: &Document| cframe(d, parts[1], ukey!("CFrame")).unwrap();
+            let mut last = limb(&d);
+            let mut posed = 0;
+            for frame in 1..=16 {
+                let t = turned(0.0, 0.0, 0.0, 0.0, 0.05 * frame as f32);
+                d.dom.get_by_ref_mut(joints[1]).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(t));
+                d.mark_prop(joints[1], ustr("Transform"));
+                cj.solve(&mut d, &map);
+                let now = limb(&d);
+                if now.pos != last.pos || now.rot != last.rot {
+                    posed += 1;
+                }
+                last = now;
+            }
+            posed
+        };
+        assert_eq!(posed_frames(false), 4);
+        assert_eq!(posed_frames(true), 16);
+    }
+
+    /// Timing of 200 characters' poses with every limb's Transform changing
+    /// each frame (run with --ignored --nocapture; RUSTUDIO_POSE_THREADS=1
+    /// for the calling thread alone).
+    #[test]
+    #[ignore]
+    fn pose_many_rigs_timing() {
+        let mut d = Document::new_place();
+        let rigs: Vec<_> = (0..200).map(|i| character(&mut d, turned(i as f32 * 5.0, 3.0, 0.0, 0.0, 0.0), i as f32 * 0.01)).collect();
+        let map = replicated(&d);
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        cj.solve(&mut d, &map);
+        let mut times = Vec::new();
+        for frame in 0..120 {
+            let t = turned(0.0, 0.0, 0.0, 0.01 * frame as f32, 0.02 * frame as f32);
+            for (_, joints, _) in &rigs {
+                for &j in &joints[1..] {
+                    d.dom.get_by_ref_mut(j).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(t));
+                    d.mark_prop(j, ustr("Transform"));
+                }
+            }
+            let start = std::time::Instant::now();
+            cj.solve(&mut d, &map);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        println!("200 rigs: mean {mean:.3} ms, p50 {:.3}, worst {:.3}", times[60], times[119]);
     }
 }

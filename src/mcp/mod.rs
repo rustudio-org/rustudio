@@ -18,9 +18,10 @@
 //!   and its panel; the settings persist (settings.rs).
 //!
 //! Calls arrive on connection threads and run on the UI thread between
-//! frames (`Editor::mcp_tick`, at the end of every frame): most answer at
-//! once, the rest (yielding Luau, Play, screenshots, loads, waits) are
-//! polled each frame until done.
+//! frames (`Editor::mcp_tick`, at the end of every frame, or from the event
+//! loop while the window is hidden and gets no frames): most answer at once,
+//! the rest (yielding Luau, Play, screenshots, loads, waits) are polled each
+//! tick until done.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
@@ -62,6 +63,16 @@ const ACTIVITY: usize = 200;
 const OUTPUT_KEEP: usize = 20_000;
 /// How long a call waits for the person to allow it.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Cuts `s` to at most `max` bytes on a character boundary and marks the cut.
+/// `String::truncate` panics when the index falls inside a multi-byte character
+/// (Thai, emoji), which tool arguments and results are full of.
+pub(crate) fn clip_text(s: &mut String, max: usize) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+        s.push('…');
+    }
+}
 
 /// One call in the activity log.
 pub struct Activity {
@@ -623,10 +634,7 @@ impl Mcp {
         let id = self.next_id;
         self.next_id += 1;
         let mut args = job.args.to_string();
-        if args.len() > 300 {
-            args.truncate(300);
-            args.push('…');
-        }
+        clip_text(&mut args, 300);
         self.activity.push_front(Activity {
             id,
             at: chrono::Local::now().format("%H:%M:%S").to_string(),
@@ -646,10 +654,7 @@ impl Mcp {
         if let Some(a) = self.activity.iter_mut().find(|a| a.id == id) {
             a.ok = Some(!r.is_error);
             let mut s = r.summary();
-            if s.len() > 2000 {
-                s.truncate(2000);
-                s.push('…');
-            }
+            clip_text(&mut s, 2000);
             a.result = s;
             a.ms = Some(a.started.elapsed().as_millis());
         }
@@ -658,6 +663,11 @@ impl Mcp {
     pub(crate) fn next_eval_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Calls still running or waiting for the person to allow them.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.pending.is_empty() || !self.confirm.is_empty()
     }
 }
 
@@ -892,6 +902,26 @@ mod tests {
 
     fn line(at: &str, text: &str) -> LogLine {
         LogLine { at: at.into(), level: Level::Info, text: text.into() }
+    }
+
+    #[test]
+    fn clip_text_keeps_char_boundaries() {
+        // Thai is three bytes: 2000 falls inside the 667th character.
+        let mut thai = "ก".repeat(1000);
+        clip_text(&mut thai, 2000);
+        assert_eq!(thai.chars().count(), 667);
+        assert!(thai.ends_with('…'));
+
+        // Emoji are four bytes: 401 falls inside the 101st.
+        let mut emoji = "😀".repeat(101);
+        clip_text(&mut emoji, 401);
+        assert_eq!(emoji.chars().count(), 101);
+        assert!(emoji.ends_with('…'));
+
+        // Fits: untouched, no ellipsis.
+        let mut short = "สวัสดี".to_string();
+        clip_text(&mut short, 300);
+        assert_eq!(short, "สวัสดี");
     }
 
     #[test]

@@ -789,9 +789,12 @@ impl Game {
     /// anchored Humanoid rigs (everything not driven by dynamic NPC / player
     /// Humanoid physics) so server scripts read animated Part.CFrames as in Studio.
     pub(super) fn server_pose_rigs(&mut self) {
-        let cam_pos = self.cam.pos;
+        // (The server's rigs get no LOD: Roblox's server throttles no
+        // Animator. The view is still wasm32's, `ClientJoints::set_lod`.)
+        let view = self.lod_view();
         let Some(s) = self.play.as_mut() else { return };
-        s.server_joints.set_camera_pos(cam_pos);
+        s.server_joints.set_view(view);
+        s.server_joints.set_lod(rustudio_physics::client_joints::Lod::Off);
         let mut skip: rustc_hash::FxHashSet<Ref> = s.npcs.by_model.keys().copied().collect();
         skip.extend(s.all_player_character_models());
         s.server_joints.solve_server_rigs(&mut self.doc, &skip);

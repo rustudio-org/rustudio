@@ -1122,25 +1122,39 @@
    "source": "Humanoid:MoveTo docs"
   },
   {
-   "name": "explosion push",
+   "name": "explosion blast radius max",
    "group": "game",
-   "value": 0.0004,
-   "unit": "studs/s per (BlastPressure/mass)",
-   "estimated": true
+   "value": 100,
+   "unit": "studs",
+   "source": "Roblox Studio 0.746 Explosion::setBlastRadius"
   },
   {
-   "name": "explosion max speed",
+   "name": "explosion impulse scale",
    "group": "game",
-   "value": 150,
-   "unit": "studs/s",
-   "estimated": true
+   "value": 0.00021929825,
+   "unit": "1/4560 (impulse = dir * r^2 * BlastPressure / 4560)",
+   "source": "Roblox Studio 0.746 Explosion blast impulse"
   },
   {
-   "name": "explosion flash",
+   "name": "explosion angular impulse factor",
    "group": "game",
-   "value": 0.6,
-   "unit": "s",
-   "estimated": true
+   "value": 0.5,
+   "unit": "x (torque impulse = linearImpulse * 0.5 * primRadius)",
+   "source": "Roblox Studio 0.746 Explosion blast torque"
+  },
+  {
+   "name": "explosion max part radius ratio",
+   "group": "game",
+   "value": 2,
+   "unit": "x BlastRadius (parts with primRadius >= 2 * BlastRadius are skipped)",
+   "source": "Roblox Studio 0.746 Explosion blast filter"
+  },
+  {
+   "name": "explosion lifetime base",
+   "group": "game",
+   "value": 3,
+   "unit": "s ((r >= 1 ? 3 - 1/r : 3) / max(TimeScale, 0.01))",
+   "source": "Roblox Studio 0.746 Explosion auto-cleanup"
   },
   {
    "name": "chat line time",
@@ -2590,6 +2604,62 @@
    "value": [-25, 25],
    "unit": "studs/s",
    "source": "Roblox Studio 0.746 Smoke::getRiseVelocity / setRiseVelocity"
+  },
+  {
+   "name": "replication apply healthy share",
+   "group": "replication",
+   "value": 15,
+   "unit": "% of frame",
+   "source": "matches Roblox, DFInt ClientPacketHealthyAllocationPercent"
+  },
+  {
+   "name": "replication apply healthy minimum",
+   "group": "replication",
+   "value": 1.6,
+   "unit": "ms",
+   "source": "DFInt ClientPacketMinMicroseconds 1600"
+  },
+  {
+   "name": "replication apply frame cap",
+   "group": "replication",
+   "value": 48,
+   "unit": "ms",
+   "source": "DFInt ClientPacketMaxFrameMicroseconds 48000"
+  },
+  {
+   "name": "replication apply overrun",
+   "group": "replication",
+   "value": 0.5,
+   "unit": "ms",
+   "source": "DFInt ClientPacketExcessMicroseconds 500"
+  },
+  {
+   "name": "replication apply catch-up delay",
+   "group": "replication",
+   "value": 100,
+   "unit": "ms",
+   "source": "DFInt ClientPacketMaxDelayMs"
+  },
+  {
+   "name": "replication apply unhealthy limit",
+   "group": "replication",
+   "value": 300,
+   "unit": "ms/s",
+   "source": "DFInt ClientPacketHealthyMsPerSecondLimit (a 0.3 s bucket draining over 2 s)"
+  },
+  {
+   "name": "replication apply catch-up end",
+   "group": "replication",
+   "value": 750,
+   "unit": "ms/s",
+   "source": "DFInt ClientPacketUnhealthyContEscMsPerSecond (a 0.75 s bucket draining over 2 s)"
+  },
+  {
+   "name": "replication apply catch-up maximum",
+   "group": "replication",
+   "value": 83.3,
+   "unit": "ms",
+   "source": "min(min(waiting, 5) x max(steps, 1), DFInt MaxProcessPacketsJobScaling 10) x 1/120 s"
   }
  ]
 }

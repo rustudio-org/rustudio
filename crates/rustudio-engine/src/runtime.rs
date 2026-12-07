@@ -393,6 +393,8 @@ pub struct World {
     // Indexed by owner so collecting an unrelated instance takes one lookup.
     prop_ref_edges: HashMap<Ref, Vec<(rbx_dom_weak::Ustr, Ref)>>,
     pub prop_ref_counts: HashMap<Ref, usize>,
+    /// Camera → the ViewportFrames showing it (`mirror_vf_camera`).
+    vf_cameras: HashMap<Ref, Vec<Ref>>,
     /// Roblox's CoreScripts and CorePackages put in this DataModel
     /// (`Runtime::start_core_scripts`): the modules' bytecode by instance
     /// and the CoreScripts by name.
@@ -1011,6 +1013,7 @@ impl World {
             gc_queue: Vec::new(),
             prop_ref_edges: HashMap::new(),
             prop_ref_counts: HashMap::new(),
+            vf_cameras: HashMap::new(),
             core_scripts: Default::default(),
             step_physics: HashMap::new(),
             requests: Default::default(),
@@ -1295,6 +1298,11 @@ impl UserData for $ty {
         });
     }
 
+    // No __eq [verified: matches Roblox: an Instance's metatable has
+    // __index, __newindex, __namecall, __tostring and no __eq]. Each
+    // instance has one Lua value (`inst_value` interns it), so `==` and
+    // table.find compare identities in the VM; an __eq made every
+    // comparison of two different instances a call into Rust.
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
             Ok(world(lua)?
@@ -1303,9 +1311,6 @@ impl UserData for $ty {
                 .get_by_ref(this.0)
                 .map(|i| i.name.clone())
                 .unwrap_or_default())
-        });
-        m.add_meta_method(MetaMethod::Eq, |_, this, o: Value| {
-            Ok(opt_inst(&o) == Some(this.0))
         });
     }
 }
@@ -2846,10 +2851,66 @@ fn store_in_place(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, value: &Varian
     };
     *slot = value.clone();
     d.mark_prop(r, key);
+    mirror_vf_camera(w, r, key.as_str());
     if w.side == Side::Server && w.has_peer {
         w.record(RepOp::Prop(r, key.as_str().to_string()));
     }
     true
+}
+
+/// Keeps a ViewportFrame's `CameraCFrame` / `CameraFieldOfView` (radians)
+/// a copy of its CurrentCamera's CFrame and FieldOfView, as Roblox does
+/// (gui.rs `vf_camera` has the evidence): after its CurrentCamera is set
+/// (nil: the identity CFrame and 70°) and after that camera's CFrame or
+/// FieldOfView changes. The frame draws from them when the camera is not
+/// in the drawn document: a Camera no instance parents (a script's
+/// `Instance.new("Camera")` only set as CurrentCamera) never is.
+fn mirror_vf_camera(w: &mut World, r: Ref, name: &str) {
+    let class = w.d().class_of(r);
+    let frames: Vec<Ref> = match (name, class.as_deref()) {
+        ("CurrentCamera", Some("ViewportFrame")) => {
+            for list in w.vf_cameras.values_mut() {
+                list.retain(|f| *f != r);
+            }
+            w.vf_cameras.retain(|_, list| !list.is_empty());
+            if let Some(Variant::Ref(c)) = w.d().prop(r, "CurrentCamera") {
+                if c.is_some() {
+                    w.vf_cameras.entry(c).or_default().push(r);
+                }
+            }
+            vec![r]
+        }
+        ("CFrame" | "FieldOfView", Some("Camera")) => match w.vf_cameras.get(&r) {
+            Some(list) => list.clone(),
+            None => return,
+        },
+        _ => return,
+    };
+    for f in frames {
+        let cam = match w.d().prop(f, "CurrentCamera") {
+            Some(Variant::Ref(c)) if w.d().exists(c) => Some(c),
+            _ => None,
+        };
+        let cf = cam.and_then(|c| match w.d().prop(c, "CFrame") {
+            Some(Variant::CFrame(cf)) => Some(cf),
+            _ => None,
+        });
+        let cf = cf.unwrap_or_else(|| rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0),
+            rbx_dom_weak::types::Matrix3::identity(),
+        ));
+        let fov = match cam.and_then(|c| w.d().prop(c, "FieldOfView")) {
+            Some(Variant::Float32(f)) => f,
+            _ => 70.0,
+        };
+        let d = w.dm();
+        if let Some(i) = d.dom.get_by_ref_mut(f) {
+            i.properties.insert(ustr("CameraCFrame"), Variant::CFrame(cf));
+            i.properties.insert(ustr("CameraFieldOfView"), Variant::Float32(fov.to_radians()));
+        }
+        d.mark_prop(f, ustr("CameraCFrame"));
+        d.mark_prop(f, ustr("CameraFieldOfView"));
+    }
 }
 
 /// `inst.key = value` from a script (the Instance `__newindex`): the
@@ -3113,6 +3174,50 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
         };
         return Ok(Some(LVector3(v).into_value()));
     }
+    if doc::is_a(class, "GuiBase3d") {
+        match key {
+            "Color" => {
+                let rgb = match world(lua)?.d().prop(r, "Color3") {
+                    Some(Variant::Color3(c)) => {
+                        let c = Color3uint8::from(c);
+                        [c.r, c.g, c.b]
+                    }
+                    Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+                    _ => match world(lua)?.d().prop(r, "Color") {
+                        Some(Variant::BrickColor(b)) => {
+                            let c = b.to_color3uint8();
+                            [c.r, c.g, c.b]
+                        }
+                        _ => [13, 105, 172],
+                    },
+                };
+                return Ok(Some(Value::UserData(
+                    lua.create_userdata(LBrickColor(nearest_brick(rgb)))?,
+                )));
+            }
+            "Color3" => {
+                let c = match world(lua)?.d().prop(r, "Color3") {
+                    Some(Variant::Color3(c)) => Some([c.r, c.g, c.b]),
+                    Some(Variant::Color3uint8(c)) => {
+                        Some([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0])
+                    }
+                    _ => match world(lua)?.d().prop(r, "Color") {
+                        Some(Variant::BrickColor(b)) => {
+                            let u = b.to_color3uint8();
+                            Some([u.r as f32 / 255.0, u.g as f32 / 255.0, u.b as f32 / 255.0])
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some([cr, cg, cb]) = c {
+                    return Ok(Some(Value::UserData(
+                        lua.create_userdata(LColor3([cr, cg, cb]))?,
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
     if doc::is_a(class, "BasePart") {
         match key {
             "Position" | "Orientation" | "Rotation" => {
@@ -3356,14 +3461,17 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
             w.record(RepOp::Parent(r));
         }
         w.dm().mark_tree(r);
-        // An Explosion going into the Workspace goes off.
-        if w.d().class_of(r).is_some_and(|c| c == "Explosion")
-            && w.d().workspace().is_some_and(|ws| w.d().is_ancestor(ws, r))
-        {
-            w.requests.explosions.push(r);
-        }
         w.structure_changed = true;
         let descendants: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+        // An Explosion entering Workspace (directly or via an ancestor) detonates
+        // on the next step (`descendants_of(r)` already includes `r` itself).
+        if enters_ws {
+            for &cand in &descendants {
+                if w.d().class_of(cand).is_some_and(|c| c == "Explosion") {
+                    w.requests.explosions.push(cand);
+                }
+            }
+        }
         // Scripts arriving where they run start (next dispatch), as in Roblox.
         if new_parent.is_some() {
             w.queue_subtree_scripts(&descendants);
@@ -3906,7 +4014,8 @@ pub fn fire_parent_signals_opts(
     for d in ancestry {
         w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
     }
-    Ok(())
+    drop(w);
+    domains::players_chat::team_link_after_parent(lua, r, old, new_parent)
 }
 
 /// UICorner's per-corner radii (API dump): top left, top right, bottom
@@ -4076,11 +4185,21 @@ fn store_prop_in_world(
     }
     if changed {
         w.dm().mark_prop(r, key);
+        mirror_vf_camera(&mut w, r, name);
         // (The record only when a peer takes it: no name copied per write
         // on a client or in Edit.)
         if w.side == Side::Server && w.has_peer {
             w.record(RepOp::Prop(r, name.to_string()));
         }
+        // Updating Tool.Grip (or GripPos / GripForward / GripRight / GripUp)
+        // while a Tool is equipped updates its live RightGrip Weld's C1 so
+        // physics, client_joints, and remote clients see the new grip pose
+        // (Pizza eating, Bloxy Cola drinking, Sword lunge, Magic Carpet).
+        let right_grip = if name == "Grip" && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool")) {
+            crate::tool_grip::right_grip_of(w.d(), r)
+        } else {
+            None
+        };
         if matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
             weld_rejoined(&mut w, r);
         }
@@ -4098,16 +4217,30 @@ fn store_prop_in_world(
         // A part's Size changes its mass: Studio fires Changed for Size,
         // then AssemblyMass, then Mass (checks/plugins/services/captures/
         // misc2.txt `part.size.changed`).
-        let class = if name == "Size" || name == "Value" { w.d().class_of(r) } else { None };
+        let class = if matches!(name, "Size" | "Value" | "TeamColor" | "Neutral") { w.d().class_of(r) } else { None };
         let mass_changed = name == "Size" && class.is_some_and(|c| doc::is_a(&c, "BasePart"));
+        // A Player's TeamColor / Neutral or a Team's TeamColor moves players
+        // between teams once Changed for it is queued (as in Roblox).
+        let team_link = matches!(name, "TeamColor" | "Neutral") && class.is_some_and(|c| c == "Player" || c == "Team");
         // Nobody listening to this instance or to game.ItemChanged
         // (services' on_fire), telemetry off: both fires below would do nothing.
         if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
+            if let Some(rg) = right_grip {
+                store_prop_in_world(lua, w, rg, ustr("C1"), v, pose_joints)?;
+            } else {
+                drop(w);
+            }
+            if let (true, Some(c)) = (team_link, class) {
+                domains::players_chat::team_link_after_store(lua, r, c.as_str(), name)?;
+            }
             return Ok(());
         }
         // Changed's argument: the property name, or a ValueBase's new value.
         let value_changed = name == "Value" && class.is_some_and(|c| doc::is_a(&c, "ValueBase"));
         drop(w);
+        if let Some(rg) = right_grip {
+            store_prop_in_world(lua, world(lua)?, rg, ustr("C1"), v.clone(), pose_joints)?;
+        }
         let pname = if value_changed {
             variant_to_lua(lua, &v, None)?
         } else {
@@ -4121,6 +4254,10 @@ fn store_prop_in_world(
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
                 w.fire(r, &format!("Changed:{k}"), vec![]);
             }
+        }
+        drop(w);
+        if let (true, Some(c)) = (team_link, class) {
+            domains::players_chat::team_link_after_store(lua, r, c.as_str(), name)?;
         }
     }
     Ok(())
@@ -4730,6 +4867,18 @@ fn newindex_routed(
             }
             _ => {}
         }
+    }
+    if doc::is_a(class, "GuiBase3d") && key == "Color" {
+        let b = opt_ud::<LBrickColor>(&value)
+            .ok_or_else(|| bad_assign(key, "BrickColor", &value))?;
+        let u = b.0.to_color3uint8();
+        let c3 = rbx_dom_weak::types::Color3::new(
+            u.r as f32 / 255.0,
+            u.g as f32 / 255.0,
+            u.b as f32 / 255.0,
+        );
+        store_prop(lua, r, "Color", Variant::BrickColor(b.0))?;
+        return store_prop(lua, r, "Color3", Variant::Color3(c3));
     }
     let Some(info) = rt.set else {
         if let Some(cap) = capitalized(key)
@@ -6818,18 +6967,11 @@ end
 function Signal:Connect(fn) return connect(self, fn, false) end
 function Signal:Once(fn) return connect(self, fn, true) end
 Signal.connect = Signal.Connect
--- The calling script (level 3: past this function and the named C method
--- function, cmeta) must sit under an Actor; checked before anything else.
-local getfenv, rawget_, typeof_ = getfenv, rawget, typeof
-local function under_actor(level)
-    local ok, env = pcall(getfenv, level + 1)
-    local s = ok and type(env) == "table" and env.script
-    if typeof_(s) ~= "Instance" then return false end
-    local ok2, a = pcall(function() return s:FindFirstAncestorWhichIsA("Actor") end)
-    return ok2 and a ~= nil
-end
+-- ConnectParallel needs a caller running in an Actor's VM (globals_parity.rs
+-- actor_vm): a script under an Actor, or a module one of them required
+-- (which may sit anywhere); checked before anything else.
 function Signal:ConnectParallel(fn)
-    if not under_actor(2) then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    if not __rs_caller_vm() then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
     return connect(self, fn, false)
 end
 function Signal:Wait()
@@ -6872,6 +7014,8 @@ end
 
 -- One module cache per identity: a command-bar require (identity 1) must
 -- not hand game scripts its result, and Studio runs the module again.
+-- These are the main VM's; an Actor's VM has its own (globals_parity.rs
+-- actor_vm), where a module runs again.
 local loaded_by, loading_by = {}, {}
 local req_parent = {}
 local asset_modules, asset_loading = {}, {}
@@ -6962,10 +7106,13 @@ local function require_impl(m, script)
         error("Attempted to call require with invalid argument(s).", 0)
     end
     local ident = rs_identity()
-    local loaded, loading = loaded_by[ident], loading_by[ident]
+    local vm = __rs_caller_vm()
+    local by, loading_of = loaded_by, loading_by
+    if vm then by, loading_of = vm.loaded_by, vm.loading_by end
+    local loaded, loading = by[ident], loading_of[ident]
     if not loaded then
         loaded, loading = {}, {}
-        loaded_by[ident], loading_by[ident] = loaded, loading
+        by[ident], loading_of[ident] = loaded, loading
     end
     local v = loaded[m]
     if v == FAILED then error("Requested module experienced an error while loading", 0) end
@@ -6973,6 +7120,12 @@ local function require_impl(m, script)
     if loading[m] then
         -- Another script is still loading it (the module yielded): wait for
         -- that, like Roblox. Walk req_parent to detect direct or indirect cycles.
+        -- Roblox checks only that: its cycle check walks the requires running
+        -- on the caller's own stack, and a caller of a module still loading
+        -- elsewhere joins its waiters and yields, with no check of what that
+        -- load waits on: two threads each waiting on the other's module wait
+        -- for ever there too [verified: matches Roblox; inferred: the entry
+        -- is popped when the module's run returns, finished or yielded].
         local cur = running()
         while cur do
             if cur == loading[m] then error("Requested module was required recursively", 0) end
@@ -6983,7 +7136,7 @@ local function require_impl(m, script)
         if v ~= nil and v ~= FAILED then return (if v == NIL_RESULT then nil else v) end
         error("Requested module experienced an error while loading", 0)
     end
-    local f = rs_load_module(m)
+    local f = rs_load_module(m, vm)
     local done, ok, ret_n, ret_val, mod_tb = false, false, 0, nil, nil
     local loader
     loader = rs_module_thread(m, function()
@@ -7203,12 +7356,17 @@ fn thread_arg(lua: &Lua, v: Option<Value>, what: &str) -> mlua::Result<Thread> {
 
 /// Luau feature flags Roblox ships on. The compiler flags reuse a dead
 /// local's register (Luau 745); without them a big script like Place A'
-/// Weapons client fails with "Out of local registers". Flags are global and
-/// must be set before any VM exists or compiles, so this runs once.
+/// Weapons client fails with "Out of local registers".
+/// LuauTableFindImprovement: table.find scans the array part in one tight
+/// loop when the value has no __eq (an Instance, a number, a string)
+/// instead of a lookup and a generic comparison per element, and table
+/// lookups compare keys by tag [verified: Roblox's client settings turn it
+/// on]. Flags are global and must be set before any VM exists or compiles,
+/// so this runs once.
 pub fn luau_flags() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        for f in ["LuauCompileReuseLocalRegs", "LuauCompileReuseLowersLimit"] {
+        for f in ["LuauCompileReuseLocalRegs", "LuauCompileReuseLowersLimit", "LuauTableFindImprovement"] {
             if Lua::set_fflag(f, true).is_err() {
                 eprintln!("rustudio: Luau flag {f} missing");
             }
@@ -7788,9 +7946,8 @@ impl Runtime {
                 })
             },
         )?;
-        let rs_load_module = lua.create_function(|lua, m: LInst| {
-            let shared: Table = lua.named_registry_value("rustudio_shared")?;
-            compile_script(lua, m.0, &shared)
+        let rs_load_module = lua.create_function(|lua, (m, vm): (LInst, Option<Table>)| {
+            compile_script(lua, m.0, vm.as_ref())
         })?;
         let rs_index = lua.create_function(|lua, (this, key, atom): (LInst, mlua::LuaString, Option<i32>)| {
             let key = key.to_str()?;
@@ -8556,7 +8713,23 @@ impl Runtime {
             }
             return;
         }
-        let started = compile_script(lua, r, &self.shared)
+        // A script under an Actor runs in that Actor's VM
+        // (globals_parity::actor_vm).
+        let actor = world(lua).ok().and_then(|w| {
+            let d = w.d();
+            let mut cur = d.dom.get_by_ref(r)?.parent();
+            while let Some(i) = d.dom.get_by_ref(cur) {
+                if i.class == "Actor" {
+                    return Some(cur);
+                }
+                cur = i.parent();
+            }
+            None
+        });
+        let started = actor
+            .map(|a| crate::globals_parity::actor_vm(lua, a))
+            .transpose()
+            .and_then(|vm| compile_script(lua, r, vm.as_ref()))
             .and_then(|f| domains::assets_cloud::scene::create_thread(lua, f))
             .inspect(|th| {
                 security::set(th, ident);
@@ -9229,6 +9402,7 @@ impl Runtime {
             }
             drop(_sc);
             let _sc = rustudio_core::bench::scope("dis_events");
+            rustudio_core::bench::add("count: dis_events_n", events.len() as f64, 1);
             for (r, name, args, seq, depth) in events {
                 if name.starts_with('\0') {
                     domains::anim::run_hook(lua, &name, &args);
@@ -9650,8 +9824,9 @@ fn native_drain(lua: &Lua) {
     }
 }
 
-/// Compiles a script's Source with `script` bound in its own environment.
-fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
+/// Compiles a script's Source with `script` bound in its own environment,
+/// in Luau VM `vm` (`globals_parity::actor_vm`; None: the main one).
+fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Function> {
     let (source, name, core) = {
         let w = world(lua)?;
         let src = match w.d().prop(r, "Source") {
@@ -9668,8 +9843,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     // public globals) and flagged safe for Luau's fast paths (fastcall
     // builtins, pairs/ipairs loops, pcall), as Roblox's sandboxed script
     // envs are; Luau clears it itself if the script calls getfenv/setfenv.
-    let _ = shared;
-    let env = crate::globals_parity::new_env(lua, Some(inst_value(lua, r)?))?;
+    let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), vm)?;
     // A Script inside a loaded plugin's tree also gets `plugin`.
     domains::script_env(lua, r, &env)?;
     // A module from Studio's data model patch (CorePackages, RobloxGui's
@@ -10186,6 +10360,23 @@ impl Runtime {
     /// Replication: sets a property as the server did (fires Changed here).
     pub fn apply_prop(&self, r: Ref, name: &str, v: Variant) {
         self.apply_prop_opts(r, name, v, true)
+    }
+
+    /// A server's side of a property its client sent (the owner's Humanoid
+    /// MoveDirection, its Player.GameplayPaused…): stored with Changed as
+    /// `apply_prop` does, and not queued back to that client, as a Roblox
+    /// replicator never echoes a peer's own change to it (the client keeps
+    /// its newer value instead of having it overwritten a frame later).
+    pub fn apply_prop_from_client(&self, r: Ref, name: &str, v: Variant) {
+        let before = self.world_mut().map_or(0, |w| w.rep.len());
+        self.apply_prop(r, name, v);
+        if let Some(mut w) = self.world_mut() {
+            let mut i = 0;
+            w.rep.retain(|op| {
+                i += 1;
+                i <= before || !matches!(op, RepOp::Prop(x, n) if *x == r && n.as_str() == name)
+            });
+        }
     }
 
     /// A replicated Ref property whose target was still in flight when the
@@ -10775,6 +10966,27 @@ mod tests {
         "#);
         assert!(out.iter().any(|(_, s)| s.starts_with("V2 2, 3")), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("V3 2, 3, 4")), "{out:?}");
+    }
+
+    /// Instances compare by identity, with no __eq in their metatable (as
+    /// Roblox's): one Lua value per instance, so `==`, rawequal and
+    /// table.find agree, and a different instance is never equal.
+    #[test]
+    fn instances_compare_by_identity_without_eq() {
+        let out = run(r#"
+            local a, b = Instance.new("Folder"), Instance.new("Folder")
+            a.Parent = workspace
+            local list = {b, workspace, a}
+            print("EQ", a == workspace:FindFirstChild("Folder"), rawequal(game.Workspace, workspace), a == b, a ~= b)
+            print("FIND", table.find(list, a), table.find(list, game:GetService("Workspace")), table.find(list, Instance.new("Folder")))
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("EQ true true false true ")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("FIND 3 2 nil ")), "{out:?}");
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let ws: mlua::AnyUserData = rt.lua.load("return workspace").eval().unwrap();
+        assert!(ws.metatable().unwrap().get::<Value>("__eq").unwrap().is_nil());
     }
 
     /// Vector3 methods called as `v:M(...)` (dtmeta's namecall fast path)
@@ -12055,6 +12267,110 @@ mod legacy_tests {
         );
     }
 
+    /// Scripts under an Actor run in a VM of their own: its `_G` and
+    /// `shared`, and its own run of each module they require (and the
+    /// modules those require), shared by the Actor's scripts.
+    #[test]
+    fn actor_scripts_have_their_own_vm() {
+        let module = |name: &str, src: &str| {
+            InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", src.to_string())
+        };
+        let script = |name: &str, src: &str| {
+            InstanceBuilder::new("Script").with_name(name).with_property("Source", src.to_string())
+        };
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        d.dom.insert(
+            sss,
+            module("L", "shared.loads = (shared.loads or 0) + 1\n\
+                local par = pcall(function() game.Changed:ConnectParallel(function() end) end)\n\
+                return { n = shared.loads, main = shared.Main, inner = require(script.Inner), par = par }")
+                .with_child(module("Inner", "return { main = shared.Main }")),
+        );
+        let main = d.dom.insert(
+            sss,
+            script("Main", "shared.Main = true; _G.g = 1\n\
+                local m = require(script.Parent.L)\n\
+                shared.mainmod = m\n\
+                print('main', m.n, m.main, m.inner.main, m.par)"),
+        );
+        let actor = d.dom.insert(sss, InstanceBuilder::new("Actor").with_name("A"));
+        let x = d.dom.insert(
+            actor,
+            script("X", "local m = require(game.ServerScriptService.L)\n\
+                print('actor', m.n, m.main, m.inner.main, _G.g, shared.mainmod, script:GetActor() == script.Parent, m.par)"),
+        );
+        let y = d.dom.insert(actor, script("Y", "local m = require(game.ServerScriptService.L)\nprint('same', m.n, shared.loads)"));
+        // A main-VM script asking after the Actor loaded it, from a
+        // spawned thread: the main VM's result.
+        let z = d.dom.insert(
+            sss,
+            script("Z", "task.spawn(function() local m = require(script.Parent.L) print('mainagain', m.n, m == shared.mainmod) end)"),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        for s in [main, x, y, z] {
+            rt.run_script(s);
+        }
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        let text: Vec<&str> = out.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(text.iter().any(|t| t.starts_with("main 1 true true false")), "{text:?}");
+        assert!(text.iter().any(|t| t.starts_with("actor 1 nil nil nil nil true true")), "{text:?}");
+        assert!(text.iter().any(|t| t.starts_with("mainagain 1 true")), "{text:?}");
+        assert!(text.iter().any(|t| t.starts_with("same 1 1")), "{text:?}");
+    }
+
+    /// A ViewportFrame keeps a copy of its CurrentCamera's view, also for a
+    /// Camera nothing parents, kept up as the camera changes and reset when
+    /// the frame loses it (`mirror_vf_camera`).
+    #[test]
+    fn viewport_frames_copy_their_cameras_view() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property("Source", r#"
+                local vf = Instance.new("ViewportFrame")
+                vf.Name = "View"
+                vf.Parent = workspace
+                local cam = Instance.new("Camera")
+                cam.FieldOfView = 20
+                vf.CurrentCamera = cam
+                cam.CFrame = CFrame.new(1, 2, 3)
+                local other = Instance.new("ViewportFrame")
+                other.Name = "Other"
+                other.Parent = workspace
+                other.CurrentCamera = cam
+                other.CurrentCamera = nil
+                _G.cam = cam
+            "#.to_string()),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let w = rt.leave();
+        let d = w.d();
+        let ws = d.workspace().unwrap();
+        let view = |name: &str| {
+            let f = d.dom.get_by_ref(ws).unwrap().children().iter().copied().find(|c| d.dom.get_by_ref(*c).unwrap().name == name).unwrap();
+            let pos = match d.prop(f, "CameraCFrame") {
+                Some(Variant::CFrame(cf)) => [cf.position.x, cf.position.y, cf.position.z],
+                other => panic!("{other:?}"),
+            };
+            let fov = match d.prop(f, "CameraFieldOfView") {
+                Some(Variant::Float32(r)) => r.to_degrees().round(),
+                other => panic!("{other:?}"),
+            };
+            (pos, fov)
+        };
+        assert_eq!(view("View"), ([1.0, 2.0, 3.0], 20.0));
+        assert_eq!(view("Other"), ([0.0, 0.0, 0.0], 70.0));
+    }
+
     /// A disabled script starts when a script enables it (round 26:
     /// Place B Newer's music GUI Handler), once.
     #[test]
@@ -12559,6 +12875,10 @@ mod bridge_tests;
 #[cfg(test)]
 #[path = "selftest/text_font.rs"]
 mod text_font_tests;
+
+#[cfg(test)]
+#[path = "selftest/query_descendants.rs"]
+mod query_descendants_tests;
 
 /// `Runtime::notify_prop` from inside Lua (ChangeHistoryService's undo,
 /// src/plugin_host/api_history.rs): Changed for a property changed outside
@@ -13271,6 +13591,79 @@ mod weld_offset_tests {
             out.iter().any(|(_, s)| s.starts_with("BROKEN false SetCore: Unexpected error while invoking callback: nope")),
             "{out:?}"
         );
+    }
+
+    /// With the CoreScripts running, SetCore / GetCore of a name no
+    /// CoreScript has registered yet fails as in Roblox, so a game's
+    /// `repeat pcall(SetCore, "ResetButtonCallback", be) until ok` keeps
+    /// trying until the settings CoreScript registers the name and then
+    /// hands it the game's BindableEvent (which the reset button fires).
+    /// It used to "succeed" at once and the callback was lost. Without the
+    /// CoreScripts an unknown name stays a no-op.
+    #[test]
+    fn set_core_waits_for_the_core_script_to_register() {
+        let script = r#"
+            local sg = game:GetService("StarterGui")
+            local be = Instance.new("BindableEvent")
+            be.Event:Connect(function() print("RESET fired") end)
+            print("GET", pcall(function() return sg:GetCore("ResetButtonCallback") end))
+            print("SETERR", pcall(function() sg:SetCore("ResetButtonCallback", be) end))
+            local tries = 0
+            repeat
+                tries += 1
+                local ok = pcall(function() sg:SetCore("ResetButtonCallback", be) end)
+                task.wait()
+            until ok
+            print("SET after", tries)
+        "#;
+        let run_with = |core_scripts: bool| {
+            let mut d = Document::new_place();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+            let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            let s = d.dom.insert(pg, InstanceBuilder::new("LocalScript").with_property("Source", script.to_string()));
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(d, RunMode::Play);
+            w.side = Side::Client;
+            if core_scripts {
+                w.core_scripts.scripts.insert("Probe".into(), std::sync::Arc::from(&b""[..]));
+            }
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.run_script(s);
+            for _ in 0..3 {
+                rt.step(1.0 / 60.0);
+            }
+            // The settings CoreScript registers the name and, as its reset
+            // button does, fires the callback it was given.
+            let f = rt.lua.load(r#"
+                game:GetService("StarterGui"):RegisterSetCore("ResetButtonCallback", function(v)
+                    if typeof(v) == "Instance" then v:Fire() end
+                end)
+            "#).into_function().unwrap();
+            let th = rt.lua.create_thread(f).unwrap();
+            crate::runtime::security::set(&th, crate::runtime::security::CORE);
+            th.resume::<()>(()).unwrap();
+            for _ in 0..3 {
+                rt.step(1.0 / 60.0);
+            }
+            rt.leave().output
+        };
+        let out = run_with(true);
+        assert!(
+            out.iter().any(|(_, s)| s.starts_with("GET false GetCore: ResetButtonCallback has not been registered by the CoreScripts")),
+            "{out:?}"
+        );
+        assert!(
+            out.iter().any(|(_, s)| s.starts_with("SETERR false SetCore: ResetButtonCallback has not been registered by the CoreScripts")),
+            "{out:?}"
+        );
+        assert!(out.iter().any(|(_, s)| s.starts_with("SET after") && !s.starts_with("SET after 1")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("RESET fired")), "{out:?}");
+        // No CoreScripts: the engine's own answer, at once (nothing fires it).
+        let out = run_with(false);
+        assert!(out.iter().any(|(_, s)| s.starts_with("GET true")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("SET after 1")), "{out:?}");
     }
 
     #[test]

@@ -526,6 +526,8 @@ pub struct Gui {
     vram_frame: u64,
     /// Last `gpu_health::oom_epoch()` reacted to by reclaiming optional VRAM.
     last_oom_epoch: u64,
+    /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed`.
+    last_retry_epoch: u64,
     /// EditableImage textures (runtime/editable.rs) by id without the
     /// generation: the generation shown (updated in place when it moves on).
     editable_gens: HashMap<String, u64>,
@@ -623,6 +625,10 @@ pub struct Gui {
     humanoid_roots_set: HashSet<Ref>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
+    /// Overlay egui layers (such as the idle mobile Fly joystick zone) that
+    /// yield pointer/touch events to painted/interactive `CoreGui` controls
+    /// directly underneath them.
+    pub pass_through_layers: Vec<egui::LayerId>,
     /// Adornments under the LocalPlayer's PlayerGui (`adorn_pg_of`), kept
     /// from the journal; their tree order once asked for (None: stale).
     adorn_pg: HashSet<Ref>,
@@ -2217,7 +2223,29 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
                 files.push(cjk);
             }
         }
-        files.extend(rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let mut sys_budget: u64 = 8 * 1024 * 1024;
+        for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let is_ttc = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
+                if is_ttc {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let len = meta.len();
+                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
+                    continue;
+                }
+                sys_budget -= len;
+            }
+            files.push(p);
+        }
         files
             .iter()
             .filter_map(|p| std::fs::read(p).ok())
@@ -3122,8 +3150,8 @@ impl Gui {
     }
 
     /// What each ViewportFrame drawn this frame shows, read now: its size
-    /// from the last walk, its CurrentCamera, Ambient, LightColor and
-    /// LightDirection. Frames without a camera aren't drawn.
+    /// from the last walk, its camera (`vf_camera`), Ambient, LightColor and
+    /// LightDirection.
     pub fn vf_requests(&self, d: &Document) -> HashMap<Ref, rustudio_render::render::vf::Request> {
         let mut out = HashMap::new();
         for &r in &self.vf_live {
@@ -3150,18 +3178,13 @@ impl Gui {
 }
 
 /// Builds a `vf::Request` for a `ViewportFrame` at `size` (shared by live GUI
-/// draws and `ViewportFrame:CaptureSnapshotAsync`). Returns `None` if it has no
-/// valid `CurrentCamera`.
+/// draws and `ViewportFrame:CaptureSnapshotAsync`).
 pub fn vf_request_for(d: &Document, r: Ref, size: [u32; 2]) -> Option<rustudio_render::render::vf::Request> {
     if !d.exists(r) {
         return None;
     }
-    let cam = match d.prop(r, "CurrentCamera") {
-        Some(Variant::Ref(c)) if d.exists(c) => c,
-        _ => return None,
-    };
-    let xf = rustudio_render::scene::xform_of(d, cam)?;
-    let fov = f32_of(d.prop(cam, "FieldOfView")).unwrap_or(70.0).to_radians();
+    let (xf, fov) = vf_camera(d, r);
+    let fov = fov.to_radians();
     let ambient = color(d, r, "Ambient", [200.0 / 255.0; 3]);
     let light = color(d, r, "LightColor", [140.0 / 255.0; 3]);
     let mut ldir = rustudio_render::scene::vec3_of(d.prop(r, "LightDirection")).unwrap_or(Vec3::splat(-1.0));
@@ -3181,6 +3204,33 @@ pub fn vf_request_for(d: &Document, r: Ref, size: [u32; 2]) -> Option<rustudio_r
         light_dir: ldir.normalize_or_zero(),
         background: [bg[0], bg[1], bg[2], 1.0 - bt],
     })
+}
+
+/// The view a ViewportFrame renders from, (CFrame, vertical field of view
+/// in degrees). Roblox renders every ViewportFrame from its own
+/// `CameraCFrame` and `CameraFieldOfView` (radians), which mirror
+/// CurrentCamera's CFrame and vertical FieldOfView while one is set
+/// (updated as the camera changes) and are reset to the identity CFrame
+/// and 70° when it is set to nil. Those two replicate while CurrentCamera
+/// and Cameras never do, so a client's frame whose Camera stayed on the
+/// server, or a clone of one, renders from them [verified: matches Roblox;
+/// the default field of view is 1.2217 rad; the render camera comes from
+/// those fields alone, CurrentCamera only setting its near plane; the
+/// replication schema lists ViewportFrame CameraCFrame and
+/// CameraFieldOfView].
+pub fn vf_camera(d: &Document, r: Ref) -> (rustudio_core::math::Xform, f32) {
+    use rustudio_core::math::Xform;
+    if let Some(Variant::Ref(c)) = d.prop(r, "CurrentCamera") {
+        if let Some(xf) = d.exists(c).then(|| rustudio_render::scene::xform_of(d, c)).flatten() {
+            return (xf, f32_of(d.prop(c, "FieldOfView")).unwrap_or(70.0));
+        }
+    }
+    let xf = match d.prop(r, "CameraCFrame") {
+        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).orthonormalized(),
+        _ => Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+    };
+    let fov = f32_of(d.prop(r, "CameraFieldOfView")).map_or(70.0, f32::to_degrees);
+    (xf, fov)
 }
 
 /// Picks a snapshot render size for a `ViewportFrame` (laid-out size if given,
@@ -3897,6 +3947,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A ViewportFrame with no CurrentCamera (on a client its Camera never
+    /// replicates) renders from its CameraCFrame and CameraFieldOfView
+    /// (radians); a camera, when it has one, wins; neither: the identity
+    /// at 70°. Every frame renders.
+    #[test]
+    fn viewport_frame_without_a_camera_renders_from_its_own_cframe() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let at = |x: f32| CFrame::new(Vector3::new(x, 2.0, 3.0), Matrix3::identity());
+        let bare = d.dom.insert(root, InstanceBuilder::new("ViewportFrame"));
+        let mirrored = d.dom.insert(
+            root,
+            InstanceBuilder::new("ViewportFrame")
+                .with_property("CameraCFrame", at(-80.0))
+                .with_property("CameraFieldOfView", 20f32.to_radians()),
+        );
+        let cam = d.dom.insert(mirrored, InstanceBuilder::new("Camera").with_property("CFrame", at(5.0)).with_property("FieldOfView", 40f32));
+        let req = |d: &Document, r| vf_request_for(d, r, [10, 10]).unwrap();
+        let r = req(&d, mirrored);
+        assert!((r.cam.pos - Vec3::new(-80.0, 2.0, 3.0)).length() < 1e-5 && (r.fov_y - 20f32.to_radians()).abs() < 1e-6, "{r:?}");
+        let r = req(&d, bare);
+        assert!(r.cam.pos == Vec3::ZERO && r.cam.rot == glam::Mat3::IDENTITY && (r.fov_y - 70f32.to_radians()).abs() < 1e-6, "{r:?}");
+        d.dom.get_by_ref_mut(mirrored).unwrap().properties.insert("CurrentCamera".into(), Variant::Ref(cam));
+        let r = req(&d, mirrored);
+        assert!((r.cam.pos - Vec3::new(5.0, 2.0, 3.0)).length() < 1e-5 && (r.fov_y - 40f32.to_radians()).abs() < 1e-6, "{r:?}");
     }
 }
 

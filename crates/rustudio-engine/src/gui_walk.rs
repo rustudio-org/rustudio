@@ -566,6 +566,9 @@ pub(super) struct LocalHit {
     /// Drew something of its own (background, image, text, stroke…); an
     /// empty transparent container isn't picked by edit-mode clicks.
     pub painted: bool,
+    /// Its ZIndex under a Global ZIndexBehavior root (0 otherwise): a
+    /// Global root's hits are ordered by it as its drawing is.
+    pub z: i32,
 }
 
 /// A drawn GuiObject's output from its last walk, in order: runs of its own
@@ -2482,6 +2485,7 @@ impl Walk<'_, '_> {
         let active = boolp(d, r, "Active", false);
         if !self.input.playing || interactable || active {
             self.hits.push(LocalHit {
+                z: me.z,
                 r,
                 rect,
                 aff: me.aff,
@@ -3601,8 +3605,10 @@ impl Walk<'_, '_> {
         }
         let it = num(d, r, "ImageTransparency", 0.0);
         let ic = color(d, r, "ImageColor3", [1.0, 1.0, 1.0]);
-        // (no CurrentCamera: the background alone)
-        if !matches!(d.prop(r, "CurrentCamera"), Some(Variant::Ref(c)) if d.exists(c)) {
+        // Every frame renders, from its camera or else its own CameraCFrame
+        // (gui.rs `vf_camera`); one holding nothing is its background alone,
+        // drawn here without a render target.
+        if d.dom.get_by_ref(r).is_none_or(|i| i.children().is_empty()) {
             let bt = num(d, r, "BackgroundTransparency", 0.0);
             let bg = color(d, r, "BackgroundColor3", [1.0, 1.0, 1.0]);
             if bt < 1.0 {

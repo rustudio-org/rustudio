@@ -2086,3 +2086,102 @@ fn multi_client_direct_both_players_orbit_camera_via_client_windows() {
     }
     game.stop_play(&mut ());
 }
+
+/// Each client of a Server & Clients session sends its own character's
+/// Humanoid MoveDirection and Jump to the server, and resets its own
+/// PlayerGui when its own Character changes, before its CharacterAdded
+/// fires; another client's PlayerGui is left alone.
+#[test]
+fn multi_client_owner_props_and_gui_reset_are_per_client() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 30);
+    assert_eq!(
+        game.run_luau(
+            Side::Server,
+            r#"
+            _G.moves, _G.jumps = {}, {}
+            for _, p in game:GetService("Players"):GetPlayers() do
+                local hum = p.Character.Humanoid
+                _G.moves[p.Name], _G.jumps[p.Name] = 0, 0
+                hum:GetPropertyChangedSignal("MoveDirection"):Connect(function() _G.moves[p.Name] += 1 end)
+                hum:GetPropertyChangedSignal("Jump"):Connect(function()
+                    if hum.Jump then _G.jumps[p.Name] += 1 end
+                end)
+            end
+            "#,
+        ),
+        None
+    );
+    for (idx, dir) in [(0, "Vector3.new(1, 0, 0)"), (1, "Vector3.new(0, 0, -1)")] {
+        let code = format!(
+            r#"
+            local hum = game.Players.LocalPlayer.Character.Humanoid
+            game:GetService("RunService").RenderStepped:Connect(function() hum:Move({dir}) end)
+            "#
+        );
+        assert_eq!(game.run_luau_client(idx, &code), None);
+    }
+    assert_eq!(game.run_luau_client(1, "game.Players.LocalPlayer.Character.Humanoid.Jump = true"), None);
+    tick(&mut game, 5);
+    assert_eq!(
+        game.run_luau(
+            Side::Server,
+            r#"
+            local ps = game:GetService("Players")
+            local m1 = ps.Player1.Character.Humanoid.MoveDirection
+            local m2 = ps.Player2.Character.Humanoid.MoveDirection
+            assert(m1.X > 0.99, "Player1 MoveDirection " .. tostring(m1))
+            assert(m2.Z < -0.99, "Player2 MoveDirection " .. tostring(m2))
+            assert(_G.moves.Player1 >= 1 and _G.moves.Player2 >= 1, "MoveDirection Changed on the server")
+            assert(_G.jumps.Player1 == 0, "Player1 never jumped: " .. _G.jumps.Player1)
+            assert(_G.jumps.Player2 >= 1, "Player2's Jump reached the server")
+            "#,
+        ),
+        None
+    );
+
+    for idx in 0..2 {
+        assert_eq!(
+            game.run_luau_client(
+                idx,
+                r#"
+                local lp = game:GetService("Players").LocalPlayer
+                _G.adds = 0
+                lp.CharacterAdded:Connect(function()
+                    _G.adds += 1
+                    local g = Instance.new("ScreenGui"); g.Name = "Hud" .. _G.adds; g.Parent = lp.PlayerGui
+                end)
+                local old = Instance.new("ScreenGui"); old.Name = "Old"; old.Parent = lp.PlayerGui
+                "#,
+            ),
+            None
+        );
+    }
+    assert_eq!(game.run_luau(Side::Server, "game:GetService('Players').Player2:LoadCharacter()"), None);
+    tick(&mut game, 30);
+    assert_eq!(
+        game.run_luau_client(
+            1,
+            r#"
+            local pg = game:GetService("Players").LocalPlayer.PlayerGui
+            assert(_G.adds == 1, "Player2 CharacterAdded " .. _G.adds)
+            assert(pg:FindFirstChild("Hud1"), "the HUD Player2's CharacterAdded made went")
+            assert(pg:FindFirstChild("Old") == nil, "Player2's old GUI survived its respawn")
+            "#,
+        ),
+        None
+    );
+    assert_eq!(
+        game.run_luau_client(
+            0,
+            r#"
+            local pg = game:GetService("Players").LocalPlayer.PlayerGui
+            assert(_G.adds == 0, "Player1 CharacterAdded " .. _G.adds)
+            assert(pg:FindFirstChild("Old"), "Player1's GUI went with Player2's respawn")
+            "#,
+        ),
+        None
+    );
+}

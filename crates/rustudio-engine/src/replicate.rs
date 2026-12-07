@@ -10,11 +10,12 @@ use rustudio_core::time::{Duration, Instant};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
 
+use rustudio_core::apply_budget::ApplyBudget;
 use rustudio_core::doc::Document;
 use crate::runtime::{RemoteMsg, RepOp, Runtime};
 use crate::replicate_streaming::{self, Streaming};
 
-pub use crate::replicate_streaming::StreamRequest;
+pub use crate::replicate_streaming::{pauses_at_join, StreamRequest};
 
 /// Services whose contents never reach the client.
 pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
@@ -43,9 +44,12 @@ pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
 ];
 
 /// Properties that never replicate: the client keeps its own value (a
-/// server Camera would be unknown there anyway). [verified: API dump tags
-/// Workspace.CurrentCamera and ViewportFrame.CurrentCamera NotReplicated]
-const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[("Workspace", "CurrentCamera"), ("ViewportFrame", "CurrentCamera")];
+/// server Camera would be unknown there anyway; a client works its
+/// Player.Team out from TeamColor and Neutral). [verified: API dump tags
+/// Workspace.CurrentCamera, ViewportFrame.CurrentCamera and Player.Team
+/// NotReplicated]
+const NOT_REPLICATED_PROPS: &[(&str, &str)] =
+    &[("Workspace", "CurrentCamera"), ("ViewportFrame", "CurrentCamera"), ("Player", "Team")];
 
 fn never_replicated(dom: &WeakDom, r: Ref) -> bool {
     dom.get_by_ref(r).is_some_and(|i| NEVER_REPLICATED.contains(&i.class.as_str()))
@@ -123,10 +127,18 @@ pub struct RepMap {
     /// Server parts whose client copy the hand-over buffer moves (play.rs
     /// `handover_frame`, lane DEATH): their physics moves are not copied over.
     pub buffered: rustc_hash::FxHashSet<Ref>,
-    /// Frame time average (µs) and this frame's replication time.
-    frame_ema_us: f64,
+    /// The apply budget (Roblox's client packet budget,
+    /// `rustudio_core::apply_budget`); whether frames are budgeted (a
+    /// realtime run calls `begin_frame`); this frame's time until its step
+    /// starts; the step's allowance once it has; this frame's replication
+    /// time and items.
+    budget: ApplyBudget,
+    budgeting: bool,
+    frame_dt: Option<f64>,
+    frame_allowance: Option<Duration>,
     frame_used: Duration,
     frame_items: u32,
+    /// A fixed allowance in place of the budget's (tests).
     frame_budget: Option<Duration>,
     /// Bumped by every link / unlink (readers caching a mapped set).
     revision: u64,
@@ -158,21 +170,6 @@ enum PendingKind {
     /// instances over several packets, parents first).
     Attach { s: Ref, next: usize },
 }
-/// Studio's client packet budget (ProcessPacketsJob step Studio, its
-/// deadline Studio; DFInt defaults read from the exe):
-/// ClientPacketHealthyAllocationPercent 15 % of the frame-time average,
-/// at least ClientPacketMinMicroseconds 1600, frames counted up to
-/// ClientPacketMaxFrameMicroseconds 48000. Once the oldest waiting data is
-/// older than ClientPacketMaxDelayMs 100, it catches up: min(packets
-/// waiting, MaxProcessPacketsStepsPerCyclic 5) x max(frame / (1/60 s), 1),
-/// at most MaxProcessPacketsJobScaling 10, steps of 1/120 s.
-const HEALTHY_PERCENT: f64 = 15.0;
-const MIN_US: f64 = 1600.0;
-const MAX_FRAME_US: f64 = 48_000.0;
-const MAX_DELAY: Duration = Duration::from_millis(100);
-const STEPS_PER_CYCLIC: f64 = 5.0;
-const JOB_SCALING: f64 = 10.0;
-const STEP_S: f64 = 1.0 / 120.0;
 /// Instances per piece when a big new subtree streams over (about what a
 /// few of Studio's packets carry); smaller subtrees arrive whole.
 #[cfg(not(target_arch = "wasm32"))]
@@ -203,7 +200,7 @@ impl RepMap {
     }
 
     pub fn gameplay_paused(&self) -> bool {
-        self.streaming.as_ref().is_some_and(|s| s.paused)
+        self.streaming.as_ref().is_some_and(|s| s.paused || s.join_hold)
     }
 
     pub fn forget_collected_client(&mut self, freed: &[Ref]) {
@@ -367,38 +364,39 @@ impl RepMap {
         (self.s2c_lag_s + self.c2s_lag_s) * 0.5
     }
 
-    /// Starts a frame's replication budget (`dt`: the frame's length).
+    /// Starts a frame's replication budget (`dt`: the frame's length). The
+    /// last frame's step ends here, with what it left waiting; this frame's
+    /// starts at its first apply with something queued, as Roblox steps on
+    /// the packets already received.
     pub fn begin_frame(&mut self, dt: f64) {
         if dt.is_finite() && dt > 0.0 {
             self.sim_time += dt;
         }
-        let us = (dt * 1e6).clamp(0.0, MAX_FRAME_US);
-        self.frame_ema_us = if self.frame_ema_us == 0.0 {
-            us
-        } else {
-            0.9 * self.frame_ema_us + 0.1 * us
-        };
+        if self.frame_allowance.take().is_some() {
+            self.budget.finish(self.frame_used, !self.queue.is_empty());
+        }
+        if let Some(idle) = self.frame_dt.take() {
+            // (a frame that applied nothing: no step, its time goes on)
+            self.budget.start(idle, 0, Duration::ZERO);
+        }
+        self.budgeting = true;
+        self.frame_dt = Some(dt);
         self.frame_used = Duration::ZERO;
         self.frame_items = 0;
-        let late = self
-            .queue
-            .front()
-            .is_some_and(|p| p.at.elapsed() > MAX_DELAY);
-        let secs = if late {
-            let waiting = (self.queue.len() as f64).min(STEPS_PER_CYCLIC);
-            let s = (waiting * (dt * 60.0).max(1.0)).min(JOB_SCALING) * STEP_S;
+    }
+
+    /// This frame's step's allowance, starting the step if it hasn't.
+    fn frame_limit(&mut self) -> Duration {
+        if let Some(dt) = self.frame_dt.take() {
+            let oldest = self.queue.front().map_or(Duration::ZERO, |p| p.at.elapsed());
+            let allowance = self.budget.start(dt, self.queue.len(), oldest);
             // On single-threaded wasm32, never let catch-up replication starve
             // the frame loop into an 80+ ms/frame (6 FPS) death spiral.
             #[cfg(target_arch = "wasm32")]
-            let s = s.min(0.0035);
-            s
-        } else {
-            let s = (HEALTHY_PERCENT / 100.0 * self.frame_ema_us).max(MIN_US) * 1e-6;
-            #[cfg(target_arch = "wasm32")]
-            let s = s.min(0.003);
-            s
-        };
-        self.frame_budget = Some(Duration::from_secs_f64(secs));
+            let allowance = allowance.min(Duration::from_micros(if self.budget.catching_up() { 3500 } else { 3000 }));
+            self.frame_allowance = Some(allowance);
+        }
+        self.frame_budget.or(self.frame_allowance).unwrap_or(Duration::MAX)
     }
 
     /// Whether server changes are still waiting to reach the client.
@@ -609,6 +607,11 @@ fn copy_one(
         dst.insert(parent, builder)
     };
     map.link(r, c);
+    if i.class == "ViewportFrame" {
+        if let (Some(mirror), Some(copy)) = (camera_mirror(src, r), dst.get_by_ref_mut(c)) {
+            copy.properties.extend(mirror);
+        }
+    }
     created.push(c);
     if i.class == "Animator" {
         if let Some(ci) = dst.get_by_ref_mut(c) {
@@ -638,6 +641,47 @@ fn copy_one(
         }
     }
     Some(c)
+}
+
+/// A ViewportFrame's `CameraCFrame` and `CameraFieldOfView` (radians), the
+/// copy of its CurrentCamera's CFrame and vertical FieldOfView that Roblox
+/// keeps on the frame and replicates in place of the camera (gui.rs
+/// `vf_camera` has the evidence). None without a camera: the frame's own
+/// values, if any, stand.
+fn camera_mirror(dom: &WeakDom, vpf: Ref) -> Option<[(Ustr, Variant); 2]> {
+    let Some(Variant::Ref(cam)) = dom.get_by_ref(vpf)?.properties.get(&ustr("CurrentCamera")) else {
+        return None;
+    };
+    let cam = dom.get_by_ref(*cam)?;
+    let Some(Variant::CFrame(cf)) = cam.properties.get(&ustr("CFrame")) else {
+        return None;
+    };
+    let fov = match cam.properties.get(&ustr("FieldOfView")) {
+        Some(Variant::Float32(f)) => *f,
+        _ => 70.0,
+    };
+    Some([(ustr("CameraCFrame"), Variant::CFrame(*cf)), (ustr("CameraFieldOfView"), Variant::Float32(fov.to_radians()))])
+}
+
+/// Sends ViewportFrame `vpf`'s camera mirror (`camera_mirror`) to its
+/// client copy, after its CurrentCamera, or that camera's CFrame or
+/// FieldOfView, changed on the server. A frame left without a camera has
+/// it reset to the identity CFrame and 70°, as Roblox does.
+fn send_camera_mirror(server: &Document, client: &Runtime, map: &RepMap, vpf: Ref) {
+    let Some(&c) = map.s2c.get(&vpf) else { return };
+    let mirror = camera_mirror(&server.dom, vpf).unwrap_or([
+        (ustr("CameraCFrame"), Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0),
+            rbx_dom_weak::types::Matrix3::identity(),
+        ))),
+        (ustr("CameraFieldOfView"), Variant::Float32(70f32.to_radians())),
+    ]);
+    // (hidden properties: stored as they arrive, read by the frame's draw)
+    if let Some(mut w) = client.world_mut() {
+        if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
+            i.properties.extend(mirror);
+        }
+    }
 }
 
 /// Points Ref properties of freshly copied client instances at their client
@@ -776,8 +820,12 @@ pub fn update_streaming(
         let _sc = rustudio_core::bench::scope("rep_str_step");
         state.step(server, time, requests)
     };
-    let terrain = state.terrain_blob.take();
-    let paused = state.paused;
+    let terrain = state.terrain_stand_in.take();
+    // The client holds the join's GameplayPaused until it is ready; the
+    // server's copy follows it from the client (play.rs
+    // `replicate_owner_props`).
+    state.join_hold = !state.ready && replicate_streaming::pauses_at_join(server);
+    let paused = state.paused || state.join_hold;
     if changed {
         let mut departures = Vec::new();
         if let Some(mut w) = client.world_mut() {
@@ -809,10 +857,16 @@ pub fn update_streaming(
             }
         }
     }
-    if let Some(blob) = terrain {
+    if let Some(stand_in) = terrain {
         let terrain = server.workspace().and_then(|ws| server.find_child(ws, "Terrain"));
-        if let Some(c) = terrain.and_then(|r| map.s2c.get(&r).copied()) {
-            client.apply_prop(c, "SmoothGrid", Variant::BinaryString(blob.into()));
+        match terrain.and_then(|r| map.s2c.get(&r).copied()) {
+            Some(c) => client.apply_prop(c, "SmoothGrid", Variant::BinaryString(stand_in.into())),
+            // (the client's Terrain isn't there yet: it takes the grid once it is)
+            None => {
+                if let Some(state) = &mut map.streaming {
+                    state.terrain_stand_in.get_or_insert(stand_in);
+                }
+            }
         }
     }
     if let Some(&c) = map.s2c.get(&player) {
@@ -893,7 +947,7 @@ pub fn apply_budgeted(server: &Document, client: &Runtime, map: &mut RepMap, ops
     map.enqueue(ops);
     let realtime = client.world_mut().is_some_and(|w| w.realtime);
     let respect_lag = map.s2c_lag_s > 0.0;
-    drain(server, client, map, realtime && map.frame_budget.is_some(), respect_lag)
+    drain(server, client, map, realtime && map.budgeting, respect_lag)
 }
 
 fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, respect_lag: bool) -> Vec<Ref> {
@@ -902,7 +956,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
         return created;
     }
     let start = Instant::now();
-    let limit = map.frame_budget.unwrap_or(Duration::MAX);
+    let limit = if budgeted { map.frame_limit() } else { Duration::MAX };
     let used = map.frame_used;
     // At least one piece a frame, as Studio's job always takes a packet.
     // On wasm32, also cap items per frame so browsers with coarsened timers
@@ -1032,8 +1086,53 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
     let elapsed = start.elapsed();
     map.frame_used += elapsed;
     crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
+    seat_occupants(client, &created);
     note_server_humanoids(client, &created);
     created
+}
+
+/// A SeatWeld arriving under a Seat / VehicleSeat seats its humanoid on this
+/// side at once, as each Roblox peer derives Occupant itself (the API dump
+/// tags Seat.Occupant NotReplicated) from a Weld named SeatWeld added under
+/// the seat whose Part1 is a humanoid's body part [verified: matches
+/// Roblox; library.luau `__rs_seated`]. The server's remote calls sent
+/// after the weld then find the seat filled: a game's vehicle script,
+/// started by the server right
+/// after it seats the driver, drives only `while seat.Occupant`, and read nil
+/// there (the client's copy got Occupant a frame later) [verified: a
+/// networked session].
+fn seat_occupants(client: &Runtime, created: &[Ref]) {
+    if created.is_empty() {
+        return;
+    }
+    let seated: Vec<(Ref, Ref)> = {
+        let Some(w) = client.world_mut() else { return };
+        let d = w.d();
+        created
+            .iter()
+            .filter_map(|&c| {
+                let i = d.dom.get_by_ref(c)?;
+                if i.name != "SeatWeld" || !rustudio_core::doc::is_a(&i.class, "Weld") {
+                    return None;
+                }
+                let seat = i.parent();
+                if !d.class_of(seat).is_some_and(|k| k == "Seat" || k == "VehicleSeat") {
+                    return None;
+                }
+                let Some(Variant::Ref(part)) = d.prop(c, "Part1") else { return None };
+                let model = d.dom.get_by_ref(part)?.parent();
+                let humanoid = d.dom.get_by_ref(model)?.children().iter().copied().find(|k| d.class_of(*k).is_some_and(|k| k == "Humanoid"))?;
+                Some((seat, humanoid))
+            })
+            .collect()
+    };
+    let name = |n: &str| client.lua.create_string(n).map(mlua::Value::String);
+    for (seat, humanoid) in seated {
+        if let (Ok(occupant), Ok(seat_part)) = (name("Occupant"), name("SeatPart")) {
+            client.spawn_global("__rs_set_raw", vec![client.inst(seat), occupant, client.inst(humanoid)]);
+            client.spawn_global("__rs_set_raw", vec![client.inst(humanoid), seat_part, client.inst(seat)]);
+        }
+    }
 }
 
 /// Humanoids the server made (replicated here), for the client's
@@ -1360,10 +1459,26 @@ fn apply_op(
             if !seen_props.insert((r, RepKey::Prop(ustr(&name)))) {
                 return;
             }
+            // A server Camera's move reaches the client only as the
+            // CameraCFrame of the frames showing it; a camera such a frame
+            // shows sits inside it, here looked for among its ancestors.
+            if (name == "CFrame" || name == "FieldOfView") && server.class_of(r).is_some_and(|k| k == "Camera") {
+                let mut cur = server.dom.get_by_ref(r).map_or_else(Ref::none, |i| i.parent());
+                while let Some(i) = server.dom.get_by_ref(cur) {
+                    if i.class == "ViewportFrame" && i.properties.get(&ustr("CurrentCamera")) == Some(&Variant::Ref(r)) {
+                        send_camera_mirror(server, client, map, cur);
+                    }
+                    cur = i.parent();
+                }
+                return;
+            }
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
             if server.class_of(r).is_some_and(|k| NOT_REPLICATED_PROPS.contains(&(k.as_str(), name.as_str()))) {
+                if name == "CurrentCamera" && server.class_of(r).is_some_and(|k| k == "ViewportFrame") {
+                    send_camera_mirror(server, client, map, r);
+                }
                 return;
             }
             let Some(v) = server
@@ -1478,8 +1593,13 @@ fn apply_op(
                     return;
                 }
             }
-            // Studio's DestroyInstance item: the client runs Destroy on its
-            // copy (one op, however big the subtree).
+            // One DeleteInstance item, however big the subtree; the client
+            // only takes its copy out of the tree (Parent nil): no Destroy,
+            // so no Destroying, no parent lock, connections stay, and the
+            // copy keeps its children [verified: matches Roblox].
+            // A CollectionService removed handler that waits for a child of
+            // a deleted model finds it (a game's vehicle handler waited
+            // forever on `car:WaitForChild("Info")` for every car removed).
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
@@ -1488,7 +1608,7 @@ fn apply_op(
                 .world_mut()
                 .map(|mut w| w.dm().subtree(c))
                 .unwrap_or_default();
-            client.apply_destroy(c);
+            client.apply_parent(c, Ref::none());
             for d in subtree {
                 map.unlink_client(d);
             }
@@ -1575,6 +1695,31 @@ mod tests {
         }
         drop(w);
         c.dispatch();
+    }
+
+    /// A SeatWeld the server adds under a VehicleSeat fills the client's
+    /// seat as it arrives, before the server's next remote call: a driver
+    /// script the server starts right after seating reads `seat.Occupant`.
+    #[test]
+    fn a_replicated_seat_weld_fills_the_seat_on_arrival() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local car = Instance.new("Model") car.Name = "Car"
+            local seat = Instance.new("VehicleSeat") seat.Name = "Seat" seat.Parent = car
+            local ch = Instance.new("Model") ch.Name = "Ch"
+            local root = Instance.new("Part") root.Name = "HumanoidRootPart" root.Parent = ch
+            Instance.new("Humanoid").Parent = ch
+            ch.Parent = workspace car.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        s.lua.load(r#"
+            local w = Instance.new("Weld") w.Name = "SeatWeld"
+            w.Part0 = workspace.Car.Seat w.Part1 = workspace.Ch.HumanoidRootPart
+            w.Parent = workspace.Car.Seat
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let got: String = c.lua.load("return tostring(workspace.Car.Seat.Occupant) .. ' ' .. tostring(workspace.Ch.Humanoid.SeatPart)").eval().unwrap();
+        assert_eq!(got, "Humanoid Seat");
     }
 
     #[test]
@@ -1948,18 +2093,22 @@ mod tests {
     }
 
     /// A server Destroy reaches the client as one op (Studio's
-    /// DestroyInstance item), and the client destroys its copy: Destroying
-    /// fires there, every descendant is cut loose and locked.
+    /// DeleteInstance item), and the client only unparents its copy:
+    /// no Destroying, the copy keeps its descendants and isn't locked, and
+    /// a CollectionService removed handler still finds its children.
     #[test]
     fn destroy_replicates_as_one_op() {
         let (s, c, mut map) = pair();
         s.lua.load("local m = Instance.new('Model') m.Name = 'Map'\n\
             for i = 1, 300 do local p = Instance.new('Part') p.Name = 'P' .. i\n\
             local a = Instance.new('Attachment') a.Parent = p p.Parent = m end\n\
+            game:GetService('CollectionService'):AddTag(m, 'Vehicle')\n\
             m.Parent = workspace").exec().unwrap();
         sync(&s, &c, &mut map, false);
         c.lua.load("_G.log = {} local m = workspace:FindFirstChild('Map')\n\
             m.Destroying:Connect(function() table.insert(_G.log, 'destroying') end)\n\
+            game:GetService('CollectionService'):GetInstanceRemovedSignal('Vehicle'):Connect(function(x)\n\
+              table.insert(_G.log, 'removed:' .. tostring(x:FindFirstChild('P7') ~= nil)) end)\n\
             _G.m = m _G.p = m:FindFirstChild('P7')").exec().unwrap();
         s.lua.load("workspace.Map:Destroy()").exec().unwrap();
         let o = ops(&s);
@@ -1975,7 +2124,7 @@ mod tests {
             return table.concat(_G.log, ',') .. '|' .. tostring(_G.m.Parent) .. '|' .. tostring(p.Parent) ..\n\
             '|' .. #_G.m:GetChildren() .. '|' .. #p:GetChildren() .. '|' ..\n\
             tostring(pcall(function() p.Parent = workspace end))").eval::<String>().map(|x| vec![x]).unwrap();
-        assert_eq!(out[0], "destroying|nil|nil|0|0|false");
+        assert_eq!(out[0], "removed:true|nil|Map|300|1|true");
         let w = c.world_mut().unwrap();
         assert!(w.d().find_named(w.d().workspace().unwrap(), "Map").is_none());
         assert_eq!(map.c2s.len(), map.s2c.len());
@@ -2507,6 +2656,55 @@ mod tests {
             return tostring(rs.Gui.View.CurrentCamera) .. "|" .. tostring(rs.Points.Value)
         "#).eval().unwrap();
         assert_eq!(got, "Mine|nil");
+    }
+
+    /// What a server ViewportFrame's camera shows reaches the client as the
+    /// frame's CameraCFrame and CameraFieldOfView (radians), kept up as the
+    /// camera moves and reset when the frame loses it (gui.rs `vf_camera`).
+    #[test]
+    fn server_viewport_frame_cameras_arrive_as_the_frames_view() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "Gui"
+            local vf = Instance.new("ViewportFrame")
+            vf.Name = "View"
+            local cam = Instance.new("Camera")
+            cam.CFrame = CFrame.new(1, 2, 3)
+            cam.FieldOfView = 30
+            cam.Parent = vf
+            vf.CurrentCamera = cam
+            vf.Parent = gui
+            gui.Parent = game:GetService("ReplicatedStorage")
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let view = |c: &Runtime| {
+            let w = c.world_mut().unwrap();
+            let d = w.d();
+            let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+            // (find_child goes by class)
+            let v = d.find_child(d.find_child(rs, "ScreenGui").unwrap(), "ViewportFrame").unwrap();
+            let pos = match d.prop(v, "CameraCFrame") {
+                Some(Variant::CFrame(cf)) => [cf.position.x, cf.position.y, cf.position.z],
+                other => panic!("{other:?}"),
+            };
+            let fov = match d.prop(v, "CameraFieldOfView") {
+                Some(Variant::Float32(f)) => f.to_degrees().round(),
+                other => panic!("{other:?}"),
+            };
+            (pos, fov)
+        };
+        assert_eq!(view(&c), ([1.0, 2.0, 3.0], 30.0));
+        s.lua.load(r#"
+            local cam = game:GetService("ReplicatedStorage").Gui.View.Camera
+            cam.CFrame = CFrame.new(4, 5, 6)
+            cam.FieldOfView = 50
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(view(&c), ([4.0, 5.0, 6.0], 50.0));
+        s.lua.load(r#"game:GetService("ReplicatedStorage").Gui.View.CurrentCamera = nil"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(view(&c), ([0.0, 0.0, 0.0], 70.0));
     }
 
     /// A Camera the client makes stays on the client (client changes never

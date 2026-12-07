@@ -13,9 +13,10 @@
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rustudio_engine::theme;
 
+use super::clip_text;
+use super::settings::{Confirm, Group};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use super::settings::DEFAULT_PORT;
-use super::settings::{Confirm, Group};
 use crate::app::Editor;
 
 const SIDEBAR_WIDTH: f32 = 192.0;
@@ -914,10 +915,7 @@ impl Editor {
                             ui.add_space(4.0);
                             ui.label(RichText::new("Result").size(11.0).color(theme::text_dim()));
                             let mut r = a.result.clone();
-                            if r.len() > 1500 {
-                                r.truncate(1500);
-                                r.push('…');
-                            }
+                            clip_text(&mut r, 1500);
                             ui.label(RichText::new(r).monospace().size(11.5).color(theme::text()));
                         } else if waiting {
                             ui.add_space(6.0);
@@ -996,10 +994,7 @@ impl Editor {
         let Some((job, act, at)) = self.mcp.confirm.front() else { return };
         let (tool, client, act) = (job.tool.clone(), job.client.clone(), *act);
         let mut args = serde_json::to_string_pretty(&job.args).unwrap_or_default();
-        if args.len() > 4000 {
-            args.truncate(4000);
-            args.push('…');
-        }
+        clip_text(&mut args, 4000);
         let left = 120.0 - at.elapsed().as_secs_f32();
         let live = self.live_team_create_ids().is_some();
         let mut answer = None;

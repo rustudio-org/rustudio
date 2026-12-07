@@ -529,6 +529,18 @@ impl PluginUi {
         self.text_focus.is_some() || self.core.focus.is_some()
     }
 
+    /// Returns the plugin `CoreGui` object under `p`, if any (e.g. F3X toolbars
+    /// drawn over the viewport).
+    pub fn core_object_at(&self, p: egui::Pos2) -> Option<Ref> {
+        self.core.core_hit_at(p)
+    }
+
+    /// True when a painted or interactive `CoreGui` object (such as a floating
+    /// plugin toolbar or button) covers screen point `p`.
+    pub fn core_gui_at(&self, p: Pos2) -> bool {
+        self.core.core_hit_at(p).is_some()
+    }
+
     /// ViewportFrames drawn inside edit plugin widgets or CoreGui.
     pub fn collect_viewport_frames(&self, out: &mut HashSet<Ref>) {
         out.extend(self.core.viewport_frames().iter().copied());
@@ -616,6 +628,14 @@ fn str_prop(d: &Document, r: Ref, name: &str) -> String {
         Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
         _ => String::new(),
     }
+}
+
+/// Whether widget `r` still has a panel: a widget the plugin destroyed
+/// stays in the DataModel (Lua may still hold it) with no parent, and its
+/// panel goes, as in Studio. Rojo's sync confirmation destroys its enabled
+/// widget when Abort / Accept / × unmounts it; it stayed up, emptied.
+fn widget_alive(d: &Document, r: Ref) -> bool {
+    r.is_some() && d.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
 }
 
 fn key_name(k: egui::Key) -> Option<&'static str> {
@@ -1013,7 +1033,7 @@ impl Editor {
                     s.r = Ref::none();
                     s.plugin = None;
                 }
-                let alive = s.r.is_some() && doc.exists(s.r);
+                let alive = widget_alive(doc, s.r);
                 let enabled = alive && matches!(doc.prop(s.r, "Enabled"), Some(Variant::Bool(true)));
                 s.enabled = enabled;
                 s.want = enabled && at == front;
@@ -1312,8 +1332,41 @@ impl Editor {
         let doc_dir = self.game.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         // (a Toolbox card dragged in and inserted: the plugin drags it, so
         // its mouse follows the pointer though egui's drag owns it)
+        let btn_or_touch_pos = ctx.input(|i| {
+            i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::PointerButton { pos, .. } => Some(pos),
+                egui::Event::Touch { pos, .. } => Some(pos),
+                _ => None,
+            })
+        });
+        let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
+        let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
+        let allow_joy_pass = !self.mobile_ui.joystick_active;
+        self.plugin_ui.core.pass_through_layers.clear();
+        if allow_joy_pass {
+            self.plugin_ui.core.pass_through_layers.push(joy_layer);
+            self.plugin_ui.core.pass_through_layers.push(alt_layer);
+        }
+        let vp_layer = resp.layer_id;
+        let on_vp_layer = |p: Pos2| {
+            ctx.layer_id_at(p).is_none_or(|l| {
+                l == vp_layer
+                    || l.order == egui::Order::Background
+                    || (allow_joy_pass
+                        && (l == joy_layer || l == alt_layer)
+                        && self.plugin_ui.core_gui_at(p))
+            })
+        };
         let pointer = resp
             .hover_pos()
+            .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
+            .or_else(|| {
+                if resp.sense.interactive() {
+                    btn_or_touch_pos.filter(|p| rect.contains(*p) && on_vp_layer(*p))
+                } else {
+                    None
+                }
+            })
             .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
             .filter(|p| rect.contains(*p));
         let prev_xy = self.plugin_ui.view.xy;
@@ -1359,7 +1412,7 @@ impl Editor {
         if !events.is_empty() {
             plugin_ui.queue.push(In::Gui(events));
         }
-        let over_gui = pointer.is_some_and(|p| plugin_ui.core.object_at(p).is_some());
+        let over_gui = pointer.is_some_and(|p| plugin_ui.core.core_hit_at(p).is_some());
         let xy = plugin_ui.view.xy.unwrap_or([0.0, 0.0]);
         // The active plugin's PluginMouse (F57: not over CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
@@ -2311,7 +2364,7 @@ impl Editor {
                     // SAFETY: the context document stays put during this lookup.
                     let doc = unsafe { &*doc };
                     if let Some(s) = self.plugin_ui.slots.iter().find(|s| {
-                        s.at == at && s.key.starts_with(&prefix) && doc.exists(s.r)
+                        s.at == at && s.key.starts_with(&prefix) && widget_alive(doc, s.r)
                             && (str_prop(doc, s.r, "Title") == wname || str_prop(doc, s.r, "Name") == wname)
                     }) {
                         key = s.key.clone();
@@ -2771,6 +2824,26 @@ mod tests {
         let closing = log.iter().filter(|(_, t)| t.starts_with("[T] closing")).count();
         assert_eq!(closing, 1, "{log:#?}");
         assert!(!log.iter().any(|(_, t)| t.contains("attempt to index nil")), "{log:#?}");
+    }
+
+    /// Rojo's sync confirmation: the plugin destroys its enabled widget
+    /// (the × runs BindToClose → Abort → the Roact portal unmounts); the
+    /// widget is left parentless in the DataModel and must lose its panel.
+    #[test]
+    fn a_destroyed_widget_has_no_panel() {
+        let (mut h, mut doc) = host_with(
+            r#"
+            local w = plugin:CreateDockWidgetPluginGui("D", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, false, 200, 200))
+            w:BindToClose(function() w:Destroy() end)
+            "#,
+        );
+        run(&mut h, &mut doc, 4);
+        let items = h.ui_items();
+        let w = items.iter().find(|u| matches!(&u.kind, UiKind::DockWidget { id, .. } if id == "D")).map(|u| u.r).unwrap();
+        assert!(widget_alive(&doc, w));
+        h.with_edit(&mut doc, |rt| W::close(rt, w));
+        run(&mut h, &mut doc, 2);
+        assert!(!widget_alive(&doc, w));
     }
 
     #[test]

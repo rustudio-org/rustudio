@@ -2691,7 +2691,7 @@ impl Editor {
                             Op::JoinDataBegin => { live_rebuild = true; None }
                             // A listed service may be made here, with children parked for it.
                             Op::Services(_) => { live_rebuild = true; None }
-                            Op::Presence { .. } | Op::Event { .. } | Op::Unhandled { .. } | Op::NetAsset { .. } | Op::Terrain { .. } => None,
+                            Op::Presence { .. } | Op::Event { .. } | Op::Unhandled { .. } | Op::NetAsset { .. } | Op::Terrain { .. } | Op::StreamInfo { .. } | Op::StreamRegions(_) => None,
                         };
                         live.model.apply(op);
                         // Unions whose geometry just arrived on the 0xa5 channel.
@@ -4454,11 +4454,8 @@ fn apply_live_terrain(
                 let y = (cell / (edge * edge)) * scale;
                 let z = (cell / edge % edge) * scale;
                 for local in rustudio_core::terrain_region::each([x, y, z], [scale; 3]) {
-                    if chunk.boxes.is_empty() || chunk.boxes.iter().any(|(offset, extent)| {
-                        (0..3).all(|axis| {
-                            let start = i32::from(offset[axis]);
-                            (start..start + i32::from(extent[axis])).contains(&local[axis])
-                        })
+                    if chunk.boxes.is_empty() || chunk.boxes.iter().any(|(min, max)| {
+                        (0..3).all(|axis| (i32::from(min[axis])..i32::from(max[axis])).contains(&local[axis]))
                     }) {
                         let position = std::array::from_fn(|axis| chunk.origin[axis] + local[axis]);
                         cells.push((position, (run.material, run.occupancy, water)));

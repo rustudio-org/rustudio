@@ -1019,14 +1019,28 @@ impl Editor {
         let selected_gui_bounds = self.selected_screen_gui_bounds(rect);
         let joy_active_already =
             self.mobile_ui.joystick_touch.is_some() || self.mobile_ui.joystick_mouse_origin.is_some();
-        let ptr_on_gui = ctx
-            .input(|i| {
-                i.pointer
-                    .hover_pos()
-                    .or_else(|| i.pointer.press_origin())
-                    .or_else(|| i.pointer.interact_pos())
-            })
-            .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p));
+        let (ptr_pos, touch_pos, has_touch_input) = ctx.input(|i| {
+            let pp = i
+                .pointer
+                .hover_pos()
+                .or_else(|| i.pointer.press_origin())
+                .or_else(|| i.pointer.interact_pos());
+            let mut tp = None;
+            let mut any_t_ev = false;
+            for ev in &i.events {
+                if let egui::Event::Touch { phase, pos, .. } = *ev {
+                    any_t_ev = true;
+                    if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move) {
+                        tp = Some(pos);
+                    }
+                }
+            }
+            (pp, tp, i.any_touches() || any_t_ev)
+        });
+        let ptr_on_gui = ptr_pos
+            .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p) || self.plugin_ui.core_object_at(p).is_some())
+            || touch_pos
+                .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p) || self.plugin_ui.core_object_at(p).is_some());
         let gui_overlaps_stick = selected_gui_bounds.is_some_and(|b| b.intersects(stick_zone));
         let joy_interactable =
             !customizing && (joy_active_already || (!gui_editing && !gui_overlaps_stick && !ptr_on_gui));
@@ -1056,7 +1070,7 @@ impl Editor {
                         let joy_layer = ui.layer_id();
                         let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
                         let can_start_at = |pos: Pos2, allow_alt: bool| -> bool {
-                            if modal_open {
+                            if modal_open || self.plugin_ui.core_object_at(pos).is_some() {
                                 return false;
                             }
                             match ctx.layer_id_at(pos) {
@@ -1164,12 +1178,17 @@ impl Editor {
                         if let Some((_, anchor, pos)) = self.mobile_ui.joystick_touch {
                             active_center = anchor;
                             active_pos = Some(pos);
-                        } else if stick_resp.dragged() || stick_resp.is_pointer_button_down_on() {
-                            let press_origin = ctx.input(|i| i.pointer.press_origin());
+                        } else if !has_touch_input && (stick_resp.dragged() || stick_resp.is_pointer_button_down_on()) {
+                            let (press_origin, interact_pos) = ctx.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
                             let press_on_gui = self.mobile_ui.joystick_mouse_origin.is_none()
-                                && press_origin.is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p));
+                                && press_origin
+                                    .or(interact_pos)
+                                    .is_some_and(|p| {
+                                        self.gui_gizmo_wants_pointer(rect, p)
+                                            || self.plugin_ui.core_object_at(p).is_some()
+                                    });
                             if !press_on_gui {
-                                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                                if let Some(p) = interact_pos {
                                     let origin = *self.mobile_ui.joystick_mouse_origin.get_or_insert_with(|| {
                                         if j_dyn {
                                             let press = press_origin.unwrap_or(p);
@@ -1279,7 +1298,7 @@ impl Editor {
                     );
                     let mut active_y = if alt_enabled && self.mobile_ui.altitude_touch.is_some() {
                         alt_touch_y
-                    } else if alt_enabled && (rocker_resp.is_pointer_button_down_on() || rocker_resp.dragged()) {
+                    } else if alt_enabled && !has_touch_input && (rocker_resp.is_pointer_button_down_on() || rocker_resp.dragged()) {
                         ctx.input(|i| i.pointer.interact_pos())
                             .map(&alt_vel_at)
                             .unwrap_or(0.0)

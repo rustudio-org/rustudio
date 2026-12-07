@@ -308,10 +308,45 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
         return s.parse().ok().map(|id| AssetRef { id, version: None });
     }
-    if let Some(rest) = s.strip_prefix("rbxasset://") {
+    if let Some(rest) = strip_rbxasset_prefix(s) {
         return legacy_content(rest).map(|id| AssetRef { id, version: None });
     }
     None
+}
+
+fn strip_rbxasset_prefix(s: &str) -> Option<&str> {
+    if s.len() >= 11 && s[..11].eq_ignore_ascii_case("rbxasset://") {
+        Some(&s[11..])
+    } else {
+        None
+    }
+}
+
+/// Resolves `rel` under `base` case-insensitively segment by segment (needed on
+/// Linux/Android where Roblox's classic `rbxasset://Textures/...` paths mix case
+/// against Studio's lowercase `content/textures/...`).
+fn resolve_case_insensitive(base: &Path, rel: &str) -> Option<PathBuf> {
+    if !base.is_dir() {
+        return None;
+    }
+    let mut cur = base.to_path_buf();
+    for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            return None;
+        }
+        let exact = cur.join(seg);
+        if exact.exists() {
+            cur = exact;
+            continue;
+        }
+        let found = std::fs::read_dir(&cur).ok()?.flatten().find(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(seg))
+        })?;
+        cur = found.path();
+    }
+    cur.is_file().then_some(cur)
 }
 
 /// The asset id Studio loads for an old built-in file that content/ no
@@ -366,7 +401,7 @@ fn legacy_lookup(table: &HashMap<String, u64>, rest: &str) -> Option<u64> {
 /// A local file for a non-cloud content id.
 pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
     let id = id.trim();
-    if let Some(rest) = id.strip_prefix("rbxasset://") {
+    if let Some(rest) = strip_rbxasset_prefix(id) {
         let rest_norm = normalize_rbxasset(rest);
         let rest = rest_norm.as_str();
         // rbxasset:// names a file in the content folder, nothing outside it.
@@ -381,6 +416,9 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
         // plugin & DeveloperFramework UI textures), PlatformContent/pc (default
         // skybox, terrain), or ExtraContent beside it.
         if !p.exists() {
+            if let Some(ci) = resolve_case_insensitive(&content_dir(), rest) {
+                return Some(ci);
+            }
             if let Some(alt) = content_dir()
                 .canonicalize()
                 .ok()
@@ -390,12 +428,19 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
                 .chain(crate::paths::installed_studio())
                 .chain(crate::paths::windows_studio_install())
                 .flat_map(|s| [
-                    s.join("content").join(rest),
-                    s.join("StudioContent").join(rest),
-                    s.join("PlatformContent/pc").join(rest),
-                    s.join("ExtraContent").join(rest),
+                    s.join("content"),
+                    s.join("StudioContent"),
+                    s.join("PlatformContent/pc"),
+                    s.join("ExtraContent"),
                 ])
-                .find(|a| a.is_file())
+                .find_map(|root| {
+                    let exact = root.join(rest);
+                    if exact.is_file() {
+                        Some(exact)
+                    } else {
+                        resolve_case_insensitive(&root, rest)
+                    }
+                })
             {
                 return Some(alt);
             }
@@ -794,6 +839,10 @@ pub struct AssetStore {
     deferred: Vec<AssetRef>,
     /// Results `wait_pending` took off the channel, for the next `poll`.
     early: Vec<(AssetRef, Result<(), String>)>,
+    /// Incremented whenever previously failed downloads become retryable
+    /// (sign-in completes, `retry_ids` clears failures, etc.) so downstream
+    /// image caches (Gui) drop stale `Img::Failed` entries.
+    retry_epoch: u64,
 }
 
 impl Default for AssetStore {
@@ -813,6 +862,7 @@ impl Default for AssetStore {
             auth_told: false,
             deferred: Vec::new(),
             early: Vec::new(),
+            retry_epoch: 0,
         }
     }
 }
@@ -2205,161 +2255,309 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     Fetch::Pending
 }
 
-/// Fetches a `rbxthumb://type=...&id=...&w=...&h=...` image via Roblox's
-/// public thumbnails v1 API, cached in memory and under `cache_dir()/thumbs/`.
-fn fetch_rbxthumb(uri: &str) -> Fetch {
-    type States = HashMap<String, Option<Result<Arc<Vec<u8>>, String>>>;
-    static STATES: Mutex<Option<States>> = Mutex::new(None);
-    let Some(rest) = uri.strip_prefix("rbxthumb://") else {
-        return Fetch::Unavailable("not an rbxthumb uri".into());
-    };
-    let (mut kind, mut id, mut w, mut h) = ("", 0u64, 150u32, 150u32);
-    for pair in rest.split('&') {
-        let Some((k, v)) = pair.split_once('=') else { continue };
-        match k {
-            "type" => kind = v,
-            "id" => id = v.parse().unwrap_or(0),
-            "w" => w = v.parse().unwrap_or(150),
-            "h" => h = v.parse().unwrap_or(150),
-            _ => {}
-        }
-    }
-    if id == 0 || kind.is_empty() {
-        return Fetch::Unavailable(format!("invalid rbxthumb id ({kind}:{id})"));
-    }
-    // Snap to standard Roblox thumbnail square sizes so the API never returns 400.
-    let valid: &[u32] = match kind {
-        "AvatarHeadShot" | "AvatarBust" => &[48, 60, 75, 100, 110, 150, 180, 352, 420, 720],
-        "Avatar" | "Outfit" => &[30, 48, 60, 75, 100, 110, 140, 150, 180, 250, 352, 420, 720],
-        _ => &[50, 150, 256, 420, 512],
-    };
-    let req_sz = w.max(h);
-    let sz = *valid
-        .iter()
-        .find(|&&v| v >= req_sz)
-        .unwrap_or(valid.last().unwrap_or(&150));
-    let key = format!("{kind}_{id}_{sz}x{sz}");
-    let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
+/// Roblox's thumbnails batch endpoint: POST a JSON array of
+/// `{requestId, targetId, type, size, format, isCircular}`; each answer has a
+/// `state` (Completed, Pending, Blocked, Error, …) and an `imageUrl` on the
+/// CDN. It takes every rbxthumb type by the same name (Asset,
+/// BundleThumbnail, Look, GameThumbnail, …), not only the ones with a GET
+/// endpoint of their own [verified: matches Roblox; the endpoint answered
+/// BundleThumbnail, Look, Asset and AvatarHeadShot items, 2026-12].
+const THUMBNAILS_BATCH_URL: &str = "https://thumbnails.roblox.com/v1/batch";
+
+/// Web images by cache key (rbxthumb:// thumbnails, Roblox CDN URLs): the
+/// bytes, an error (kept for the run), or None while a download runs.
+type WebImages = HashMap<String, Option<Result<Arc<Vec<u8>>, String>>>;
+static WEB_IMAGES: Mutex<Option<WebImages>> = Mutex::new(None);
+
+/// A known web image's state; else, the copy under `disk` if there is one.
+/// None: not asked for yet.
+fn web_image_known(key: &str, disk: &Path) -> Option<Fetch> {
+    let mut g = WEB_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
-    match map.get(&key) {
-        Some(Some(Ok(b))) => return Fetch::Ready(b.clone()),
-        Some(Some(Err(e))) => return Fetch::Unavailable(e.clone()),
-        Some(None) => return Fetch::Pending,
+    match map.get(key) {
+        Some(Some(Ok(b))) => return Some(Fetch::Ready(b.clone())),
+        Some(Some(Err(e))) => return Some(Fetch::Unavailable(e.clone())),
+        Some(None) => return Some(Fetch::Pending),
         None => {}
     }
-    let disk = cache_dir().join("thumbs").join(format!("{key}.png"));
-    if let Ok(b) = std::fs::read(&disk) {
-        if !b.is_empty() {
-            let b = Arc::new(b);
-            map.insert(key, Some(Ok(b.clone())));
-            return Fetch::Ready(b);
-        }
+    let b = std::fs::read(disk).ok().filter(|b| !b.is_empty())?;
+    let b = Arc::new(b);
+    map.insert(key.to_string(), Some(Ok(b.clone())));
+    Some(Fetch::Ready(b))
+}
+
+/// Records a web image's download as running (true) unless it already is.
+fn web_image_begin(key: &str) -> bool {
+    let mut g = WEB_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    if map.contains_key(key) {
+        return false;
     }
-    let api_url = match kind {
-        "AvatarHeadShot" => format!(
-            "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-        ),
-        "AvatarBust" => format!(
-            "https://thumbnails.roblox.com/v1/users/avatar-bust?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-        ),
-        "Avatar" => format!(
-            "https://thumbnails.roblox.com/v1/users/avatar?userIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-        ),
-        "Asset" => format!(
-            "https://thumbnails.roblox.com/v1/assets?assetIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-        ),
-        "GameIcon" => format!(
-            "https://thumbnails.roblox.com/v1/games/icons?universeIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-        ),
-        "BadgeIcon" => format!(
-            "https://thumbnails.roblox.com/v1/badges/icons?badgeIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-        ),
-        "GroupIcon" => format!(
-            "https://thumbnails.roblox.com/v1/groups/icons?groupIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-        ),
-        "Outfit" => format!(
-            "https://thumbnails.roblox.com/v1/users/outfits?userOutfitIds={id}&size={sz}x{sz}&format=Png&isCircular=false"
-        ),
-        _ => return Fetch::Unavailable(format!("unsupported rbxthumb type '{kind}'")),
+    map.insert(key.to_string(), None);
+    true
+}
+
+fn web_image_done(key: String, disk: &Path, r: Result<Vec<u8>, String>) {
+    if let Ok(bytes) = &r {
+        if let Some(parent) = disk.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(disk, bytes);
+    }
+    if let Ok(mut g) = WEB_IMAGES.lock() {
+        g.get_or_insert_with(HashMap::new).insert(key, Some(r.map(Arc::new)));
+    }
+}
+
+/// Native: a web image from memory or disk, else downloaded by `job` on a
+/// thread of its own (Pending until it ends).
+#[cfg(not(target_arch = "wasm32"))]
+fn web_image(key: String, disk: PathBuf, job: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static) -> Fetch {
+    if let Some(known) = web_image_known(&key, &disk) {
+        return known;
+    }
+    if web_image_begin(&key) {
+        std::thread::spawn(move || {
+            let r = job();
+            web_image_done(key, &disk, r);
+        });
+    }
+    Fetch::Pending
+}
+
+/// An `rbxthumb://type=…&id=…&w=…&h=…` URI as one thumbnails batch item.
+#[derive(Debug, Clone, PartialEq)]
+struct ThumbRequest {
+    kind: String,
+    id: u64,
+    w: u32,
+    h: u32,
+}
+
+/// What the batch endpoint said about one item.
+#[derive(Debug, PartialEq)]
+enum ThumbAnswer {
+    /// The image's CDN URL (a Blocked or in-review item's is Roblox's
+    /// placeholder image, shown as Roblox shows it).
+    Image(String),
+    /// Not rendered yet: ask again later.
+    Pending,
+    /// The size isn't one this type is rendered at (errorCode 3).
+    InvalidSize,
+    Failed(String),
+}
+
+impl ThumbRequest {
+    fn parse(uri: &str) -> Result<ThumbRequest, String> {
+        let rest = uri.strip_prefix("rbxthumb://").ok_or("not an rbxthumb uri")?;
+        let mut req = ThumbRequest { kind: String::new(), id: 0, w: 150, h: 150 };
+        for pair in rest.split('&') {
+            let Some((k, v)) = pair.split_once('=') else { continue };
+            match k {
+                "type" => req.kind = v.to_string(),
+                "id" => req.id = v.parse().unwrap_or(0),
+                "w" => req.w = v.parse().unwrap_or(150),
+                "h" => req.h = v.parse().unwrap_or(150),
+                _ => {}
+            }
+        }
+        if req.id == 0 || req.kind.is_empty() {
+            return Err(format!("invalid rbxthumb id ({}:{})", req.kind, req.id));
+        }
+        Ok(req)
+    }
+
+    /// The size asked for first: the URI's own.
+    fn size(&self) -> String {
+        format!("{}x{}", self.w, self.h)
+    }
+
+    /// The square size asked for when the URI's isn't one the type renders:
+    /// the smallest standard square at least as large.
+    fn fallback_size(&self) -> String {
+        let valid: &[u32] = match self.kind.as_str() {
+            "AvatarHeadShot" | "AvatarBust" => &[48, 60, 75, 100, 110, 150, 180, 352, 420, 720],
+            "Avatar" | "Outfit" => &[30, 48, 60, 75, 100, 110, 140, 150, 180, 250, 352, 420, 720],
+            _ => &[50, 150, 256, 420, 512],
+        };
+        let want = self.w.max(self.h);
+        let sz = valid.iter().copied().find(|&v| v >= want).unwrap_or(valid[valid.len() - 1]);
+        format!("{sz}x{sz}")
+    }
+
+    fn key(&self) -> String {
+        format!("{}_{}_{}", self.kind, self.id, self.size())
+    }
+
+    fn body(&self, size: &str) -> String {
+        serde_json::json!([{
+            "requestId": "0",
+            "targetId": self.id,
+            "type": self.kind,
+            "size": size,
+            "format": "Png",
+            "isCircular": false,
+        }])
+        .to_string()
+    }
+}
+
+fn thumb_answer(body: &str) -> ThumbAnswer {
+    let v: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return ThumbAnswer::Failed(e.to_string()),
     };
+    let Some(item) = v.pointer("/data/0") else {
+        return ThumbAnswer::Failed("no thumbnail in the answer".into());
+    };
+    let state = item.get("state").and_then(|s| s.as_str()).unwrap_or("");
+    if state == "Pending" {
+        return ThumbAnswer::Pending;
+    }
+    if let Some(url) = item.get("imageUrl").and_then(|u| u.as_str()).filter(|u| !u.is_empty()) {
+        return ThumbAnswer::Image(url.to_string());
+    }
+    if item.get("errorCode").and_then(|c| c.as_u64()) == Some(3) {
+        return ThumbAnswer::InvalidSize;
+    }
+    let why = item.get("errorMessage").and_then(|m| m.as_str()).unwrap_or("");
+    ThumbAnswer::Failed(format!("thumbnail {state}: {why}"))
+}
+
+/// Whether `uri` is an http(s) URL on Roblox's CDN (`rbxcdn.com` or a
+/// subdomain: the `tr.rbxcdn.com` image URLs the thumbnails API hands the
+/// app, which sets them on ImageLabels as they are). The player loads
+/// those; other web URLs aren't content [verified: matches Roblox].
+fn rbx_cdn_url(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("https://").or_else(|| uri.strip_prefix("http://")) else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    host == "rbxcdn.com" || host.ends_with(".rbxcdn.com")
+}
+
+/// An image's bytes from a CDN URL (anonymous, up to 8 MiB).
+#[cfg(not(target_arch = "wasm32"))]
+fn download_web_image(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    let mut r = agent.get(url).call().map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("image HTTP {}", r.status().as_u16()));
+    }
+    r.body_mut().with_config().limit(8 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())
+}
+
+/// Fetches a Roblox CDN image URL, cached in memory and under
+/// `cache_dir()/thumbs/`.
+fn fetch_cdn_image(uri: &str) -> Fetch {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = &disk;
-        map.insert(key.clone(), None);
-        drop(g);
-        wasm_bindgen_futures::spawn_local(async move {
-            let r = (async {
-                let resp = rustudio_account::web::web_http::rbx_fetch("GET", &api_url, None, None, None, None)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !(200..300).contains(&resp.status) {
-                    return Err(format!("HTTP {}", resp.status));
+        Fetch::Unavailable(format!("{uri}: web URLs aren't fetched in the browser build"))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        uri.hash(&mut h);
+        let key = format!("cdn_{:016x}", h.finish());
+        let disk = cache_dir().join("thumbs").join(format!("{key}.img"));
+        let url = uri.to_string();
+        web_image(key, disk, move || download_web_image(&rustudio_account::api::agent(), &url))
+    }
+}
+
+/// Fetches a `rbxthumb://type=...&id=...&w=...&h=...` image through Roblox's
+/// thumbnails batch API, cached in memory and under `cache_dir()/thumbs/`.
+/// A Pending thumbnail is asked for again (`THUMB_PENDING_RETRIES` times,
+/// waits doubling from `THUMB_PENDING_WAIT_S`), as Roblox retries
+/// [verified: matches Roblox; the counts are estimates].
+fn fetch_rbxthumb(uri: &str) -> Fetch {
+    let req = match ThumbRequest::parse(uri) {
+        Ok(r) => r,
+        Err(e) => return Fetch::Unavailable(e),
+    };
+    let key = req.key();
+    let disk = cache_dir().join("thumbs").join(format!("{key}.png"));
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(known) = web_image_known(&key, &disk) {
+            return known;
+        }
+        if web_image_begin(&key) {
+            wasm_bindgen_futures::spawn_local(async move {
+                let r = async {
+                    use rustudio_account::web::web_http::rbx_fetch;
+                    let mut size = req.size();
+                    let mut wait = crate::mech::THUMB_PENDING_WAIT_S;
+                    let mut tries = 0;
+                    loop {
+                        let body = req.body(&size);
+                        let resp = rbx_fetch("POST", THUMBNAILS_BATCH_URL, None, None, Some("application/json"), Some(body.as_bytes()))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if !(200..300).contains(&resp.status) {
+                            return Err(format!("HTTP {}", resp.status));
+                        }
+                        match thumb_answer(&String::from_utf8_lossy(&resp.bytes)) {
+                            ThumbAnswer::Image(url) => {
+                                let img = rbx_fetch("GET", &url, None, None, None, None).await.map_err(|e| e.to_string())?;
+                                if !(200..300).contains(&img.status) {
+                                    return Err(format!("image HTTP {}", img.status));
+                                }
+                                return Ok(img.bytes);
+                            }
+                            ThumbAnswer::InvalidSize if size != req.fallback_size() => size = req.fallback_size(),
+                            ThumbAnswer::Pending if tries < crate::mech::THUMB_PENDING_RETRIES => {
+                                tries += 1;
+                                crate::studio_vfs::sleep_ms((wait * 1000.0) as u32).await;
+                                wait *= 2.0;
+                            }
+                            ThumbAnswer::Pending => return Err("thumbnail not ready".into()),
+                            ThumbAnswer::InvalidSize => return Err(format!("{size} is not a {} thumbnail size", req.kind)),
+                            ThumbAnswer::Failed(e) => return Err(e),
+                        }
+                    }
                 }
-                let v = resp.json().map_err(|e| e.to_string())?;
-                let img_url = v
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|e| e.get("imageUrl"))
-                    .and_then(|u| u.as_str())
-                    .filter(|u| !u.is_empty())
-                    .ok_or_else(|| "thumbnail not ready".to_string())?;
-                let img_resp = rustudio_account::web::web_http::rbx_fetch("GET", img_url, None, None, None, None)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !(200..300).contains(&img_resp.status) {
-                    return Err(format!("image HTTP {}", img_resp.status));
-                }
-                Ok(Arc::new(img_resp.bytes))
-            })
-            .await;
-            if let Ok(mut g) = STATES.lock() {
-                g.get_or_insert_with(HashMap::new).insert(key, Some(r));
-            }
-        });
+                .await;
+                web_image_done(key, &disk, r);
+            });
+        }
         Fetch::Pending
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        map.insert(key.clone(), None);
-        std::thread::spawn(move || {
-            let r = (|| -> Result<Arc<Vec<u8>>, String> {
-                let agent = rustudio_account::api::agent();
-                let mut resp = agent.get(&api_url).call().map_err(|e| e.to_string())?;
+        web_image(key, disk, move || {
+            let agent = rustudio_account::api::agent();
+            let mut size = req.size();
+            let mut wait = crate::mech::THUMB_PENDING_WAIT_S;
+            let mut tries = 0;
+            loop {
+                let mut resp = agent
+                    .post(THUMBNAILS_BATCH_URL)
+                    .header("Content-Type", "application/json")
+                    .send(req.body(&size))
+                    .map_err(|e| e.to_string())?;
                 if !resp.status().is_success() {
                     return Err(format!("HTTP {}", resp.status().as_u16()));
                 }
                 let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-                let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-                let img_url = v
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|e| e.get("imageUrl"))
-                    .and_then(|u| u.as_str())
-                    .filter(|u| !u.is_empty())
-                    .ok_or_else(|| "thumbnail not ready".to_string())?;
-                let mut img_resp = agent.get(img_url).call().map_err(|e| e.to_string())?;
-                if !img_resp.status().is_success() {
-                    return Err(format!("image HTTP {}", img_resp.status().as_u16()));
+                match thumb_answer(&body) {
+                    ThumbAnswer::Image(url) => return download_web_image(&agent, &url),
+                    ThumbAnswer::InvalidSize if size != req.fallback_size() => size = req.fallback_size(),
+                    ThumbAnswer::Pending if tries < crate::mech::THUMB_PENDING_RETRIES => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_secs_f32(wait));
+                        wait *= 2.0;
+                    }
+                    ThumbAnswer::Pending => return Err("thumbnail not ready".into()),
+                    ThumbAnswer::InvalidSize => return Err(format!("{size} is not a {} thumbnail size", req.kind)),
+                    ThumbAnswer::Failed(e) => return Err(e),
                 }
-                let bytes = img_resp
-                    .body_mut()
-                    .with_config()
-                    .limit(8 * 1024 * 1024)
-                    .read_to_vec()
-                    .map_err(|e| e.to_string())?;
-                if let Some(parent) = disk.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&disk, &bytes);
-                Ok(Arc::new(bytes))
-            })();
-            if let Ok(mut g) = STATES.lock() {
-                g.get_or_insert_with(HashMap::new).insert(key, Some(r));
             }
-        });
-        Fetch::Pending
+        })
     }
 }
 
@@ -2462,7 +2660,13 @@ impl AssetStore {
             forget_refusals();
             self.deferred.extend(self.failed.drain().map(|(a, _)| a));
             self.auth_told = false;
+            self.retry_epoch = self.retry_epoch.wrapping_add(1);
         }
+    }
+
+    /// Monotonic counter bumped whenever previously failed assets may now succeed.
+    pub fn retry_epoch(&self) -> u64 {
+        self.retry_epoch
     }
 
     /// The bytes of a cloud asset: from memory, the disk cache, or a
@@ -2494,7 +2698,11 @@ impl AssetStore {
         self.texture_resolver
             .aliases
             .retain(|src, dst| !all.contains(&src.id) && !all.contains(&dst.id));
-        self.failed.len() != before || forgot_refusal
+        let changed = self.failed.len() != before || forgot_refusal;
+        if changed {
+            self.retry_epoch = self.retry_epoch.wrapping_add(1);
+        }
+        changed
     }
 
     /// True if `id` (or its resolved Decal target) is currently cached as failed or refused.
@@ -2832,6 +3040,9 @@ impl AssetStore {
         if id.starts_with("rbxthumb://") {
             return fetch_rbxthumb(id);
         }
+        if rbx_cdn_url(id) {
+            return fetch_cdn_image(id);
+        }
         if let Some(a) = asset_ref(id) {
             return self.fetch(a);
         }
@@ -2900,15 +3111,24 @@ fn normalize_mesh(m: mesh::MeshData) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec2>,
     Ok((positions, normals, m.uvs, extent, colors, planes, center))
 }
 
-/// Uploads positions, normals, UVs and (possibly empty) per-corner colours.
-pub type MeshUpload<'a> = dyn FnMut(&[Vec3], &[Vec3], &[Vec2], &[glam::Vec4], &[glam::Vec4], &mesh::MeshLods) -> u32 + 'a;
+/// Uploads a mesh made ready on the asset workers (vertex::Prepared).
+pub type MeshUpload<'a> = dyn FnMut(&crate::vertex::Prepared) -> u32 + 'a;
 /// Uploads an image; the second argument is the texture slot it replaces
 /// (`None`: a new one), so the slot itself stays with the renderer.
 pub type TextureUpload<'a> = dyn FnMut(&Rgba, Option<u32>) -> u32 + 'a;
 
-/// A mesh parsed and normalised on the asset workers, waiting for its
-/// upload, and whether it carries skinning data.
-type Parsed = Result<((Vec<Vec3>, Vec<Vec3>, Vec<Vec2>, Vec3, Vec<glam::Vec4>, Vec<glam::Vec4>, Vec3), mesh::MeshLods, bool), String>;
+/// A mesh parsed, normalised and laid out for its upload on the asset
+/// workers, waiting for the upload.
+struct ParsedMesh {
+    prepared: crate::vertex::Prepared,
+    extent: Vec3,
+    center: Vec3,
+    /// Every corner's UV is (0, 0).
+    uvless: bool,
+    /// The mesh file carries skinning data.
+    skinned: bool,
+}
+type Parsed = Result<ParsedMesh, String>;
 
 fn smooth_angle_from_id(id: &str) -> f32 {
     let Some(pos) = id.find("#smooth=") else {
@@ -2919,16 +3139,25 @@ fn smooth_angle_from_id(id: &str) -> f32 {
     digits.parse::<u32>().map(|t| (t as f32 * 0.1).clamp(0.0, 180.0)).unwrap_or(0.0)
 }
 
-fn parse_for_upload(bytes: &[u8], smooth_deg: f32) -> Parsed {
-    mesh::parse_with_lods(bytes)
-        .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))
-        .and_then(|(mut mesh, lods)| {
-            if smooth_deg > 0.0 {
-                mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
-            }
-            let is_skinned = mesh.skin.is_some();
-            normalize_mesh(mesh).map(|geometry| (geometry, lods, is_skinned))
-        })
+/// Parses `bytes` for upload; `colors` false drops the per-corner colours.
+/// The corners are laid out (and shared through an index) here, on the
+/// asset workers: done at upload, a large mesh's hashing held the render
+/// thread for tens of ms.
+fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool) -> Parsed {
+    let (mut mesh, lods) = mesh::parse_with_lods(bytes)
+        .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))?;
+    if smooth_deg > 0.0 {
+        mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
+    }
+    let skinned = mesh.skin.is_some();
+    let (pos, nrm, uv, extent, mut corner_colors, planes, center) = normalize_mesh(mesh)?;
+    if !colors {
+        corner_colors.clear();
+    }
+    let uvless = uv.iter().all(|t| *t == Vec2::ZERO);
+    let corners = crate::vertex::corners(&pos, &nrm, &uv, &corner_colors, &planes);
+    drop((pos, nrm, uv, corner_colors, planes));
+    Ok(ParsedMesh { prepared: crate::vertex::Prepared::new(corners, lods), extent, center, uvless, skinned })
 }
 
 /// Positions, normals and UVs of a mesh made from another's bytes
@@ -3025,7 +3254,8 @@ impl MeshCache {
                 f32::from_bits(u32::from_str_radix(fields[2], 16).ok()?),
             );
             let (p, n, uv) = crate::truss::generate(size, fields[3].parse().ok()?);
-            let mesh = LoadedMesh { index: upload(&p, &n, &uv, &[], &[], &mesh::MeshLods::default()), extent: size, center: Vec3::ZERO };
+            let prepared = crate::vertex::Prepared::new(crate::vertex::corners(&p, &n, &uv, &[], &[]), mesh::MeshLods::default());
+            let mesh = LoadedMesh { index: upload(&prepared), extent: size, center: Vec3::ZERO };
             self.entries.insert(id.to_owned(), Some(mesh));
             bump_mesh_generation();
             return Some(mesh);
@@ -3067,10 +3297,14 @@ impl MeshCache {
                     bump_mesh_generation();
                     return None;
                 }
-                Fetch::Ready(bytes) if sync_decode() => parse_for_upload(&bytes, smooth_angle_from_id(id)),
+                // (A union with UsePartColor: its own Color, not its children's.)
+                Fetch::Ready(bytes) if sync_decode() => {
+                    parse_for_upload(&bytes, smooth_angle_from_id(id), colors && !id.contains("#partcolor"))
+                }
                 Fetch::Ready(bytes) => {
                     let smooth = smooth_angle_from_id(id);
-                    self.parses.start(key, move || parse_for_upload(&bytes, smooth));
+                    let colors = colors && !id.contains("#partcolor");
+                    self.parses.start(key, move || parse_for_upload(&bytes, smooth, colors));
                     return None;
                 }
             },
@@ -3081,21 +3315,17 @@ impl MeshCache {
             return None;
         }
         let loaded = match parsed {
-            Ok(((pos, nrm, uv, extent, mut corner_colors, planes, center), lods, is_skinned)) => {
-                // A union with UsePartColor: its own Color, not its children's.
-                if !colors || id.contains("#partcolor") {
-                    corner_colors.clear();
-                }
-                if uv.iter().all(|t| *t == Vec2::ZERO) {
+            Ok(m) => {
+                if m.uvless {
                     self.uvless.insert(id.to_string());
                 }
-                if is_skinned {
+                if m.skinned {
                     self.skinned.insert(id.to_string());
                 }
                 let t0 = crate::time::Instant::now();
-                let index = upload(&pos, &nrm, &uv, &corner_colors, &planes, &lods);
-                self.uploaded(t0, pos.len() * 40 + corner_colors.len() * 16 + planes.len() * 16);
-                Some(LoadedMesh { index, extent, center })
+                let index = upload(&m.prepared);
+                self.uploaded(t0, m.prepared.bytes());
+                Some(LoadedMesh { index, extent: m.extent, center: m.center })
             }
             Err(e) => {
                 self.messages
@@ -3248,6 +3478,22 @@ impl MeshCache {
             Some(_) => Some(Ok(())),
             None => Some(Err(self.reasons.get(id).cloned().unwrap_or_else(|| "failed".into()))),
         }
+    }
+
+    /// Whether asking for mesh `id` again can get further: false while its
+    /// download or parse is still running (a part waiting on it is left
+    /// alone until then, as `TextureCache::can_progress`). Covers the copy
+    /// without vertex colours (`get_colored`) too.
+    pub fn can_progress(&self, id: &str, store: &AssetStore) -> bool {
+        let novc = format!("{id}#novc");
+        let keys = [id, novc.as_str()];
+        if keys.iter().any(|k| self.entries.contains_key(*k) || self.parses.finished(k)) {
+            return true;
+        }
+        if keys.iter().any(|k| self.parses.running(k)) {
+            return false;
+        }
+        !asset_ref(id).is_some_and(|a| store.pending.contains(&a))
     }
 }
 
@@ -4597,6 +4843,36 @@ mod tests {
     }
 
     #[test]
+    fn rbxasset_case_insensitive_and_retry_epoch() {
+        // Mixed-case rbxasset:// scheme and asset path resolve via case-insensitive fallback.
+        assert_eq!(strip_rbxasset_prefix("RBXASSET://Textures/foo.png"), Some("Textures/foo.png"));
+        assert_eq!(strip_rbxasset_prefix("rbxasset://textures/foo.png"), Some("textures/foo.png"));
+        assert!(asset_ref("RBXASSET://Textures/foo.png").is_none());
+
+        let tmp = std::env::temp_dir().join(format!("rustudio_test_ci_{}", std::process::id()));
+        let sub = tmp.join("textures").join("tools");
+        let _ = std::fs::create_dir_all(&sub);
+        let file = sub.join("Hammer.png");
+        std::fs::write(&file, b"png").unwrap();
+        // On a case-insensitive filesystem (Windows, macOS) the queried
+        // spelling already exists and comes back as is; elsewhere the walk
+        // returns the stored spelling. Either way it is that same file.
+        let found = resolve_case_insensitive(&tmp, "Textures/Tools/hammer.PNG").unwrap();
+        assert_eq!(std::fs::read(&found).unwrap(), b"png");
+        if !tmp.join("Textures").exists() {
+            assert_eq!(found, file);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // retry_ids bumps retry_epoch so UI caches drop stale Img::Failed entries.
+        let mut store = AssetStore::default();
+        store.failed.insert(asset_ref("rbxassetid://12345").unwrap(), "HTTP 500".into());
+        let e0 = store.retry_epoch();
+        assert!(store.retry_ids(&[12345]));
+        assert!(store.retry_epoch() > e0);
+    }
+
+    #[test]
     fn texture_resolver_poll_notifies_original_uri() {
         let mut store = AssetStore::default();
         let a = AssetRef { id: 90000001012, version: None };
@@ -5142,6 +5418,45 @@ mod tests {
         assert!(cache.can_progress("rbxassetid://999999", &store));
     }
 
+    /// A part waiting on its mesh is left alone while the mesh downloads or
+    /// parses; the parse lays the corners out for the GPU on the workers, so
+    /// the upload gets them ready-made.
+    #[test]
+    fn a_mesh_waiting_on_its_download_or_parse_cannot_progress() {
+        let a = AssetRef { id: 90000001201, version: None };
+        let uri = format!("rbxassetid://{}", a.id);
+        let mut store = AssetStore::default();
+        let mut meshes = MeshCache::default();
+        store.pending.insert(a);
+        assert!(!meshes.can_progress(&uri, &store));
+        store.pending.remove(&a);
+        let v1 = b"version 1.01\n1\n[0,1,0][0,0,1][0,0,0][2,1,0][0,0,1][1,0,0][0,3,1][0,0,1][0,1,0]";
+        store.memory.insert(a, Arc::new(v1.to_vec()));
+        assert!(meshes.can_progress(&uri, &store));
+        let mut uploaded: Vec<crate::vertex::Prepared> = Vec::new();
+        let mut upload = |p: &crate::vertex::Prepared| {
+            uploaded.push(p.clone());
+            7
+        };
+        let mut got = meshes.get(&uri, None, &mut store, &mut upload);
+        if !sync_decode() {
+            assert!(got.is_none());
+            assert!(!meshes.can_progress(&uri, &store), "parsing: nothing to do yet");
+            let t0 = std::time::Instant::now();
+            while !meshes.can_progress(&uri, &store) && t0.elapsed().as_secs() < 10 {
+                meshes.poll();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(meshes.can_progress(&uri, &store), "parsed: ready to upload");
+            got = meshes.get(&uri, None, &mut store, &mut upload);
+        }
+        assert_eq!(got.map(|m| m.index), Some(7));
+        assert_eq!(uploaded.len(), 1);
+        assert_eq!(uploaded[0].count, 3);
+        assert_eq!(uploaded[0].corners.len(), 3, "a triangle stays a corner list");
+        assert!(meshes.can_progress(&uri, &store));
+    }
+
     #[test]
     fn upload_budget_parse() {
         assert_eq!(parse_upload_budget(None), UPLOAD_BUDGET_BYTES);
@@ -5151,6 +5466,53 @@ mod tests {
         assert_eq!(parse_upload_budget(Some("-3")), usize::MAX);
         assert_eq!(parse_upload_budget(Some(" 2 ")), 2 << 20);
         assert_eq!(parse_upload_budget(Some("1e-9")), 1);
+    }
+
+    #[test]
+    fn rbxthumb_uris_become_batch_items_of_their_own_type_and_size() {
+        let look = ThumbRequest::parse("rbxthumb://type=Look&id=4977126752321798286&w=300&h=450").unwrap();
+        assert_eq!(look, ThumbRequest { kind: "Look".into(), id: 4977126752321798286, w: 300, h: 450 });
+        assert_eq!(look.size(), "300x450");
+        let body: serde_json::Value = serde_json::from_str(&look.body("300x450")).unwrap();
+        assert_eq!(body[0]["type"], "Look");
+        assert_eq!(body[0]["targetId"], 4977126752321798286u64);
+        assert_eq!(body[0]["size"], "300x450");
+        assert_eq!(body[0]["format"], "Png");
+        let bundle = ThumbRequest::parse("rbxthumb://type=BundleThumbnail&id=192&w=150&h=150").unwrap();
+        assert_eq!(bundle.key(), "BundleThumbnail_192_150x150");
+        // A size the type isn't rendered at falls back to a standard square.
+        assert_eq!(ThumbRequest::parse("rbxthumb://type=Asset&id=1&w=100&h=100").unwrap().fallback_size(), "150x150");
+        assert_eq!(ThumbRequest::parse("rbxthumb://type=AvatarHeadShot&id=1&w=100&h=100").unwrap().fallback_size(), "100x100");
+        assert!(ThumbRequest::parse("rbxthumb://type=Asset&w=150&h=150").is_err());
+        assert!(ThumbRequest::parse("rbxthumb://id=5").is_err());
+    }
+
+    #[test]
+    fn thumbnail_batch_answers() {
+        let completed = r#"{"data":[{"requestId":"0","errorCode":0,"errorMessage":"","targetId":192,"state":"Completed","imageUrl":"https://tr.rbxcdn.com/x/150/150/Avatar/Png/noFilter","version":"TN3"}]}"#;
+        assert_eq!(thumb_answer(completed), ThumbAnswer::Image("https://tr.rbxcdn.com/x/150/150/Avatar/Png/noFilter".into()));
+        // Blocked items carry Roblox's placeholder image.
+        let blocked = r#"{"data":[{"requestId":"0","state":"Blocked","imageUrl":"https://tr.rbxcdn.com/blocked"}]}"#;
+        assert_eq!(thumb_answer(blocked), ThumbAnswer::Image("https://tr.rbxcdn.com/blocked".into()));
+        let pending = r#"{"data":[{"requestId":"0","state":"Pending","imageUrl":null}]}"#;
+        assert_eq!(thumb_answer(pending), ThumbAnswer::Pending);
+        let size = r#"{"data":[{"requestId":"a","errorCode":3,"errorMessage":"The requested size is invalid.","state":"Error","imageUrl":null}]}"#;
+        assert_eq!(thumb_answer(size), ThumbAnswer::InvalidSize);
+        let error = r#"{"data":[{"requestId":"a","errorCode":1,"errorMessage":"nope","state":"Error","imageUrl":null}]}"#;
+        assert_eq!(thumb_answer(error), ThumbAnswer::Failed("thumbnail Error: nope".into()));
+        assert!(matches!(thumb_answer(r#"{"data":[]}"#), ThumbAnswer::Failed(_)));
+    }
+
+    #[test]
+    fn only_roblox_cdn_urls_are_web_content() {
+        assert!(rbx_cdn_url("https://tr.rbxcdn.com/180DAY-966ee01eb6ac7dbbadc1dfb2c7973815/150/150/Image/Png/noFilter"));
+        assert!(rbx_cdn_url("http://t0.rbxcdn.com/abc"));
+        assert!(rbx_cdn_url("https://TR.RBXCDN.COM:443/abc"));
+        assert!(!rbx_cdn_url("https://example.org/tr.rbxcdn.com/abc"));
+        assert!(!rbx_cdn_url("https://rbxcdn.com.example.org/abc"));
+        assert!(!rbx_cdn_url("https://evilrbxcdn.com/abc"));
+        assert!(!rbx_cdn_url("https://tr.rbxcdn.com@example.org/abc"));
+        assert!(!rbx_cdn_url("rbxassetid://5"));
     }
 
     #[test]

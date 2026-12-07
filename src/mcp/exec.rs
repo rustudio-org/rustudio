@@ -12,7 +12,7 @@ use serde_json::{json, Value as J};
 use super::server::ToolResult;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{project_apply, sessions, BatchUploadEntry, BatchUploadOutcome, UploadMeta};
-use super::{tree, Op, ProfileGuard, Step};
+use super::{clip_text, tree, Op, ProfileGuard, Step};
 use crate::app::Editor;
 
 type R<T> = Result<T, String>;
@@ -545,10 +545,7 @@ impl Editor {
                     total += 1;
                     if hits.len() < limit {
                         let mut t = l.trim().to_string();
-                        if t.len() > 200 {
-                            t.truncate(200);
-                            t.push('…');
-                        }
+                        clip_text(&mut t, 200);
                         hits.push(format!("{p}:{}: {t}", n + 1));
                     }
                 }

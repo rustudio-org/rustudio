@@ -9,6 +9,8 @@ pub mod env_probe_gpu;
 mod sky_env_filter;
 #[path = "vf_render.rs"]
 pub mod vf;
+#[path = "static_cells.rs"]
+mod static_cells;
 
 use std::collections::{HashMap, HashSet};
 use rustudio_core::time::Instant;
@@ -1405,8 +1407,15 @@ mod cull_tests {
         };
         r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -25.0), Vec3::new(100.0, 100.0, 4.0))]);
         r.set_item(Ref::new(), vec![part(block, MeshKind::Ball, Vec3::new(40.0, 0.0, -50.0), Vec3::splat(4.0))]);
-        // Behind the wall: the ball's batch is occluded.
-        let hidden = draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        // Behind the wall: the ball's batch is occluded (once both parts are
+        // in their cells' batches; the worker sorts them a frame or two on).
+        let mut hidden = draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        let t0 = std::time::Instant::now();
+        while !r.statics_settled() {
+            assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            hidden = draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        }
         assert_eq!(hidden.drawn_instances, 1, "{hidden:?}");
         assert!(hidden.culled_batches >= 1, "{hidden:?}");
         // Stepped past the wall's edge: wall and ball, this frame.
@@ -1488,7 +1497,7 @@ fn camera_inside(p: &PartDraw, cam: Vec3) -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 enum ItemState {
-    /// New: drawn per frame until the next static rebuild.
+    /// New: drawn per frame until its cell's static batches are rebuilt.
     Pending,
     /// In the static buffer: slot per draw (u32::MAX = not drawn).
     Static(Vec<u32>),
@@ -1504,7 +1513,13 @@ struct Item {
     /// Last time the part changed place or look (Dynamic parts quiet for
     /// DYNAMIC_SETTLE_S go back to the static batches).
     moved: Instant,
+    /// The static cell (`StaticLayout::cells`) a Pending or Static item
+    /// belongs to; `NO_CELL` otherwise.
+    cell: u32,
 }
+
+/// `Item::cell` of an item in no static cell.
+const NO_CELL: u32 = u32::MAX;
 
 /// Same place within float noise: a CFrame write of the same value comes
 /// back through the scene's transform maths with its low bits changed.
@@ -1519,25 +1534,32 @@ struct Batch {
     hi: Vec3,
     start: u32,
     count: u32,
-    has_hidden: bool,
+    /// The cell (`StaticLayout::cells`) whose region holds it.
+    cell: u32,
 }
 
-/// Anchored, opaque parts: uploaded once, sorted by (pass, mesh/texture,
-/// cell, size) so each cell is one instanced draw that can be culled and
-/// trimmed of its smallest parts with distance.
+/// Anchored, opaque parts: uploaded once and kept per RENDER_CELL cell
+/// (static_cells.rs). Each cell owns a region of the static buffer sorted
+/// by (pass, mesh/texture, size), so each (pass, mesh/texture) of a cell is
+/// one instanced draw that can be culled and trimmed of its smallest parts
+/// with distance; the batches are drawn in (pass, mesh/texture, cell) order.
+/// New and removed parts rebuild only their cell.
 #[derive(Default)]
 struct StaticLayout {
     raw: Vec<InstanceRaw>,
-    /// Pass and (mesh, texture) per slot, for the next rebuild's merge.
-    keys: Vec<(Pass, (usize, usize))>,
     /// Bounding radius per instance (descending within a batch).
     radii: Vec<f32>,
+    /// Every cell's batches, in (pass, mesh/texture, cell) order.
     batches: Vec<Batch>,
     /// Conservative solid occluder boxes extracted from opaque static parts,
-    /// grouped into 128-stud cells sorted by surface area descending.
+    /// grouped by cell, each cell's sorted by surface area descending.
     occluders: Vec<crate::occlusion::OccluderBox>,
     occluder_cells: Vec<crate::occlusion::OccluderCell>,
+    /// Slots in batches whose part left (drawn as nothing until its cell
+    /// is rebuilt).
     hidden: usize,
+    /// Slots in batches.
+    used: usize,
     /// Slots changed in place, uploaded next frame.
     writes: Vec<u32>,
     /// One of `writes` changed what the depth-only shadow passes read
@@ -1546,32 +1568,8 @@ struct StaticLayout {
     /// Bounding spheres (before and after) of in-place caster changes since
     /// the last frame: SunCache drops only the cascades they reach.
     caster_dirty: Vec<(Vec3, f32)>,
-}
-
-/// A prefix of identical slots already lives on the GPU. Any slots with
-/// pending writes are compared only after they have been uploaded, so the
-/// prefix ends at the first such slot even when the two CPU copies agree.
-fn static_upload_start(current: &StaticLayout, next: &[InstanceRaw]) -> usize {
-    const CHUNK: usize = 32;
-    let common = current.raw.len().min(next.len());
-    let clean = current.writes.iter().min().map_or(common, |&slot| common.min(slot as usize));
-    current.raw[..clean].chunks(CHUNK).zip(next[..clean].chunks(CHUNK))
-        .take_while(|(old, new)| bytemuck::cast_slice::<_, u8>(old) == bytemuck::cast_slice::<_, u8>(new))
-        .map(|(unchanged, _)| unchanged.len())
-        .sum()
-}
-
-#[cfg(test)]
-#[test]
-fn static_upload_prefix_respects_unflushed_writes_and_moved_slots() {
-    let mut current = StaticLayout { raw: vec![HIDDEN; 128], ..Default::default() };
-    let mut next = current.raw.clone();
-    assert_eq!(static_upload_start(&current, &next), 128);
-    current.writes.push(93);
-    assert_eq!(static_upload_start(&current, &next), 93);
-    next[65].size[0] = 1.0;
-    assert_eq!(static_upload_start(&current, &next), 64);
-    assert_eq!(static_upload_start(&current, &next[..31]), 31);
+    /// The cells, their regions and builds (static_cells.rs).
+    cells: static_cells::Cells,
 }
 
 /// Whether the shadow passes (vs_shadow: depth only) draw two instances
@@ -1702,14 +1700,6 @@ fn spread(v: u64) -> u64 {
 fn morton(c: [i32; 3]) -> u64 {
     let o = |v: i32| (v + (1 << 20)) as u64;
     spread(o(c[0])) | spread(o(c[1])) << 1 | spread(o(c[2])) << 2
-}
-
-/// World-space bounding box of a draw.
-fn aabb_of(p: &PartDraw) -> (Vec3, Vec3) {
-    let r = p.xf.rot;
-    let h = p.size * 0.5;
-    let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-    (p.xf.pos - ext, p.xf.pos + ext)
 }
 
 /// Culling stages switched off, for diagnosis: RUSTUDIO_CULL_OFF=LIST, and
@@ -1882,6 +1872,33 @@ impl Drop for TerrainChunk {
     }
 }
 
+/// One solid terrain chunk's GPU buffer and bounds (None: out of memory).
+fn terrain_chunk_buffer(device: &wgpu::Device, verts: &[rustudio_core::terrain::TerrainVertex]) -> Option<TerrainChunk> {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for v in verts {
+        lo = lo.min(Vec3::from(v.pos));
+        hi = hi.max(Vec3::from(v.pos));
+    }
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("terrain chunk"),
+        contents: bytemuck::cast_slice(verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+        crate::gpu_health::mark_oom("terrain chunk", &err.to_string());
+        return None;
+    }
+    Some(TerrainChunk {
+        grass_ranges: Vec::new(),
+        diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() { verts.iter().map(|v| v.pos).collect() } else { Vec::new() },
+        vbuf,
+        count: verts.len() as u32,
+        lo,
+        hi,
+    })
+}
+
 /// One streamed 32^3 terrain water chunk, drawn directly in world space with
 /// `terrain_water_instance_buf` and dropped cleanly on eviction (no leak in `meshes`).
 struct WaterChunk {
@@ -1897,6 +1914,54 @@ impl Drop for WaterChunk {
     fn drop(&mut self) {
         self.vbuf.destroy();
     }
+}
+
+/// One terrain water chunk's GPU buffer and bounds (None: no triangles, or
+/// out of memory).
+///
+/// Expects `m.positions` to already have `WATER_RAY_DROP` applied (as
+/// `terrain::chunk_water_mesh` produces) and writes them in world space
+/// without an extra drop or whole-map normalization.
+fn water_chunk_buffer(device: &wgpu::Device, m: &rustudio_core::terrain::MaterialMesh) -> Option<WaterChunk> {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    let mut verts = Vec::with_capacity(m.indices.len());
+    // Per triangle: pack its three corners' random bytes and barycentric
+    // corner flags into the UVs (fs_water: x = 4*(r0 + 256*r1) + [c0],
+    // y = 4*r2 + [c1]).
+    for t in m.indices.chunks_exact(3) {
+        let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
+        let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
+        let tri_uvs = [base + glam::Vec2::X, base + glam::Vec2::Y, base];
+        for k in 0..3 {
+            let idx = t[k] as usize;
+            let p = m.positions[idx];
+            let n = m.normals[idx];
+            lo = lo.min(Vec3::from(p));
+            hi = hi.max(Vec3::from(p));
+            verts.push(Vertex {
+                pos: p,
+                normal: n,
+                projection: [0.0; 4],
+                uv: tri_uvs[k].to_array(),
+                color: [0.0; 4],
+            });
+        }
+    }
+    if verts.is_empty() {
+        return None;
+    }
+    let bytes = std::mem::size_of_val(verts.as_slice());
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("terrain water chunk"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+        crate::gpu_health::mark_oom("terrain water chunk", &err.to_string());
+        return None;
+    }
+    Some(WaterChunk { vbuf, count: verts.len() as u32, lo, hi, bytes })
 }
 
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
@@ -2433,31 +2498,6 @@ impl Mesh {
         self.bounds
     }
 
-    /// Shares identical corners, stopping as soon as the vertex budget is exceeded.
-    fn indexed(verts: &[Vertex], max_unique: usize) -> Option<(Vec<Vertex>, Vec<u32>)> {
-        use std::collections::hash_map::Entry;
-
-        let mut seen = std::collections::HashMap::<&[u8], u32>::with_capacity(verts.len().min(max_unique));
-        let mut unique: Vec<Vertex> = Vec::new();
-        let mut index = Vec::with_capacity(verts.len());
-        for v in verts {
-            let at = match seen.entry(bytemuck::bytes_of(v)) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    if unique.len() == max_unique {
-                        return None;
-                    }
-                    let at = unique.len() as u32;
-                    entry.insert(at);
-                    unique.push(*v);
-                    at
-                }
-            };
-            index.push(at);
-        }
-        Some((unique, index))
-    }
-
     /// Uploads a triangle list, using indices when they save work or make
     /// the mesh fit. A mesh that exceeds the device limit draws nothing.
     fn upload(device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Mesh {
@@ -2478,37 +2518,57 @@ impl Mesh {
     }
 
     fn try_upload_in(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Option<Mesh> {
+        use rustudio_core::vertex::indexed;
         let max = device.limits().max_buffer_size;
-        let indexed = if std::mem::size_of_val(verts) as u64 > max {
+        let shared = if std::mem::size_of_val(verts) as u64 > max {
             let index_bytes = verts.len() as u64 * std::mem::size_of::<u32>() as u64;
             if index_bytes > max {
                 return None;
             }
-            Some(Self::indexed(verts, (max / std::mem::size_of::<Vertex>() as u64) as usize)?)
+            Some(indexed(verts, (max / std::mem::size_of::<Vertex>() as u64) as usize)?)
         } else if verts.len() >= 48 {
             // Use indices for a mesh that already fits when they save at least 25% of its vertices.
-            Self::indexed(verts, verts.len() - verts.len().div_ceil(4))
+            indexed(verts, verts.len() - verts.len().div_ceil(4))
         } else {
             None
         };
-        let bounds = verts.iter().fold(None, |b: Option<(Vec3, Vec3)>, v| {
-            let p = Vec3::from(v.pos);
-            Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
-        });
+        let bounds = rustudio_core::vertex::bounds_of(verts.iter().map(|v| v.pos));
+        Some(match shared {
+            Some((unique, index)) => Self::place(pool, device, label, &unique, Some(index), bounds, usage, cull),
+            None => Self::place(pool, device, label, verts, None, bounds, usage, cull),
+        })
+    }
+
+    /// A mesh laid out on the asset workers (`vertex::Prepared`) into the
+    /// pool: only copies here. None when it doesn't fit a buffer as laid out.
+    fn upload_prepared(pool: &mut MeshPool, device: &wgpu::Device, label: &str, p: &rustudio_core::vertex::Prepared, usage: wgpu::BufferUsages) -> Option<Mesh> {
+        let max = device.limits().max_buffer_size;
+        match &p.indexed {
+            Some((unique, index)) => {
+                if std::mem::size_of_val(unique.as_slice()) as u64 > max || index.len() as u64 * 4 > max {
+                    return None;
+                }
+                Some(Self::place(Some(pool), device, label, unique, Some(index.clone()), p.bounds, usage, None))
+            }
+            None if std::mem::size_of_val(p.corners.as_slice()) as u64 > max => None,
+            None => Some(Self::place(Some(pool), device, label, &p.corners, None, p.bounds, usage, None)),
+        }
+    }
+
+    /// Puts vertices (shared through `index`, or a corner list) into the
+    /// pool's slabs, or buffers of their own when they don't fit one.
+    #[allow(clippy::too_many_arguments)]
+    fn place(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, vdata: &[Vertex], index: Option<Vec<u32>>, bounds: Option<(Vec3, Vec3)>, usage: wgpu::BufferUsages, cull: Option<bool>) -> Mesh {
         let vsize = std::mem::size_of::<Vertex>() as u64;
         // (into a slab: storage meshes, the skinning pass's, keep their own)
         if let Some(pool) = pool.filter(|_| !usage.contains(wgpu::BufferUsages::STORAGE)) {
-            let (vdata, index): (&[Vertex], Option<&[u32]>) = match &indexed {
-                Some((unique, index)) => (unique, Some(index)),
-                None => (verts, None),
-            };
             let vlen = vdata.len() as u64 * vsize;
-            let ilen = index.map_or(0, |i| i.len() as u64 * 4);
+            let ilen = index.as_ref().map_or(0, |i| i.len() as u64 * 4);
             if let Some(range) = pool.place(device, vlen, ilen) {
                 let slab = range.slab.clone();
                 let base_vertex = (range.v.0 / vsize) as u32;
                 pool.pending.push((slab.clone(), 0, range.v.0, bytemuck::cast_slice(vdata).to_vec()));
-                if let (Some(i), Some((at, _))) = (index, range.i) {
+                if let (Some(i), Some((at, _))) = (&index, range.i) {
                     if cfg!(target_arch = "wasm32") && base_vertex != 0 {
                         let shifted: Vec<u32> = i.iter().map(|&idx| idx + base_vertex).collect();
                         pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(&shifted).to_vec()));
@@ -2516,8 +2576,8 @@ impl Mesh {
                         pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(i).to_vec()));
                     }
                 }
-                let count = index.map_or(vdata.len(), |i| i.len()) as u32;
-                return Some(Mesh {
+                let count = index.as_ref().map_or(vdata.len(), |i| i.len()) as u32;
+                return Mesh {
                     vbuf: slab.vbuf.clone(),
                     base_vertex,
                     first_index: range.i.map_or(0, |i| (i.0 / 4) as u32),
@@ -2526,34 +2586,34 @@ impl Mesh {
                     lod_offsets: None,
                     high_quality_lods: 1,
                     fidelity: MeshFidelity::Precise,
-                    ibuf: index.map(|_| slab.ibuf.clone()),
-                    remap: indexed.map(|(_, index)| std::sync::Arc::from(index)),
+                    ibuf: index.as_ref().map(|_| slab.ibuf.clone()),
+                    remap: index.map(std::sync::Arc::from),
                     bounds,
                     cull,
                     storage: false,
                     occluder: None,
                     _pool_range: Some(std::sync::Arc::new(range)),
-                });
+                };
             }
         }
-        let (vdata, ibuf, remap, count) = match indexed {
-            Some((unique, index)) => {
+        let (ibuf, remap, count) = match index {
+            Some(index) => {
                 let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
                     contents: bytemuck::cast_slice(&index),
                     usage: wgpu::BufferUsages::INDEX,
                 });
                 let count = index.len() as u32;
-                (std::borrow::Cow::Owned(unique), Some(ibuf), Some(std::sync::Arc::from(index)), count)
+                (Some(ibuf), Some(std::sync::Arc::from(index)), count)
             }
-            None => (std::borrow::Cow::Borrowed(verts), None, None, verts.len() as u32),
+            None => (None, None, vdata.len() as u32),
         };
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
-            contents: bytemuck::cast_slice(&vdata),
+            contents: bytemuck::cast_slice(vdata),
             usage,
         });
-        Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, bounds, cull, storage: false, occluder: None })
+        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, bounds, cull, storage: false, occluder: None }
     }
 
     /// `corners` (one vertex per corner, as uploaded) as this mesh's
@@ -3686,6 +3746,15 @@ impl ViewportPipelines {
             let mut map = self.plain_spec.lock().unwrap_or_else(|e| e.into_inner());
             match map.get(&mask) {
                 Some(p) => p.clone(),
+                // Single-context backend (OpenGL): compile inline, once per
+                // mask, instead of contending on the GL context from a worker.
+                None if crate::gpu_caps::single_context_backend(device) => {
+                    let _b = rustudio_core::bench::scope("plain_spec_pipeline");
+                    let src = (std::sync::Arc::new(spec_source(&self.plain_src.0, false, false, Some(mask))), self.plain_src.1.clone(), self.plain_src.2.clone());
+                    let pipes = [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(device, &src, cull));
+                    map.insert(mask, Some(pipes.clone()));
+                    Some(pipes)
+                }
                 None => {
                     map.insert(mask, None);
                     let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
@@ -3832,10 +3901,16 @@ pub struct Renderer {
     terrain_params_buf: wgpu::Buffer,
     terrain_bg: wgpu::BindGroup,
     terrain_chunks: HashMap<[i32; 3], TerrainChunk>,
+    /// Coarse terrain levels' chunks by (level, chunk of cells): distant
+    /// terrain, drawn with `terrain_chunks`.
+    terrain_lod_chunks: HashMap<(u8, [i32; 3]), TerrainChunk>,
     /// Decoration grass blades by chunk (color and sun shadow passes).
     terrain_grass: HashMap<[i32; 3], TerrainChunk>,
     /// Streamed terrain water chunks (world-space `Vertex` buffers, dropped on eviction).
     terrain_water_chunks: HashMap<[i32; 3], WaterChunk>,
+    /// Coarse terrain levels' water by (level, chunk of cells), drawn with
+    /// `terrain_water_chunks`.
+    terrain_lod_water: HashMap<(u8, [i32; 3]), WaterChunk>,
     /// Single identity `InstanceRaw` carrying Terrain's WaterColor/Transparency/Reflectance.
     terrain_water_instance_buf: wgpu::Buffer,
     /// Camera-nearest streaming & memory budget state for solid terrain and water.
@@ -3910,6 +3985,11 @@ pub struct Renderer {
     /// Material texture packs (matpack.rs): one array layer per pack,
     /// colour + height and normal + roughness + metalness.
     materials: MaterialArrays,
+    /// Material layers uploaded since this frame began (`MATERIAL_LAYERS_PER_FRAME`).
+    material_uploads: usize,
+    /// A layer was put off by that budget: the parts waiting on it are
+    /// resolved again next frame (`take_material_deferred`).
+    material_deferred: bool,
     /// Size of the loaded skybox faces (0 = none, draw the gradient).
     pub sky_size: u32,
     /// 1×1 black: the emissive mask of textures without one.
@@ -3956,10 +4036,7 @@ pub struct Renderer {
     vf: vf::Layers,
     st: StaticLayout,
     occlusion: crate::occlusion::OcclusionBuffer,
-    pending: usize,
-    pending_at: Option<Instant>,
-    /// Last static rebuild / quiet-part scan (both rate-limited).
-    last_rebuild: Instant,
+    /// Last quiet-part scan (rate-limited).
     last_quiet_scan: Instant,
     pub stats: RenderStats,
     line_buf: wgpu::Buffer,
@@ -4000,9 +4077,6 @@ struct ExtraViewportScene {
     per_frame: RefSet,
     dyn_occluders: RefSet,
     st: StaticLayout,
-    pending: usize,
-    pending_at: Option<Instant>,
-    last_rebuild: Instant,
     last_quiet_scan: Instant,
 }
 
@@ -4010,20 +4084,13 @@ impl ExtraViewportScene {
     fn new(device: &wgpu::Device) -> Self {
         let cap = 1024;
         Self {
-            static_buf: Renderer::make_buf(
-                device,
-                "extra viewport static instances",
-                cap * std::mem::size_of::<InstanceRaw>(),
-            ),
+            static_buf: Renderer::make_static_buf(device, cap * std::mem::size_of::<InstanceRaw>()),
             static_cap: cap,
             items: RefMap::default(),
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
             st: StaticLayout::default(),
-            pending: 0,
-            pending_at: None,
-            last_rebuild: Instant::now(),
             last_quiet_scan: Instant::now(),
         }
     }
@@ -4861,8 +4928,10 @@ impl Renderer {
             terrain_params_buf,
             terrain_bg,
             terrain_chunks: HashMap::new(),
+            terrain_lod_chunks: HashMap::new(),
             terrain_grass: HashMap::new(),
             terrain_water_chunks: HashMap::new(),
+            terrain_lod_water: HashMap::new(),
             terrain_water_instance_buf: {
                 let raw = terrain_water_instance_raw(
                     rustudio_core::mech::WATER_COLOR_DEFAULT,
@@ -4925,6 +4994,8 @@ impl Renderer {
             studs_sampler,
             low_material_sampler,
             materials,
+            material_uploads: 0,
+            material_deferred: false,
             sky_size: 0,
             meshes,
             free_skin_slots: Vec::new(),
@@ -4945,11 +5016,7 @@ impl Renderer {
                 instance_cap * std::mem::size_of::<InstanceRaw>(),
             ),
             instance_cap,
-            static_buf: Self::make_buf(
-                device,
-                "static instances",
-                instance_cap * std::mem::size_of::<InstanceRaw>(),
-            ),
+            static_buf: Self::make_static_buf(device, instance_cap * std::mem::size_of::<InstanceRaw>()),
             static_cap: instance_cap,
             items: RefMap::default(),
             items_generation: 0,
@@ -4958,9 +5025,6 @@ impl Renderer {
             vf: Default::default(),
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
-            pending: 0,
-            pending_at: None,
-            last_rebuild: Instant::now(),
             last_quiet_scan: Instant::now(),
             stats: RenderStats::default(),
             line_buf: Self::make_buf(
@@ -5942,35 +6006,40 @@ impl Renderer {
         // (the sun's cascades and the lights' shadow maps hold the terrain)
         self.static_gen += 1;
         self.caster_gen += 1;
-        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        for v in verts {
-            lo = lo.min(Vec3::from(v.pos));
-            hi = hi.max(Vec3::from(v.pos));
+        match terrain_chunk_buffer(device, verts) {
+            Some(chunk) => {
+                self.terrain_chunks.insert(key, chunk);
+                std::mem::size_of_val(verts)
+            }
+            None => {
+                self.terrain_chunks.remove(&key);
+                0
+            }
         }
-        let bytes = std::mem::size_of_val(verts);
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain chunk"),
-            contents: bytemuck::cast_slice(verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("terrain chunk", &err.to_string());
-            self.terrain_chunks.remove(&key);
-            return 0;
+    }
+
+    /// Replaces one chunk of a coarse terrain level's triangles (none = the
+    /// chunk goes): distant terrain, drawn and shadowed with the solid
+    /// terrain (`rustudio_core::terrain::LodTerrain`).
+    pub fn set_terrain_lod_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        level: u8,
+        key: [i32; 3],
+        verts: &[rustudio_core::terrain::TerrainVertex],
+    ) {
+        let chunk = if verts.is_empty() { None } else { terrain_chunk_buffer(device, verts) };
+        let changed = match chunk {
+            Some(chunk) => {
+                self.terrain_lod_chunks.insert((level, key), chunk);
+                true
+            }
+            None => self.terrain_lod_chunks.remove(&(level, key)).is_some(),
+        };
+        if changed {
+            self.static_gen += 1;
+            self.caster_gen += 1;
         }
-        self.terrain_chunks.insert(
-            key,
-            TerrainChunk {
-                grass_ranges: Vec::new(),
-                diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() { verts.iter().map(|v| v.pos).collect() } else { Vec::new() },
-                vbuf,
-                count: verts.len() as u32,
-                lo,
-                hi,
-            },
-        );
-        bytes
     }
 
     /// Updates the uniform instance parameters (color, transparency, reflectance)
@@ -5998,61 +6067,36 @@ impl Renderer {
         key: [i32; 3],
         mesh: Option<&rustudio_core::terrain::MaterialMesh>,
     ) -> usize {
-        let Some(m) = mesh.filter(|m| !m.indices.is_empty()) else {
-            self.terrain_water_chunks.remove(&key);
-            return 0;
-        };
-        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let mut verts = Vec::with_capacity(m.indices.len());
-        // Per triangle: pack its three corners' random bytes and barycentric
-        // corner flags into the UVs (fs_water: x = 4*(r0 + 256*r1) + [c0],
-        // y = 4*r2 + [c1]).
-        for t in m.indices.chunks_exact(3) {
-            let r = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0) as f32);
-            let base = glam::Vec2::new(4.0 * (r[0] + 256.0 * r[1]), 4.0 * r[2]);
-            let tri_uvs = [base + glam::Vec2::X, base + glam::Vec2::Y, base];
-            for k in 0..3 {
-                let idx = t[k] as usize;
-                let p = m.positions[idx];
-                let n = m.normals[idx];
-                lo = lo.min(Vec3::from(p));
-                hi = hi.max(Vec3::from(p));
-                verts.push(Vertex {
-                    pos: p,
-                    normal: n,
-                    projection: [0.0; 4],
-                    uv: tri_uvs[k].to_array(),
-                    color: [0.0; 4],
-                });
+        match mesh.and_then(|m| water_chunk_buffer(device, m)) {
+            Some(chunk) => {
+                let bytes = chunk.bytes;
+                self.terrain_water_chunks.insert(key, chunk);
+                bytes
+            }
+            None => {
+                self.terrain_water_chunks.remove(&key);
+                0
             }
         }
-        if verts.is_empty() {
-            self.terrain_water_chunks.remove(&key);
-            return 0;
+    }
+
+    /// Replaces one chunk of a coarse terrain level's water (none = it
+    /// goes), drawn with the streamed water (`set_terrain_lod_chunk`).
+    pub fn set_terrain_lod_water_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        level: u8,
+        key: [i32; 3],
+        mesh: Option<&rustudio_core::terrain::MaterialMesh>,
+    ) {
+        match mesh.and_then(|m| water_chunk_buffer(device, m)) {
+            Some(chunk) => {
+                self.terrain_lod_water.insert((level, key), chunk);
+            }
+            None => {
+                self.terrain_lod_water.remove(&(level, key));
+            }
         }
-        let bytes = std::mem::size_of_val(verts.as_slice());
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain water chunk"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("terrain water chunk", &err.to_string());
-            self.terrain_water_chunks.remove(&key);
-            return 0;
-        }
-        self.terrain_water_chunks.insert(
-            key,
-            WaterChunk {
-                vbuf,
-                count: verts.len() as u32,
-                lo,
-                hi,
-                bytes,
-            },
-        );
-        bytes
     }
 
     /// Number of currently resident solid terrain chunks on the GPU.
@@ -6163,8 +6207,10 @@ impl Renderer {
     /// Drops every terrain chunk (another place, or no terrain).
     pub fn clear_terrain(&mut self) {
         self.terrain_chunks.clear();
+        self.terrain_lod_chunks.clear();
         self.terrain_grass.clear();
         self.terrain_water_chunks.clear();
+        self.terrain_lod_water.clear();
         self.terrain_stream.clear();
         self.static_gen += 1;
         self.caster_gen += 1;
@@ -6269,6 +6315,14 @@ impl Renderer {
             crate::matpack::request_pixels(maps);
             return -1;
         };
+        // One pack's 14 MB of maps (and any growth of the arrays) a frame:
+        // a streamed area's new materials arrive together, and one frame on
+        // a busy laptop spent 13 s growing the arrays and 4.6 s uploading.
+        if self.material_uploads >= rustudio_core::mech::MATERIAL_LAYERS_PER_FRAME {
+            self.material_deferred = true;
+            return -1;
+        }
+        self.material_uploads += 1;
         let layer = self.materials.cpu.len() as u32;
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
@@ -6284,6 +6338,7 @@ impl Renderer {
             crate::matpack::LAYER_SIZE
         };
         if layer >= self.materials.capacity || self.materials.size != target_size {
+            let _grow = rustudio_core::bench::scope("mat_layer_grow");
             let need = layer + 1;
             let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
                 need.div_ceil(8) * 8
@@ -6311,10 +6366,17 @@ impl Renderer {
             drop(old);
             self.rebind_globals(device);
         }
+        let _upload = rustudio_core::bench::scope("mat_layer_upload");
         self.materials.upload(queue, layer, &pixels);
         // On the GPU now: the 14 MB of maps go (see matpack::Maps).
         maps.release_pixels();
         layer as i32
+    }
+
+    /// Whether `material_layer` put a layer off since the last call: the
+    /// parts that asked for it wait for a later frame and are resolved again.
+    pub fn take_material_deferred(&mut self) -> bool {
+        std::mem::take(&mut self.material_deferred)
     }
 
     /// Studio's material constants for the parts drawn with material layer
@@ -6611,6 +6673,16 @@ impl Renderer {
             label: Some(label),
             size: size.max(64) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// The static instance buffer (COPY_SRC: growing it copies it across).
+    fn make_static_buf(device: &wgpu::Device, size: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("static instances"),
+            size: size.max(64) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     }
@@ -7008,9 +7080,6 @@ impl Renderer {
         std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
         std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
         std::mem::swap(&mut self.st, &mut scene.st);
-        std::mem::swap(&mut self.pending, &mut scene.pending);
-        std::mem::swap(&mut self.pending_at, &mut scene.pending_at);
-        std::mem::swap(&mut self.last_rebuild, &mut scene.last_rebuild);
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
     }
 
@@ -7028,9 +7097,6 @@ impl Renderer {
                 std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
                 std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
                 std::mem::swap(&mut self.st, &mut scene.st);
-                std::mem::swap(&mut self.pending, &mut scene.pending);
-                std::mem::swap(&mut self.pending_at, &mut scene.pending_at);
-                std::mem::swap(&mut self.last_rebuild, &mut scene.last_rebuild);
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
             }
         }
@@ -7193,6 +7259,7 @@ impl Renderer {
         // (the last frame's post chain, had nobody recorded it)
         self.finish_frame(rs);
         self.pool.flush();
+        self.material_uploads = 0;
         let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
         let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
         crate::gpu_timing::set_automatic(frame.quality.is_some());
@@ -7298,31 +7365,20 @@ impl Renderer {
         };
 
         self.requeue_quiet();
-        // New parts join the static batches once they've settled.
-        let settled = self
-            .pending_at
-            .is_none_or(|t| t.elapsed().as_secs_f32() >= rustudio_core::mech::STATIC_SETTLE_S);
-        let compact = self.st.hidden > 1024 && self.st.hidden * 4 > self.st.raw.len();
-        if (self.pending > 0
-            && (self.st.batches.is_empty()
-                || ((settled || self.pending > rustudio_core::mech::PENDING_MAX)
-                    && self.last_rebuild.elapsed().as_secs_f32() >= rustudio_core::mech::STATIC_REBUILD_MIN_S)))
-            || compact
-        {
-            self.last_rebuild = Instant::now();
-            let _p = rustudio_core::bench::scope("render_static_rebuild");
-            self.rebuild_static(device, queue);
-            stats.rebuilds += 1;
-        }
-        self.flush_static_writes(queue);
-        let dirty = std::mem::take(&mut self.st.caster_dirty);
-        self.sun_cache.invalidate(&dirty);
-
         let cam = Vec3::new(
             frame.globals.cam_pos[0],
             frame.globals.cam_pos[1],
             frame.globals.cam_pos[2],
         );
+        // New parts join their cells' static batches once they've settled.
+        {
+            let _p = rustudio_core::bench::scope("render_static_rebuild");
+            stats.rebuilds += self.update_static(device, queue, cam);
+        }
+        self.flush_static_writes(queue);
+        let dirty = std::mem::take(&mut self.st.caster_dirty);
+        self.sun_cache.invalidate(&dirty);
+
         let off = CullOff::now();
         let planes = if off.frustum { [glam::Vec4::W; 5] } else { frustum(frame.cull_view_proj) };
         let tan_half_fov = (frame.fov_y * 0.5).tan();
@@ -7422,7 +7478,8 @@ impl Renderer {
             };
             let tris_per_inst = self.meshes.get(b.key.0).map_or(0, |m| m.count / 3);
             let per_inst_occ = occ_vis == crate::occlusion::Visibility::Partial && tris_per_inst >= 2000;
-            if straddles_frustum || straddles_dist || per_inst_occ || b.has_hidden {
+            let has_hidden = self.st.cells.list[b.cell as usize].hidden > 0;
+            if straddles_frustum || straddles_dist || per_inst_occ || has_hidden {
                 let mut run_start = u32::MAX;
                 for slot in b.start..b.start + n {
                     let raw = &self.st.raw[slot as usize];
@@ -7698,7 +7755,7 @@ impl Renderer {
         let has_neon = blended[glass_count..].iter().any(|e| (e.2.extra[0] as u32 & 7) == 1);
         let raw_len = raw.len();
         stats.items = self.items.len();
-        stats.static_instances = self.st.raw.len() - self.st.hidden;
+        stats.static_instances = self.st.used - self.st.hidden;
         stats.batches = self.st.batches.len();
         stats.per_frame_items = self.per_frame.len();
         stats.drawn_instances = static_ranges
@@ -7950,12 +8007,12 @@ impl Renderer {
                 if !solid && (!grass_shadows || ci > 1 || self.terrain_grass.is_empty()) {
                     return;
                 }
-                if solid && self.terrain_chunks.is_empty() {
+                if solid && self.terrain_chunks.is_empty() && self.terrain_lod_chunks.is_empty() {
                     return;
                 }
                 pass.set_pipeline(if solid && diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
                 let chunks: Box<dyn Iterator<Item = &TerrainChunk>> = if solid {
-                    Box::new(self.terrain_chunks.values())
+                    Box::new(self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()))
                 } else {
                     Box::new(self.terrain_grass.values())
                 };
@@ -8566,6 +8623,7 @@ impl Renderer {
         let mut visible_water_chunks: Vec<(f32, &WaterChunk)> = self
             .terrain_water_chunks
             .values()
+            .chain(self.terrain_lod_water.values())
             .filter_map(|c| {
                 let lo = c.lo - wave_pad;
                 let hi = c.hi + wave_pad;
@@ -8711,10 +8769,10 @@ impl Renderer {
                             pass.set_pipeline(if self.culls_back(r.0.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
                             draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
                         }
-                        if !self.terrain_chunks.is_empty() {
+                        if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
                             pass.set_pipeline(pv.linear_terrain(device));
                             pass.set_bind_group(1, &self.terrain_bg, &[]);
-                            for c in self.terrain_chunks.values() {
+                            for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
                                 if box_visible(&face_planes, c.lo, c.hi) {
                                     pass.set_vertex_buffer(0, c.vbuf.slice(..));
                                     pass.draw(0..c.count, 0..1);
@@ -8938,10 +8996,10 @@ impl Renderer {
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
             // Terrain chunks (front-to-back for early-Z) and decoration grass in view.
-            if !self.terrain_chunks.is_empty() || !self.terrain_grass.is_empty() {
+            if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() || !self.terrain_grass.is_empty() {
                 let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
-                if !self.terrain_chunks.is_empty() {
+                if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
                     let terrain = if use_low {
                         viewport.terrain_low(device).unwrap_or_else(|| viewport.terrain(device))
                     } else {
@@ -8951,6 +9009,7 @@ impl Renderer {
                     let mut terrain_order: Vec<(f32, &TerrainChunk)> = self
                         .terrain_chunks
                         .values()
+                        .chain(self.terrain_lod_chunks.values())
                         .filter_map(|c| {
                             if !box_visible(&planes, c.lo, c.hi) {
                                 return None;
@@ -9522,39 +9581,34 @@ impl Renderer {
         self.add_mesh_with(device, positions, normals, uvs, colors, planes, false)
     }
 
-    /// Upload all levels together. The ordinary draw and collision-independent
-    /// tools use the first range. Scene batches may choose another range.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_mesh_lods(
-        &mut self,
-        device: &wgpu::Device,
-        positions: &[Vec3],
-        normals: &[Vec3],
-        uvs: &[glam::Vec2],
-        colors: &[glam::Vec4],
-        planes: &[glam::Vec4],
-        lods: &rustudio_core::mesh::MeshLods,
-    ) -> u32 {
-        let index = self.add_mesh_projected(device, positions, normals, uvs, colors, planes);
-        let mesh = &mut self.meshes[index as usize + BUILTIN_MESHES];
-        if let [0, first_end, _, ..] = lods.face_offsets.as_slice() {
-            if mesh.count as usize == positions.len() {
+    /// Uploads a mesh laid out on the asset workers (`vertex::Prepared`),
+    /// all its levels together: the ordinary draw and collision-independent
+    /// tools use the first range; scene batches may choose another range.
+    pub fn add_mesh_prepared(&mut self, device: &wgpu::Device, p: &rustudio_core::vertex::Prepared) -> u32 {
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let mesh = Mesh::upload_prepared(&mut self.pool, device, "loaded mesh", p, usage)
+            .unwrap_or_else(|| Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", &p.corner_list(), usage, None));
+        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
+            self.meshes[0].clone()
+        } else {
+            mesh
+        };
+        self.meshes.push(mesh);
+        let index = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
+        if let [0, first_end, _, ..] = p.lods.face_offsets.as_slice() {
+            let mesh = &mut self.meshes[index as usize + BUILTIN_MESHES];
+            if mesh.count as usize == p.count {
                 mesh.count = first_end * 3;
-                mesh.high_quality_lods = lods.high_quality_count.max(1);
-                mesh.lod_offsets = Some(lods.face_offsets.iter().map(|offset| offset * 3).collect());
-                let lod0 = &positions[..(*first_end as usize * 3)];
-                mesh.bounds = Some(lod0.iter().fold(
-                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-                    |(lo, hi), point| (lo.min(*point), hi.max(*point)),
-                ));
+                mesh.high_quality_lods = p.lods.high_quality_count.max(1);
+                mesh.lod_offsets = Some(p.lods.face_offsets.iter().map(|offset| offset * 3).collect());
+                mesh.bounds = p.lod0_bounds;
             } else {
                 // The combined geometry may exceed the device buffer limit
                 // even when LOD0 fits. Keep the full-detail draw available.
-                let end = *first_end as usize * 3;
-                let retry = self.add_mesh_projected(
-                    device, &positions[..end], &normals[..end], &uvs[..end],
-                    colors.get(..end).unwrap_or(&[]), &planes[..end],
-                );
+                let end = (*first_end as usize * 3).min(p.count);
+                let retry = self.add_corners_pooled(device, &p.corner_list()[..end]);
                 let full = self.meshes.pop().expect("LOD0 upload creates a mesh slot");
                 debug_assert_eq!(retry, index + 1);
                 self.meshes[index as usize + BUILTIN_MESHES] = full;
@@ -9563,49 +9617,49 @@ impl Renderer {
         index
     }
 
-    /// `add_mesh_projected`; `storage` also lets the skinning pass write it.
-    #[allow(clippy::too_many_arguments)]
-    fn add_mesh_with(
-        &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3],
-        uvs: &[glam::Vec2], colors: &[glam::Vec4], planes: &[glam::Vec4], storage: bool,
-    ) -> u32 {
-        let verts: Vec<Vertex> = positions
-            .iter()
-            .zip(normals)
-            .enumerate()
-            .map(|(i, (p, n))| Vertex {
-                pos: p.to_array(),
-                normal: n.to_array(),
-                projection: planes.get(i).map(|p| p.to_array()).unwrap_or([0.0; 4]),
-                uv: uvs.get(i).map(|u| u.to_array()).unwrap_or([0.0, 0.0]),
-                color: colors.get(i).map(|c| c.to_array()).unwrap_or([0.0; 4]),
-            })
-            .collect();
-        // (a skinning slot stays a list: the compute pass writes corners)
+    /// A corner list into the pool, as a new loaded mesh.
+    fn add_corners_pooled(&mut self, device: &wgpu::Device, verts: &[Vertex]) -> u32 {
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let mesh = if storage {
-            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("loaded mesh"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
-            });
-            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage, occluder: None }
-        } else {
-            Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", &verts, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, None)
-        };
+        let mesh = Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", verts, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, None);
         let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
             mesh
         };
-        if storage {
-            if let Some(reused) = self.free_skin_slots.pop() {
-                let slot = reused as usize + BUILTIN_MESHES;
-                if slot < self.meshes.len() {
-                    self.meshes[slot] = mesh;
-                    return reused;
-                }
+        self.meshes.push(mesh);
+        (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
+    }
+
+    /// `add_mesh_projected`; `storage` also lets the skinning pass write it.
+    #[allow(clippy::too_many_arguments)]
+    fn add_mesh_with(
+        &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3],
+        uvs: &[glam::Vec2], colors: &[glam::Vec4], planes: &[glam::Vec4], storage: bool,
+    ) -> u32 {
+        let verts = rustudio_core::vertex::corners(positions, normals, uvs, colors, planes);
+        if !storage {
+            return self.add_corners_pooled(device, &verts);
+        }
+        // (a skinning slot stays a list: the compute pass writes corners)
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("loaded mesh"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+        });
+        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage, occluder: None };
+        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
+            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
+            self.meshes[0].clone()
+        } else {
+            mesh
+        };
+        if let Some(reused) = self.free_skin_slots.pop() {
+            let slot = reused as usize + BUILTIN_MESHES;
+            if slot < self.meshes.len() {
+                self.meshes[slot] = mesh;
+                return reused;
             }
         }
         self.meshes.push(mesh);
@@ -9875,7 +9929,7 @@ impl Renderer {
             let bias = bias_of(&draws);
             self.vf.touch(layer);
             self.vf.prepare(layer, r, &draws, bias);
-            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: Instant::now() });
+            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: Instant::now(), cell: NO_CELL });
             return;
         }
         let Renderer {
@@ -9883,8 +9937,6 @@ impl Renderer {
             st,
             per_frame,
             dyn_occluders,
-            pending,
-            pending_at,
             dynamic_caster_dirty,
             ..
         } = self;
@@ -9906,23 +9958,20 @@ impl Renderer {
         let Some(item) = items.get_mut(&r) else {
             push_caster_spheres(dynamic_caster_dirty, &draws);
             let bias = bias_of(&draws);
-            items.insert(
-                r,
-                Item {
-                    draws,
-                    bias,
-                    state: ItemState::Pending,
-                    moved: Instant::now(),
-                },
-            );
+            let item = items.entry(r).or_insert(Item {
+                draws,
+                bias,
+                state: ItemState::Pending,
+                moved: Instant::now(),
+                cell: NO_CELL,
+            });
+            // (its cell settles from its first waiting part: a game that
+            // spawns something every few frames would otherwise never settle)
+            st.join(r, item);
             per_frame.insert(r);
             if has_dyn_occ {
                 dyn_occluders.insert(r);
             }
-            *pending += 1;
-            // Settle time counts from the first waiting part: a game that
-            // spawns something every few frames would otherwise never settle.
-            pending_at.get_or_insert_with(Instant::now);
             return;
         };
         let same_place = item.draws.len() == draws.len()
@@ -9938,7 +9987,7 @@ impl Renderer {
             push_caster_spheres(dynamic_caster_dirty, &draws);
         }
         item.draws = draws;
-        update_item_slots(r, item, st, per_frame, pending, same_place, static_ok);
+        update_item_slots(r, item, st, per_frame, same_place, static_ok);
         if matches!(item.state, ItemState::Static(_)) || !has_dyn_occ {
             dyn_occluders.remove(&r);
         } else {
@@ -9982,9 +10031,7 @@ impl Renderer {
             same_place &= !moved_draw;
             draw.xf = xf;
         }
-        update_item_slots(
-            r, item, &mut self.st, &mut self.per_frame, &mut self.pending, same_place, true,
-        );
+        update_item_slots(r, item, &mut self.st, &mut self.per_frame, same_place, true);
         if !matches!(item.state, ItemState::Static(_))
             && item.draws.iter().any(|d| {
                 shows(d)
@@ -9999,9 +10046,9 @@ impl Renderer {
         true
     }
 
-    /// Dynamic parts that stopped changing go back to Pending, so the next
-    /// static rebuild batches them again (a part moved once by a script, or
-    /// whose mesh finished loading, is not per-frame for the session).
+    /// Dynamic parts that stopped changing go back to Pending, so their
+    /// cell's next build batches them again (a part moved once by a script,
+    /// or whose mesh finished loading, is not per-frame for the session).
     fn requeue_quiet(&mut self) {
         if self.last_quiet_scan.elapsed().as_secs_f32() < 1.0 {
             return;
@@ -10026,7 +10073,6 @@ impl Renderer {
             eprintln!("ITEMS per_frame={} dynamic={dynamic} pending={pending} moved_recently={recent} not_static_ok={blend} draws={}", self.per_frame.len(),
                 self.per_frame.iter().filter_map(|r| self.items.get(r)).map(|i| i.draws.len()).sum::<usize>());
         }
-        let mut n = 0;
         for r in &self.per_frame {
             let Some(item) = self.items.get_mut(r) else { continue };
             if item.state == ItemState::Dynamic
@@ -10034,12 +10080,8 @@ impl Renderer {
                 && item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some())
             {
                 item.state = ItemState::Pending;
-                n += 1;
+                self.st.join(*r, item);
             }
-        }
-        if n > 0 {
-            self.pending += n;
-            self.pending_at.get_or_insert_with(Instant::now);
         }
     }
 
@@ -10049,28 +10091,14 @@ impl Renderer {
             self.set_layer(r, None);
             return;
         }
-        let Some(item) = self.items.remove(&r) else {
+        let Some(mut item) = self.items.remove(&r) else {
             return;
         };
+        self.st.hide(&item);
+        self.st.leave(r, &mut item);
         match item.state {
-            ItemState::Static(slots) => {
-                for s in slots {
-                    if s != u32::MAX {
-                        let old = raw_sphere(&self.st.raw[s as usize], self.st.radii[s as usize]);
-                        self.st.caster_dirty.push(old);
-                        self.st.raw[s as usize] = HIDDEN;
-                        let bi = self.st.batches.partition_point(|b| b.start + b.count <= s);
-                        if let Some(b) = self.st.batches.get_mut(bi) {
-                            b.has_hidden = true;
-                        }
-                        self.st.writes.push(s);
-                        self.st.caster_writes = true;
-                        self.st.hidden += 1;
-                    }
-                }
-            }
+            ItemState::Static(_) => {}
             ItemState::Pending => {
-                self.pending = self.pending.saturating_sub(1);
                 for d in &item.draws {
                     if d.cast_shadow && shows(d) && pass_of(d).is_some() {
                         self.dynamic_caster_dirty.push((d.xf.pos, radius_of(d)));
@@ -10101,6 +10129,7 @@ impl Renderer {
         if self.items.contains_key(&new) {
             self.remove_item(new);
         }
+        self.st.rename(old, new, &item);
         self.items.insert(new, item);
         if self.per_frame.remove(&old) {
             self.per_frame.insert(new);
@@ -10133,8 +10162,6 @@ impl Renderer {
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;
-        self.pending = 0;
-        self.pending_at = None;
     }
 
     /// See `items_generation`.
@@ -10144,370 +10171,6 @@ impl Renderer {
 
     pub fn item_draws(&self, r: Ref) -> Option<&[PartDraw]> {
         self.items.get(&r).map(|i| i.draws.as_slice())
-    }
-
-    /// Re-sorts every settled part into the static buffer.
-    fn rebuild_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if std::env::var_os("RUSTUDIO_STATIC_CHECK").is_some() {
-            // (a check: the merge's layout against the full rebuild's)
-            let merged = self.static_merge();
-            self.rebuild_static_full(device, queue);
-            if let Some(m) = merged {
-                let st = &self.st;
-                let same = bytemuck::cast_slice::<_, u8>(&m.raw) == bytemuck::cast_slice::<_, u8>(&st.raw)
-                    && m.keys == st.keys
-                    && m.radii.iter().map(|r| r.to_bits()).eq(st.radii.iter().map(|r| r.to_bits()))
-                    && m.batches.len() == st.batches.len()
-                    && m.batches.iter().zip(&st.batches).all(|(a, b)| {
-                        a.pass == b.pass && a.key == b.key && a.start == b.start && a.count == b.count
-                            && a.lo.to_array().map(f32::to_bits) == b.lo.to_array().map(f32::to_bits)
-                            && a.hi.to_array().map(f32::to_bits) == b.hi.to_array().map(f32::to_bits)
-                    });
-                eprintln!("STATIC_CHECK merged={} instances={} batches={} {}", st.raw.len(), m.raw.len(), st.batches.len(), if same { "SAME" } else { "DIFFERENT" });
-            } else {
-                eprintln!("STATIC_CHECK merge declined, instances={}", self.st.raw.len());
-            }
-            return;
-        }
-        if !*FULL.get_or_init(|| std::env::var_os("RUSTUDIO_STATIC_FULL").is_some()) {
-            let scope = rustudio_core::bench::scope("rs_merge");
-            let merged = self.static_merge();
-            drop(scope);
-            if let Some(st) = merged {
-                rustudio_core::bench::add("rs_merged", 0.0, 1);
-                self.finish_static(device, queue, st);
-                return;
-            }
-        }
-        self.rebuild_static_full(device, queue);
-    }
-
-    /// The static layout a full rebuild would make, from the last one and
-    /// the parts that joined since: the full order is (pass, mesh/texture,
-    /// cell, radius descending) with ties in the item map's order, then draw
-    /// order. The map keeps its entries' order until it grows, so the last
-    /// layout is already in that order (checked; None to sort all instead),
-    /// and only the newcomers are sorted and merged in.
-    fn static_merge(&mut self) -> Option<StaticLayout> {
-        let n_old = self.st.raw.len();
-        if n_old == 0 || self.st.keys.len() != n_old || self.st.radii.len() != n_old {
-            return None;
-        }
-        struct New {
-            key: (Pass, (usize, usize), u64, u32, u32, u32),
-            radius: f32,
-            raw: InstanceRaw,
-        }
-        // Per old slot: (rank, draw index) of its item, rank = the order the
-        // map gives the static items in.
-        let mut slot_owner: Vec<(u32, u32)> = vec![(u32::MAX, 0); n_old];
-        let mut owners: Vec<&mut Item> = Vec::with_capacity(self.items.len());
-        let mut fresh: Vec<New> = Vec::new();
-        let vf = &self.vf;
-        let mut bail = false;
-        for (r, item) in self.items.iter_mut() {
-            if item.state == ItemState::Dynamic || (!vf.layer_of.is_empty() && vf.layer_of.contains_key(r)) {
-                continue;
-            }
-            let rank = owners.len() as u32;
-            match &item.state {
-                ItemState::Static(slots) => {
-                    for (i, &sl) in slots.iter().enumerate() {
-                        if sl == u32::MAX {
-                            continue;
-                        }
-                        if sl as usize >= n_old || slot_owner[sl as usize].0 != u32::MAX {
-                            bail = true;
-                        } else {
-                            slot_owner[sl as usize] = (rank, i as u32);
-                        }
-                    }
-                }
-                _ => {
-                    // Updates keep an existing static slot only while its
-                    // draw is still eligible. Validate draws arriving here
-                    // from the pending list before giving them a slot.
-                    if !item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
-                        item.state = ItemState::Dynamic;
-                        continue;
-                    }
-                    item.state = ItemState::Static(vec![u32::MAX; item.draws.len()]);
-                    for (i, d) in item.draws.iter().enumerate() {
-                        let Some(pass) = pass_of(d).filter(|_| shows(d)) else { continue };
-                        let c = (d.xf.pos / CELL).floor();
-                        let radius = radius_of(d);
-                        fresh.push(New {
-                            key: (pass, draw_key(d), morton([c.x as i32, c.y as i32, c.z as i32]), !total_order_bits(radius), rank, i as u32),
-                            radius,
-                            raw: to_raw(d, item.bias),
-                        });
-                    }
-                }
-            }
-            owners.push(item);
-        }
-        if bail {
-            return None;
-        }
-        // The old instances still static, in slot order, with their keys
-        // from the instance itself (as a full rebuild computes them).
-        let key_of = |slot: usize, raw: &InstanceRaw| {
-            let c = (Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]) / CELL).floor();
-            let (pass, key) = self.st.keys[slot];
-            let (rank, draw) = slot_owner[slot];
-            (pass, key, morton([c.x as i32, c.y as i32, c.z as i32]), !total_order_bits(self.st.radii[slot]), rank, draw)
-        };
-        let mut old = slot_owner.iter().enumerate().filter_map(|(slot, &(rank, _))| {
-            (rank != u32::MAX).then(|| (slot, key_of(slot, &self.st.raw[slot])))
-        }).peekable();
-        fresh.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        rustudio_core::bench::add("rs_merge_new", 0.0, fresh.len() as u64);
-        let capacity = n_old.saturating_sub(self.st.hidden) + fresh.len();
-        let mut st = StaticLayout {
-            raw: Vec::with_capacity(capacity),
-            keys: Vec::with_capacity(capacity),
-            radii: Vec::with_capacity(capacity),
-            ..Default::default()
-        };
-        let mut fresh = fresh.into_iter().peekable();
-        let mut previous = None;
-        let mut cell_of_batch = u64::MAX;
-        loop {
-            let (key, raw, radius) = match (old.peek(), fresh.peek()) {
-                (Some((_, key)), next) if next.is_none_or(|entry| *key < entry.key) => {
-                    let (slot, key) = old.next().expect("peeked old slot");
-                    if previous.is_some_and(|p| p >= key) {
-                        // The full rebuild resets every item's slots, including
-                        // ones already assigned by this merge.
-                        return None;
-                    }
-                    previous = Some(key);
-                    (key, self.st.raw[slot], self.st.radii[slot])
-                }
-                (_, Some(_)) => {
-                    let entry = fresh.next().expect("peeked new slot");
-                    (entry.key, entry.raw, entry.radius)
-                }
-                (None, None) => break,
-                (Some(_), None) => unreachable!("the old slot wins when no new slot remains"),
-            };
-            let slot = st.raw.len() as u32;
-            let (lo, hi) = raw_aabb(&raw);
-            st.raw.push(raw);
-            st.keys.push((key.0, key.1));
-            st.radii.push(radius);
-            if let ItemState::Static(slots) = &mut owners[key.4 as usize].state {
-                slots[key.5 as usize] = slot;
-            }
-            match st.batches.last_mut() {
-                Some(b) if b.pass == key.0 && b.key == key.1 && cell_of_batch == key.2 => {
-                    b.count += 1;
-                    b.lo = b.lo.min(lo);
-                    b.hi = b.hi.max(hi);
-                }
-                _ => {
-                    cell_of_batch = key.2;
-                    st.batches.push(Batch { pass: key.0, key: key.1, lo, hi, start: slot, count: 1, has_hidden: false });
-                }
-            }
-        }
-        Some(st)
-    }
-
-    fn rebuild_static_full(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        // What a draw sorts by (small, so the sort moves little) and, by the
-        // same index, what it carries. A stable sort of the keys gives the
-        // order a stable sort of whole rows gave.
-        struct Key {
-            pass: Pass,
-            key: (usize, usize),
-            cell: u64,
-            radius: f32,
-            row: u32,
-        }
-        struct Row {
-            raw: InstanceRaw,
-            lo: Vec3,
-            hi: Vec3,
-            /// (index into `owners`, draw index)
-            owner: (u32, u32),
-        }
-        let scope = rustudio_core::bench::scope("rs_collect");
-        let mut keys: Vec<Key> = Vec::with_capacity(self.items.len());
-        let mut rows: Vec<Row> = Vec::with_capacity(self.items.len());
-        let mut owners: Vec<&mut Item> = Vec::with_capacity(self.items.len());
-        let vf = &self.vf;
-        for (r, item) in self.items.iter_mut() {
-            if item.state == ItemState::Dynamic || (!vf.layer_of.is_empty() && vf.layer_of.contains_key(r)) {
-                continue;
-            }
-            if !item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
-                item.state = ItemState::Dynamic;
-                continue;
-            }
-            match &mut item.state {
-                ItemState::Static(slots) => {
-                    slots.clear();
-                    slots.resize(item.draws.len(), u32::MAX);
-                }
-                state => *state = ItemState::Static(vec![u32::MAX; item.draws.len()]),
-            }
-            let at = owners.len() as u32;
-            for (i, d) in item.draws.iter().enumerate() {
-                let Some(pass) = pass_of(d).filter(|_| shows(d)) else {
-                    continue;
-                };
-                let c = (d.xf.pos / CELL).floor();
-                let (lo, hi) = aabb_of(d);
-                keys.push(Key {
-                    pass,
-                    key: draw_key(d),
-                    cell: morton([c.x as i32, c.y as i32, c.z as i32]),
-                    radius: radius_of(d),
-                    row: rows.len() as u32,
-                });
-                rows.push(Row { raw: to_raw(d, item.bias), lo, hi, owner: (at, i as u32) });
-            }
-            owners.push(item);
-        }
-        drop(scope);
-        let scope = rustudio_core::bench::scope("rs_sort");
-        // (pass, mesh, texture, cell, radius descending) as integers in the
-        // same order: f32::total_cmp is the order of these bits.
-        // The row (the order the draws came in) last makes every key
-        // distinct, so an unstable sort of these gives the stable order.
-        let packable = keys.iter().all(|k| (k.key.0 as u64) < (1u64 << 31) && (k.key.1 as u64) < (1u64 << 32)) && (rows.len() as u64) < (1u64 << 32);
-        if packable {
-            let mut packed: Vec<(u64, u64, u64)> = keys
-                .iter()
-                .map(|k| {
-                    (
-                        (k.pass as u64) << 63 | (k.key.0 as u64) << 32 | k.key.1 as u64,
-                        k.cell,
-                        (!total_order_bits(k.radius) as u64) << 32 | k.row as u64,
-                    )
-                })
-                .collect();
-            packed.sort_unstable();
-            let mut sorted: Vec<Key> = Vec::with_capacity(keys.len());
-            for p in &packed {
-                let row = p.2 as u32;
-                // (keys[i].row == i: pushed in step with rows)
-                let k = &keys[row as usize];
-                sorted.push(Key { pass: k.pass, key: k.key, cell: k.cell, radius: k.radius, row });
-            }
-            keys = sorted;
-        } else {
-            keys.sort_by(|a, b| {
-                (a.pass, a.key, a.cell)
-                    .cmp(&(b.pass, b.key, b.cell))
-                    .then(b.radius.total_cmp(&a.radius))
-            });
-        }
-        drop(scope);
-        let scope = rustudio_core::bench::scope("rs_layout");
-        let mut st = StaticLayout {
-            raw: Vec::with_capacity(keys.len()),
-            radii: Vec::with_capacity(keys.len()),
-            ..Default::default()
-        };
-        let mut cell_of_batch = u64::MAX;
-        for (slot, k) in keys.iter().enumerate() {
-            let slot = slot as u32;
-            let row = &rows[k.row as usize];
-            st.raw.push(row.raw);
-            st.keys.push((k.pass, k.key));
-            st.radii.push(k.radius);
-            if let ItemState::Static(slots) = &mut owners[row.owner.0 as usize].state {
-                slots[row.owner.1 as usize] = slot;
-            }
-            match st.batches.last_mut() {
-                Some(b) if b.pass == k.pass && b.key == k.key && cell_of_batch == k.cell => {
-                    b.count += 1;
-                    b.lo = b.lo.min(row.lo);
-                    b.hi = b.hi.max(row.hi);
-                }
-                _ => {
-                    cell_of_batch = k.cell;
-                    st.batches.push(Batch {
-                        pass: k.pass,
-                        key: k.key,
-                        lo: row.lo,
-                        hi: row.hi,
-                        start: slot,
-                        count: 1,
-                        has_hidden: false,
-                    });
-                }
-            }
-        }
-        drop(owners);
-        drop(scope);
-        self.finish_static(device, queue, st);
-    }
-
-    /// Uploads a new static layout and makes it current.
-    fn finish_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut st: StaticLayout) {
-        let scope = rustudio_core::bench::scope("rs_upload");
-        let resized = st.raw.len() > self.static_cap;
-        if resized {
-            self.static_cap = st.raw.len().next_power_of_two();
-            let old = std::mem::replace(
-                &mut self.static_buf,
-                Self::make_buf(
-                    device,
-                    "static instances",
-                    self.static_cap * std::mem::size_of::<InstanceRaw>(),
-                ),
-            );
-            #[cfg(target_arch = "wasm32")]
-            old.destroy();
-            #[cfg(not(target_arch = "wasm32"))]
-            drop(old);
-        }
-        let start = if resized { 0 } else { static_upload_start(&self.st, &st.raw) };
-        if start < st.raw.len() {
-            let bytes = bytemuck::cast_slice(&st.raw[start..]);
-            rustudio_core::bench::add("rs_upload_bytes", 0.0, bytes.len() as u64);
-            queue.write_buffer(&self.static_buf, (start * std::mem::size_of::<InstanceRaw>()) as u64, bytes);
-        }
-        drop(scope);
-        let scope = rustudio_core::bench::scope("rs_swap");
-        st.occluders.clear();
-        for (slot, (raw, &(pass, key))) in st.raw.iter().zip(&st.keys).enumerate() {
-            if pass != Pass::Opaque || !raw_is_solid_occluder(raw) {
-                continue;
-            }
-            let Some(m) = self.meshes.get(key.0) else { continue };
-            if m.storage || m.cull == Some(false) {
-                continue;
-            }
-            let Some((olo, ohi)) = m.occluder else { continue };
-            if let Some(ob) = crate::occlusion::OccluderBox::from_part(
-                slot as u32,
-                raw.r0,
-                raw.r1,
-                raw.r2,
-                [raw.size[0], raw.size[1], raw.size[2]],
-                olo,
-                ohi,
-            ) {
-                st.occluders.push(ob);
-            }
-        }
-        st.occluder_cells = crate::occlusion::build_occluder_cells(&mut st.occluders, CELL);
-        self.st = st;
-        self.static_gen += 1;
-        self.caster_gen += 1;
-        let items = &self.items;
-        self.per_frame
-            .retain(|r| items.get(r).is_some_and(|i| i.state == ItemState::Dynamic));
-        self.dyn_occluders
-            .retain(|r| items.get(r).is_some_and(|i| i.state == ItemState::Dynamic));
-        self.pending = 0;
-        self.pending_at = None;
-        drop(scope);
     }
 
     /// Uploads static slots changed in place (merged into contiguous runs).
@@ -10550,7 +10213,6 @@ fn update_item_slots(
     item: &mut Item,
     st: &mut StaticLayout,
     per_frame: &mut RefSet,
-    pending: &mut usize,
     same_place: bool,
     static_ok: bool,
 ) {
@@ -10569,26 +10231,15 @@ fn update_item_slots(
                 }
             }
         }
-        ItemState::Static(slots) => {
-            for &s in slots {
-                if s != u32::MAX {
-                    st.caster_dirty.push(raw_sphere(&st.raw[s as usize], st.radii[s as usize]));
-                    st.raw[s as usize] = HIDDEN;
-                    let bi = st.batches.partition_point(|b| b.start + b.count <= s);
-                    if let Some(b) = st.batches.get_mut(bi) {
-                        b.has_hidden = true;
-                    }
-                    st.writes.push(s);
-                    st.caster_writes = true;
-                    st.hidden += 1;
-                }
-            }
+        ItemState::Static(_) => {
+            st.hide(item);
+            st.leave(r, item);
             item.state = ItemState::Dynamic;
             per_frame.insert(r);
         }
         ItemState::Pending if !same_place => {
+            st.leave(r, item);
             item.state = ItemState::Dynamic;
-            *pending = pending.saturating_sub(1);
         }
         _ => {}
     }

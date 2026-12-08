@@ -26,6 +26,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
 rustc-hash = "2"
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }

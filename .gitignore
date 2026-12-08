@@ -24,3 +24,4 @@ checks/**/waxley-data/
 
 /compress.sh
 /apply-patch.sh
+/Cargo.toml

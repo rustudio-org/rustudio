@@ -70,8 +70,8 @@ fn file_ext(filename: &str) -> String {
         .unwrap_or_default()
 }
 
-fn register_uri(batch: u64, slot: &str, bytes: Vec<u8>) -> String {
-    let uri = format!("rbxtemp://rustudio/import/{batch}/{slot}");
+fn register_uri(_batch: u64, slot: &str, bytes: Vec<u8>) -> String {
+    let uri = crate::local_assets::import_uri(slot, &bytes);
     assets::register_generated(&uri, bytes);
     uri
 }
@@ -90,7 +90,7 @@ pub fn import_local_bytes(
     }
     let ext = file_ext(filename);
     let stem = file_stem(filename);
-    match ext.as_str() {
+    let dom = match ext.as_str() {
         "rbxm" | "rbxmx" => doc::Document::decode(bytes),
         "fbx" => import_fbx_dom(&stem, bytes, base_dir),
         "glb" | "gltf" => import_gltf_dom(&stem, bytes, base_dir),
@@ -118,7 +118,9 @@ pub fn import_local_bytes(
                 Err(format!("{filename}: unsupported asset format"))
             }
         }
-    }
+    }?;
+    crate::local_assets::persist_imports(&dom)?;
+    Ok(dom)
 }
 
 /// Convenience wrapper for native paths.
@@ -1869,7 +1871,7 @@ mod tests {
     }
 
     #[test]
-    fn serialize_db_repairs_broken_migrations_and_encodes_decal_colormap() {
+    fn serialize_db_repairs_broken_migrations() {
         use rbx_reflection::{PropertyKind, PropertySerialization};
         let db = doc::serialize_db();
         for (cname, c) in &db.classes {
@@ -1901,25 +1903,63 @@ mod tests {
                 }
             }
         }
+    }
 
-        // Regression test: cutting/copying/saving a Decal (with Texture or ColorMap)
-        // used to panic inside rbx_binary ("migration target property descriptors should serialize").
-        let mut d = doc::Document::new_place();
-        let ws = d.default_parent();
-        let decal = d.insert(
-            ws,
-            InstanceBuilder::new("Decal")
-                .with_name("Logo")
-                .with_property("Texture", Variant::ContentId(ContentId::from("rbxassetid://123")))
-                .with_property("TextureContent", Variant::Content(Content::from_uri("rbxassetid://123"))),
-        );
-        let bytes = d.encode(&[decal], false).expect("encode Decal with Texture");
-        assert!(bytes.starts_with(b"<roblox!"));
-        let back = doc::Document::decode(&bytes).expect("decode Decal back");
-        let back_decal = back.descendants().find(|i| i.class == "Decal").expect("Decal");
-        let uri = doc::content_string(back_decal.properties.get(&"ColorMapContent".into()).cloned())
-            .or_else(|| doc::content_string(back_decal.properties.get(&"TextureContent".into()).cloned()))
-            .or_else(|| doc::content_string(back_decal.properties.get(&"Texture".into()).cloned()));
-        assert_eq!(uri.as_deref(), Some("rbxassetid://123"));
+    #[test]
+    fn decal_serializes_texture_content() {
+        const URI: &str = "rbxassetid://123";
+        let legacy = Variant::ContentId(ContentId::from(URI));
+        let content = Variant::Content(Content::from_uri(URI));
+        let stale = Variant::ContentId(ContentId::from("rbxassetid://456"));
+        let cases = [
+            vec![("Texture", legacy.clone())],
+            vec![("TextureContent", content.clone())],
+            vec![("ColorMap", legacy.clone())],
+            vec![("ColorMapContent", content.clone())],
+            vec![("Texture", legacy.clone()), ("ColorMap", legacy.clone())],
+            vec![("Texture", stale.clone()), ("TextureContent", content.clone())],
+            vec![("ColorMap", stale), ("TextureContent", content.clone())],
+            vec![("Texture", legacy.clone()), ("TextureContent", content.clone()),
+                 ("ColorMap", legacy), ("ColorMapContent", content.clone())],
+        ];
+
+        // Inspect the serialized names without applying reflection migrations
+        // on read. A normal round trip can hide a wrong property in the RBXL.
+        let mut raw_db = doc::db().clone();
+        raw_db.classes.clear();
+        for class in ["Decal", "Texture"] {
+            for properties in &cases {
+                let mut d = doc::Document::new_place();
+                let parent = d.default_parent();
+                let part = d.insert(parent, InstanceBuilder::new("Part"));
+                let mut builder = InstanceBuilder::new(class).with_name("Logo");
+                for (name, value) in properties {
+                    builder = builder.with_property(*name, value.clone());
+                }
+                let decal = d.insert(part, builder);
+
+                // Model export and the same snapshot/Zstd path as publishing.
+                let model = d.encode(&[decal], false).expect("encode model");
+                let (snapshot, roots) = d.save_snapshot();
+                let mut place = Vec::new();
+                doc::binary_serializer()
+                    .compression_type(rbx_binary::CompressionType::Zstd)
+                    .serialize(&mut place, &snapshot, &roots)
+                    .expect("encode place");
+                for bytes in [&model, &place] {
+                    let raw = rbx_binary::Deserializer::new()
+                        .reflection_database(&raw_db)
+                        .deserialize(bytes.as_slice())
+                        .expect("decode without migrations");
+                    let instance = raw.descendants().find(|i| i.class == class).expect("Decal or Texture");
+                    assert_eq!(instance.properties.get(&"TextureContent".into()), Some(&content),
+                        "{class}: {properties:?}");
+                    for name in ["Texture", "ColorMap", "ColorMapContent"] {
+                        assert!(!instance.properties.contains_key(&name.into()),
+                            "{class}: unexpectedly serialized {name}");
+                    }
+                }
+            }
+        }
     }
 }

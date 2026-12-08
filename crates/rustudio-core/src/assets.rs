@@ -268,7 +268,14 @@ pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
     if !id.starts_with("rbxtemp://") {
         return None;
     }
-    GENERATED.lock().ok()?.as_ref()?.get(id).cloned()
+    if let Some(bytes) = GENERATED.lock().ok().and_then(|g| g.as_ref()?.get(id).cloned()) {
+        return Some(bytes);
+    }
+    let bytes = Arc::new(crate::local_assets::load_import(id).ok()?);
+    if let Ok(mut g) = GENERATED.lock() {
+        g.get_or_insert_with(HashMap::new).insert(id.to_owned(), bytes.clone());
+    }
+    Some(bytes)
 }
 
 /// A cloud asset reference: id and optional version.
@@ -718,7 +725,7 @@ fn texture_asset_uri(a: AssetRef) -> String {
     }
 }
 
-fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
+pub(crate) fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
     use rbx_dom_weak::types::Variant;
     let invalid = |why: &str| TextureResolveError::InvalidWrapper(why.to_string());
     if bytes.len() > 1024 * 1024 { return Err(invalid("wrapper exceeds 1 MiB")); }
@@ -751,6 +758,23 @@ fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
         target = Some(a);
     }
     target.ok_or_else(|| invalid("missing image Content"))
+}
+
+/// Non-blocking persistence lookup. Only use an actual cached Roblox wrapper
+/// and its verified image payload; never infer the image id or use a local stand-in.
+pub(crate) fn verified_decal_image_uri(uri: &str) -> Option<String> {
+    let source = decal_image_ref(uri)?;
+    if refused(source.id).is_some() { return None; }
+    // The parser already rejects wrappers larger than 1 MiB. Avoid reading
+    // arbitrary large direct image files merely to check their kind.
+    let source_path = cache_path(source);
+    if std::fs::metadata(&source_path).ok()?.len() > 1024 * 1024 { return None; }
+    let bytes = read_cache_file(&source_path)?;
+    if !is_texture_wrapper(&bytes) { return None; }
+    let target = decal_xml_image(&bytes).ok()?;
+    if target.id == source.id || refused(target.id).is_some() { return None; }
+    let image = read_cache_file(&cache_path(target))?;
+    (!is_texture_wrapper(&image) && image_magic(&image)).then(|| texture_asset_uri(target))
 }
 
 /// A one-hop texture resolver. Keep the alias separately from raw asset bytes:

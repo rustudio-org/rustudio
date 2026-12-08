@@ -1048,12 +1048,22 @@ impl CloudApi {
     /// `:multipartUpload` over 7 MiB and optionally resolving the underlying
     /// Image asset ID for `Decal` uploads.
     pub fn upload_asset_ex(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
-        let mut out = upload_asset_inner(
+        self.upload_asset_ex_with_policy(req, true)
+    }
+
+    /// Journaled creation: do not repeat a POST after a potentially ambiguous 5xx.
+    pub fn upload_asset_ex_once(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
+        self.upload_asset_ex_with_policy(req, false)
+    }
+
+    fn upload_asset_ex_with_policy(&self, req: &AssetUploadRequest<'_>, retry_create: bool) -> Result<UploadedAsset> {
+        let mut out = upload_asset_inner_with_policy(
             &self.session,
             &self.ep.apis,
             req,
             asset_upload::MULTIPART_THRESHOLD,
             asset_upload::MULTIPART_THRESHOLD,
+            retry_create,
         )?;
         if req.resolve_image_id && req.asset_type == "Decal" {
             out.image_asset_id = self.resolve_decal_image_id(out.asset_id);
@@ -1297,6 +1307,17 @@ fn upload_asset_inner(
     multipart_threshold: usize,
     chunk_size: usize,
 ) -> Result<UploadedAsset> {
+    upload_asset_inner_with_policy(session, apis, req, multipart_threshold, chunk_size, true)
+}
+
+fn upload_asset_inner_with_policy(
+    session: &Session,
+    apis: &str,
+    req: &AssetUploadRequest<'_>,
+    multipart_threshold: usize,
+    chunk_size: usize,
+    retry_create: bool,
+) -> Result<UploadedAsset> {
     if req.bytes.is_empty() {
         return Err(Error::new("Asset upload: file is empty"));
     }
@@ -1377,7 +1398,8 @@ fn upload_asset_inner(
             let (status, text) = session
                 .send_csrf_with_timeout(method, &url, &content_type, &body, Some(Duration::from_secs(120)))
                 .map_err(|e| error(e.0))?;
-            if is_transient_upload_status(status) && attempt < MAX_RETRIES {
+            if (retry_create || req.asset_id.is_some() || status == 429)
+                && is_transient_upload_status(status) && attempt < MAX_RETRIES {
                 std::thread::sleep(upload_retry_delay(attempt));
                 attempt += 1;
                 continue;

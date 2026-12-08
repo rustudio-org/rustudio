@@ -105,7 +105,7 @@ fn roblox(doc: &Document, roots: &[Ref], path: &Path) -> Result<Report, String> 
     {
         let mut out = io::BufWriter::with_capacity(CHUNK, CancelWriter::new(&mut file, path.display().to_string(), None));
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rbxmx")) {
-            rbx_xml::to_writer_default(&mut out, &doc.dom, &roots).map_err(|e| e.to_string())?;
+            rustudio_core::doc::xml_to_writer(&mut out, &doc.dom, &roots).map_err(|e| e.to_string())?;
         } else {
             rustudio_core::doc::binary_to_writer(&mut out, &doc.dom, &roots).map_err(|e| e.to_string())?;
         }

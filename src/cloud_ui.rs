@@ -172,6 +172,9 @@ struct SaveJob {
     relink: bool,
     source_place_name: String,
     origin: Option<CloudOrigin>,
+    asset_approval: bool,
+    asset_remap: rustudio_core::local_assets::Remap,
+    asset_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Formats Studio's exact purple `MESSAGE_SYSTEM` Output line on a successful
@@ -342,6 +345,8 @@ pub struct CloudUi {
     pub conflict: Option<Conflict>,
     conflict_from_dialog: bool,
     save_pending: bool,
+    pending_asset_save: Option<(SaveJob, bool, Vec<String>)>,
+    active_asset_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     upload_mode: Option<(u64, VersionType)>,
     upload_result: Option<Result<Option<u64>, String>>,
     pub save_error: Option<String>,
@@ -530,6 +535,8 @@ impl CloudUi {
             conflict: None,
             conflict_from_dialog: false,
             save_pending: false,
+            pending_asset_save: None,
+            active_asset_cancel: None,
             upload_mode: None,
             upload_result: None,
             save_error: None,
@@ -801,7 +808,8 @@ impl CloudUi {
         self.save_error = None;
         self.conflict = None;
         self.save_pending = true;
-        let (dom, roots) = doc.save_snapshot();
+        self.active_asset_cancel = job.asset_approval.then(|| job.asset_cancel.clone());
+        let (mut dom, roots) = doc.save_snapshot();
         let avatar_type = (job.vt == VersionType::Published)
             .then(|| doc.explicit_avatar_type())
             .flatten();
@@ -810,27 +818,31 @@ impl CloudUi {
             let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
-                // Studio compresses uploaded place chunks with zstd
-                // (DFFlagStudioZstdPlaceUploadCompressionRollout).
-                let mut bytes = Vec::new();
-                rustudio_core::doc::binary_serializer()
-                    .compression_type(rbx_binary::CompressionType::Zstd)
-                    .serialize(&mut bytes, &dom, &roots)
-                    .map_err(|err| format!("Could not encode the place: {err}"))?;
-                let (mut origin, outcome) = if let Some(origin) = job.origin.take() {
-                    let outcome = api.save_place(&origin, &bytes, false, job.vt, overwrite)
-                        .map_err(|err| err.0)?;
-                    (origin, outcome)
-                } else {
+                let existing = job.origin.is_some();
+                let mut origin = if let Some(origin) = job.origin.take() { origin } else {
                     let mut origin = api.resolve(job.place).map_err(|err| err.0)?;
-                    if origin.universe_id != job.universe {
-                        return Err("The selected place belongs to a different universe".into());
-                    }
                     origin.local_copy = origin.team_create == Some(true);
-                    let version = api.upload_place(job.universe, job.place, &bytes, false, job.vt)
-                        .map_err(|err| err.0)?;
-                    (origin, SaveOutcome::Saved { version })
+                    origin
                 };
+                if origin.universe_id != job.universe || origin.place_id != job.place {
+                    return Err("The selected place belongs to a different universe".into());
+                }
+                if job.asset_approval && existing {
+                    // Recheck destination ownership and conflicts before creating assets.
+                    let verified = api.resolve(job.place).map_err(|err| err.0)?;
+                    if verified.universe_id != origin.universe_id || verified.creator_id != origin.creator_id
+                        || verified.creator_type != origin.creator_type {
+                        return Err("The destination owner changed; reopen the place before uploading assets".into());
+                    }
+                    let server = api.latest_version(origin.place_id).map_err(|err| err.0)?;
+                    if !overwrite && server != origin.version {
+                        return Ok(SaveOutcome::Conflict { opened: origin.version, server });
+                    }
+                }
+                let (outcome, bytes, remap) = rustudio_core::local_assets::publish_place(&api, &origin, &mut dom, &roots,
+                    existing, job.vt, overwrite, job.asset_approval, &job.asset_cancel,
+                    |text| { let _ = tx.send(Msg::Log(Level::Info, text)); })?;
+                job.asset_remap = remap;
                 if let SaveOutcome::Saved { version } = outcome {
                     if let Some(av) = avatar_type {
                         if let Err(err) = api.set_universe_avatar_type(origin.universe_id, av) {
@@ -4109,7 +4121,7 @@ impl Editor {
     }
 
     pub fn cloud_upload_pending(&self) -> bool {
-        self.cloud.save_pending || self.cloud.live.as_ref().is_some_and(|live|
+        self.cloud.pending_asset_save.is_some() || self.cloud.save_pending || self.cloud.live.as_ref().is_some_and(|live|
             live.document_id == Some(self.game.doc.id) && live.save_pending.is_some())
     }
 
@@ -4163,6 +4175,9 @@ impl Editor {
 
     fn save_linked_cloud(&mut self, vt: VersionType, overwrite: bool, from_dialog: bool) -> Result<(), String> {
         self.check_cloud_submission()?;
+        if self.live_team_create_ids().is_some() && !rustudio_core::local_assets::pending_uris(&self.game.doc).is_empty() {
+            return Err("Local assets in a live Team Create session must be published through a local copy before saving the live place".into());
+        }
         if let Some(live) = self.cloud.live.as_mut().filter(|live| live.document_id == Some(self.game.doc.id)) {
             if live.sync_failed {
                 return Err("Some local edits have not synchronized; retain a local copy and reopen the live place before saving".into());
@@ -4219,18 +4234,68 @@ impl Editor {
             relink,
             source_place_name,
             origin,
+            asset_approval: false,
+            asset_remap: Default::default(),
+            asset_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         if from_dialog {
             self.cloud.upload_result = None;
         }
         // MESSAGE_SYSTEM purple status line.
+        let pending = rustudio_core::local_assets::pending_uris(&self.game.doc);
+        if !pending.is_empty() {
+            self.cloud.pending_asset_save = Some((job, overwrite, pending));
+            return;
+        }
+        self.launch_cloud_save(job, overwrite);
+    }
+
+    fn launch_cloud_save(&mut self, job: SaveJob, overwrite: bool) {
         self.system("Saving to Roblox...");
         self.game.sync_camera_to_doc();
         self.cloud.start_save(self.game.account.shared_client(), &self.game.doc, job, overwrite);
     }
 
+    fn local_asset_upload_modal(&mut self, ctx: &egui::Context) {
+        if let Some((job, _, pending)) = self.cloud.pending_asset_save.as_ref() {
+            let mut decision = None;
+            egui::Modal::new(egui::Id::new("confirm_place_asset_upload")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label("Publish local assets with this place?");
+                ui.label(format!("{} local reference(s) for universe {} / place {}. Assets will be created under the verified destination owner ({}).", pending.len(), job.universe, job.place,
+                    job.origin.as_ref().map(|o| o.creator_label()).unwrap_or_else(|| "owner resolved from Roblox".into())));
+                ui.label("Only zero-cost asset creation is authorized. Roblox permissions, quotas and moderation still apply. Confirmed uploads may remain even if the place save fails.");
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    for source in pending { ui.label(source); }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Authorize uploads and save").clicked() { decision = Some(true); }
+                    if ui.button("Cancel").clicked() { decision = Some(false); }
+                });
+            });
+            if let Some(go) = decision {
+                let (mut job, overwrite, _) = self.cloud.pending_asset_save.take().unwrap();
+                if go && job.document == self.game.doc.id && job.revision == self.game.doc.revision && self.game.play.is_none() {
+                    job.asset_approval = true;
+                    self.launch_cloud_save(job, overwrite);
+                } else if go {
+                    self.warn("Document changed while awaiting asset authorization; submit the save again".to_owned());
+                }
+            }
+        }
+        if let Some(cancel) = self.cloud.active_asset_cancel.as_ref() {
+            egui::Window::new("Publishing local assets").collapsible(false).show(ctx, |ui| {
+                ui.label("See Output for upload progress. Cancellation stops after the current request; confirmed assets are retained.");
+                if ui.button("Cancel remaining uploads").clicked() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }
+    }
+
     fn finish_cloud_save(&mut self, job: SaveJob, result: Result<SaveOutcome, String>) {
         self.cloud.save_pending = false;
+        self.cloud.active_asset_cancel = None;
         let current = self.game.doc.id == job.document;
         let place_name = job.origin.as_ref()
             .map(|o| o.name.as_str())
@@ -4256,19 +4321,32 @@ impl Editor {
                     still_editing,
                 ));
                 if current {
+                    let mut saved_revision = job.revision;
+                    if !job.asset_remap.is_empty() && (moved || !job.is_save_as) {
+                        if self.game.doc.revision == job.revision {
+                            rustudio_core::local_assets::remap_document(&mut self.game.doc, &job.asset_remap);
+                            if self.game.doc.path.is_none() {
+                                saved_revision = self.game.doc.revision;
+                            } else {
+                                self.warn("Assets published. Save the local file to persist its updated references.".to_owned());
+                            }
+                        } else {
+                            self.warn("Assets published, but the document changed during upload. Confirmed mappings were retained; save again to reconcile without overwriting edits.".to_owned());
+                        }
+                    }
                     if job.relink && self.live_team_create_ids().is_none() {
                         if let Some(origin) = job.origin {
                             self.game.doc.title.clone_from(&origin.name);
                             self.game.doc.cloud = Some(origin);
                             self.cloud.status = None;
-                            self.game.doc.mark_saved_at(job.revision);
+                            self.game.doc.mark_saved_at(saved_revision);
                             self.save_camera_state_now();
                         }
                     } else if let Some(origin) = self.game.doc.cloud.as_mut().filter(|origin|
                         (origin.universe_id, origin.place_id) == (job.universe, job.place))
                     {
                         origin.version = version;
-                        self.game.doc.mark_saved_at(job.revision);
+                        self.game.doc.mark_saved_at(saved_revision);
                     }
                     if job.from_dialog && self.cloud_upload_mode().is_some() {
                         self.cloud.upload_result = Some(Ok(Some(version)));
@@ -4315,10 +4393,12 @@ impl Editor {
         self.cloud.conflict = None;
         self.cloud.save_error = None;
         self.cloud.confirm_copy_save = None;
+        self.cloud.pending_asset_save = None;
     }
 
     pub fn cloud_windows(&mut self, ctx: &egui::Context) {
         self.cloud_poll(ctx);
+        self.local_asset_upload_modal(ctx);
         self.live_collaborators_window(ctx);
         self.picker_window(ctx);
         self.place_info_window(ctx);

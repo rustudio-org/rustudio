@@ -1863,6 +1863,15 @@ pub mod cloud {
             &self,
             req: &AssetUploadRequest<'_>,
         ) -> Result<UploadedAsset> {
+            self.upload_asset_ex_with_policy_async(req, true).await
+        }
+
+        /// Journaled creation: never retry an ambiguous create response.
+        pub async fn upload_asset_ex_once_async(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
+            self.upload_asset_ex_with_policy_async(req, false).await
+        }
+
+        async fn upload_asset_ex_with_policy_async(&self, req: &AssetUploadRequest<'_>, retry_create: bool) -> Result<UploadedAsset> {
             if req.bytes.is_empty() {
                 return Err(Error("Asset upload: file is empty".into()));
             }
@@ -1921,7 +1930,8 @@ pub mod cloud {
                     .session
                     .send_csrf_async(method, &url, &content_type, &body)
                     .await?;
-                if web_http::is_transient_status(status) && attempt < 4 {
+                if (retry_create || req.asset_id.is_some() || status == 429)
+                    && web_http::is_transient_status(status) && attempt < 4 {
                     web_http::sleep_ms(500 * (1u32 << attempt)).await;
                     continue;
                 }

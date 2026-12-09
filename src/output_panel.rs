@@ -613,6 +613,10 @@ impl Editor {
         let _p = rustudio_core::bench::scope("output_build");
         self.ui_rects.insert("output.panel", ui.max_rect());
         self.flush_output_changes();
+        if self.game.account.signed_in() && self.game.doc.cloud.as_ref().is_some_and(|o| o.universe_id != 0 && o.place_id != 0)
+            && !self.cloud_upload_pending() && self.game.play.is_none() && self.game.assets.has_permission_failures() {
+            if ui.button("Review asset permissions").clicked() { self.review_asset_permissions(); }
+        }
         let st = &mut self.output_view;
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("out_messages")

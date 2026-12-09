@@ -1236,18 +1236,11 @@ impl Session {
                 "asset {asset_id}: asset delivery returned HTTP {status}"
             ))
         })?;
-        let Some(location) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) else {
-            let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
-            // v2 answers 200 with the refusal in the body (see `public_asset_typed`).
-            let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
-            let error = Error(format!(
-                "asset {asset_id}: asset delivery: {}{http}",
-                why.unwrap_or("no download location")
-            ));
-            return Err(match why {
-                Some(_) => AssetDownloadError::Refused(error),
-                None => AssetDownloadError::Other(error),
-            });
+        if let Some(refusal) = crate::delivery::DeliveryRefusal::from_response(status, &v) {
+            return Err(AssetDownloadError::Refused(Error(refusal.diagnostic(asset_id, version, "authenticated asset delivery"))));
+        }
+        let Some(location) = v.pointer("/locations/0/location").and_then(|l| l.as_str()).filter(|s| !s.is_empty()) else {
+            return Err(AssetDownloadError::Other(Error(format!("asset {asset_id}: authenticated asset delivery: missing location (HTTP {status})"))));
         };
         let response = self.get_bytes_response(location, false)?;
         if let Some(error) = AssetDownloadError::transient_response(asset_id, "download", &response) {

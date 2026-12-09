@@ -1058,12 +1058,22 @@ impl CloudApi {
     /// `:multipartUpload` over 7 MiB and optionally resolving the underlying
     /// Image asset ID for `Decal` uploads.
     pub fn upload_asset_ex(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
-        let mut out = upload_asset_inner(
+        self.upload_asset_ex_with_policy(req, true)
+    }
+
+    /// Journaled creation: do not repeat a POST after a potentially ambiguous 5xx.
+    pub fn upload_asset_ex_once(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
+        self.upload_asset_ex_with_policy(req, false)
+    }
+
+    fn upload_asset_ex_with_policy(&self, req: &AssetUploadRequest<'_>, retry_create: bool) -> Result<UploadedAsset> {
+        let mut out = upload_asset_inner_with_policy(
             &self.session,
             &self.ep.apis,
             req,
             asset_upload::MULTIPART_THRESHOLD,
             asset_upload::MULTIPART_THRESHOLD,
+            retry_create,
         )?;
         if req.resolve_image_id && req.asset_type == "Decal" {
             out.image_asset_id = self.resolve_decal_image_id(out.asset_id);
@@ -1092,100 +1102,41 @@ impl CloudApi {
     /// assets (e.g. a newly uploaded mesh model and its child Mesh / Image /
     /// TexturePack assets) via Roblox's `asset-permissions-api`.
     ///
-    /// Uses the batched `PATCH /asset-permissions-api/v1/assets/permissions`
-    /// endpoint first and falls back to Studio's per-asset
-    /// `PATCH /asset-permissions-api/v1/assets/{id}/permissions` route if the
-    /// batch endpoint rejects the request shape.
+    /// Uses only the documented batch endpoint and requires confirmed results.
     pub fn grant_universe_asset_permissions(
-        &self,
-        universe_id: u64,
-        asset_ids: &[u64],
+        &self, universe_id: u64, asset_ids: &[u64],
     ) -> Result<()> {
-        if universe_id == 0 {
-            return Ok(());
-        }
-        let mut unique = Vec::new();
-        for &id in asset_ids {
-            if id != 0 && !unique.contains(&id) {
-                unique.push(id);
-            }
-        }
-        if unique.is_empty() {
-            return Ok(());
-        }
-        let subject_id = universe_id.to_string();
+        self.grant_universe_asset_permissions_report(universe_id, asset_ids, None)?.require_all()
+    }
+
+    /// A grant is permanent; callers must have explicit authorization for these IDs.
+    pub fn grant_universe_asset_permissions_report(
+        &self, universe_id: u64, asset_ids: &[u64],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<crate::permissions::GrantReport> {
+        use crate::permissions::{self, GrantReport};
+        let mut report = GrantReport::new(universe_id, asset_ids)?;
         let batch_url = format!("{}/asset-permissions-api/v1/assets/permissions", self.ep.apis);
-        let mut first_err: Option<Error> = None;
-        for chunk in unique.chunks(50) {
-            let requests: Vec<Value> = chunk
-                .iter()
-                .map(|&id| json!({ "assetId": id }))
-                .collect();
-            let payload = json!({
-                "subjectType": "Universe",
-                "subjectId": subject_id,
-                "action": "Use",
-                "requests": requests,
-            });
-            let (status, text) = self.session.send_csrf(
-                "PATCH",
-                &batch_url,
-                "application/json",
-                payload.to_string().as_bytes(),
-            )?;
-            if (200..300).contains(&status) {
-                continue;
-            }
-            if matches!(status, 400 | 404 | 405) {
-                for &id in chunk {
-                    let per_url = format!(
-                        "{}/asset-permissions-api/v1/assets/{id}/permissions",
-                        self.ep.apis
-                    );
-                    let per_payload = json!({
-                        "requests": [{
-                            "subjectType": "Universe",
-                            "subjectId": subject_id,
-                            "action": "Use",
-                        }]
-                    });
-                    match self.session.send_csrf(
-                        "PATCH",
-                        &per_url,
-                        "application/json",
-                        per_payload.to_string().as_bytes(),
-                    ) {
-                        Ok((s, _)) if (200..300).contains(&s) => {}
-                        Ok((s, body)) => {
-                            if first_err.is_none() {
-                                let why = error_message(&body)
-                                    .map(|m| format!(": {m}"))
-                                    .unwrap_or_default();
-                                first_err = Some(Error::new(format!(
-                                    "Grant asset {id} permission returned HTTP {s}{why}"
-                                )));
-                            }
-                        }
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            } else if first_err.is_none() {
-                let why = error_message(&text)
-                    .map(|m| format!(": {m}"))
-                    .unwrap_or_default();
-                first_err = Some(Error::new(format!(
-                    "Grant asset permissions returned HTTP {status}{why}"
-                )));
+        for chunk in report.ids().chunks(50) {
+            if permissions::cancelled(cancel) { break; }
+            let payload = permissions::payload(universe_id, chunk);
+            let reply = self.session.send_csrf("PATCH", &batch_url, "application/json", payload.as_bytes());
+            // Stop after unknown outcomes, keeping already confirmed results.
+            if !report.apply_batch(chunk, reply) { break; }
+        }
+        // PublicAssetCannotBeGrantedTo is not proof that delivery works.
+        for id in report.public_candidates() {
+            if permissions::cancelled(cancel) { break; }
+            let url = format!("{}/v2/assetId/{id}", self.ep.assetdelivery);
+            let Ok((200, descriptor)) = self.session.fetch_bytes(&url, false) else { continue; };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&descriptor) else { continue; };
+            if value.get("errors").and_then(|v| v.as_array()).is_some_and(|e| !e.is_empty()) { continue; }
+            let Some(location) = value.pointer("/locations/0/location").and_then(|l| l.as_str()).filter(|s| !s.is_empty()) else { continue; };
+            if let Ok((200, bytes)) = self.session.fetch_bytes(location, false) {
+                if !bytes.is_empty() { report.results.insert(id, permissions::GrantStatus::PublicAccessVerified); }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(report)
     }
 }
 
@@ -1307,6 +1258,17 @@ fn upload_asset_inner(
     multipart_threshold: usize,
     chunk_size: usize,
 ) -> Result<UploadedAsset> {
+    upload_asset_inner_with_policy(session, apis, req, multipart_threshold, chunk_size, true)
+}
+
+fn upload_asset_inner_with_policy(
+    session: &Session,
+    apis: &str,
+    req: &AssetUploadRequest<'_>,
+    multipart_threshold: usize,
+    chunk_size: usize,
+    retry_create: bool,
+) -> Result<UploadedAsset> {
     if req.bytes.is_empty() {
         return Err(Error::new("Asset upload: file is empty"));
     }
@@ -1387,7 +1349,8 @@ fn upload_asset_inner(
             let (status, text) = session
                 .send_csrf_with_timeout(method, &url, &content_type, &body, Some(Duration::from_secs(120)))
                 .map_err(|e| error(e.0))?;
-            if is_transient_upload_status(status) && attempt < MAX_RETRIES {
+            if (retry_create || req.asset_id.is_some() || status == 429)
+                && is_transient_upload_status(status) && attempt < MAX_RETRIES {
                 std::thread::sleep(upload_retry_delay(attempt));
                 attempt += 1;
                 continue;
@@ -2636,63 +2599,54 @@ mod tests {
     }
 
     #[test]
-    fn grant_universe_asset_permissions_batches_and_falls_back_per_asset() {
-        // 1. Batch route succeeds.
+    fn grant_universe_asset_permissions_validates_http_results() {
         let server = MockServer::start(Arc::new(|req| {
-            let path = req.path.split('?').next().unwrap_or(&req.path);
-            match (req.method.as_str(), path) {
-                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    assert_eq!(body["subjectType"], "Universe");
-                    assert_eq!(body["subjectId"], "4242");
-                    assert_eq!(body["action"], "Use");
-                    assert_eq!(
-                        body["requests"],
-                        json!([{ "assetId": 101 }, { "assetId": 202 }])
-                    );
-                    MockReply::json(200, "{}")
-                }
-                _ => MockReply::json(404, "{}"),
-            }
-        }))
-        .unwrap();
+            assert_eq!(req.method, "PATCH");
+            assert_eq!(req.path, "/apis/asset-permissions-api/v1/assets/permissions");
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["subjectType"], "Universe");
+            assert_eq!(body["subjectId"], "4242");
+            assert_eq!(body["action"], "Use");
+            assert_eq!(body["requests"], json!([{ "assetId": 101 }, { "assetId": 202 }]));
+            MockReply::json(200, r#"{"successAssetIds":[101],"errors":[{"assetId":202,"code":"CannotManageAsset"}]}"#)
+        })).unwrap();
         let a = api(&server, None);
-        a.grant_universe_asset_permissions(4242, &[101, 0, 202, 101])
-            .unwrap();
+        let report = a.grant_universe_asset_permissions_report(4242, &[101,202,101], None).unwrap();
+        assert_eq!(report.confirmed_ids(), vec![101]);
+        assert!(report.require_all().is_err());
+        assert!(a.grant_universe_asset_permissions(0, &[101]).is_err());
+        assert!(a.grant_universe_asset_permissions(4242, &[0]).is_err());
         assert_eq!(server.requests().len(), 1);
-
-        // 2. Batch route returns 404 -> falls back to per-asset PATCH.
-        let server2 = MockServer::start(Arc::new(|req| {
-            let path = req.path.split('?').next().unwrap_or(&req.path);
-            match (req.method.as_str(), path) {
-                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => {
-                    MockReply::json(404, "{}")
-                }
-                (
-                    "PATCH",
-                    "/apis/asset-permissions-api/v1/assets/101/permissions"
-                    | "/apis/asset-permissions-api/v1/assets/202/permissions",
-                ) => {
-                    let body: Value = serde_json::from_slice(&req.body).unwrap();
-                    assert_eq!(
-                        body["requests"],
-                        json!([{
-                            "subjectType": "Universe",
-                            "subjectId": "4242",
-                            "action": "Use",
-                        }])
-                    );
-                    MockReply::json(200, "{}")
-                }
-                _ => MockReply::json(404, "{}"),
-            }
-        }))
-        .unwrap();
-        let a2 = api(&server2, None);
-        a2.grant_universe_asset_permissions(4242, &[101, 202])
-            .unwrap();
-        assert_eq!(server2.requests().len(), 3);
     }
+
+    #[test]
+    fn grant_universe_asset_permissions_no_undocumented_fallback() {
+        for (status, body) in [(200, "{}"), (404, "{}"), (429, "{}"), (200, "invalid")] {
+            let server = MockServer::start(Arc::new(move |_| MockReply::json(status, body))).unwrap();
+            let a = api(&server, None);
+            assert!(a.grant_universe_asset_permissions(4242, &[101,202]).is_err());
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn grant_universe_asset_permissions_preserves_previous_batch() {
+        let server = MockServer::start(Arc::new(|req| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let ids = body["requests"].as_array().unwrap().iter().map(|v| v["assetId"].clone()).collect::<Vec<_>>();
+            if ids.len() == 50 {
+                MockReply::json(200, &json!({"successAssetIds":ids,"errors":[]}).to_string())
+            } else { MockReply::json(503, "{}") }
+        })).unwrap();
+        let a = api(&server, None);
+        let report = a.grant_universe_asset_permissions_report(4242, &(1..=51).collect::<Vec<_>>(), None).unwrap();
+        assert_eq!(report.confirmed_ids().len(), 50);
+        assert!(report.require_all().is_err());
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(a.grant_universe_asset_permissions_report(4242, &[1], Some(&cancel)).unwrap().require_all().is_err());
+        assert_eq!(server.requests().len(), 2);
+    }
+
 }
 
 #[cfg(test)]

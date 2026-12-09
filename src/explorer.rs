@@ -16,6 +16,28 @@ use rustudio_core::doc::{DocKind, Document};
 use crate::icons;
 use rustudio_engine::theme;
 
+/// Only stored Folder colors are treated as customized until Studio's reset
+/// semantics are verified. Missing properties keep the active pack's art.
+fn folder_icon_tint(doc: &Document, r: Ref) -> Option<Color32> {
+    let inst = doc.dom.get_by_ref(r)?;
+    if inst.class.as_str() != "Folder"
+        || !inst.properties.contains_key(&rustudio_core::doc::key("IconTint"))
+    {
+        return None;
+    }
+    match doc.prop(r, "IconTint")? {
+        rbx_types::Variant::Color3(c) => {
+            if ![c.r, c.g, c.b].iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            Some(Color32::from_rgb(byte(c.r), byte(c.g), byte(c.b)))
+        }
+        rbx_types::Variant::Color3uint8(c) => Some(Color32::from_rgb(c.r, c.g, c.b)),
+        _ => None,
+    }
+}
+
 const ROW_H: f32 = 20.0;
 const TOUCH_DESKTOP_ROW_H: f32 = 26.0;
 const MOBILE_ROW_H: f32 = 34.0;
@@ -1136,7 +1158,9 @@ impl Editor {
             && sg_ref.is_some_and(|sg| r == sg || self.game.doc.is_ancestor(sg, r));
         let icon_x = if mobile { x0 + 30.0 } else { x0 + 22.0 };
         let icon_rect = Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(16.0));
-        icons::paint_instance_icon(&painter, icon_rect, &class, shape);
+        icons::paint_instance_icon_tinted(
+            &painter, icon_rect, &class, shape, folder_icon_tint(&self.game.doc, r),
+        );
         let text_pos = Pos2::new(if mobile { x0 + 42.0 } else { x0 + 34.0 }, rect.center().y);
         // StarterGui eye toggle (ShowDevelopmentGui): toggles edit-mode UI
         // visibility on StarterGui (Studio's UI visibility toggle and the
@@ -2016,6 +2040,71 @@ enum RowAction {
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn folder_icon_tint_tracks_document_edits_and_undo() {
+        use rbx_types::{Color3, Variant};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let red = doc.insert(ws, InstanceBuilder::new("Folder").with_name("Red"));
+        let blue = doc.insert(ws, InstanceBuilder::new("Folder").with_name("Blue"));
+        let plain = doc.insert(ws, InstanceBuilder::new("Folder").with_name("Plain"));
+        let part = doc.insert(ws, InstanceBuilder::new("Part"));
+        let key = rustudio_core::doc::key("IconTint");
+        assert_eq!(folder_icon_tint(&doc, red), None);
+        doc.set_props("Tint", vec![
+            (red, key, Variant::Color3(Color3::new(1.0, 0.0, 0.0))),
+            (blue, key, Variant::Color3(Color3::new(0.0, 0.0, 1.0))),
+        ], None);
+        assert_eq!(folder_icon_tint(&doc, red), Some(Color32::RED));
+        assert_eq!(folder_icon_tint(&doc, blue), Some(Color32::BLUE));
+        assert_eq!(folder_icon_tint(&doc, plain), None);
+        assert_eq!(folder_icon_tint(&doc, part), None);
+
+        // Exercise the actual instance icon drawing route, not just the RGB helper.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(rustudio_engine::ti::bundled_fonts());
+        let output = ctx.run_ui(Default::default(), |ui| {
+            for (r, x) in [(red, 20.0), (blue, 50.0)] {
+                let rect = Rect::from_min_size(egui::pos2(x, 20.0), Vec2::splat(16.0));
+                icons::paint_instance_icon_tinted(ui.painter(), rect, "Folder", None, folder_icon_tint(&doc, r));
+            }
+        });
+        let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        for color in [Color32::RED, Color32::BLUE] {
+            assert!(meshes.iter().any(|primitive| match &primitive.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
+                _ => false,
+            }), "missing rendered instance color {color:?}");
+        }
+        assert!(doc.undo().is_some());
+        assert_eq!(folder_icon_tint(&doc, red), None);
+        assert_eq!(folder_icon_tint(&doc, blue), None);
+        assert!(doc.redo().is_some());
+        assert_eq!(folder_icon_tint(&doc, red), Some(Color32::RED));
+        assert_eq!(folder_icon_tint(&doc, blue), Some(Color32::BLUE));
+    }
+
+    #[test]
+    fn folder_icon_tint_round_trips_explicit_colors() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        for (name, color) in [
+            ("TintRed", rbx_types::Color3::new(1.0, 0.0, 0.0)),
+            ("TintBlue", rbx_types::Color3::new(0.0, 0.0, 1.0)),
+        ] {
+            doc.insert(ws, InstanceBuilder::new("Folder").with_name(name)
+                .with_property("IconTint", color));
+        }
+        for xml in [false, true] {
+            let bytes = doc.encode_all(xml).expect("serialize Folder.IconTint");
+            let reopened = Document::from_place_bytes(&bytes, "Tint test".into()).expect("reopen place");
+            for (name, color) in [("TintRed", Color32::RED), ("TintBlue", Color32::BLUE)] {
+                let r = reopened.find_named(reopened.dom.root_ref(), name).expect("Folder survived save");
+                assert_eq!(folder_icon_tint(&reopened, r), Some(color), "xml={xml}, {name}");
+            }
+        }
+    }
 
     #[test]
     fn search_keeps_the_parent_chain() {

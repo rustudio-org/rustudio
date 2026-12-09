@@ -50,7 +50,7 @@ impl AssetDownloadError {
         response: &ureq::http::Response<ureq::Body>,
     ) -> Option<Self> {
         let status = response.status().as_u16();
-        if !matches!(status, 429 | 502 | 503) {
+        if status != 429 && !(500..600).contains(&status) {
             return None;
         }
         let retry_after = response.headers().get("retry-after").cloned();
@@ -155,24 +155,11 @@ fn public_asset_location_v2(a: &ureq::Agent, asset_id: u64) -> std::result::Resu
             "asset {asset_id}: public asset delivery returned HTTP {status}"
         ))
     })?;
-    let location = v
-        .get("locations")
-        .and_then(|l| l.get(0))
-        .and_then(|l| l.get("location"))
-        .and_then(|l| l.as_str());
-    let Some(location) = location else {
-        let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
-        // v2 answers 200 with the refusal in the body: naming that status
-        // only reads as a contradiction.
-        let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
-        let error = Error(format!(
-            "asset {asset_id}: public asset delivery: {}{http}",
-            why.unwrap_or("no download location")
-        ));
-        return Err(match why {
-            Some(_) => AssetDownloadError::Refused(error),
-            None => AssetDownloadError::Other(error),
-        });
+    if let Some(refusal) = crate::delivery::DeliveryRefusal::from_response(status, &v) {
+        return Err(AssetDownloadError::Refused(Error(refusal.diagnostic(asset_id, None, "public asset delivery"))));
+    }
+    let Some(location) = v.pointer("/locations/0/location").and_then(|l| l.as_str()).filter(|s| !s.is_empty()) else {
+        return Err(AssetDownloadError::Other(Error(format!("asset {asset_id}: public asset delivery: missing location (HTTP {status})"))));
     };
     Ok(location.to_string())
 }
@@ -200,7 +187,7 @@ pub(crate) fn encode_batch_body(items: &[(u64, Option<u64>)]) -> String {
 }
 
 /// Parses a `POST /v2/assets/batch` JSON array response back into per-item results
-/// aligned with `items` (matched by `requestId`, falling back to positional order).
+/// aligned with `items` by requestId. Ambiguous responses are not cached.
 pub(crate) fn parse_batch_locations(
     items: &[(u64, Option<u64>)],
     status: u16,
@@ -210,48 +197,26 @@ pub(crate) fn parse_batch_locations(
     let v: serde_json::Value = serde_json::from_str(text).map_err(|_| {
         Error(format!("{label} returned HTTP {status}"))
     })?;
-    let Some(arr) = v.as_array() else {
-        let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
-        let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
-        let error = Error(format!(
-            "{label}: {}{http}",
-            why.unwrap_or("unexpected batch response")
-        ));
-        return Err(match why {
-            Some(_) => AssetDownloadError::Refused(error),
-            None => AssetDownloadError::Other(error),
-        });
-    };
-    let mut results: Vec<Option<std::result::Result<String, AssetDownloadError>>> =
-        (0..items.len()).map(|_| None).collect();
-    for (pos, entry) in arr.iter().enumerate() {
-        let idx = entry
-            .get("requestId")
-            .and_then(|r| r.as_str())
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&i| i < items.len())
-            .unwrap_or(pos);
-        if idx >= items.len() {
-            continue;
+    if !(200..300).contains(&status) || !v.is_array() {
+        if let Some(refusal) = crate::delivery::DeliveryRefusal::from_response(status, &v) {
+            return Err(AssetDownloadError::Other(Error(refusal.diagnostic(items.first().map(|i| i.0).unwrap_or(0), None, label))));
         }
-        let asset_id = items[idx].0;
-        let res = if let Some(loc) = entry
-            .pointer("/locations/0/location")
-            .and_then(|l| l.as_str())
-            .filter(|s| !s.is_empty())
-        {
+        return Err(AssetDownloadError::Other(Error(format!("{label}: unexpected batch response (HTTP {status})"))));
+    }
+    let arr = v.as_array().expect("checked array");
+    let mut results: Vec<Option<std::result::Result<String, AssetDownloadError>>> = (0..items.len()).map(|_| None).collect();
+    for entry in arr {
+        let Some(idx) = entry.get("requestId").and_then(|r| r.as_str()).and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < items.len()) else {
+            return Err(AssetDownloadError::Other(Error(format!("{label}: invalid batch requestId"))));
+        };
+        if results[idx].is_some() { return Err(AssetDownloadError::Other(Error(format!("{label}: duplicate batch requestId")))); }
+        let (asset_id, version) = items[idx];
+        let res = if let Some(refusal) = crate::delivery::DeliveryRefusal::from_response(status, entry) {
+            Err(AssetDownloadError::Refused(Error(refusal.diagnostic(asset_id, version, label))))
+        } else if let Some(loc) = entry.pointer("/locations/0/location").and_then(|l| l.as_str()).filter(|s| !s.is_empty()) {
             Ok(loc.to_string())
         } else {
-            let why = entry.pointer("/errors/0/message").and_then(|m| m.as_str());
-            let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
-            let error = Error(format!(
-                "asset {asset_id}: {label}: {}{http}",
-                why.unwrap_or("no download location")
-            ));
-            Err(match why {
-                Some(_) => AssetDownloadError::Refused(error),
-                None => AssetDownloadError::Other(error),
-            })
+            Err(AssetDownloadError::Other(Error(format!("asset {asset_id}: {label}: missing location (HTTP {status})"))))
         };
         results[idx] = Some(res);
     }
@@ -366,6 +331,14 @@ mod asset_tests {
         assert_eq!(out[0].as_deref().unwrap(), "https://cdn/10");
         assert_eq!(out[1].as_deref().unwrap(), "https://cdn/20");
         assert!(matches!(&out[2], Err(AssetDownloadError::Refused(e)) if e.0.contains("Authentication required")));
+    }
+
+    #[test]
+    fn asset_batch_rejects_duplicate_or_missing_request_ids() {
+        let items = [(10, None), (20, None)];
+        for body in [r#"[{"requestId":"0","locations":[{"location":"https://cdn/a"}]},{"requestId":"0","locations":[{"location":"https://cdn/b"}]}]"#, r#"[{"locations":[{"location":"https://cdn/a"}]}]"#] {
+            assert!(parse_batch_locations(&items, 200, body, "asset delivery").is_err());
+        }
     }
 
     #[test]

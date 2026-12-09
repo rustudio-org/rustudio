@@ -493,6 +493,9 @@ pub mod session {
             };
             if let Ok(r) = web_http::rbx_fetch_with_headers("GET", &v2_url, Some(&cookie), None, None, None, &extra).await {
                 if let Ok(v) = r.json() {
+                    if let Some(refusal) = crate::delivery::DeliveryRefusal::from_response(r.status, &v) {
+                        return Err(Error(refusal.diagnostic(asset_id, version, "authenticated asset delivery")));
+                    }
                     if let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) {
                         let br = web_http::rbx_fetch("GET", loc, None, None, None, None).await?;
                         if (200..300).contains(&br.status) && !br.bytes.is_empty() {
@@ -993,6 +996,9 @@ pub mod api {
         let v2_url = format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}");
         if let Ok(r) = web_http::rbx_fetch("GET", &v2_url, None, None, None, None).await {
             if let Ok(v) = r.json() {
+                if let Some(refusal) = crate::delivery::DeliveryRefusal::from_response(r.status, &v) {
+                    return Err(Error(refusal.diagnostic(asset_id, None, "public asset delivery")));
+                }
                 if let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) {
                     let br = web_http::rbx_fetch("GET", loc, None, None, None, None).await?;
                     if (200..300).contains(&br.status) && !br.bytes.is_empty() {
@@ -1884,6 +1890,15 @@ pub mod cloud {
             &self,
             req: &AssetUploadRequest<'_>,
         ) -> Result<UploadedAsset> {
+            self.upload_asset_ex_with_policy_async(req, true).await
+        }
+
+        /// Journaled creation: never retry an ambiguous create response.
+        pub async fn upload_asset_ex_once_async(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
+            self.upload_asset_ex_with_policy_async(req, false).await
+        }
+
+        async fn upload_asset_ex_with_policy_async(&self, req: &AssetUploadRequest<'_>, retry_create: bool) -> Result<UploadedAsset> {
             if req.bytes.is_empty() {
                 return Err(Error("Asset upload: file is empty".into()));
             }
@@ -1942,7 +1957,8 @@ pub mod cloud {
                     .session
                     .send_csrf_async(method, &url, &content_type, &body)
                     .await?;
-                if web_http::is_transient_status(status) && attempt < 4 {
+                if (retry_create || req.asset_id.is_some() || status == 429)
+                    && web_http::is_transient_status(status) && attempt < 4 {
                     web_http::sleep_ms(500 * (1u32 << attempt)).await;
                     continue;
                 }
@@ -2005,102 +2021,39 @@ pub mod cloud {
         }
 
         pub async fn grant_universe_asset_permissions_async(
-            &self,
-            universe_id: u64,
-            asset_ids: &[u64],
+            &self, universe_id: u64, asset_ids: &[u64],
         ) -> Result<()> {
-            if universe_id == 0 {
-                return Ok(());
-            }
-            let mut unique = Vec::new();
-            for &id in asset_ids {
-                if id != 0 && !unique.contains(&id) {
-                    unique.push(id);
-                }
-            }
-            if unique.is_empty() {
-                return Ok(());
-            }
-            let subject_id = universe_id.to_string();
+            self.grant_universe_asset_permissions_async_report(universe_id, asset_ids, None).await?.require_all()
+        }
+
+        /// A grant is permanent; callers must have explicit authorization for these IDs.
+        pub async fn grant_universe_asset_permissions_async_report(
+            &self, universe_id: u64, asset_ids: &[u64],
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<crate::permissions::GrantReport> {
+            use crate::permissions::{self, GrantReport};
+            let mut report = GrantReport::new(universe_id, asset_ids)?;
             let batch_url = format!("{}/asset-permissions-api/v1/assets/permissions", self.ep.apis);
-            let mut first_err: Option<Error> = None;
-            for chunk in unique.chunks(50) {
-                let requests: Vec<Value> = chunk
-                    .iter()
-                    .map(|&id| serde_json::json!({ "assetId": id }))
-                    .collect();
-                let payload = serde_json::json!({
-                    "subjectType": "Universe",
-                    "subjectId": subject_id,
-                    "action": "Use",
-                    "requests": requests,
-                });
-                let (status, text) = self
-                    .session
-                    .send_csrf_async(
-                        "PATCH",
-                        &batch_url,
-                        "application/json",
-                        payload.to_string().as_bytes(),
-                    )
-                    .await?;
-                if (200..300).contains(&status) {
-                    continue;
-                }
-                if matches!(status, 400 | 404 | 405) {
-                    for &id in chunk {
-                        let per_url = format!(
-                            "{}/asset-permissions-api/v1/assets/{id}/permissions",
-                            self.ep.apis
-                        );
-                        let per_payload = serde_json::json!({
-                            "requests": [{
-                                "subjectType": "Universe",
-                                "subjectId": subject_id,
-                                "action": "Use",
-                            }]
-                        });
-                        match self
-                            .session
-                            .send_csrf_async(
-                                "PATCH",
-                                &per_url,
-                                "application/json",
-                                per_payload.to_string().as_bytes(),
-                            )
-                            .await
-                        {
-                            Ok((s, _)) if (200..300).contains(&s) => {}
-                            Ok((s, body)) => {
-                                if first_err.is_none() {
-                                    let why = web_http::roblox_error(&body)
-                                        .map(|m| format!(": {m}"))
-                                        .unwrap_or_default();
-                                    first_err = Some(Error(format!(
-                                        "Grant asset {id} permission returned HTTP {s}{why}"
-                                    )));
-                                }
-                            }
-                            Err(e) => {
-                                if first_err.is_none() {
-                                    first_err = Some(e);
-                                }
-                            }
-                        }
-                    }
-                } else if first_err.is_none() {
-                    let why = web_http::roblox_error(&text)
-                        .map(|m| format!(": {m}"))
-                        .unwrap_or_default();
-                    first_err = Some(Error(format!(
-                        "Grant asset permissions returned HTTP {status}{why}"
-                    )));
+            for chunk in report.ids().chunks(50) {
+                if permissions::cancelled(cancel) { break; }
+                let payload = permissions::payload(universe_id, chunk);
+                let reply = self.session.send_csrf_async("PATCH", &batch_url, "application/json", payload.as_bytes()).await;
+                // Stop after unknown outcomes, keeping already confirmed results.
+                if !report.apply_batch(chunk, reply) { break; }
+            }
+            // PublicAssetCannotBeGrantedTo is not proof that delivery works.
+            for id in report.public_candidates() {
+                if permissions::cancelled(cancel) { break; }
+                let url = format!("{}/v2/assetId/{id}", self.ep.assetdelivery);
+                let Ok((200, descriptor)) = self.session.fetch_bytes_async(&url, false).await else { continue; };
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&descriptor) else { continue; };
+                if value.get("errors").and_then(|v| v.as_array()).is_some_and(|e| !e.is_empty()) { continue; }
+                let Some(location) = value.pointer("/locations/0/location").and_then(|l| l.as_str()).filter(|s| !s.is_empty()) else { continue; };
+                if let Ok((200, bytes)) = self.session.fetch_bytes_async(location, false).await {
+                    if !bytes.is_empty() { report.results.insert(id, permissions::GrantStatus::PublicAccessVerified); }
                 }
             }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+            Ok(report)
         }
 
         pub async fn asset_thumbnails_async(ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {

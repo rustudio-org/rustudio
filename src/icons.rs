@@ -74,22 +74,45 @@ pub fn paint_class_icon(p: &Painter, r: Rect, class: &str) {
 /// first (including runtime Modern/Classic Studio icons) before falling back to
 /// RusTudio's bundled primitive shape artwork and Tabler class glyphs.
 pub fn paint_instance_icon(p: &Painter, r: Rect, class: &str, shape: Option<u32>) {
-    if let Some(ov) = crate::addons::resolve_class_icon(class) {
+    paint_instance_icon_tinted(p, r, class, shape, None);
+}
+
+/// Instance-specific color, without changing class icon or Icon Pack state.
+pub fn paint_instance_icon_tinted(
+    p: &Painter,
+    r: Rect,
+    class: &str,
+    shape: Option<u32>,
+    tint: Option<egui::Color32>,
+) {
+    paint_resolved_instance_icon(p, r, class, shape, tint, crate::addons::resolve_class_icon(class));
+}
+
+fn paint_resolved_instance_icon(
+    p: &Painter,
+    r: Rect,
+    class: &str,
+    shape: Option<u32>,
+    tint: Option<egui::Color32>,
+    icon: Option<crate::addons::ClassIconOverride>,
+) {
+    if let Some(ov) = icon {
         match ov {
             crate::addons::ClassIconOverride::Bitmap { rev, key, bytes } => {
-                if rustudio_engine::ti::paint_cached_bitmap(
-                    p,
-                    r,
-                    "addon-class-icon",
-                    rev,
-                    &key,
-                    &bytes,
-                ) {
+                let painted = match tint {
+                    Some(tint) => rustudio_engine::ti::paint_cached_bitmap_recolored(
+                        p, r, "addon-class-icon", rev, &key, &bytes, tint,
+                    ),
+                    None => rustudio_engine::ti::paint_cached_bitmap(
+                        p, r, "addon-class-icon", rev, &key, &bytes,
+                    ),
+                };
+                if painted {
                     return;
                 }
             }
             crate::addons::ClassIconOverride::AtlasCell { rev, key, bytes, index } => {
-                if rustudio_engine::ti::paint_cached_atlas_cell(
+                if rustudio_engine::ti::paint_cached_atlas_cell_recolored(
                     p,
                     r,
                     "addon-class-atlas",
@@ -97,6 +120,7 @@ pub fn paint_instance_icon(p: &Painter, r: Rect, class: &str, shape: Option<u32>
                     &key,
                     &bytes,
                     index,
+                    tint,
                 ) {
                     return;
                 }
@@ -105,14 +129,14 @@ pub fn paint_instance_icon(p: &Painter, r: Rect, class: &str, shape: Option<u32>
                 let (default_name, default_color) = crate::class_icons::icon_for(class);
                 let name = glyph.as_deref().unwrap_or(default_name);
                 let col = color.unwrap_or(default_color);
-                rustudio_engine::ti::paint(p, r.expand(1.0), name, col);
+                rustudio_engine::ti::paint_with_instance_tint(p, r.expand(1.0), name, col, tint);
                 return;
             }
         }
     }
     if paint_part_icon(p, r, class, shape) { return; }
     let (name, color) = crate::class_icons::icon_for(class);
-    rustudio_engine::ti::paint(p, r.expand(1.0), name, color);
+    rustudio_engine::ti::paint_with_instance_tint(p, r.expand(1.0), name, color, tint);
 }
 
 pub fn class_icon(ui: &mut egui::Ui, class: &str, size: f32) {
@@ -146,4 +170,68 @@ fn part_artwork(class: &str, shape: Option<u32>) -> Option<(&'static str, &'stat
         ("Part", Some(2)) => ("Cylinder", include_bytes!("../assets/icons/parts/Cylinder.png")),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::addons::ClassIconOverride;
+    use egui::Color32;
+    use std::sync::Arc;
+
+    #[test]
+    fn folder_icon_tint_bitmap_and_atlas_share_mask_across_colors() {
+        // Yellow artwork with a dark, partially transparent detail. The
+        // neutral mask must allow blue without discarding the original alpha.
+        let img = image::RgbaImage::from_fn(4, 2, |x, _| {
+            if x == 2 { image::Rgba([60, 40, 10, 128]) }
+            else { image::Rgba([255, 210, 80, 255]) }
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let bytes: Arc<[u8]> = png.into();
+        for atlas in [false, true] {
+            let ctx = egui::Context::default();
+            let icon = if atlas {
+                ClassIconOverride::AtlasCell { rev: 1, key: "fixture".into(), bytes: bytes.clone(), index: 1 }
+            } else {
+                ClassIconOverride::Bitmap { rev: 1, key: "fixture".into(), bytes: bytes.clone() }
+            };
+            let mut previous_texture = None;
+            for tint in [Color32::RED, Color32::BLUE, Color32::GREEN] {
+                let frame = ctx.run_ui(Default::default(), |ui| {
+                    let rect = Rect::from_min_size(egui::pos2(20.0, 20.0), Vec2::splat(16.0));
+                    paint_resolved_instance_icon(ui.painter(), rect, "Folder", None, Some(tint), Some(icon.clone()));
+                });
+                let mesh = frame.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.vertices.iter().all(|v| v.color == tint) => Some(m),
+                    _ => None,
+                }).expect("class artwork must use the instance tint");
+                if let Some(previous) = previous_texture {
+                    assert_eq!(mesh.texture_id, previous);
+                    assert!(!frame.textures_delta.set.iter().any(|(id, _)| *id == previous), "tint change uploaded a texture");
+                } else {
+                    let (_, delta) = frame.textures_delta.set.iter().find(|(id, _)| *id == mesh.texture_id).expect("initial mask upload");
+                    let egui::ImageData::Color(img) = &delta.image;
+                    assert_eq!(img.pixels[0], Color32::WHITE);
+                    assert_eq!(img.pixels[2].a(), 128);
+                    assert_eq!(img.pixels[2].r(), img.pixels[2].b());
+                    previous_texture = Some(mesh.texture_id);
+                }
+                if atlas {
+                    assert!(mesh.vertices.iter().all(|v| (0.5..=1.0).contains(&v.uv.x)));
+                }
+            }
+            // Generic/unmodified folders still use the original artwork.
+            let frame = ctx.run_ui(Default::default(), |ui| {
+                let rect = Rect::from_min_size(egui::pos2(20.0, 20.0), Vec2::splat(16.0));
+                paint_resolved_instance_icon(ui.painter(), rect, "Folder", None, None, Some(icon.clone()));
+            });
+            let original = frame.textures_delta.set.iter().find(|(_, delta)| delta.image.size() == [4, 2]
+                && matches!(&delta.image, egui::ImageData::Color(img) if img.pixels[0] == Color32::from_rgb(255, 210, 80)));
+            assert!(original.is_some(), "untinted original artwork changed");
+        }
+    }
 }

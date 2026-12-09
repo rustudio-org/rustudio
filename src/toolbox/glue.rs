@@ -252,54 +252,6 @@ impl Editor {
                     }
                     self.schedule_inserted_asset_retries(retry_ids.clone(), retry_packs.clone());
                 }
-                // Best-effort: if an experience is open and this asset is one
-                // of the signed-in user's / group's or recently uploaded assets,
-                // grant the experience "Use" permission on the model and its
-                // child Mesh / Texture / TexturePack assets so textures load
-                // in live Roblox games too.
-                let open_universe = self
-                    .game
-                    .doc
-                    .cloud
-                    .as_ref()
-                    .map(|c| c.universe_id)
-                    .filter(|&u| u > 0)
-                    .or_else(|| self.live_team_create_ids().map(|(u, _)| u));
-                let likely_own = self.asset_manager.persist.recent_uploads.iter().any(|a| a.id == id)
-                    || (self.asset_manager.user_id != 0 && asset.creator.id == self.asset_manager.user_id)
-                    || asset.creator.kind == 2;
-                if let Some(uid) = open_universe.filter(|_| likely_own) {
-                    if let Some(sess) = self.asset_manager.session.as_ref().map(|s| s.downloader()) {
-                        let mut grant_ids = vec![id];
-                        for aid in &retry_ids {
-                            if !grant_ids.contains(aid) {
-                                grant_ids.push(*aid);
-                            }
-                        }
-                        let grant_packs = retry_packs.clone();
-                        #[cfg(not(target_arch = "wasm32"))]
-                        self.asset_manager.pool.spawn(move |_| {
-                            crate::asset_manager::api::grant_model_asset_permissions(
-                                &sess,
-                                uid,
-                                grant_ids,
-                                &grant_packs,
-                            );
-                            None
-                        });
-                        #[cfg(target_arch = "wasm32")]
-                        self.asset_manager.pool.spawn_web(move |_| async move {
-                            crate::asset_manager::api::grant_model_asset_permissions_async(
-                                &sess,
-                                uid,
-                                grant_ids,
-                                &grant_packs,
-                            )
-                            .await;
-                            None
-                        });
-                    }
-                }
                 let roots = dom.root().children().to_vec();
                 for r in &roots {
                     if let Some(i) = dom.get_by_ref_mut(*r) {

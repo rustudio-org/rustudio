@@ -2094,6 +2094,7 @@ impl AssetManager {
                 });
 
                 ui.separator();
+                ui.label("Uploads do not automatically grant experience permissions. Review permission-related failures in Output or before publishing.");
                 ui.horizontal(|ui| {
                     let has_pending = modal.items.iter().any(|i| matches!(i.status, ImportStatus::Pending));
                     if self.signed_in {

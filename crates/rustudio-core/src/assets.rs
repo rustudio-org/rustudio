@@ -268,7 +268,14 @@ pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
     if !id.starts_with("rbxtemp://") {
         return None;
     }
-    GENERATED.lock().ok()?.as_ref()?.get(id).cloned()
+    if let Some(bytes) = GENERATED.lock().ok().and_then(|g| g.as_ref()?.get(id).cloned()) {
+        return Some(bytes);
+    }
+    let bytes = Arc::new(crate::local_assets::load_import(id).ok()?);
+    if let Ok(mut g) = GENERATED.lock() {
+        g.get_or_insert_with(HashMap::new).insert(id.to_owned(), bytes.clone());
+    }
+    Some(bytes)
 }
 
 /// A cloud asset reference: id and optional version.
@@ -718,7 +725,7 @@ fn texture_asset_uri(a: AssetRef) -> String {
     }
 }
 
-fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
+pub(crate) fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
     use rbx_dom_weak::types::Variant;
     let invalid = |why: &str| TextureResolveError::InvalidWrapper(why.to_string());
     if bytes.len() > 1024 * 1024 { return Err(invalid("wrapper exceeds 1 MiB")); }
@@ -751,6 +758,23 @@ fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
         target = Some(a);
     }
     target.ok_or_else(|| invalid("missing image Content"))
+}
+
+/// Non-blocking persistence lookup. Only use an actual cached Roblox wrapper
+/// and its verified image payload; never infer the image id or use a local stand-in.
+pub(crate) fn verified_decal_image_uri(uri: &str) -> Option<String> {
+    let source = decal_image_ref(uri)?;
+    if refused(source.id).is_some() { return None; }
+    // The parser already rejects wrappers larger than 1 MiB. Avoid reading
+    // arbitrary large direct image files merely to check their kind.
+    let source_path = cache_path(source);
+    if std::fs::metadata(&source_path).ok()?.len() > 1024 * 1024 { return None; }
+    let bytes = read_cache_file(&source_path)?;
+    if !is_texture_wrapper(&bytes) { return None; }
+    let target = decal_xml_image(&bytes).ok()?;
+    if target.id == source.id || refused(target.id).is_some() { return None; }
+    let image = read_cache_file(&cache_path(target))?;
+    (!is_texture_wrapper(&image) && image_magic(&image)).then(|| texture_asset_uri(target))
 }
 
 /// A one-hop texture resolver. Keep the alias separately from raw asset bytes:
@@ -935,6 +959,17 @@ pub fn forget_refusals() {
 /// True if `id` is currently recorded in the process-wide refusal cache.
 pub fn is_refused_id(id: u64) -> bool {
     refused(id).is_some()
+}
+
+/// A delivery refusal is a diagnostic, not proof that the caller can grant access.
+fn terminal_delivery_reason(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    ["archived", "moderat", "deleted", "not found"].iter().any(|word| reason.contains(word))
+}
+
+fn permission_review_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    !terminal_delivery_reason(reason) && ["permission", "not authorized", "not permitted", "access denied", "forbidden"].iter().any(|word| lower.contains(word))
 }
 
 /// Forgets cached refusals for specific asset IDs (e.g. when a newly uploaded
@@ -1398,8 +1433,8 @@ fn wasm_queue_fetch(
                     let fetched = if let Some(d) = downloader {
                         match d.download_asset_async(a.id, a.version).await {
                             Ok(b) => Ok(b),
-                            Err(_) if a.version.is_none() => {
-                                rustudio_account::api::public_asset_async(a.id).await
+                            Err(e) if a.version.is_none() && !terminal_delivery_reason(&e.to_string()) => {
+                                rustudio_account::api::public_asset_async(a.id).await.map_err(|public| rustudio_account::Error::new(format!("{e}; {public}")))
                             }
                             Err(e) => Err(e),
                         }
@@ -1746,7 +1781,7 @@ impl AssetDownloads {
         match account.map(|download| self.retry(download)) {
             Some(Ok(bytes)) => Ok(bytes),
             Some(Err(error @ AssetDownloadError::Transient { .. })) => Err(error),
-            Some(Err(error)) if version.is_some() => Err(error),
+            Some(Err(error)) if version.is_some() || terminal_delivery_reason(&error.to_string()) => Err(error),
             Some(Err(error)) => self.retry(public).map_err(|public| {
                 let both = rustudio_account::Error::new(format!("{error}; {public}"));
                 match public {
@@ -1754,6 +1789,7 @@ impl AssetDownloads {
                         AssetDownloadError::Transient { status, retry_after, error: both }
                     }
                     AssetDownloadError::Refused(_) => AssetDownloadError::Refused(both),
+                    AssetDownloadError::Other(_) if matches!(error, AssetDownloadError::Refused(_)) => AssetDownloadError::Refused(both),
                     AssetDownloadError::Other(_) => AssetDownloadError::Other(both),
                 }
             }),
@@ -3246,6 +3282,46 @@ impl AssetStore {
         changed
     }
 
+    pub fn has_permission_failures(&self) -> bool {
+        self.failed.values().any(|reason| permission_review_reason(reason))
+    }
+
+    /// Only typed, persisted asset references with a known permission-related
+    /// refusal. The UI must disclose that eligibility is still unverified.
+    pub fn permission_review_ids(&self, doc: &crate::doc::Document) -> Vec<u64> {
+        if !self.has_permission_failures() { return Vec::new(); }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut visit = |uri: &str| {
+            // Do not accept numeric strings, local paths, or foreign URLs as grant IDs.
+            let explicit = uri.strip_prefix("rbxassetid://").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                || ["https://www.roblox.com/asset/?id=", "http://www.roblox.com/asset/?id="].iter().any(|prefix| uri.to_ascii_lowercase().strip_prefix(*prefix).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())));
+            if !explicit { return; }
+            let Some(a) = asset_ref(uri) else { return; };
+            if a.id == 0 || a.version.is_some() { return; }
+            if self.failed.get(&a).is_some_and(|e| permission_review_reason(e)) { ids.insert(a.id); }
+            if let Some(target) = self.texture_resolver.aliases.get(&a) {
+                if target.id != 0 && target.version.is_none() && self.failed.get(target).is_some_and(|e| permission_review_reason(e)) { ids.insert(target.id); }
+            }
+        };
+        for root in doc.save_roots() {
+            for inst in doc.dom.descendants_of(root) {
+                if let Some(content) = crate::doc::decal_texture_content(inst) {
+                    if let Some(uri) = content.as_uri() { visit(uri); }
+                }
+                for (name, value) in &inst.properties {
+                    if matches!(inst.class.as_str(), "Decal" | "Texture") && crate::doc::DECAL_TEXTURE_NAMES.contains(&name.as_str()) { continue; }
+                    let uri = match value {
+                        rbx_dom_weak::types::Variant::Content(c) => c.as_uri(),
+                        rbx_dom_weak::types::Variant::ContentId(c) => Some(c.as_str()),
+                        _ => None,
+                    };
+                    if let Some(uri) = uri { visit(uri); }
+                }
+            }
+        }
+        ids.into_iter().collect()
+    }
+
     /// True if `id` (or its resolved Decal target) is currently cached as failed or refused.
     pub fn is_failed_id(&self, id: u64) -> bool {
         if self.failed.keys().any(|a| a.id == id) || refused(id).is_some() {
@@ -3397,7 +3473,7 @@ impl AssetStore {
                         Some(d) => match download_with_session_batched(&d, a) {
                             Ok(bytes) => Ok(bytes),
                             Err(error @ AssetDownloadError::Transient { .. }) => Err(error),
-                            Err(error) if a.version.is_some() => Err(error),
+                            Err(error) if a.version.is_some() || terminal_delivery_reason(&error.to_string()) => Err(error),
                             Err(error) => download_public_batched(a.id).map_err(|public| {
                                 let both = rustudio_account::Error::new(format!("{error}; {public}"));
                                 match public {
@@ -3405,6 +3481,7 @@ impl AssetStore {
                                         AssetDownloadError::Transient { status, retry_after, error: both }
                                     }
                                     AssetDownloadError::Refused(_) => AssetDownloadError::Refused(both),
+                                    AssetDownloadError::Other(_) if matches!(error, AssetDownloadError::Refused(_)) => AssetDownloadError::Refused(both),
                                     AssetDownloadError::Other(_) => AssetDownloadError::Other(both),
                                 }
                             }),
@@ -5716,6 +5793,17 @@ mod tests {
                 .to_string(),
             "Authentication required"
         );
+    }
+
+    #[test]
+    fn archived_asset_is_not_a_permission_candidate_or_public_fallback() {
+        let downloads = AssetDownloads::new([Duration::ZERO; ASSET_BACKOFF.len()]);
+        let archived = "Requested asset is archived";
+        let result = downloads.editor_download(None, Some(|| Err(AssetDownloadError::Refused(rustudio_account::Error::new(archived)))), || panic!("archived asset must not fall back"));
+        assert!(result.unwrap_err().to_string().contains(archived));
+        assert!(!permission_review_reason("Requested asset is archived; Authentication required"));
+        assert!(!permission_review_reason("Authentication required to access Asset"));
+        assert!(permission_review_reason("Asset permission denied"));
     }
 
     #[test]

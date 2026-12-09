@@ -630,14 +630,42 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
 /// migration (`Decal.ColorMap -> Decal.ColorMapContent`) whose target property
 /// is marked `DoesNotSerialize`, which makes `rbx_binary::Serializer` panic at
 /// `state.rs:343` ("migration target property descriptors should serialize") on
-/// any Copy/Cut/Save/Export of that instance. Repair any such migration targets
-/// once in a cached clone so binary serialization can never panic on them.
+/// any Copy/Cut/Save/Export of that instance. Decal's ColorMap properties are
+/// non-persistent views of its texture (see api-dump.json), so redirect their
+/// serialization to TextureContent instead of making ColorMapContent persistent.
+/// Repair other broken migration targets once in the cached clone.
 pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     use rbx_reflection::{PropertyKind, PropertySerialization};
     use std::sync::OnceLock;
     static DB: OnceLock<rbx_reflection::ReflectionDatabase<'static>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut cloned = db().clone();
+        if let Some(decal) = cloned.classes.get_mut("Decal") {
+            // Studio saves TextureContent, not the ColorMapContent API view.
+            // Both legacy ContentId names must use the same migration: rbx_binary
+            // merges migrations by destination and rejects conflicting operations.
+            if decal.properties.contains_key("TextureContent") {
+                let migration: rbx_reflection::PropertyMigration<'static> = serde_json::from_str(
+                    r#"{"To":"TextureContent","Migration":"ContentIdToContent"}"#,
+                )
+                .expect("valid Decal texture migration");
+                if let Some(p) = decal.properties.get_mut("TextureContent") {
+                    p.kind = PropertyKind::Canonical {
+                        serialization: PropertySerialization::Serializes,
+                    };
+                }
+                for name in ["Texture", "ColorMap"] {
+                    if let Some(p) = decal.properties.get_mut(name) {
+                        p.kind = PropertyKind::Canonical {
+                            serialization: PropertySerialization::Migrate(migration.clone()),
+                        };
+                    }
+                }
+                if let Some(p) = decal.properties.get_mut("ColorMapContent") {
+                    p.kind = PropertyKind::Alias { alias_for: "TextureContent" };
+                }
+            }
+        }
         for class in cloned.classes.values_mut() {
             let mut drop_to_does_not_serialize: Vec<String> = Vec::new();
             let mut drop_migration: Vec<String> = Vec::new();
@@ -721,6 +749,68 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
         }
         cloned
     })
+}
+
+pub(crate) const DECAL_TEXTURE_NAMES: [&str; 4] = ["TextureContent", "ColorMapContent", "Texture", "ColorMap"];
+
+/// Test-only reflection for inspecting the exact Decal/Texture wire property
+/// names. Keep unrelated descriptors: an entirely empty database cannot read
+/// ordinary Part.Color3uint8 chunks with rbx_binary 3.0.1.
+#[cfg(test)]
+pub(crate) fn decal_wire_read_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
+    static DB: std::sync::OnceLock<rbx_reflection::ReflectionDatabase<'static>> =
+        std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut raw = db().clone();
+        for name in ["Decal", "Texture"] {
+            let class = raw.classes.get_mut(name).expect("Decal/Texture reflection");
+            for property in DECAL_TEXTURE_NAMES {
+                class.properties.remove(property);
+            }
+        }
+        raw
+    })
+}
+
+pub(crate) fn decal_texture_content(inst: &rbx_dom_weak::Instance) -> Option<rbx_dom_weak::types::Content> {
+    use rbx_dom_weak::types::Content;
+    if !matches!(inst.class.as_str(), "Decal" | "Texture") {
+        return None;
+    }
+    // An explicitly empty modern property is authoritative too. Do not revive
+    // a stale legacy alias. When only a legacy view exists, migrate its value.
+    DECAL_TEXTURE_NAMES.iter().find_map(|name| match inst.properties.get(&ustr(name))? {
+        Variant::Content(c) => Some(c.clone()),
+        Variant::ContentId(c) => Some(if c.as_str().is_empty() { Content::none() } else { Content::from_uri(c.as_str()) }),
+        Variant::String(s) => Some(if s.is_empty() { Content::none() } else { Content::from_uri(s.as_str()) }),
+        _ => None,
+    })
+}
+
+fn decal_serialized_content(inst: &rbx_dom_weak::Instance) -> Option<rbx_dom_weak::types::Content> {
+    let content = decal_texture_content(inst)?;
+    if let Some(uri) = content.as_uri() {
+        if let Some(image) = crate::assets::verified_decal_image_uri(uri) {
+            return Some(rbx_dom_weak::types::Content::from_uri(image.as_str()));
+        }
+    }
+    Some(content)
+}
+
+fn decal_needs_normalization(inst: &rbx_dom_weak::Instance) -> bool {
+    let Some(content) = decal_texture_content(inst) else { return false; };
+    inst.properties.get(&ustr("TextureContent")) != Some(&Variant::Content(content))
+        || DECAL_TEXTURE_NAMES[1..].iter().any(|name| inst.properties.contains_key(&ustr(name)))
+}
+
+/// Normalize only the save candidate, not the live DOM or undo history.
+fn normalize_decal_texture(inst: &mut rbx_dom_weak::Instance) {
+    if let Some(content) = decal_serialized_content(inst) {
+        for name in &DECAL_TEXTURE_NAMES[1..] {
+            inst.properties.remove(&ustr(name));
+        }
+        inst.properties.insert(ustr("TextureContent"), Variant::Content(content));
+    }
 }
 
 /// Returns an `rbx_binary::Serializer` configured with [`serialize_db`].
@@ -834,8 +924,7 @@ pub fn binary_to_writer<W: std::io::Write>(
     binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Lz4)
 }
 
-/// Same as [`binary_to_writer`], using Zstd chunk compression (as Studio uses
-/// when uploading places to Roblox Cloud).
+/// Same as [`binary_to_writer`], using Zstd chunk compression for Roblox Cloud.
 pub fn binary_to_writer_zstd<W: std::io::Write>(
     writer: W,
     dom: &WeakDom,
@@ -844,40 +933,69 @@ pub fn binary_to_writer_zstd<W: std::io::Write>(
     binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Zstd)
 }
 
-/// Serializes `refs` from `dom` to `out` in Roblox XML format, mirroring
-/// [`binary_to_writer`]'s defense-in-depth `Color3uint8 → Color3` normalization
-/// guard so XML place/model exports never fail on legacy rigs.
-pub fn xml_to_writer<W: std::io::Write>(
-    dom: &WeakDom,
-    refs: &[Ref],
-    out: W,
-) -> Result<(), String> {
-    if has_color3uint8_mismatch(dom, refs) {
-        let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let roots = dom.clone_multiple_into_external(refs, &mut clean);
-        normalize_color3_types_for_refs(&mut clean, &roots);
-        return rbx_xml::to_writer_default(out, &clean, &roots).map_err(|e| e.to_string());
-    }
-    rbx_xml::to_writer_default(out, dom, refs).map_err(|e| e.to_string())
-}
-
 fn binary_to_writer_with_compression<W: std::io::Write>(
     writer: W,
     dom: &WeakDom,
     refs: &[Ref],
     compression: rbx_binary::CompressionType,
 ) -> Result<(), rbx_binary::EncodeError> {
-    if has_color3uint8_mismatch(dom, refs) {
-        let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let roots = dom.clone_multiple_into_external(refs, &mut clean);
-        normalize_color3_types_for_refs(&mut clean, &roots);
-        return binary_serializer()
-            .compression_type(compression)
-            .serialize(writer, &clean, &roots);
+    binary_to_writer_with_serializer(writer, dom, refs, binary_serializer().compression_type(compression))
+}
+
+/// Prepare a detached save candidate only when legacy colors or Decal aliases
+/// need normalization. Binary and XML share the same rules; the live DOM is
+/// never modified, and a clean document retains the no-clone fast path.
+fn normalized_serialization_snapshot(dom: &WeakDom, refs: &[Ref]) -> Option<(WeakDom, Vec<Ref>)> {
+    let needs_decal = refs.iter().any(|&root| dom.descendants_of(root).any(|inst| {
+        decal_needs_normalization(inst) || decal_serialized_content(inst).is_some_and(|c| {
+            inst.properties.get(&ustr("TextureContent")) != Some(&Variant::Content(c))
+        })
+    }));
+    let needs_color = has_color3uint8_mismatch(dom, refs);
+    if !needs_decal && !needs_color {
+        return None;
     }
-    binary_serializer()
-        .compression_type(compression)
-        .serialize(writer, dom, refs)
+    let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let roots = dom.clone_multiple_into_external(refs, &mut clean);
+    if needs_color {
+        normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    if needs_decal {
+        let ids: Vec<_> = roots.iter().flat_map(|&r| clean.descendants_of(r).map(|i| i.referent())).collect();
+        for id in ids {
+            if let Some(inst) = clean.get_by_ref_mut(id) {
+                normalize_decal_texture(inst);
+            }
+        }
+    }
+    Some((clean, roots))
+}
+
+/// Preserve custom compression and the existing local-assets publication API.
+pub fn binary_to_writer_with_serializer<W: std::io::Write>(
+    writer: W,
+    dom: &WeakDom,
+    refs: &[Ref],
+    serializer: rbx_binary::Serializer<'static>,
+) -> Result<(), rbx_binary::EncodeError> {
+    if let Some((clean, roots)) = normalized_serialization_snapshot(dom, refs) {
+        return serializer.serialize(writer, &clean, &roots);
+    }
+    serializer.serialize(writer, dom, refs)
+}
+
+/// XML model/place export uses the same canonical Decal names and legacy color
+/// normalization as binary export, with the upstream argument order.
+pub fn xml_to_writer<W: std::io::Write>(
+    dom: &WeakDom,
+    refs: &[Ref],
+    out: W,
+) -> Result<(), String> {
+    let options = rbx_xml::EncodeOptions::new().reflection_database(serialize_db());
+    if let Some((clean, roots)) = normalized_serialization_snapshot(dom, refs) {
+        return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
+    }
+    rbx_xml::to_writer(out, dom, refs, options).map_err(|e| e.to_string())
 }
 
 /// Services Studio keeps for the session only (never saved with the place):
@@ -1293,6 +1411,29 @@ pub fn new_part(
         b.add_property("Shape", Enum::from_u32(shape));
     }
     b
+}
+
+/// Save a fully encoded document without truncating an existing file on I/O failure.
+fn write_document_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let p = path.with_file_name(format!(".rustudio-save-{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(f) => break (p, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    };
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl Document {
@@ -2973,10 +3114,14 @@ impl Document {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = self.dom.clone_multiple_into_external(&self.save_roots(), &mut dom);
         crate::terrain_store::materialize(&mut dom);
+        let ids: Vec<_> = roots.iter().flat_map(|&r| dom.descendants_of(r).map(|i| i.referent())).collect();
+        for id in ids {
+            if let Some(i) = dom.get_by_ref_mut(id) { normalize_decal_texture(i); }
+        }
         (dom, roots)
     }
 
-    fn save_roots(&self) -> Vec<Ref> {
+    pub(crate) fn save_roots(&self) -> Vec<Ref> {
         self.dom
             .root()
             .children()
@@ -2989,7 +3134,7 @@ impl Document {
     pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
         let (kind, xml) = Self::kind_for(path).ok_or("save as .rbxl, .rbxlx, .rbxm or .rbxmx")?;
         let bytes = self.encode_all(xml)?;
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_document_file(path, &bytes)?;
         self.kind = kind;
         self.path = Some(path.to_path_buf());
         self.title = path
@@ -3006,7 +3151,7 @@ impl Document {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx"));
         let bytes = self.encode(&self.top_level(refs), xml)?;
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        write_document_file(path, &bytes)
     }
 
     pub fn dirty(&self) -> bool {
@@ -3245,6 +3390,12 @@ impl Document {
             ]
         });
         let inst = self.dom.get_by_ref(r)?;
+        if DECAL_TEXTURE_NAMES.contains(&key.as_str()) {
+            if let Some(content) = decal_texture_content(inst) {
+                return Some(if key.as_str().ends_with("Content") { Variant::Content(content) }
+                    else { Variant::ContentId(rbx_dom_weak::types::ContentId::from(content.as_uri().unwrap_or(""))) });
+            }
+        }
         if key == k_enabled {
             if inst.class == "WeldConstraint" {
                 return Some(Variant::Bool(crate::body::joint_enabled(self, r)));
@@ -5241,6 +5392,20 @@ pub fn prop_twins(
     name: &str,
     value: &Variant,
 ) -> Vec<(&'static str, Variant)> {
+    if matches!(class, "Decal" | "Texture") && DECAL_TEXTURE_NAMES.contains(&name) {
+        use rbx_dom_weak::types::{Content, ContentId};
+        let content = match value {
+            Variant::Content(c) => c.clone(),
+            Variant::ContentId(c) => if c.as_str().is_empty() { Content::none() } else { Content::from_uri(c.as_str()) },
+            Variant::String(s) => if s.is_empty() { Content::none() } else { Content::from_uri(s.as_str()) },
+            _ => return Vec::new(),
+        };
+        return DECAL_TEXTURE_NAMES.into_iter().filter(|n| *n != name).map(|n| {
+            let value = if n.ends_with("Content") { Variant::Content(content.clone()) }
+                else { Variant::ContentId(ContentId::from(content.as_uri().unwrap_or(""))) };
+            (n, value)
+        }).collect();
+    }
     if let Some(pair) = screen_insets_twin(class, inst, name, value)
         .or_else(|| lighting_time_twin(class, name, value))
     {
@@ -7284,6 +7449,51 @@ mod spill_tests {
             }
         }
         assert!(doc.exists(bc));
+    }
+
+    #[test]
+    fn merged_writers_preserve_decal_and_legacy_body_colors() {
+        use rbx_dom_weak::types::Content;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let model = dom.insert(root, InstanceBuilder::new("Model"));
+        let body = dom.insert(model, InstanceBuilder::new("BodyColors")
+            .with_property("HeadColor3", Variant::Color3uint8(Color3uint8::new(255, 204, 153))));
+        let part = dom.insert(model, InstanceBuilder::new("Part"));
+        let uri = "rbxassetid://1234567";
+        let decal = dom.insert(part, InstanceBuilder::new("Decal")
+            .with_property("ColorMap", Variant::ContentId(uri.into())));
+        let mut lz4 = Vec::new();
+        let mut zstd = Vec::new();
+        let mut xml = Vec::new();
+        binary_to_writer(&mut lz4, &dom, &[model]).expect("LZ4 encode");
+        binary_to_writer_zstd(&mut zstd, &dom, &[model]).expect("Zstd encode");
+        xml_to_writer(&dom, &[model], &mut xml).expect("XML encode");
+        for bytes in [&lz4, &zstd] {
+            let raw = rbx_binary::Deserializer::new()
+                .reflection_database(decal_wire_read_db())
+                .deserialize(bytes.as_slice()).expect("binary wire decode");
+            let d = raw.descendants().find(|i| i.class == "Decal").unwrap();
+            assert_eq!(d.properties.get(&ustr("TextureContent")), Some(&Variant::Content(Content::from_uri(uri))));
+            for alias in &DECAL_TEXTURE_NAMES[1..] {
+                assert!(!d.properties.contains_key(&ustr(alias)));
+            }
+        }
+        let xml_text = std::str::from_utf8(&xml).unwrap();
+        assert!(xml_text.contains("name=\"TextureContent\""));
+        assert!(!xml_text.contains("name=\"ColorMapContent\""));
+        for bytes in [&lz4, &zstd, &xml] {
+            let decoded = Document::decode(bytes).expect("decode normalized export");
+            let d = decoded.descendants().find(|i| i.class == "Decal").unwrap();
+            assert_eq!(decal_texture_content(d), Some(Content::from_uri(uri)));
+            let b = decoded.descendants().find(|i| i.class == "BodyColors").unwrap();
+            assert!(matches!(b.properties.get(&ustr("HeadColor3")), Some(Variant::Color3(c))
+                if (c.g - 204.0 / 255.0).abs() < 1e-3));
+        }
+        // Both normalization paths must leave the original tree untouched.
+        assert!(matches!(dom.get_by_ref(body).unwrap().properties.get(&ustr("HeadColor3")), Some(Variant::Color3uint8(_))));
+        assert!(dom.get_by_ref(decal).unwrap().properties.contains_key(&ustr("ColorMap")));
+        assert!(!dom.get_by_ref(decal).unwrap().properties.contains_key(&ustr("TextureContent")));
     }
 
     #[test]

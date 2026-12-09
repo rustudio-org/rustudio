@@ -10,6 +10,8 @@
 //! Place saves and publishes also use the signed-in session.
 
 pub mod config;
+pub mod permissions;
+pub mod delivery;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod api;

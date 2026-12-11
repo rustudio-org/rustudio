@@ -244,7 +244,7 @@ impl CommandBarPlugin {
         if trimmed.is_empty() {
             return None;
         }
-        let cmd = code.trim_end_matches(['\r', '\n']).to_string();
+        let mut cmd = code.trim_end_matches(['\r', '\n']).to_string();
         if let Some(pos) = self.history.iter().position(|h| h == &cmd) {
             self.history.remove(pos);
         }
@@ -257,6 +257,12 @@ impl CommandBarPlugin {
         self.draft.clear();
         self.popup = ActivePopup::None;
         self.save();
+
+        // if the command starts with '=', wrap it with a print
+        if let Some(expr) = cmd.strip_prefix("=") {
+            cmd = format!("print({expr})");
+        }
+
         Some(NativePluginRequest::RunLuau { code: cmd })
     }
 

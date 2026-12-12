@@ -8778,10 +8778,18 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if class == "DataModel" {
         let v = match key {
-            // A Studio test session: no job id, no private server.
-            "JobId" | "PrivateServerId" | "VIPServerId" => {
-                Some(Value::String(lua.create_string("")?))
-            }
+            // A Studio test session: no job id on server, no private server.
+        	"JobId" => {
+			    // client reports the all-zero ID, server reports ""
+			    let w = world(lua)?;
+			    let id = if w.side == Side::Client && w.mode != RunMode::Edit {
+			        "00000000-0000-0000-0000-000000000000"
+			    } else {
+			        ""
+			    };
+			    Some(Value::String(lua.create_string(id)?))
+			}
+			"PrivateServerId" | "VIPServerId" => Some(Value::String(lua.create_string("")?)),
             "PrivateServerOwnerId" | "VIPServerOwnerId" => Some(Value::Number(0.0)),
             "CreatorType" => {
                 return stored_or(lua, r, key, |l| enum_item(l, "CreatorType", "User"))

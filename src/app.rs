@@ -813,6 +813,10 @@ impl RustudioApp {
         crate::studio_hooks::install();
         crate::addons::apply_fonts(egui_ctx);
         theme::apply(egui_ctx);
+        // `ui.zoom` owns the zoom factor and the Ctrl+=/-/0 shortcuts. egui's
+        // built-in keyboard zoom fired whenever ours didn't take the key, and
+        // the per-frame sync snapped it back a frame later.
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
         let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -3448,6 +3452,29 @@ impl Editor {
             Some("run") => self.start_run(crate::studio_ui::RunType::Run),
             Some("command_palette") => self.ui.command_palette.toggle(),
             _ => {}
+        }
+        // UI zoom works even while a text field (the Assistant prompt, a
+        // property box) has focus, as in a browser. egui's own keyboard zoom
+        // is off (new_in), so nothing else would take these keys.
+        let zoom_bindings: Vec<_> = self
+            .ui
+            .shortcuts
+            .non_global_bindings()
+            .iter()
+            .copied()
+            .filter(|(_, a)| matches!(*a, "zoom_in" | "zoom_out" | "zoom_reset"))
+            .collect();
+        let mut fired_zoom: Option<&'static str> = None;
+        ctx.input_mut(|i| {
+            for &(ks, action) in &zoom_bindings {
+                if i.consume_shortcut(&ks) {
+                    fired_zoom = Some(action);
+                    break;
+                }
+            }
+        });
+        if let Some(action) = fired_zoom {
+            self.ui_action(ctx, action);
         }
         if self.ui.command_palette.open {
             crate::anim_editor::shortcuts::block(ctx);
@@ -9108,4 +9135,63 @@ fn clip_alt_g_resets_in_viewport_without_toggling_workspace_grid() {
     assert_eq!(reset.rot, xf.rot);
     frame(ed, true, false);
     assert_ne!(ed.show_grid, grid);
+}
+
+#[cfg(test)]
+mod zoom_shortcut_tests {
+    use super::*;
+
+    fn press_ctrl(ctx: &egui::Context, ed: &mut Editor, key: egui::Key, focus_text: bool) {
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |_| {
+            if focus_text {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("zoom_test_text_field")));
+            }
+            ed.shortcuts(ctx);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn app(ctx: &egui::Context) -> RustudioApp {
+        let mut harness = Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        RustudioApp::new_in(ctx, None, None, None, harness, false)
+    }
+
+    /// Ctrl+= / Ctrl+- / Ctrl+0 change the UI zoom, and egui's own keyboard
+    /// zoom must not also act on them (it zoomed for one frame, then the
+    /// per-frame sync snapped back to `ui.zoom`).
+    #[test]
+    fn ctrl_equals_zooms_ui_without_egui_builtin_zoom() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let start = ed.ui.zoom;
+        press_ctrl(&ctx, ed, egui::Key::Equals, false);
+        assert!((ed.ui.zoom - (start + 0.1)).abs() < 1e-4, "zoom {} after Ctrl+=", ed.ui.zoom);
+        assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4, "egui zoomed on its own: {}", ctx.zoom_factor());
+        press_ctrl(&ctx, ed, egui::Key::Minus, false);
+        assert!((ed.ui.zoom - start).abs() < 1e-4);
+        press_ctrl(&ctx, ed, egui::Key::Equals, false);
+        press_ctrl(&ctx, ed, egui::Key::Num0, false);
+        assert!((ed.ui.zoom - 1.0).abs() < 1e-4);
+    }
+
+    /// A focused text field (e.g. the Assistant prompt) must not swallow the
+    /// zoom shortcuts.
+    #[test]
+    fn ctrl_equals_zooms_ui_while_text_field_focused() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let start = ed.ui.zoom;
+        press_ctrl(&ctx, ed, egui::Key::Equals, true);
+        assert!((ed.ui.zoom - (start + 0.1)).abs() < 1e-4, "zoom {} after Ctrl+= in text field", ed.ui.zoom);
+        assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4, "egui zoomed on its own: {}", ctx.zoom_factor());
+    }
 }

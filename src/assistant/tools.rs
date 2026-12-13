@@ -104,7 +104,8 @@ pub fn byok_tool_definitions(plan_mode: bool, has_roblox_session: bool) -> Vec<T
     // Add Assistant-native helpers that aren't in MCP (multi_edit, planning, ask_questions, Creator Store).
     for extra in tool_definitions(plan_mode) {
         let include = match extra.name.as_str() {
-            "multi_edit" | "update_plan" | "complete_todo_items" | "finalize_plan" | "ask_questions" => true,
+            "multi_edit" | "update_plan" | "complete_todo_items" | "finalize_plan" | "ask_questions"
+            | super::skills::TOOL_NAME => true,
             "search_asset" | "insert_asset" => has_roblox_session,
             _ => false,
         };
@@ -379,6 +380,9 @@ pub fn tool_definitions(plan_mode: bool) -> Vec<ToolDefinition> {
         ]);
     }
 
+    // Read-only, so Plan mode keeps it too.
+    tools.extend(super::skills::tool_definition(&super::skills::enabled()));
+
     tools
 }
 
@@ -474,6 +478,13 @@ pub(crate) fn execute_tool(ed: &mut Editor, name: &str, args: &J) -> ToolExec {
         "complete_todo_items" => exec_complete_todo_items(ed, args),
         "finalize_plan" => exec_finalize_plan(ed, args),
         "ask_questions" => exec_ask_questions(args),
+        super::skills::TOOL_NAME => match str_arg(args, &["skill_name"]) {
+            Some(name) => match super::skills::load(name) {
+                Ok(text) => ToolExec::ok_text(text),
+                Err(e) => ToolExec::err(e),
+            },
+            None => ToolExec::err("Error: skill_name is required."),
+        },
         other => {
             // Full Rustudio MCP passthrough for BYOK providers (40+ desktop / 24+ web tools).
             if crate::mcp::tools::find(other).is_some() {

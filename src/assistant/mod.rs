@@ -6,6 +6,7 @@
 //! session, and executes tool calls against Rustudio's live editor & Luau VM.
 
 pub mod byok;
+pub mod skills;
 pub mod tools;
 pub mod ui;
 

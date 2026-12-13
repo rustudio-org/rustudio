@@ -68,9 +68,13 @@ and GUIs, without Wine.
   sub-places), load assets and avatars, use DataStores, and join live Team
   Create with two-way 3D comments (`AnnotationsService`, `C`).
 - **AI Assistant & MCP server:** built-in AI Assistant (Roblox Studio Assistant
-  and BYOK providers), plus an MCP server so external AI agents can read and
-  edit an open place, run Luau, inspect bytecode, capture profiles, upload
-  assets, press Play and send input (`rustudio mcp`).
+  and BYOK providers) that loads your own skills from
+  `rustudio/skills/<name>/SKILL.md` in your local data folder (on Linux
+  `~/.local/share`) the way Studio's Assistant does (turn each on or off, or
+  open the folder, from the Assistant's ⋯ menu), plus an MCP server so
+  external AI agents can read and edit an open place, run Luau, inspect
+  bytecode, capture profiles, upload assets, press Play and send input
+  (`rustudio mcp`).
 - **Profiler:** MicroProfiler window (`Ctrl+F6`), Pixel Path Inspector (GPU
   passes, 3D ray stack, and 2D GUI inspection), and command-line captures
   ([docs/PROFILING.md](docs/PROFILING.md)).

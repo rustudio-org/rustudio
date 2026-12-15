@@ -16,6 +16,7 @@ pub struct Feature {
     pub requires_restart: bool,
     /// Serialized classes that cannot ship to live servers during this beta.
     pub publish_restricted_classes: &'static [&'static str],
+    pub luau_flags: &'static [&'static str]
 }
 
 pub const UI_BLUR: Feature = Feature {
@@ -26,6 +27,7 @@ pub const UI_BLUR: Feature = Feature {
     default_enabled: false,
     publish_restricted_classes: &["UIBlur"],
     requires_restart: !cfg!(target_arch = "wasm32"),
+    luau_flags: &[]
 };
 
 pub const LUAU_EXPORT_CYCLIC: Feature = Feature {
@@ -35,10 +37,12 @@ pub const LUAU_EXPORT_CYCLIC: Feature = Feature {
     docs_url: "https://devforum.roblox.com/t/studio-beta-luau-modularity-export-values-and-cyclic-requires/4988432",
     default_enabled: false,
     publish_restricted_classes: &[],
-    requires_restart: true
+    requires_restart: true,
+    luau_flags: &["LuauExportValueSyntax", "LuauCyclicRequireShortCircuit"]
 };
 
 pub static REGISTRY: &[Feature] = &[UI_BLUR, LUAU_EXPORT_CYCLIC];
+pub static LUAU_REGISTRY: &[Feature] = &[LUAU_EXPORT_CYCLIC];
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]

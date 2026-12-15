@@ -29,6 +29,7 @@ use rustudio_core::doc::{self, Document};
 use crate::ltypes::*;
 use rustudio_core::math::Xform;
 use rustudio_core::mech;
+use rustudio_core::beta;
 
 #[path = "runtime_signals.rs"]
 pub mod signal_timing;
@@ -12868,6 +12869,18 @@ pub fn luau_flags() {
         ] {
             if Lua::set_fflag(f, true).is_err() {
                 eprintln!("rustudio: Luau flag {f} missing");
+            }
+        }
+
+        // enable beta flags
+        for f in beta::LUAU_REGISTRY {
+            if beta::enabled(f) {
+                for flag in f.luau_flags {
+                    println!("{}", flag);
+                    if Lua::set_fflag(flag, true).is_err() {
+                        eprintln!("rustudio: Luau flag {flag} missing");
+                    }
+                }
             }
         }
     });

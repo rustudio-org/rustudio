@@ -12876,7 +12876,6 @@ pub fn luau_flags() {
         for f in beta::LUAU_REGISTRY {
             if beta::enabled(f) {
                 for flag in f.luau_flags {
-                    println!("{}", flag);
                     if Lua::set_fflag(flag, true).is_err() {
                         eprintln!("rustudio: Luau flag {flag} missing");
                     }

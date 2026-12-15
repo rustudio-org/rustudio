@@ -30,19 +30,19 @@ pub const UI_BLUR: Feature = Feature {
     luau_flags: &[]
 };
 
-pub const LUAU_EXPORT_CYCLIC: Feature = Feature {
-    id: "luau_export_cyclic",
-    title: "Luau Export and Cyclic Requires",
-    description: "Enables Luau scripting support for exporting values from modules and for cyclic requires between modules",
+pub const LUAU_EXPORT_SYNTAX: Feature = Feature {
+    id: "luau_export_syntax",
+    title: "Luau Export Syntax",
+    description: "Enables Luau scripting support for exporting values from modules using export",
     docs_url: "https://devforum.roblox.com/t/studio-beta-luau-modularity-export-values-and-cyclic-requires/4988432",
     default_enabled: false,
     publish_restricted_classes: &[],
     requires_restart: true,
-    luau_flags: &["LuauExportValueSyntax", "LuauCyclicRequireShortCircuit"]
+    luau_flags: &["LuauExportValueSyntax"]
 };
 
-pub static REGISTRY: &[Feature] = &[UI_BLUR, LUAU_EXPORT_CYCLIC];
-pub static LUAU_REGISTRY: &[Feature] = &[LUAU_EXPORT_CYCLIC];
+pub static REGISTRY: &[Feature] = &[UI_BLUR, LUAU_EXPORT_SYNTAX];
+pub static LUAU_REGISTRY: &[Feature] = &[LUAU_EXPORT_SYNTAX];
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]

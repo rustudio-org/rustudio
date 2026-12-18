@@ -35,6 +35,10 @@ for that, described in [docs/DEVELOPING.md](docs/DEVELOPING.md):
 - `--self-test out.json` drives the editor with scripted input.
 - `--bench out.json` measures frame times and the slowest Lua and engine calls.
 - `--stats place.rbxl` lists what's in a place.
+- `--record out.mp4` (with `--headless`) writes the run as a video, and
+  `rustudio test PLACE TESTS…` runs Luau tests in parallel headless sessions
+  with a video each ([docs/AGENT-TESTS.md](docs/AGENT-TESTS.md); this fork's
+  addition: keep it working when merging upstream).
 
 Look at the screenshots you take. A test that passes while the picture is
 wrong isn't a fix.

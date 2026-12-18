@@ -79,6 +79,11 @@ rustudio place.rbxl --play-only --window 1914x718 --device iphone_14 --portrait 
 # heights and TextBounds follow the device px as Roblox's do.
 rustudio place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 \
   --screenshot hidpi.png --shot-after 2
+# The run as a video (H.264 through ffmpeg) from Play's start, at game speed:
+rustudio place.rbxl --headless --play-only --fixed-dt 1/60 --seconds 20 \
+  --from-play --record run.mp4 --record-fps 30 --result run.json
+# Luau tests in parallel headless sessions, a video each (docs/AGENT-TESTS.md):
+rustudio test place.rbxl tests/ --out results --jobs 4
 rustudio --write-corpus tools/fidelity/corpus # regenerate the demo / control places
 cargo test --workspace # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```

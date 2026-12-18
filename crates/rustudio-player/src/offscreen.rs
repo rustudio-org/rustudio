@@ -72,6 +72,18 @@ fn target(rs: &egui_wgpu::RenderState, size: [u32; 2]) -> Target {
 
 /// The frame's pixels (the same conversion as egui_wgpu's window capture).
 fn read_back(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> egui::ColorImage {
+    let Some(rgba) = read_back_rgba(rs, t, size) else {
+        return egui::ColorImage::new([0, 0], Vec::new());
+    };
+    let pixels = rgba
+        .chunks_exact(4)
+        .map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
+        .collect();
+    egui::ColorImage::new([size[0] as usize, size[1] as usize], pixels)
+}
+
+/// The frame's bytes, RGBA, row after row with no padding (--record).
+fn read_back_rgba(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> Option<Vec<u8>> {
     let [w, h] = size;
     let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = rs.device.create_buffer(&wgpu::BufferDescriptor {
@@ -97,25 +109,25 @@ fn read_back(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> egui::C
     });
     let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
     if !matches!(rx.recv(), Ok(Ok(()))) {
-        return egui::ColorImage::new([0, 0], Vec::new());
+        return None;
     }
     let order = match rs.target_format {
         wgpu::TextureFormat::Bgra8Unorm => [2, 1, 0, 3],
         _ => [0, 1, 2, 3],
     };
     let Ok(data) = slice.get_mapped_range() else {
-        return egui::ColorImage::new([0, 0], Vec::new());
+        return None;
     };
-    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let mut bytes = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h as usize {
         let r = &data[y * row as usize..][..w as usize * 4];
         for p in r.chunks_exact(4) {
-            pixels.push(egui::Color32::from_rgba_premultiplied(p[order[0]], p[order[1]], p[order[2]], p[order[3]]));
+            bytes.extend_from_slice(&[p[order[0]], p[order[1]], p[order[2]], p[order[3]]]);
         }
     }
     drop(data);
     buffer.unmap();
-    egui::ColorImage::new([w as usize, h as usize], pixels)
+    Some(bytes)
 }
 
 /// Runs the app until it asks to close; returns the exit code.
@@ -255,6 +267,14 @@ pub fn run<A: eframe::App>(
                 renderer.free_texture(id);
             }
             drop(renderer);
+            // --record: this frame for each video frame due by now (record.rs).
+            let copies = if crate::record::requested() { crate::record::due(egui_time, size) } else { 0 };
+            if copies > 0 {
+                let _record = rustudio_core::bench::scope("offscreen_record");
+                if let Some(rgba) = read_back_rgba(rs, t, size) {
+                    crate::record::push(rgba, copies);
+                }
+            }
             if !shots.is_empty() {
                 let image = Arc::new(read_back(rs, t, size));
                 for user_data in shots {
@@ -264,6 +284,8 @@ pub fn run<A: eframe::App>(
                         image: image.clone(),
                     });
                 }
+            } else if copies > 0 {
+                // (the read-back above waited for the frame)
             } else {
                 // Wall time waiting for this submission, including driver
                 // callbacks and queue contention. GPU timestamps measure a
@@ -284,6 +306,9 @@ pub fn run<A: eframe::App>(
         textures_delta.clear();
         if close {
             app.on_exit();
+            // (the harness ends the video before writing --result; a run
+            // closed another way ends it here)
+            crate::record::finish();
             return 0;
         }
         if opts.paced {

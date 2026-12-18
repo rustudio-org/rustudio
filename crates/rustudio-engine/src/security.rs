@@ -241,6 +241,17 @@ fn parse(text: &str) -> Option<Rules> {
                     rs = ROBLOX_SCRIPT;
                     ws = ROBLOX_SCRIPT;
                 }
+                // Test runs (RUSTUDIO_VIRTUAL_INPUT=1): a test's Luau sends
+                // a player's input (domains/testing_vim.rs). Otherwise
+                // RobloxScript, as in Roblox.
+                ("VirtualInputManager", n)
+                    if n.starts_with("Send") || n == "WaitForInputEventsProcessed" =>
+                {
+                    if crate::runtime::domains::testing::vim::enabled() {
+                        rs = 0;
+                        ws = 0;
+                    }
+                }
                 ("Chat", "LoadDefaultChat") => {
                     ws = 0;
                     wc |= SB_PLUGIN_OR_OPEN_CLOUD;

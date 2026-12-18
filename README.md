@@ -17,6 +17,14 @@ and GUIs, without Wine.
 
 > **Official repository:** [github.com/rustudio-org/rustudio](https://github.com/rustudio-org/rustudio) is the only official source and release page for rustudio. Official mobile builds (Android & iOS) are also linked from [web.rustudio.org/mobile](https://web.rustudio.org/mobile), and the browser build runs at [web.rustudio.org](https://web.rustudio.org). Forks and redistributed builds must comply with the [GPL-3.0 license](LICENSE), preserve copyright attribution, and state any modifications.
 
+> **This fork** ([Vegle-Data-Apps/rustudio](https://github.com/Vegle-Data-Apps/rustudio)) adds
+> agent tests: `rustudio test PLACE TESTS…` plays a place in several headless
+> sessions at once, one per Luau test, and writes a video, the result and the
+> Output of each ([docs/AGENT-TESTS.md](docs/AGENT-TESTS.md)). Changes from
+> upstream: `--record` (video of a headless run), `rustudio test`,
+> `VirtualInputManager`'s Send* members in test runs, and `Player.Presence`
+> reading `Connected` in Play.
+
 ![Editing a place in rustudio](docs/images/editor.png)
 
 ![Playing a test place in rustudio](docs/images/play-mode.png)

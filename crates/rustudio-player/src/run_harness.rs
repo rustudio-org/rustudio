@@ -179,12 +179,17 @@ impl RunHarness {
                 }
             }
         }
+        // --record: the video ends with the run (record.rs).
+        let video = crate::record::finish();
         if let Some(out) = self.result.clone() {
             let mut body = self.result_json(game, reason, errors, warnings, code);
             let process = body.as_object_mut().unwrap().shift_remove("process").unwrap();
             let output = body.as_object_mut().unwrap().shift_remove("output").unwrap();
             for (key, value) in extras {
                 body[key] = value;
+            }
+            if let Some(video) = video {
+                body["video"] = video;
             }
             body["process"] = process;
             body["output"] = output;
@@ -669,6 +674,37 @@ pub enum HarnessAction {
     UiButton(f32, f32, bool),
     /// Modifiers held from now on (`--ldrag alt+…`).
     Mods(egui::Modifiers),
+}
+
+/// The harness input for an input a test's Luau sent through
+/// VirtualInputManager (rustudio-engine's testing_vim.rs), as --key /
+/// --click / --move / --wheel / --type would give it. Err: why the input
+/// can't be given (a key with no egui key, a middle click).
+pub fn virtual_input_actions(
+    input: rustudio_engine::runtime::domains::testing::vim::VirtualInput,
+) -> Result<Vec<HarnessAction>, String> {
+    use rustudio_engine::runtime::domains::testing::vim::VirtualInput as V;
+    Ok(match input {
+        V::Key { key, down } => {
+            if matches!(key.as_str(), "LeftShift" | "RightShift") {
+                return Ok(vec![HarnessAction::Shift(down)]);
+            }
+            const DIGITS: [&str; 10] = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+            let name = match DIGITS.iter().position(|d| *d == key) {
+                Some(i) => i.to_string(),
+                None => key.clone(),
+            };
+            let (k, mods) = parse_harness_key(&name).ok_or_else(|| format!("SendKeyEvent: no key for Enum.KeyCode.{key}"))?;
+            vec![HarnessAction::KeyState(k, mods, down)]
+        }
+        V::Button { x, y, button: 0, down: true } => vec![HarnessAction::PointerAt(x, y), HarnessAction::LeftButton(x, y, true)],
+        V::Button { x, y, button: 0, down: false } => vec![HarnessAction::LeftButton(x, y, false)],
+        V::Button { x, y, button: 1, down } => vec![HarnessAction::RightButton(Some((x, y)), down)],
+        V::Button { button, .. } => return Err(format!("SendMouseButtonEvent: mouse button {button} isn't supported (0 left, 1 right)")),
+        V::Move { x, y } => vec![HarnessAction::PointerAt(x, y)],
+        V::Wheel { x, y, forward } => vec![HarnessAction::Wheel(if forward { 1.0 } else { -1.0 }, Some((x, y)))],
+        V::Text(t) => vec![HarnessAction::Text(t)],
+    })
 }
 
 pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {

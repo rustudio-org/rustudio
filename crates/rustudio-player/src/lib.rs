@@ -28,6 +28,8 @@ mod virtual_pad;
 pub mod player_app;
 pub mod profiler_counters;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod record;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod run_harness;
 
 #[cfg(target_arch = "wasm32")]

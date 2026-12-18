@@ -85,6 +85,8 @@ pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
 pub mod mcp;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agent_test;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
@@ -229,6 +231,12 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        assets arrive, table/function addresses in tostring,
                        GUIDs. tick / os.time / os.date / DateTime.now start at
                        2026-01-01 00:00 UTC (RUSTUDIO_EPOCH=SECONDS to change)
+  --record FILE.mp4    with --headless: write the run as a video (H.264 through
+                       ffmpeg, RUSTUDIO_FFMPEG to name it), from Play's start
+                       when the run plays; with --fixed-dt it plays at game
+                       speed however fast the frames were drawn. --result
+                       reports it under \"video\"
+  --record-fps N       --record's frames per second of game time (default 30)
   --rtt MS             simulate round-trip network latency in milliseconds
                        (one-way lag = MS/2 on replication and remotes; also
                        RUSTUDIO_RTT_MS)
@@ -588,6 +596,12 @@ pub fn run() -> eframe::Result<()> {
         if argv.get(1).is_some_and(|a| a == "mcp") {
             std::process::exit(mcp::bridge::run(&argv[2..]));
         }
+        // `rustudio test PLACE TEST.luau…`: parallel headless test runs with
+        // a video each (src/agent_test.rs).
+        #[cfg(not(target_arch = "wasm32"))]
+        if argv.get(1).is_some_and(|a| a == "test") {
+            std::process::exit(agent_test::main(&argv[2..]));
+        }
     }
     // Headless runs are silent unless --audio (before any thread starts).
     {
@@ -856,6 +870,8 @@ pub fn run() -> eframe::Result<()> {
     let mut fixed_dt: Option<f64> = None;
     let mut fail_on_error = false;
     let mut result: Option<PathBuf> = None;
+    let mut record: Option<PathBuf> = None;
+    let mut record_fps = rustudio_player::record::DEFAULT_FPS;
     let mut plugin_files: Vec<PathBuf> = Vec::new();
     let mut installed_plugins: Vec<(u64, PathBuf)> = Vec::new();
     let mut plugin_dirs: Vec<PathBuf> = Vec::new();
@@ -1073,6 +1089,17 @@ pub fn run() -> eframe::Result<()> {
                 }
             }
             "--result" => result = args.next().map(PathBuf::from),
+            "--record" => record = args.next().map(PathBuf::from),
+            "--record-fps" => {
+                let v = args.next().unwrap_or_default();
+                match rustudio_player::record::parse_fps(&v) {
+                    Some(fps) => record_fps = fps,
+                    None => {
+                        eprintln!("--record-fps: expected frames per second (1 to 240), got {v:?}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--plugin" => plugin_files.extend(args.next().map(PathBuf::from)),
             // An installed (Creator Store) plugin: ASSETID:FILE, named cloud_<id>.
             "--installed-plugin" => {
@@ -1320,6 +1347,13 @@ pub fn run() -> eframe::Result<()> {
     if device_scale.is_some() && !headless {
         eprintln!("--device-scale: only with --headless or --no-render (a window takes its display's scale)");
         std::process::exit(2);
+    }
+    if let Some(path) = record.take() {
+        if !headless || no_render {
+            eprintln!("--record: only with --headless (it reads back the frames drawn offscreen)");
+            std::process::exit(2);
+        }
+        rustudio_player::record::configure(path, record_fps, start_play);
     }
     if no_ui && (selftest.is_some() || ui_shots.is_some()) {
         eprintln!("--no-ui: --self-test and --ui-shots drive the editor's UI; run them without --no-ui");

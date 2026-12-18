@@ -52,6 +52,8 @@ mod service;
 mod debug;
 #[path = "testing_studio.rs"]
 pub mod studio;
+#[path = "testing_vim.rs"]
+pub mod vim;
 
 pub use service::{report_test_run, set_test_args, take_end_request};
 pub use studio::{set_editor_state, EditorState};
@@ -132,6 +134,13 @@ pub const METHODS: &[(&str, &str)] = &[
     ("BarrierAsync", "TestCoordinatorService"),
     // RenderingTest
     ("RenderdocTriggerCapture", "RenderingTest"),
+    // VirtualInputManager (test runs only: testing_vim.rs)
+    ("SendKeyEvent", "VirtualInputManager"),
+    ("SendMouseButtonEvent", "VirtualInputManager"),
+    ("SendMouseMoveEvent", "VirtualInputManager"),
+    ("SendMouseWheelEvent", "VirtualInputManager"),
+    ("SendTextInputCharacterEvent", "VirtualInputManager"),
+    ("WaitForInputEventsProcessed", "VirtualInputManager"),
     // debugger
     ("AddWatch", "ScriptDebugger"),
     ("GetBreakpoints", "ScriptDebugger"),
@@ -181,7 +190,7 @@ const CLASSES: &[&str] = &[
     "RenderingTest", "ScriptDebugger", "DebuggerManager", "DebuggerBreakpoint", "DebuggerWatch",
     "StudioService", "DraggerService", "Collaborator", "LiveSyncService", "Studio", "Plugin",
     "PluginAction", "PluginDragEvent", "PluginGui", "DockWidgetPluginGui", "QWidgetPluginGui",
-    "StudioDeviceSimulatorService",
+    "StudioDeviceSimulatorService", "VirtualInputManager",
 ];
 
 fn mine(class: &str) -> bool {
@@ -195,6 +204,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
     };
     if !mine(&class) && !rustudio_core::doc::is_a(&class, "PluginGui") {
         return None;
+    }
+    if class == "VirtualInputManager" {
+        return vim::call(lua, name, this, args);
     }
     if let Some(r) = service::call(lua, &class, name, this, args) {
         return Some(r);

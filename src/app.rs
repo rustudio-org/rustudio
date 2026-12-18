@@ -7889,6 +7889,19 @@ impl Editor {
                 },
             );
             self.harness.run.play_started = Some(rustudio_core::sim_clock::now());
+            // --record of a run that plays starts with Play.
+            rustudio_player::record::arm();
+        }
+        // Input a test's Luau sent through VirtualInputManager (test runs:
+        // RUSTUDIO_VIRTUAL_INPUT=1), given now with the --key / --click input.
+        for input in rustudio_engine::runtime::domains::testing::vim::take() {
+            match rustudio_player::run_harness::virtual_input_actions(input) {
+                Ok(actions) => {
+                    let at = self.harness.run.now().unwrap_or(0.0);
+                    self.harness.run.input.actions.extend(actions.into_iter().map(|a| (at, a)));
+                }
+                Err(e) => self.warn(format!("VirtualInputManager: {e}")),
+            }
         }
         if let Some(reason) = self.harness.run.tick_before_shot(&mut self.game, self.last_work_ms) {
             self.finish_run(ctx, reason);

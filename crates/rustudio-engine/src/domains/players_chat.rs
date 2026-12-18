@@ -1191,6 +1191,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         // a Player without them reads as Studio's offline answer.
         ("Player", "MembershipType") => stored_or(lua, r, key, Some("MembershipType"), || enum_val(lua, "MembershipType", "None")),
         ("Player", "AccountAge") => stored_or(lua, r, key, None, || Ok(Value::Number(0.0))),
+        // Roblox gives Loading only while an immersive ad is showing the
+        // player around (Studio's playtests have no ads): a player in Play
+        // is in the experience. Read as the PlayerPresence default (Loading)
+        // before, a game waiting for Connected never started.
+        ("Player", "Presence") => stored_or(lua, r, key, Some("PlayerPresence"), || enum_val(lua, "PlayerPresence", "Connected")),
         ("Player", "CharacterAppearanceId") => stored_or(lua, r, key, None, || {
             Ok(match world(lua)?.d().prop(r, "UserId") {
                 Some(Variant::Int64(u)) => Value::Number(u as f64),
@@ -2794,6 +2799,31 @@ mod tests {
             .eval()
             .expect("messages");
         assert_eq!(res, r##"<font color="#6b327c">Builder:</font>|<font color="#ff0000">OnRed:</font>"##);
+    }
+
+    /// A player in Play is Connected: games wait for it before they close
+    /// their loading screen (Studio's playtests show no immersive ads).
+    #[test]
+    fn player_presence_is_connected() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        doc.dom.insert(
+            players,
+            rbx_dom_weak::InstanceBuilder::new("Player")
+                .with_name("Builderman")
+                .with_property("UserId", Variant::Int64(156)),
+        );
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        let res: bool = rt
+            .lua
+            .load(r#"return game:GetService("Players").Builderman.Presence == Enum.PlayerPresence.Connected"#)
+            .eval()
+            .expect("presence");
+        assert!(res);
     }
 
     #[test]

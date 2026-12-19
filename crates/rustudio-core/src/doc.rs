@@ -968,6 +968,8 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let texture = crate::ukey!("Texture");
     let mut decals = Vec::new();
     let mut upgrade_unions = Vec::new();
+    let packages = crate::ukey!("Packages");
+    let mut nested_packages = Vec::new();
     let mut colors = false;
     let mut skipped_roots = false;
     let mut non_archivable_descendants = Vec::new();
@@ -998,6 +1000,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                     decals.push(cur);
                 }
             }
+            // Older project imports inferred the Packages service from a folder
+            // name. Studio locks that service to game and rejects a nested one.
+            if inst.class == packages && inst.parent() != dom.root_ref() {
+                nested_packages.push(cur);
+            }
             if needs_solid_mesh_upgrade(inst) {
                 upgrade_unions.push(cur);
             }
@@ -1011,6 +1018,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         && non_archivable_descendants.is_empty()
         && !colors
         && decals.is_empty()
+        && nested_packages.is_empty()
         && upgrade_unions.is_empty()
     {
         return None;
@@ -1022,6 +1030,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
         .collect();
     let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
     let (roots, map) = dom.clone_multiple_into_external_mapped(&keep_roots, &mut clean);
+    for r in nested_packages {
+        if let Some(inst) = map.get(&r).and_then(|&id| clean.get_by_ref_mut(id)) {
+            inst.class = crate::ukey!("Folder");
+        }
+    }
     for r in non_archivable_descendants {
         if let Some(&mapped) = map.get(&r) {
             if clean.get_by_ref(mapped).is_some() {
@@ -7531,6 +7544,33 @@ mod studio_defaults_tests {
             Some(Variant::ContentId(rbx_dom_weak::types::ContentId::from("rbxassetid://1523514".to_string())))
         );
         assert_eq!(content_legacy_names("TextureContent"), vec!["TextureID", "TextureId", "Texture", "Graphic"]);
+    }
+
+    #[test]
+    fn save_repairs_nested_packages_only() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let service = dom.insert(root, InstanceBuilder::new("Packages"));
+        let storage = dom.insert(root, InstanceBuilder::new("ReplicatedStorage"));
+        let folder = dom.insert(storage, InstanceBuilder::new("Packages"));
+        dom.insert(folder, InstanceBuilder::new("ModuleScript").with_name("Dependency"));
+
+        for xml in [false, true] {
+            let mut bytes = Vec::new();
+            local_to_writer(&dom, &[service, storage], xml, &mut bytes).unwrap();
+            let saved = Document::decode(&bytes).unwrap();
+            let child = |parent: Ref, name: &str| {
+                saved.get_by_ref(parent).unwrap().children().iter()
+                    .map(|&id| saved.get_by_ref(id).unwrap())
+                    .find(|i| i.name == name).unwrap()
+            };
+            assert_eq!(child(saved.root_ref(), "Packages").class.as_str(), "Packages");
+            let rs = child(saved.root_ref(), "ReplicatedStorage");
+            let pkg = child(rs.referent(), "Packages");
+            assert_eq!(pkg.class.as_str(), "Folder");
+            assert_eq!(child(pkg.referent(), "Dependency").class.as_str(), "ModuleScript");
+            assert_eq!(dom.get_by_ref(folder).unwrap().class.as_str(), "Packages");
+        }
     }
 
     #[test]

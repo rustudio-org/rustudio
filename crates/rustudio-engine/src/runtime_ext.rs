@@ -5899,7 +5899,7 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[cfg(test)]
+#[cfg(any(test, target_arch = "wasm32"))]
 enum LoadedAssetBytes {
     Model(Vec<u8>),
     Fbx(Vec<u8>),
@@ -5912,7 +5912,7 @@ enum LoadedAssetBytes {
 /// skip `.fbx` / `.png` source files first so Roblox's converted `.rbxm` (with
 /// real `rbxassetid://<meshId>` sub-meshes) is fetched when signed in, falling
 /// back to the ledger's `.fbx` only when offline or refused by Roblox.
-#[cfg(test)]
+#[cfg(any(test, target_arch = "wasm32"))]
 fn resolve_load_asset_bytes<F>(
     id: u64,
     local_only: Option<&[u8]>,
@@ -5949,6 +5949,71 @@ where
     Err(format!(
         "Asset {id} isn't available: not in the local asset store, upload ledger or cache, and Roblox refused it to this session ({why})"
     ))
+}
+
+/// InsertService:LoadAsset: a Model holding the asset's instances, from the
+/// local asset store (the offline Studio's ~/.local/share/rustudio/assets) or the asset cache.
+#[cfg(target_arch = "wasm32")]
+fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
+    let local_only = rustudio_core::assets::local_only_asset_path(id)
+        .and_then(|p| std::fs::read(p).ok());
+    let ledger = rustudio_core::assets::upload_ledger_path(id)
+        .and_then(|p| std::fs::read(p).ok());
+    let cache_file = std::fs::read(
+        rustudio_core::assets::cache_dir().join(format!("assets/{id}_vlatest.bin")),
+    )
+    .ok();
+    // Signed in, a model not on disk is downloaded (LoadAsset yields in
+    // Roblox; here it waits for the download), once per id per run.
+    static FAILED: std::sync::Mutex<Option<HashMap<u64, String>>> = std::sync::Mutex::new(None);
+    let mut fetched = || -> Result<Vec<u8>, String> {
+        let signed_in = rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(2));
+        {
+            let mut f = FAILED.lock().map_err(|_| "lock poisoned".to_string())?;
+            let map = f.get_or_insert_with(Default::default);
+            if let Some(e) = map.get(&id) {
+                return Err(e.clone());
+            }
+        }
+        let res = if signed_in {
+            rustudio_core::assets::remote_cached(id)
+        } else {
+            rustudio_core::assets::public_cached(id)
+                .or_else(|_| rustudio_core::assets::remote_cached(id))
+        };
+        match res {
+            Ok(b) => Ok((*b).clone()),
+            Err(e) => {
+                if let Ok(mut f) = FAILED.lock() {
+                    f.get_or_insert_with(Default::default).insert(id, e.clone());
+                }
+                Err(e)
+            }
+        }
+    };
+    let loaded = resolve_load_asset_bytes(
+        id,
+        local_only.as_deref(),
+        ledger.as_deref(),
+        cache_file.as_deref(),
+        || crate::runtime::outside_budget(lua, &mut fetched),
+    )
+    .map_err(rt_err)?;
+    let bytes = match loaded {
+        LoadedAssetBytes::Fbx(b) => return load_fbx(lua, id, &b),
+        LoadedAssetBytes::Model(b) => b,
+    };
+    let mut tmp = Document::decode(&bytes)
+        .map_err(|e| rt_err(format!("Asset {id} couldn't be read: {e}")))?;
+    let mut w = world(lua)?;
+    let model = w.dm().dom.insert(
+        Ref::none(),
+        InstanceBuilder::new("Model").with_name("Model"),
+    );
+    for c in tmp.root().children().to_vec() {
+        tmp.transfer(c, &mut w.dm().dom, model);
+    }
+    Ok(model)
 }
 
 /// Maps an Enum.AssetType name to `(Enum.AccessoryType name, is_layered)`.

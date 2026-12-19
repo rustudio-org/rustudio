@@ -871,19 +871,6 @@ enum Arguments {
     Named(HashMap<Bytes, Value>),
 }
 
-fn lua_key_bytes(lua: &Lua, v: &Value) -> mlua::Result<Bytes> {
-    match v {
-        Value::String(s) => Ok(s.as_bytes().to_vec()),
-        Value::Integer(n) => Ok(n.to_string().into_bytes()),
-        Value::Number(n) => Ok(n.to_string().into_bytes()),
-        Value::Boolean(b) => Ok(if *b { b"true".to_vec() } else { b"false".to_vec() }),
-        other => Ok(lua
-            .coerce_string(other.clone())?
-            .map(|s| s.as_bytes().to_vec())
-            .unwrap_or_else(|| other.type_name().as_bytes().to_vec())),
-    }
-}
-
 fn read_arguments(lua: &Lua, value: &Value) -> mlua::Result<Arguments> {
     let table = match value {
         Value::Nil => return Ok(Arguments::None),

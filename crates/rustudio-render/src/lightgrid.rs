@@ -1439,7 +1439,7 @@ mod tests {
         let mut seed = 0x51ed_270b_4f1c_9a33u64;
         let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f32 / (1u64 << 53) as f32 };
         let rot = |a: f32| { let (s, c) = a.sin_cos(); glam::Mat3::from_cols(glam::Vec3::new(c, 0.0, -s), glam::Vec3::Y, glam::Vec3::new(s, 0.0, c)) };
-        let mut prim = |rnd: &mut dyn FnMut() -> f32| -> GridPrim {
+        let prim = |rnd: &mut dyn FnMut() -> f32| -> GridPrim {
             let kinds = [Kind::Block, Kind::Ball, Kind::CylinderY, Kind::Wedge, Kind::Mesh];
             let kind = kinds[(rnd() * 5.0) as usize % 5];
             let size = Vec3::new(1.0 + rnd() * 30.0, 1.0 + rnd() * 20.0, 1.0 + rnd() * 30.0);

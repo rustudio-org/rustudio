@@ -17,7 +17,7 @@ struct App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| self.w.show(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.w.show(ui));
         self.frame += 1;
         if self.frame == 8 && !self.asked {
             self.asked = true;

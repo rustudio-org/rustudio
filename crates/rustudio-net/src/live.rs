@@ -551,7 +551,7 @@ impl LiveSession {
             return Err(NetError::Other("Team Create session is in Read-Only mode".into()));
         }
         self.next_id
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |id| {
                 (id != 0 && id as u32 != u32::MAX).then_some(id + 1)
             })
             .map_err(|_| NetError::Other("Team Create instance namespace is unavailable".into()))
@@ -564,10 +564,10 @@ impl LiveSession {
         self.pending_edits.fetch_add(1, Ordering::Relaxed);
         self.pending_bytes.fetch_add(est, Ordering::Relaxed);
         if self.commands.send(edit).is_err() {
-            let _ = self.pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            let _ = self.pending_edits.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_sub(1))
             });
-            let _ = self.pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            let _ = self.pending_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 Some(n.saturating_sub(est))
             });
             return Err(NetError::Other("Team Create edit queue is unavailable".into()));
@@ -1769,10 +1769,10 @@ async fn run(
                 {
                     let Ok(edit) = commands.try_recv() else { break; };
                     let est = edit.estimated_bytes();
-                    let _ = pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    let _ = pending_edits.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                         Some(n.saturating_sub(1))
                     });
-                    let _ = pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    let _ = pending_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                         Some(n.saturating_sub(est))
                     });
                     if rejected_document_edit && matches!(&edit,LiveEdit::Event {class,name,..} if class=="TeamCreatePublishService" && name=="TeamCreatePlaceUploadRequest") {
@@ -1925,6 +1925,7 @@ pub(crate) struct EditGate {
 
 impl EditGate {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn with_shared(shared: Arc<Mutex<crate::writer::SharedSent>>) -> Self {
         Self {
             failed: std::collections::HashSet::new(),

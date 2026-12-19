@@ -22,6 +22,7 @@ fn is_model_source(bytes: &[u8]) -> bool {
     is_roblox_model(bytes) || rustudio_core::fbx::is_fbx(bytes)
 }
 
+#[cfg(test)]
 pub fn select_model_source(
     local: Option<Vec<u8>>,
     delivered: impl FnOnce() -> Result<Vec<u8>, String>,

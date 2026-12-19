@@ -889,10 +889,6 @@ impl Physics {
 
     /// What a character's body depends on besides its pose: each part's
     /// size, shape, mesh (and whether it has loaded), mass and Massless.
-    fn humanoid_sig(doc: &Document, root: Ref, parts: &[(Ref, Xform)]) -> u64 {
-        Self::humanoid_sig_with(doc, root, parts, None)
-    }
-
     fn humanoid_sig_with(
         doc: &Document,
         root: Ref,

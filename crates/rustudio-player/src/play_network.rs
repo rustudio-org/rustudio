@@ -43,7 +43,7 @@ pub(crate) enum Network {
     Guest(Guest),
 }
 
-pub(super) enum HostMsg {
+enum HostMsg {
     /// Direct in-process join handoff: transfers a COW-cloned filtered replica
     /// `Document` without serializing or walking 500k instances into `Change`s.
     WelcomeDoc {
@@ -109,22 +109,26 @@ impl LocalWake {
 
 pub(crate) enum PeerLink {
     Quic(Link),
-    Local {
-        tx: std::sync::mpsc::Sender<HostMsg>,
-        rx: std::sync::mpsc::Receiver<ToHost>,
-        wake: Arc<LocalWake>,
-        in_flight: Arc<std::sync::atomic::AtomicUsize>,
-    },
+    Local(LocalPeer),
+}
+
+pub(crate) struct LocalPeer {
+    tx: std::sync::mpsc::Sender<HostMsg>,
+    rx: std::sync::mpsc::Receiver<ToHost>,
+    wake: Arc<LocalWake>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub(crate) enum GuestLink {
     Quic(Link),
-    Local {
-        tx: std::sync::mpsc::Sender<ToHost>,
-        rx: std::sync::mpsc::Receiver<HostMsg>,
-        wake: Arc<LocalWake>,
-        in_flight: Arc<std::sync::atomic::AtomicUsize>,
-    },
+    Local(LocalGuest),
+}
+
+pub(crate) struct LocalGuest {
+    tx: std::sync::mpsc::Sender<ToHost>,
+    rx: std::sync::mpsc::Receiver<HostMsg>,
+    wake: Arc<LocalWake>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Creates a paired in-process host/guest transport moving `HostMsg` and
@@ -135,38 +139,38 @@ pub(crate) fn local_pair() -> (PeerLink, GuestLink) {
     let wake = LocalWake::new();
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     (
-        PeerLink::Local {
+        PeerLink::Local(LocalPeer {
             tx: h2g_tx,
             rx: g2h_rx,
             wake: Arc::clone(&wake),
             in_flight: Arc::clone(&in_flight),
-        },
-        GuestLink::Local { tx: g2h_tx, rx: h2g_rx, wake, in_flight },
+        }),
+        GuestLink::Local(LocalGuest { tx: g2h_tx, rx: h2g_rx, wake, in_flight }),
     )
 }
 
 impl PeerLink {
     fn is_local(&self) -> bool {
-        matches!(self, Self::Local { .. })
+        matches!(self, Self::Local(_))
     }
 
     fn in_flight(&self) -> usize {
         match self {
             Self::Quic(_) => 0,
-            Self::Local { in_flight, .. } => in_flight.load(Ordering::Acquire),
+            Self::Local(LocalPeer { in_flight, .. }) => in_flight.load(Ordering::Acquire),
         }
     }
 
     fn rtt(&self) -> std::time::Duration {
         match self {
             Self::Quic(link) => link.rtt(),
-            Self::Local { .. } => std::time::Duration::ZERO,
+            Self::Local(_) => std::time::Duration::ZERO,
         }
     }
 
     fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update) -> Result<(), String> {
         match self {
-            Self::Local { tx, wake, in_flight, .. } => {
+            Self::Local(LocalPeer { tx, wake, in_flight, .. }) => {
                 in_flight.fetch_add(1, Ordering::AcqRel);
                 if tx
                     .send(HostMsg::WelcomeDoc {
@@ -190,14 +194,14 @@ impl PeerLink {
     fn reliable_headroom(&self) -> (usize, usize) {
         match self {
             Self::Quic(link) => link.reliable_headroom(),
-            Self::Local { .. } => (usize::MAX, usize::MAX),
+            Self::Local(_) => (usize::MAX, usize::MAX),
         }
     }
 
     fn send_update(&self, update: Update) -> Result<(), String> {
         match self {
             Self::Quic(link) => send_update(link, update),
-            Self::Local { tx, wake, in_flight, .. } => {
+            Self::Local(LocalPeer { tx, wake, in_flight, .. }) => {
                 if update_is_empty(&update) {
                     return Ok(());
                 }
@@ -215,7 +219,7 @@ impl PeerLink {
     fn send_frame(&self, frame: Vec<u8>) -> Result<(), String> {
         match self {
             Self::Quic(link) => link.send(frame, false),
-            Self::Local { .. } => Err("Encoded frames are only sent on network links".into()),
+            Self::Local(_) => Err("Encoded frames are only sent on network links".into()),
         }
     }
 
@@ -230,7 +234,7 @@ impl PeerLink {
                 let msg = decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)?;
                 Ok(Some((msg, bytes)))
             }
-            Self::Local { rx, .. } => match rx.try_recv() {
+            Self::Local(LocalPeer { rx, .. }) => match rx.try_recv() {
                 Ok(msg) => {
                     if !joined {
                         return Err("invalid client packet".into());
@@ -248,20 +252,20 @@ impl PeerLink {
 
 impl GuestLink {
     pub(crate) fn is_local(&self) -> bool {
-        matches!(self, Self::Local { .. })
+        matches!(self, Self::Local(_))
     }
 
     pub(crate) fn wake_handle(&self) -> Option<Arc<LocalWake>> {
         match self {
-            Self::Local { wake, .. } => Some(Arc::clone(wake)),
+            Self::Local(LocalGuest { wake, .. }) => Some(Arc::clone(wake)),
             Self::Quic(_) => None,
         }
     }
 
-    pub(super) fn send(&self, msg: ToHost, unreliable: bool) -> Result<(), String> {
+    fn send(&self, msg: ToHost, unreliable: bool) -> Result<(), String> {
         match self {
             Self::Quic(link) => link.send(encode(&msg)?, unreliable),
-            Self::Local { tx, .. } => tx
+            Self::Local(LocalGuest { tx, .. }) => tx
                 .send(msg)
                 .map_err(|_| "Play host disconnected".to_string()),
         }
@@ -270,7 +274,7 @@ impl GuestLink {
     pub(crate) fn in_flight(&self) -> usize {
         match self {
             Self::Quic(_) => 0,
-            Self::Local { in_flight, .. } => in_flight.load(Ordering::Acquire),
+            Self::Local(LocalGuest { in_flight, .. }) => in_flight.load(Ordering::Acquire),
         }
     }
 
@@ -280,7 +284,7 @@ impl GuestLink {
                 Some(buf) => Ok(Some(HostMsg::Update(Box::new(decode::<Update>(&buf)?)))),
                 None => Ok(None),
             },
-            Self::Local { rx, in_flight, .. } => match rx.try_recv() {
+            Self::Local(LocalGuest { rx, in_flight, .. }) => match rx.try_recv() {
                 Ok(msg) => {
                     in_flight.fetch_sub(1, Ordering::AcqRel);
                     Ok(Some(msg))
@@ -772,7 +776,7 @@ impl Guest {
     }
 
     fn new(link: GuestLink, client_tag: Option<String>) -> Self {
-        let is_local = matches!(link, GuestLink::Local { .. });
+        let is_local = matches!(link, GuestLink::Local(_));
         Self {
             simulation: Default::default(),
             link,
@@ -2176,7 +2180,7 @@ impl Guest {
         host: &mut dyn GameHost,
         budget: Duration,
     ) -> Result<bool, String> {
-        let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
+        let recv_limit = if matches!(self.link, GuestLink::Local(_)) { 64 } else { 32 };
         let start = Instant::now();
         let mut live = false;
         for delivered in 0..recv_limit {
@@ -2220,7 +2224,7 @@ impl Guest {
         dt: f32,
         is_focused: bool,
     ) -> Result<bool, String> {
-        let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
+        let recv_limit = if matches!(self.link, GuestLink::Local(_)) { 64 } else { 32 };
         let recv_budget = game.fixed_dt.is_none().then(|| Duration::from_millis(4));
         let recv_start = Instant::now();
         let mut host_msgs_drained = 0u32;

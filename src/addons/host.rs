@@ -4681,7 +4681,7 @@ fn install_sandboxed_globals(
             if bytes.starts_with(&[0x1f, 0x8b]) {
                 use std::io::Read;
                 let mut out = Vec::new();
-                let mut dec = flate2::read::GzDecoder::new(bytes.as_ref());
+                let dec = flate2::read::GzDecoder::new(bytes.as_ref());
                 dec.take((MAX_HTTP_BODY_BYTES as u64) + 1)
                     .read_to_end(&mut out)
                     .map_err(|e| LuaError::RuntimeError(format!("gunzip failed: {e}")))?;

@@ -727,12 +727,6 @@ pub unsafe fn ident_of_state(state: *mut ffi::lua_State) -> u8 {
     unsafe { ident_of(state) }
 }
 
-/// Owning script slot of a raw Luau thread state (`0` = no script).
-#[inline]
-pub(crate) unsafe fn script_slot_of_state(state: *mut ffi::lua_State) -> u32 {
-    unsafe { script_slot_of(state) }
-}
-
 /// Owning script of a raw Luau thread state, if any.
 #[inline]
 pub unsafe fn script_of_state(lua: &Lua, state: *mut ffi::lua_State) -> Option<Ref> {

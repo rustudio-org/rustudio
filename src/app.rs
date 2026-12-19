@@ -10149,7 +10149,7 @@ mod mobile_max_texture_side_tests {
         // Alternating 5 ms / 95 ms hitches -> true average is 20 fps, NOT 105 fps!
         for _ in 0..16 {
             t += Duration::from_millis(5);
-            fps = c.record(t, 5.0, true);
+            c.record(t, 5.0, true);
             t += Duration::from_millis(95);
             fps = c.record(t, 95.0, true);
         }

@@ -65,7 +65,7 @@ pub fn script_thread(lua:&Lua,thread:&mlua::Thread,r:Ref)->mlua::Result<()>{
 }
 /// The interned "script" key, kept per VM (pushing the &str re-hashed and
 /// looked it up in the string table on every signal delivery).
-struct ScriptKey(mlua::String);
+struct ScriptKey(mlua::LuaString);
 /// The script `f` was written in (its environment's `script`), if any.
 fn script_of(lua:&Lua,f:&mlua::Function)->mlua::Result<Option<Ref>>{
     let found=lua.app_data_ref::<ScriptKey>().map(|key|f.environment().and_then(|e|e.raw_get::<Value>(&key.0).ok()));

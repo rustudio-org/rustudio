@@ -5910,7 +5910,7 @@ mod tool_tests {
     #[test]
     fn a_client_moving_a_tool_into_its_character_equips_it() {
         use crate::game::Game;
-        use rustudio_engine::runtime::{RunMode, Side};
+        use rustudio_engine::runtime::Side;
         let mut game = Game::new(None);
         let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
         let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("Gear"));

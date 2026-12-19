@@ -494,6 +494,7 @@ pub(crate) struct ThumbstickSample {
 /// Evaluates a Roblox-style DynamicThumbstick offset with micro-jitter filtering,
 /// smooth quadratic proportional precision inside the rim, and ease-out turbo
 /// acceleration past the rim.
+#[cfg(test)]
 pub(crate) fn evaluate_thumbstick(offset: Vec2, pad_r: f32) -> ThumbstickSample {
     let r = pad_r.max(1.0);
     let len = offset.length();
@@ -1368,6 +1369,7 @@ fn paint_zone_overlay(p: &egui::Painter, zone: Rect, selected: bool, label: &str
 
 /// Exponential spring-back step for smooth thumbstick recentering.
 /// Returns `(next_pos, still_moving)`.
+#[cfg(test)]
 pub(crate) fn step_thumbstick_spring(current: Vec2, target: Vec2, dt: f32) -> (Vec2, bool) {
     let diff = target - current;
     if diff.length_sq() <= 0.04 {

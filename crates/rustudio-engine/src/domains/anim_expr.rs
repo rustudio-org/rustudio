@@ -130,7 +130,6 @@ enum ExprNode {
 #[derive(Clone, Debug)]
 pub(super) struct CompiledExpr {
     node: ExprNode,
-    ty: ExprType,
 }
 
 impl CompiledExpr {
@@ -147,11 +146,7 @@ impl CompiledExpr {
         if parser.pos != parser.tokens.len() || ty != expected {
             return None;
         }
-        Some(Self { node, ty })
-    }
-
-    pub(super) fn ty(&self) -> ExprType {
-        self.ty
+        Some(Self { node })
     }
 
     pub(super) fn eval(&self, params: &ParamTable) -> Option<ExprVal> {

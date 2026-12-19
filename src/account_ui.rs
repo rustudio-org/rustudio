@@ -26,6 +26,7 @@ enum AuthHostMode {
     StaticUnavailable,
     /// Publicly hosted web build with `/__rbx/` proxy (e.g. web.rustudio.org):
     /// `.ROBLOSECURITY` cookie sign-in only (Roblox Quick Sign-in requires same network).
+    #[cfg(target_arch = "wasm32")]
     HostedCookieOnly,
     /// Desktop, Android, or locally hosted web (`localhost` / LAN / Tailscale with proxy):
     /// full sign-in (cookie + Quick Sign-in).

@@ -19,7 +19,6 @@
 use mlua::{Function, Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant, VariantType};
 
-use crate::ltypes::*;
 use crate::runtime::*;
 
 #[path = "gui_input_path2d.rs"]
@@ -475,7 +474,7 @@ impl mlua::UserData for LObject {
     fn add_methods<M: mlua::UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(mlua::MetaMethod::Index, |_, this, key: String| {
             if key == "ClassName" {
-                return Ok(Value::String(this.methods.raw_get::<mlua::String>("__class")?));
+                return Ok(Value::String(this.methods.raw_get::<mlua::LuaString>("__class")?));
             }
             let f: Value = this.methods.raw_get(key.as_str())?;
             if f.is_nil() || key.starts_with("__") {
@@ -1959,7 +1958,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             let (host, map) = pair?;
                             let Some(r) = opt_inst(&host) else { continue };
                             let mut components = Vec::new();
-                            for pair in map.pairs::<mlua::String, Value>() {
+                            for pair in map.pairs::<mlua::LuaString, Value>() {
                                 let (key, v) = pair?;
                                 if !key.as_bytes().contains(&b'#') {
                                     // (with its instance: Play's presentation

@@ -4371,10 +4371,6 @@ fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     none()
 }
 
-fn destroy(lua: &Lua, r: Ref) -> mlua::Result<()> {
-    destroy_inst(lua, r)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

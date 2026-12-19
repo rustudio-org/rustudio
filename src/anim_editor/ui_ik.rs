@@ -60,7 +60,7 @@ fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &A
             top: 4,
             bottom: 0,
         }))
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             ui.separator();
             ui.horizontal(|ui| {
                 let btn_label = if state.ik.enabled {
@@ -102,7 +102,7 @@ fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &A
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
             if !r6 {
                 ui.horizontal(|ui| {
                     let rig_label = match state.rig_cache.rig_type {

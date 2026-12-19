@@ -130,7 +130,6 @@ pub struct Character {
     pub state_sim_gen: u64,
     /// A jump was asked for this step (Humanoid.Jump set by the controls).
     pub jump_request: bool,
-    landed_for: f32,
     last_speed: f32,
     /// Where the controller last put the HumanoidRootPart (a script moving
     /// it elsewhere teleports the character).
@@ -150,22 +149,11 @@ pub struct Character {
     client_sit: bool,
     /// What Studio's Humanoid controller knows of the body (round 22).
     pub shape: rustudio_physics::physics::HumShape,
-    /// The last frame was a floating mode (swim, climb, mover, seat).
-    hum_mode_left: bool,
-    /// A wall the body was pushed into last frame (its outward normal):
-    /// AutoRotate turns the body flush against it, as Studio's does.
-    wall: Option<Vec3>,
     /// The root's forward tilt (radians, negative = looking down): a
     /// swimming Humanoid lies flat (Studio's root looks down while it swims).
     pitch: f32,
     /// Seconds before it may sit again after leaving a seat.
     seat_cooldown: f32,
-    /// FallingDown / GettingUp / Ragdoll / Physics asked for by ChangeState.
-    forced: Option<State>,
-    /// Time in the forced state.
-    forced_for: f32,
-    /// Climbing / Swimming speed last reported (their events fire on change).
-    last_move_speed: f32,
     /// The ladder sensor's last result (hit normal) and the updates left
     /// before FindLadder runs again (see `ladder_interval`).
     ladder: Option<Vec3>,
@@ -395,7 +383,6 @@ struct PlayFrameInput {
     /// Per-client `(client_idx, HumFrameOut)` for every alive player character
     /// stepped this frame (0 entries in Run, 1 in Play Solo, up to N in multi-client).
     humanoids: Vec<(usize, hum_glue::HumFrameOut)>,
-    local_input_edge: bool,
     /// Fixed simulation: the simulation frames this rendered frame ran (None
     /// in a classic place; play_fixed_sim.rs).
     sim_frames: Option<u32>,
@@ -6242,7 +6229,6 @@ impl Game {
             state: State::Freefall,
             state_sim_gen,
             jump_request: false,
-            landed_for: 0.0,
             last_speed: -1.0,
             last_root: None,
             server_anchored: false,
@@ -6251,13 +6237,8 @@ impl Game {
             seat: None,
             client_sit: false,
             shape: hum_shape(&self.doc, m, root_lift),
-            hum_mode_left: false,
             pitch: 0.0,
-            wall: None,
             seat_cooldown: 0.0,
-            forced: None,
-            forced_for: 0.0,
-            last_move_speed: -1.0,
             ladder: None,
             ladder_wait: 0,
             dynamic: Default::default(),
@@ -8916,7 +8897,7 @@ impl Game {
         let sc = rustudio_core::bench::scope("p3_physics_step");
         self.sync_touch_interest();
         let input = PlayFrameInput {
-            mode, dt, realtime, humanoids: hum_outs, local_input_edge: self.play_input_pose_due,
+            mode, dt, realtime, humanoids: hum_outs,
             sim_frames: None, earlier: StepResult::default(),
         };
         let s = self.play.as_mut().expect("playing");
@@ -12212,7 +12193,7 @@ mod client_start_order_tests {
     fn left_alt_flips_a_phone_until_the_touch() {
         let mut game = pad_game(Some("iphone_14"));
         let ctx = egui::Context::default();
-        let mut keys = |game: &mut Game, modifiers: egui::Modifiers| {
+        let keys = |game: &mut Game, modifiers: egui::Modifiers| {
             ctx.begin_pass(egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers)], focused: true, ..Default::default() });
             game.game_keys(&ctx, true);
             ctx.end_pass().textures_delta.clear();
@@ -13120,7 +13101,7 @@ mod client_start_order_tests {
 mod character_weld_and_fall_tests {
     use crate::game::Game;
     use rbx_dom_weak::InstanceBuilder;
-    use rustudio_engine::runtime::{RunMode, Side};
+    use rustudio_engine::runtime::Side;
 
     fn tick(game: &mut Game, n: usize) {
         let ctx = egui::Context::default();
@@ -13359,7 +13340,7 @@ mod character_weld_and_fall_tests {
 mod spawn_script_order_tests {
     use crate::game::Game;
     use rbx_dom_weak::InstanceBuilder;
-    use rustudio_engine::runtime::{RunMode, Side};
+    use rustudio_engine::runtime::Side;
 
     /// Studio Play: on each spawn the client
     /// runs CharacterAdded, then the new ResetOnSpawn GUI's LocalScript, then the

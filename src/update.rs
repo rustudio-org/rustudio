@@ -32,8 +32,10 @@ pub struct Release {
     notes: Option<String>,
     /// This platform's download: (file name, URL).
     asset: Option<(String, String)>,
-    /// Direct hex SHA-256 (used by Android manifest) or URL to a `SHA256SUMS` file.
+    /// Direct hex SHA-256 from the Android manifest.
+    #[cfg(target_os = "android")]
     sha256: Option<String>,
+    /// URL to a SHA256SUMS file.
     sums: Option<String>,
 }
 
@@ -613,7 +615,6 @@ fn check() -> Result<Option<Release>, String> {
             version_code: 0,
             notes: None,
             asset,
-            sha256: None,
             sums,
         }))
     }

@@ -537,7 +537,6 @@ impl ContactPair {
             .map_or(SOLVER_COLOR_UNCOLORED, |r| r.solver_color)
     }
 
-    /// Is there any active contact in this contact pair?
     /// (rustudio) The filters' solver flags when the pair's contacts are made by an
     /// external narrow phase (`PhysicsHooks::external_contacts`); None otherwise.
     pub fn external_solver_flags(&self) -> Option<SolverFlags> {
@@ -547,6 +546,7 @@ impl ContactPair {
         }
     }
 
+    /// Is there any active contact in this contact pair?
     pub fn has_any_active_contact(&self) -> bool {
         match &self.contacts {
             PairContacts::Rigid(rigid) => rigid.has_any_active_contact(),

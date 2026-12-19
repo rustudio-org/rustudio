@@ -134,7 +134,7 @@ impl Game {
         if k == 0 {
             // Nothing simulated: Heartbeat, scripts and replication only.
             let input = PlayFrameInput {
-                mode, dt, realtime, humanoids: Vec::new(), local_input_edge: self.play_input_pose_due,
+                mode, dt, realtime, humanoids: Vec::new(),
                 sim_frames: Some(0), earlier: StepResult::default(),
             };
             let keys = display_keys.get_or_insert_with(|| self.capture_play_keys(keyboard));
@@ -312,7 +312,7 @@ impl Game {
             }
             let sc = rustudio_core::bench::scope("p3_physics_step");
             let input = PlayFrameInput {
-                mode, dt, realtime, humanoids: merged, local_input_edge: self.play_input_pose_due,
+                mode, dt, realtime, humanoids: merged,
                 sim_frames: Some(k), earlier: std::mem::take(&mut earlier),
             };
             let s = self.play.as_mut().expect("playing");

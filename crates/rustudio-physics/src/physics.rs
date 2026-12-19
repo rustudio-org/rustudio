@@ -34,7 +34,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Mutex;
 
 use glam::{Mat3, Quat, Vec3};
-use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
+use rapier3d::control::{CharacterLength, KinematicCharacterController};
 use rapier3d::prelude as rp;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::ustr;
@@ -1806,7 +1806,7 @@ pub struct Physics {
     loose_motion: u64,
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
     /// each was read from (physics_joints.rs `studio_constraints`).
-    pub(super) sj_cache: Option<joints::SjCache>,
+    sj_cache: Option<joints::SjCache>,
     /// Constraints' own properties as the per-frame scans read them (physics_joints.rs).
     joint_reads: joints::JointReads,
     /// How far a fixed collider may lag its part's CFrame (studs, rotation):
@@ -1824,7 +1824,6 @@ pub struct Physics {
     /// teleports.
     union_offsets: HashMap<rp::ColliderHandle, rp::Pose>,
     mesh_checked: Option<rustudio_core::time::Instant>,
-    controller: KinematicCharacterController,
     /// The Humanoid's body box mover (no steps, no snapping: the floor
     /// rays and the hip spring do that, as in Studio).
     hum_controller: KinematicCharacterController,
@@ -2176,20 +2175,6 @@ impl Physics {
             .workspace()
             .and_then(|w| f32_of(doc.prop(w, "Gravity")))
             .unwrap_or(mech::GRAVITY);
-        let controller = KinematicCharacterController {
-            up: rp::Vector::Y,
-            offset: CharacterLength::Absolute(mech::CHARACTER_HOVER),
-            slide: true,
-            autostep: Some(CharacterAutostep {
-                max_height: CharacterLength::Absolute(mech::CHARACTER_STEP_HEIGHT),
-                min_width: CharacterLength::Absolute(0.3),
-                include_dynamic_bodies: true,
-            }),
-            max_slope_climb_angle: mech::MAX_SLOPE_DEG.to_radians(),
-            min_slope_slide_angle: mech::MAX_SLOPE_DEG.to_radians(),
-            snap_to_ground: Some(CharacterLength::Absolute(0.5)),
-            ..Default::default()
-        };
         let hum_controller = KinematicCharacterController {
             up: rp::Vector::Y,
             offset: CharacterLength::Absolute(mech::HUMANOID_BOX_SKIN),
@@ -2246,7 +2231,6 @@ impl Physics {
             mesh_pending: HashMap::default(),
             union_offsets: HashMap::default(),
             mesh_checked: None,
-            controller,
             gravity,
             fluid_forces: false,
             air_density: mech::AIR_DENSITY_DEFAULT,
@@ -2527,20 +2511,6 @@ impl Physics {
             .workspace()
             .and_then(|w| f32_of(doc.prop(w, "Gravity")))
             .unwrap_or(mech::GRAVITY);
-        let controller = KinematicCharacterController {
-            up: rp::Vector::Y,
-            offset: CharacterLength::Absolute(mech::CHARACTER_HOVER),
-            slide: true,
-            autostep: Some(CharacterAutostep {
-                max_height: CharacterLength::Absolute(mech::CHARACTER_STEP_HEIGHT),
-                min_width: CharacterLength::Absolute(0.3),
-                include_dynamic_bodies: true,
-            }),
-            max_slope_climb_angle: mech::MAX_SLOPE_DEG.to_radians(),
-            min_slope_slide_angle: mech::MAX_SLOPE_DEG.to_radians(),
-            snap_to_ground: Some(CharacterLength::Absolute(0.5)),
-            ..Default::default()
-        };
         let hum_controller = KinematicCharacterController {
             up: rp::Vector::Y,
             offset: CharacterLength::Absolute(mech::HUMANOID_BOX_SKIN),
@@ -2602,7 +2572,6 @@ impl Physics {
             mesh_pending: HashMap::default(),
             union_offsets: HashMap::default(),
             mesh_checked: None,
-            controller,
             gravity,
             fluid_forces: false,
             air_density: mech::AIR_DENSITY_DEFAULT,
@@ -6707,7 +6676,6 @@ impl Physics {
                 .map(|a| a.body)
                 .collect()
         };
-        drop(touched);
         let mut same = 0u64;
         for a in self.asms.values_mut() {
             let Some(b) = self.world.bodies.get(a.body) else {

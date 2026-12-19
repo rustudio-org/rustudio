@@ -287,10 +287,6 @@ fn num(v: &Value) -> Option<f64> {
 
 // ------------------------------------------------------------------ API
 
-fn enum_name(v: &Value, dflt: &str) -> String {
-    ud::<LEnumItem>(v).map(|e| e.name).unwrap_or_else(|| dflt.to_string())
-}
-
 fn state_value(lua: &Lua, s: State) -> mlua::Result<Value> {
     match LEnumItem::from_name("PlaybackState", s.name()) {
         Some(e) => crate::ltypes::enum_value(lua, e),

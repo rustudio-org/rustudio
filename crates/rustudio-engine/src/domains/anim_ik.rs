@@ -728,17 +728,6 @@ pub fn getter(lua: &Lua, d: &Document, ik: Ref, st: Option<&IkState>, name: &str
     }
 }
 
-/// Every IKControl in a document, by Priority (lowest first).
-pub fn controls(d: &Document) -> Vec<Ref> {
-    let all: Vec<Ref> = d
-        .dom
-        .descendants_of(d.dom.root_ref())
-        .filter(|i| i.class == "IKControl")
-        .map(|i| i.referent())
-        .collect();
-    by_priority(d, &all)
-}
-
 /// IKControls in solving order: by Priority, ties in the given order.
 pub fn by_priority(d: &Document, iks: &[Ref]) -> Vec<Ref> {
     let mut v: Vec<(i32, Ref)> = iks

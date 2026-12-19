@@ -2513,11 +2513,6 @@ impl Walk<'_, '_> {
         egui::vec2(if is_placeholder { 0.0 } else { text_bound(g.rect.width()) }, h)
     }
 
-    fn content_size(&mut self, r: Ref, size: egui::Vec2, scale: f32, auto: u32, depth: usize) -> egui::Vec2 {
-        let d = self.input.doc;
-        Sizer::new(d, self).content_size(r, size, scale, auto, depth)
-    }
-
     fn content_size_in(&mut self, r: Ref, size: egui::Vec2, scale: f32, auto: u32, depth: usize, room: f32) -> egui::Vec2 {
         let d = self.input.doc;
         Sizer::new(d, self).content_size_in(r, size, scale, auto, depth, egui::vec2(room, f32::INFINITY))
@@ -2604,19 +2599,6 @@ impl<'d, M> Sizer<'d, M> {
 }
 
 impl<M: AutoText> Sizer<'_, M> {
-    /// What an AutomaticSize object must hold: its text, or its children
-    /// (laid out by a UIListLayout, or by their own positions), plus padding.
-    pub(super) fn content_size(
-        &mut self,
-        r: Ref,
-        size: egui::Vec2,
-        scale: f32,
-        auto: u32,
-        depth: usize,
-    ) -> egui::Vec2 {
-        self.content_size_in(r, size, scale, auto, depth, egui::Vec2::INFINITY)
-    }
-
     /// `content_size`, a TextWrapped text growing on X wrapping at
     /// `room.x` (the width its parent leaves it), what grows on Y taking at
     /// most `room.y` (the height it leaves it; infinite: unbounded).

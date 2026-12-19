@@ -819,6 +819,7 @@ pub fn live_value(value: &Variant, model: &LiveModel) -> Option<PropValue> {
 
 /// Applies incoming Team Create `0x8d` terrain chunks to `Terrain.SmoothGrid`
 /// via `terrain_store::Shared`.
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn write_live_terrain(
     inst: &mut rbx_dom_weak::Instance,
     lods: &mut HashMap<[i32; 3], u8>,
@@ -864,6 +865,7 @@ pub(crate) fn write_live_terrain(
 
 /// Filters incoming terrain chunks by LOD/authority and collapses each
 /// run into world-space half-open voxel boxes `(lo, hi, raw)`.
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn collect_live_terrain_boxes(
     lods: &mut HashMap<[i32; 3], u8>,
     chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
@@ -1060,6 +1062,7 @@ pub(crate) fn diff_terrain_chunks_in_box(
 
 /// Diffs two `Voxels` grids into the minimal set of changed 16×16×16 (`size_log2 = 4`,
 /// `lod = 0`) Roblox `TerrainChunk`s for outgoing `0x8d ClusterItem` replication.
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn diff_terrain_chunks(
     before: &rustudio_core::terrain::Voxels,
     after: &rustudio_core::terrain::Voxels,

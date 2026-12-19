@@ -18,7 +18,7 @@ use rustudio_account::{
 };
 
 use crate::app::{Editor, Level, PendingAction};
-use rustudio_core::doc::{DocKind, Document};
+use rustudio_core::doc::Document;
 use rustudio_engine::theme;
 
 type Listing = Option<Result<Vec<Experience>, String>>;

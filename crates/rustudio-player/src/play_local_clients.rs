@@ -461,15 +461,13 @@ fn capture_client_frame(
 ) -> Option<ClientPublishedFrame> {
     game.play.as_ref()?;
     let (chat_on, topbar_inset) = game.play_topbar();
-    let (backpack_on, emotes_on, settings) = game
+    let (backpack_on, settings) = game
         .with_play_side(Side::Client, |rt, _, _| {
-            let (backpack_on, emotes_on) = rt.world_mut().map_or((true, true), |w| {
-                (!w.core_gui_off.contains("Backpack"), !w.core_gui_off.contains("EmotesMenu"))
-            });
+            let backpack_on = rt.world_mut().is_none_or(|w| !w.core_gui_off.contains("Backpack"));
             let settings = crate::play::game::game_menu::user_game_settings(&rt.lua);
-            (backpack_on, emotes_on, settings)
+            (backpack_on, settings)
         })
-        .unwrap_or((true, true, None));
+        .unwrap_or((true, None));
     let status = game.play_status().unwrap_or_default();
     let has_character = game.play_has_character();
     let hotbar = game.play_hotbar();
@@ -480,7 +478,6 @@ fn capture_client_frame(
         chat_on,
         topbar_inset,
         backpack_on,
-        emotes_on,
         hotbar,
         status,
         settings,
@@ -1231,7 +1228,6 @@ mod tests {
                 chat_on: true,
                 topbar_inset: None,
                 backpack_on: true,
-                emotes_on: true,
                 hotbar: Default::default(),
                 status: Default::default(),
                 settings: None,

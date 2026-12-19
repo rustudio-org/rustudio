@@ -197,7 +197,7 @@ pub fn begin_bg_load() {
 
 /// Balances a prior [`begin_bg_load`] call once the background pack finishes.
 pub fn end_bg_load() {
-    let _ = BG_LOADING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+    let _ = BG_LOADING.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
     GENERATION.fetch_add(1, Ordering::Release);
 }
 

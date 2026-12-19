@@ -1420,6 +1420,7 @@ impl Sched {
         self.timer_map.len()
     }
 
+    #[cfg(test)]
     fn child_wait_timer_count(&self) -> usize {
         self.timer_map.values().filter(|t| t.child_wait.is_some()).count()
     }
@@ -1930,10 +1931,6 @@ pub struct Cache {
     fresh: Vec<Ref>,
     /// `slot` → per-instance weak-valued table (`event_name -> data`).
     sigs: Option<Table>,
-    /// Shared `{ __mode = "vs" }` metatable for per-instance signal tables.
-    sig_mt: Option<Table>,
-    /// The prelude's Signal methods (every event object's).
-    sig_methods: Option<Table>,
     /// bridge caches them: `Part.IsA == game.IsA`.
     methods: HashMap<(&'static str, &'static str), Function>,
     /// Rust methods that run as Lua instead (media's *Async ones yield a
@@ -3900,7 +3897,7 @@ pub(crate) fn roblox_i64(n: f64) -> i64 {
 /// name mid-character); rustudio's properties hold UTF-8, so the bytes that
 /// aren't are left out (estimate: what is read back never grows past what
 /// was set, so a shorten-until-it-fits loop still ends).
-pub fn lua_text(s: &mlua::String) -> String {
+pub fn lua_text(s: &mlua::LuaString) -> String {
     let b = s.as_bytes();
     match std::str::from_utf8(&b) {
         Ok(t) => t.to_owned(),
@@ -3929,7 +3926,7 @@ fn property_text(bytes: &[u8]) -> Variant {
 }
 
 /// `lua_text` of what comes before the string's first NUL (`property_bytes`).
-fn lua_text_cut(s: &mlua::String) -> String {
+fn lua_text_cut(s: &mlua::LuaString) -> String {
     let b = s.as_bytes();
     let b = property_bytes(&b);
     match std::str::from_utf8(b) {
@@ -13658,15 +13655,9 @@ impl Runtime {
         mt.raw_set("__mode", "v").map_err(|e| e.to_string())?;
         weak.set_metatable(Some(mt)).map_err(|e| e.to_string())?;
         let sigs = lua.create_table().map_err(|e| e.to_string())?;
-        let sig_mt = lua.create_table().map_err(|e| e.to_string())?;
-        // Luau's 's' mode shrinks sparse weak tables after collection. Each
-        // per-instance signal table uses this weak-valued metatable; `sigs`
-        // maps integer `slot` -> per-instance table and is cleared on slot eviction.
-        sig_mt.raw_set("__mode", "vs").map_err(|e| e.to_string())?;
         lua.set_app_data(Cache {
             weak: Some(weak),
             sigs: Some(sigs),
-            sig_mt: Some(sig_mt),
             ..Default::default()
         });
         lua.set_app_data(Budget::default());
@@ -23687,7 +23678,7 @@ mod query_descendants_tests;
 /// src/plugin_host/api_history.rs): Changed for a property changed outside
 /// the script's own write.
 pub fn notify_prop_in(lua: &Lua, r: Ref, name: &str) {
-    let Ok(mut w) = world(lua) else { return };
+    let Ok(w) = world(lua) else { return };
     let root = w.d().dom.root_ref();
     if !w.listening.contains(&r) && !w.listening.contains(&root) {
         return;

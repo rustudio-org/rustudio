@@ -1215,7 +1215,6 @@ pub struct PlayView {
     pub(crate) chat_on: bool,
     pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
     pub(crate) backpack_on: bool,
-    pub(crate) emotes_on: bool,
     pub(crate) hotbar: Vec<(String, String, bool)>,
     status: String,
     /// The client's UserGameSettings (the in-game menu's Settings page
@@ -2199,13 +2198,11 @@ impl Publication {
             PublishedFrame::Reuse
         } else {
             let (chat_on, topbar_inset) = game.play_topbar();
-            let (backpack_on, emotes_on, settings) = game.with_play_side(Side::Client, |rt, _, _| {
-                let (backpack_on, emotes_on) = rt.world_mut().map_or((true, true), |w| {
-                    (!w.core_gui_off.contains("Backpack"), !w.core_gui_off.contains("EmotesMenu"))
-                });
+            let (backpack_on, settings) = game.with_play_side(Side::Client, |rt, _, _| {
+                let backpack_on = rt.world_mut().is_none_or(|w| !w.core_gui_off.contains("Backpack"));
                 let settings = crate::play::game::game_menu::user_game_settings(&rt.lua);
-                (backpack_on, emotes_on, settings)
-            }).unwrap_or((true, true, None));
+                (backpack_on, settings)
+            }).unwrap_or((true, None));
             let status = game.play_status().unwrap_or_default();
             let (
                 showing,
@@ -2242,7 +2239,6 @@ impl Publication {
                     chat_on,
                     topbar_inset,
                     backpack_on,
-                    emotes_on,
                     hotbar: game.play_hotbar(),
                     status,
                     settings,
@@ -4501,7 +4497,6 @@ mod server_mailbox_tests {
                     chat_on: true,
                     topbar_inset: None,
                     backpack_on: true,
-                    emotes_on: true,
                     hotbar: Default::default(),
                     status: Default::default(),
                     settings: None,

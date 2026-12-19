@@ -24,10 +24,10 @@ pub fn is_table(name: &str) -> bool {
 pub fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
     g.set(
         "style_put",
-        lua.create_function(|lua, (rule, props, trans): (Value, Table, mlua::String)| {
+        lua.create_function(|lua, (rule, props, trans): (Value, Table, mlua::LuaString)| {
             let Some(r) = opt_inst(&rule) else { return Ok(()) };
             let mut attributes = Attributes::new();
-            for pair in props.pairs::<mlua::String, Value>() {
+            for pair in props.pairs::<mlua::LuaString, Value>() {
                 let (k, v) = pair?;
                 if let Ok(Some(v)) = attribute_value(&v) {
                     attributes.insert(String::from_utf8_lossy(&k.as_bytes()).into_owned(), v);

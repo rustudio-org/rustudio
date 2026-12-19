@@ -7,7 +7,9 @@
 //! synchronized with Rustudio's Luau analyzer, autocomplete, Undo/Redo, Team
 //! Create, and mobile toolbar.
 
-use egui::{Color32, Rect};
+#[cfg(target_arch = "wasm32")]
+use egui::Color32;
+use egui::Rect;
 use rbx_dom_weak::types::Ref;
 
 use super::ResolvedScriptTheme;

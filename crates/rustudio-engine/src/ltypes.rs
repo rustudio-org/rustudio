@@ -2588,10 +2588,6 @@ fn ctor_arg(a: &[Value], i: usize, want: &str) -> mlua::Error {
     }
 }
 
-fn arg_f32(a: &[Value], i: usize) -> f32 {
-    a.get(i).and_then(num).unwrap_or(0.0) as f32
-}
-
 /// Integer conversion with int16 wrap-around, as Roblox's int16 types do.
 fn to_i16(x: f64) -> i16 {
     if x.is_finite() {
@@ -2732,9 +2728,6 @@ macro_rules! int16_vector {
                     o[i] = op(a.0[i], b.0[i]);
                 }
                 $t(o)
-            }
-            fn scale(a: Self, op: impl Fn(f64) -> f64) -> Self {
-                $t(a.0.map(|c| to_i16(op(c as f64))))
             }
         }
 
@@ -6852,22 +6845,5 @@ mod direct_call_tests {
             .eval()
             .unwrap();
         assert!(n > 100, "{n} raisers captured");
-    }
-}
-
-/// An enum argument as Roblox reads one: the EnumItem, its name, or its value.
-fn enum_arg_named(v: &Value, en: &str, func: &str) -> mlua::Result<LEnumItem> {
-    let bad = || mlua::Error::runtime(format!("invalid argument #1 to '{func}' (EnumItem expected, got {})", crate::cmeta::type_name(v)));
-    match v {
-        Value::UserData(u) => u.borrow::<LEnumItem>().map(|e| e.clone()).map_err(|_| bad()),
-        Value::String(s) => LEnumItem::from_name(en, &s.to_string_lossy()).ok_or_else(bad),
-        Value::Integer(_) | Value::Number(_) => {
-            let n = match v { Value::Integer(i) => *i as u32, Value::Number(f) => *f as u32, _ => 0 };
-            LEnumItem::dump_items(en)
-                .and_then(|items| items.iter().find(|(_, val)| *val == n).map(|(name, _)| name.clone()))
-                .and_then(|name| LEnumItem::from_name(en, &name))
-                .ok_or_else(bad)
-        }
-        _ => Err(bad()),
     }
 }

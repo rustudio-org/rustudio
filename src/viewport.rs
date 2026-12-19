@@ -4898,10 +4898,6 @@ impl Editor {
         }
     }
 
-    pub(crate) fn draw_outline(&self, painter: &egui::Painter, rect: Rect, sp: &ScenePart, stroke: Stroke) {
-        self.draw_outline_union(painter, rect, &[sp.r], stroke, false);
-    }
-
     fn draw_outline_union(&self, painter: &egui::Painter, rect: Rect, refs: &[Ref], stroke: Stroke, selection: bool) {
         // Nothing to outline: no mask (building and scanning one costs about
         // 50 M instructions at a 952x569 view, and an empty one has no edges).

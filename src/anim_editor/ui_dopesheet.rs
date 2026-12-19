@@ -12,10 +12,10 @@ use crate::anim_editor::constants::{
     DEFAULT_KEYFRAME_NAME, EASING_DIRECTION_ORDER, EASING_STYLE_ORDER, EVENT_MARKER_BORDER_SIZE,
     EVENT_MARKER_SIZE, KEYFRAME_BORDER_SIZE, KEYFRAME_BORDER_SIZE_SELECTED, KEYFRAME_WIDTH,
     KEY_INTERPOLATION_MODE_ORDER, MAX_VISIBLE_KEYFRAMES, MIN_SPACE_BETWEEN_KEYS,
-    SUMMARY_KEYFRAME_WIDTH, SUMMARY_TRACK_HEIGHT, TICK_FREQUENCY, TRACK_HEIGHT,
+    SUMMARY_KEYFRAME_WIDTH, SUMMARY_TRACK_HEIGHT, TRACK_HEIGHT,
 };
 use crate::anim_editor::model::{
-    nearest_frame, nearest_tick, EasingStyle, KeyInterpolationMode, Keyframe, KeyframePatch,
+    nearest_frame, EasingStyle, KeyInterpolationMode, Keyframe, KeyframePatch,
     KeyframeValue, Tick, Track,
 };
 use crate::anim_editor::playback::{format_time, pause};

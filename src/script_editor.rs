@@ -783,6 +783,7 @@ impl MultilineIndex {
 /// Fine-grained Luau syntax highlighting tokenizer emitting all 16 [`Tok`] kinds
 /// (including `BoolNil`, `TypeKeyword`, `FunctionCall`, `MethodCall`, `Property`,
 /// `SelfVar`, `StringEscape`, `Bracket`, and `TypeAnnotation`).
+#[cfg(test)]
 fn tokenize_highlight(src: &str) -> Vec<(std::ops::Range<usize>, Tok)> {
     tokenize_highlight_window(src, 0, src.len(), MultilineState::Normal)
 }

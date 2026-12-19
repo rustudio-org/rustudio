@@ -60,18 +60,6 @@ fn kind_name(k: u64) -> &'static str {
     }
 }
 
-fn kind_letter(k: u64) -> &'static str {
-    match k {
-        K_VERTEX => "v",
-        K_NORMAL => "n",
-        K_COLOR => "c",
-        K_UV => "u",
-        K_FACE => "f",
-        K_BONE => "b",
-        _ => "?",
-    }
-}
-
 pub fn mk(kind: u64, slot: usize, gen: u32) -> u64 {
     (((gen as u64 - 1) * 8 + kind) << 32) | (slot as u64 + 1)
 }
@@ -1285,7 +1273,7 @@ impl Mesh {
                 }
             }
         }
-        let mut own = |m: &mut Mesh, i: usize| -> (u64, u64, u64, u64) {
+        let own = |m: &mut Mesh, i: usize| -> (u64, u64, u64, u64) {
             let v = m.add_vertex(d.pos[i]);
             let n = m.normals.add(Normal { v: d.nrm[i], auto: false });
             let u = m.uvs.add(d.uv[i]);
@@ -1439,17 +1427,6 @@ fn ids_of(v: &Value) -> Vec<f64> {
     }
 }
 
-fn table_arg(v: &Value, name: &str, i: usize) -> mlua::Result<Table> {
-    match v {
-        Value::Table(t) => Ok(t.clone()),
-        Value::Nil => Err(rt_err(format!("Argument {i} missing or nil"))),
-        other => Err(rt_err(format!("Unable to cast {} to Array", lua_type_name(other)))).map_err(|e| {
-            let _ = name;
-            e
-        }),
-    }
-}
-
 fn lua_type_name(v: &Value) -> &'static str {
     match v {
         Value::Number(_) | Value::Integer(_) => "double",
@@ -1475,7 +1452,7 @@ fn none() -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
 }
 
-fn v3v(lua: &Lua, v: Vec3) -> mlua::Result<Value> {
+fn v3v(_lua: &Lua, v: Vec3) -> mlua::Result<Value> {
     Ok(LVector3(v).into_value())
 }
 

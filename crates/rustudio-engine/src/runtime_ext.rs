@@ -1514,7 +1514,7 @@ fn refs_in(v: &Value) -> Vec<Ref> {
     }
 }
 
-fn vec3_value(lua: &Lua, v: Vec3) -> mlua::Result<Value> {
+fn vec3_value(_lua: &Lua, v: Vec3) -> mlua::Result<Value> {
     Ok(LVector3(v).into_value())
 }
 
@@ -1861,8 +1861,6 @@ struct QueryCache {
     queued_at: Vec<(u32, u32)>,
     /// The current sync (`queued_at`).
     stamp: u32,
-    /// Reusable scratch buffer for grid cell lookups in rays & overlaps.
-    scratch_refs: Vec<(Ref, u32)>,
     /// Per-query dedup stamp (parallel to `parts`) for overlap queries.
     seen_at: Vec<u32>,
     seen_stamp: u32,
@@ -1927,14 +1925,6 @@ impl QueryCache {
         p
     }
 
-    /// The listed part `r`, found at `hint` in `parts` when it is still
-    /// there (the grid's cells keep each part's index), else by `index`.
-    fn part(&self, r: Ref, hint: u32) -> Option<&QPart> {
-        match self.parts.get(hint as usize) {
-            Some(p) if p.r == r => Some(p),
-            _ => self.index.get(&r).and_then(|i| self.parts.get(*i)),
-        }
-    }
 }
 
 /// Exact Roblox 8-level hierarchical spatial hash grid for WorldRoot queries
@@ -2188,12 +2178,6 @@ impl QueryGrid {
             }
         }
         self.counts[f.level as usize] = self.counts[f.level as usize].saturating_sub(1);
-    }
-
-    fn remove_many(&mut self, rs: &rustc_hash::FxHashSet<Ref>) {
-        for &r in rs {
-            self.remove(r);
-        }
     }
 
     fn update(&mut self, p: &QPart, at: usize) {
@@ -3080,6 +3064,7 @@ impl FilterRefs {
         }
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         match self {
             FilterRefs::Small(_, n) => *n as usize,
@@ -4206,7 +4191,7 @@ pub(crate) fn nav_world(lua: &Lua, lo: Vec3, hi: Vec3) -> mlua::Result<crate::ru
     let voxels = Some(terrain_state(lua)?.map(|(_, v, (blo, bhi))| {
         let cell = |x: f32, up: bool| {
             let c = x / rustudio_core::terrain::VOXEL;
-            (if up { c.round() as i32 - 1 } else { c.round() as i32 })
+            if up { c.round() as i32 - 1 } else { c.round() as i32 }
         };
         let b = (
             [cell(blo.x, false), cell(blo.y, false), cell(blo.z, false)],
@@ -5338,46 +5323,6 @@ fn json_number(n: f64, out: &mut String) {
     json::write_json_number(n, out);
 }
 
-/// JavaScript's Number#toString (ECMA-262 Number::toString, radix 10) with
-/// the shortest round-trip digits; Studio leaves out the `+` of a positive
-/// exponent (`1e21`, not `1e+21`).
-pub(crate) fn js_number(n: f64) -> String {
-    if n == 0.0 {
-        return if n.is_sign_negative() { "-0".into() } else { "0".into() };
-    }
-    let sci = format!("{:e}", n.abs()); // shortest digits: "d.ddde±x"
-    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let digits: String = mant.chars().filter(|c| *c != '.').collect();
-    let k = digits.len() as i32;
-    let e: i32 = exp.parse().unwrap_or(0);
-    let nexp = e + 1; // value = 0.digits × 10^nexp
-    let mut s = String::new();
-    if n < 0.0 {
-        s.push('-');
-    }
-    if k <= nexp && nexp <= 21 {
-        s.push_str(&digits);
-        s.extend(std::iter::repeat('0').take((nexp - k) as usize));
-    } else if 0 < nexp && nexp <= 21 {
-        s.push_str(&digits[..nexp as usize]);
-        s.push('.');
-        s.push_str(&digits[nexp as usize..]);
-    } else if -6 < nexp && nexp <= 0 {
-        s.push_str("0.");
-        s.extend(std::iter::repeat('0').take((-nexp) as usize));
-        s.push_str(&digits);
-    } else {
-        s.push_str(&digits[..1]);
-        if k > 1 {
-            s.push('.');
-            s.push_str(&digits[1..]);
-        }
-        s.push('e');
-        s.push_str(&(nexp - 1).to_string());
-    }
-    s
-}
-
 fn json_string(s: &[u8], out: &mut String) -> mlua::Result<()> {
     let text = std::str::from_utf8(s).map_err(|_| rt_err("Can't convert to JSON"))?;
     out.push('"');
@@ -5954,6 +5899,7 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(test)]
 enum LoadedAssetBytes {
     Model(Vec<u8>),
     Fbx(Vec<u8>),
@@ -5966,6 +5912,7 @@ enum LoadedAssetBytes {
 /// skip `.fbx` / `.png` source files first so Roblox's converted `.rbxm` (with
 /// real `rbxassetid://<meshId>` sub-meshes) is fetched when signed in, falling
 /// back to the ledger's `.fbx` only when offline or refused by Roblox.
+#[cfg(test)]
 fn resolve_load_asset_bytes<F>(
     id: u64,
     local_only: Option<&[u8]>,
@@ -6002,70 +5949,6 @@ where
     Err(format!(
         "Asset {id} isn't available: not in the local asset store, upload ledger or cache, and Roblox refused it to this session ({why})"
     ))
-}
-
-/// InsertService:LoadAsset: a Model holding the asset's instances, from the
-/// local asset store (the offline Studio's ~/.local/share/rustudio/assets) or the asset cache.
-fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
-    let local_only = rustudio_core::assets::local_only_asset_path(id)
-        .and_then(|p| std::fs::read(p).ok());
-    let ledger = rustudio_core::assets::upload_ledger_path(id)
-        .and_then(|p| std::fs::read(p).ok());
-    let cache_file = std::fs::read(
-        rustudio_core::assets::cache_dir().join(format!("assets/{id}_vlatest.bin")),
-    )
-    .ok();
-    // Signed in, a model not on disk is downloaded (LoadAsset yields in
-    // Roblox; here it waits for the download), once per id per run.
-    static FAILED: std::sync::Mutex<Option<HashMap<u64, String>>> = std::sync::Mutex::new(None);
-    let mut fetched = || -> Result<Vec<u8>, String> {
-        let signed_in = rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(2));
-        {
-            let mut f = FAILED.lock().map_err(|_| "lock poisoned".to_string())?;
-            let map = f.get_or_insert_with(Default::default);
-            if let Some(e) = map.get(&id) {
-                return Err(e.clone());
-            }
-        }
-        let res = if signed_in {
-            rustudio_core::assets::remote_cached(id)
-        } else {
-            rustudio_core::assets::public_cached(id)
-                .or_else(|_| rustudio_core::assets::remote_cached(id))
-        };
-        match res {
-            Ok(b) => Ok((*b).clone()),
-            Err(e) => {
-                if let Ok(mut f) = FAILED.lock() {
-                    f.get_or_insert_with(Default::default).insert(id, e.clone());
-                }
-                Err(e)
-            }
-        }
-    };
-    let loaded = resolve_load_asset_bytes(
-        id,
-        local_only.as_deref(),
-        ledger.as_deref(),
-        cache_file.as_deref(),
-        || crate::runtime::outside_budget(lua, &mut fetched),
-    )
-    .map_err(rt_err)?;
-    let bytes = match loaded {
-        LoadedAssetBytes::Fbx(b) => return load_fbx(lua, id, &b),
-        LoadedAssetBytes::Model(b) => b,
-    };
-    let mut tmp = Document::decode(&bytes)
-        .map_err(|e| rt_err(format!("Asset {id} couldn't be read: {e}")))?;
-    let mut w = world(lua)?;
-    let model = w.dm().dom.insert(
-        Ref::none(),
-        InstanceBuilder::new("Model").with_name("Model"),
-    );
-    for c in tmp.root().children().to_vec() {
-        tmp.transfer(c, &mut w.dm().dom, model);
-    }
-    Ok(model)
 }
 
 /// Maps an Enum.AssetType name to `(Enum.AccessoryType name, is_layered)`.
@@ -9209,7 +9092,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         ("Camera", "HeadLocked") => stored_or(lua, r, key, |_| Ok(Value::Boolean(true))),
         ("Terrain", "Decoration") => stored_or(lua, r, key, |_| Ok(Value::Boolean(false))),
         ("Terrain", "GrassLength") => stored_or(lua, r, key, |_| Ok(Value::Number(0.7))),
-        ("Humanoid", "MoveDirection") => stored_or(lua, r, key, |l| {
+        ("Humanoid", "MoveDirection") => stored_or(lua, r, key, |_l| {
             Ok(LVector3(Vec3::ZERO).into_value())
         }),
         // RootPart and the deprecated Torso share one getter in Studio
@@ -9262,7 +9145,6 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             let d = w.d();
             let v = |k: &str| rustudio_render::scene::vec3_of(d.prop(r, k)).filter(|v| v.max_element() > 0.0);
             let s = v("MeshSize").or_else(|| v("InitialSize")).unwrap_or(Vec3::ZERO);
-            drop(d);
             drop(w);
             Ok(Some(vec3_value(lua, s)?))
         }
@@ -9325,7 +9207,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         ("Workspace", "DistributedGameTime") => {
             Ok(Some(Value::Number(world(lua)?.distributed_game_time)))
         }
-        ("Humanoid", "CameraOffset") => stored_or(lua, r, key, |l| {
+        ("Humanoid", "CameraOffset") => stored_or(lua, r, key, |_l| {
             Ok(LVector3(Vec3::ZERO).into_value())
         }),
         ("Humanoid", "SeatPart") => stored_or(lua, r, key, |_| Ok(Value::Nil)),
@@ -9733,7 +9615,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         return stored_or(lua, r, key, |_| Ok(Value::Boolean(false)));
     }
     if class == "Humanoid" && matches!(key, "WalkToPoint" | "TargetPoint") {
-        return stored_or(lua, r, key, |l| {
+        return stored_or(lua, r, key, |_l| {
             Ok(LVector3(Vec3::ZERO).into_value())
         });
     }
@@ -10493,7 +10375,7 @@ pub(crate) fn cast_bytes_param(lua: &Lua, value: &Value, arg_idx: usize, warn_no
             _ => lua
                 .globals()
                 .get::<Function>("tostring")?
-                .call::<mlua::String>(other.clone())
+                .call::<mlua::LuaString>(other.clone())
                 .map(|s| s.as_bytes().to_vec())
                 .unwrap_or_default(),
         },

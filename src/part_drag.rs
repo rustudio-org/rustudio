@@ -724,6 +724,7 @@ impl FreeDrag {
 
     /// The surface under `ray`: the nearest hit (point, normal, solid), else
     /// the last surface's plane extended. None: nothing to drag onto.
+    #[cfg(test)]
     pub fn surface(&self, ray: &Ray, hit: Option<(Vec3, Vec3, Solid)>) -> Option<Surf> {
         self.surface_hit(ray, hit.map(|(p, n, s)| DragHit::Solid(p, n, s)))
     }
@@ -777,12 +778,14 @@ impl FreeDrag {
     /// DragHelper.getDragTargetNew: the transform that carries the selection
     /// from where it started to rest on the surface under the mouse
     /// (`mainCFrame * basis⁻¹`).
+    #[cfg(test)]
     pub fn target(&mut self, surface: Surf, opts: DragOpts) -> Xform {
         self.target_with_snaps(surface, opts).0
     }
 
     /// Same as [`Self::target`], also returning any active Freeform soft-snap
     /// alignment segments in world space (`TargetSoftSnapView`).
+    #[cfg(test)]
     pub fn target_with_snaps(&mut self, surface: Surf, opts: DragOpts) -> (Xform, Vec<(Vec3, Vec3)>) {
         let (pivot_old, pivot_new, trot, snap_lines) = self.target_with_snaps_rel(surface, opts);
         (Xform { pos: pivot_new - trot * pivot_old, rot: trot }, snap_lines)
@@ -945,6 +948,7 @@ enum FaceTouch {
 /// along its normal. Returns (C0, C1) for a Weld from `moved` to `other`;
 /// None when no face pair touches or the shapes can't be joined (balls
 /// never join; cylinders only on their flat ends).
+#[cfg(test)]
 pub(crate) fn joint_between(moved: &Solid, other: &Solid) -> Option<(Xform, Xform)> {
     match touch_between_faces(moved, other) {
         Some(FaceTouch::Valid { c0, c1, .. }) => Some((c0, c1)),
@@ -1132,6 +1136,7 @@ fn ray_terrain_tris(
 }
 
 /// Raycast solid (non-water) terrain triangles up to `max_t`.
+#[cfg(test)]
 pub(crate) fn ray_terrain_surface(
     v: &rustudio_core::terrain::Voxels,
     ray: &Ray,

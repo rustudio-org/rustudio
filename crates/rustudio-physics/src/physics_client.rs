@@ -386,10 +386,6 @@ impl ClientSim {
         self.physics.as_ref()
     }
 
-    pub(super) fn physics_mut(&mut self) -> Option<&mut Physics> {
-        self.physics.as_mut()
-    }
-
     /// Whether this world has bodies of its own to step.
     /// Takes `parts` out of this world (`on`) or puts them back.
     pub fn hold(&mut self, parts: &[Ref], on: bool) {

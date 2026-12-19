@@ -427,11 +427,6 @@ fn material_variant_from_ref(doc: &Document, v: Ref) -> Option<(String, f32)> {
     Some((map, variant_studs(doc, v)))
 }
 
-fn material_variant(doc: &Document, part: Ref, material: u32) -> Option<(String, f32)> {
-    let v = material_variant_ref(doc, part, material)?;
-    material_variant_from_ref(doc, v)
-}
-
 fn variant_studs(doc: &Document, v: Ref) -> f32 {
     f32_of(doc.prop(v, "StudsPerTile")).unwrap_or(10.0).max(0.01)
 }
@@ -453,11 +448,6 @@ fn material_variant_pack_from_ref(doc: &Document, v: Ref) -> Option<(u64, f32)> 
         ..Default::default()
     };
     Some((rustudio_core::texture_pack::register_terrain_variant(pack), variant_studs(doc, v)))
-}
-
-fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u64, f32)> {
-    let v = material_variant_ref(doc, part, material)?;
-    material_variant_pack_from_ref(doc, v)
 }
 
 fn material_variant_ref(doc: &Document, part: Ref, material: u32) -> Option<Ref> {

@@ -15414,6 +15414,7 @@ impl MeshBuilder {
 }
 
 /// Selection uses the same tessellation and size transform as the visible ball.
+#[cfg(test)]
 pub(crate) fn ball_outline_points() -> impl Iterator<Item = Vec3> {
     (0..=10).flat_map(|i| (0..24).map(move |j| {
         let th = std::f32::consts::PI * i as f32 / 10.0;

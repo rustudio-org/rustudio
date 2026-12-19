@@ -1506,7 +1506,7 @@ mod tests {
         "#;
         assert_eq!(game.run_luau(Side::Server, setup), None);
         let ctx = egui::Context::default();
-        let mut tick = |game: &mut Game, n: usize| {
+        let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
                 game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
             }

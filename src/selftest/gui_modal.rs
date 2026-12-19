@@ -52,7 +52,7 @@ impl SelfTest {
     pub(super) fn tick_gui_modal(&mut self, f: u64, ed: &mut Editor) -> bool {
         let t = f.saturating_sub(self.gmodal.started);
         let vp = ed.game.viewport_rect;
-        let mut run = |this: &mut Self, ed: &mut Editor, src: &str| {
+        let run = |this: &mut Self, ed: &mut Editor, src: &str| {
             if let Some(e) = ed.game.run_luau(Side::Client, src) {
                 this.gmodal.ok = false;
                 this.gmodal.notes.push(format!("script: {e}"));

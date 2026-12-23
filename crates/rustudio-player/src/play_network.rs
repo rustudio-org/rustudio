@@ -545,10 +545,15 @@ impl HostClockSync {
             let s_gain = if clamped_step > self.host_step_s { 0.35 } else { 0.02 };
             self.host_step_s += (clamped_step - self.host_step_s) * s_gain;
         }
-        let step_floor = self.min_delay_s.max(self.host_step_s * 1.15);
         let max_delay = self
             .max_delay_s
             .max((self.host_step_s * 1.35).min(Self::SLOW_HOST_MAX_DELAY_S));
+        // A host slower than ~10 Hz wants a floor above the ceiling, which
+        // would make the `clamp` below panic.
+        let step_floor = self
+            .min_delay_s
+            .max(self.host_step_s * 1.15)
+            .min(max_delay);
 
         // Upper-envelope tracking: fresher (lower-latency) arrivals have a
         // larger `host_time - local_s`, so follow upward promptly and drift
@@ -6602,6 +6607,18 @@ mod parallel_solo_parity_tests {
         }
         assert!(measured > 50);
         assert_eq!(freezes, 0, "sub-60 Hz host must not freeze between ticks");
+    }
+
+    #[test]
+    fn host_clock_survives_a_host_slower_than_the_delay_ceiling() {
+        let origin = Instant::now();
+        let mut clock = HostClockSync::new_at(origin, true);
+        for tick in 1..=30 {
+            let t = tick as f64 * 0.11; // ~9 Hz host: a hitching place
+            clock.observe(t, origin + Duration::from_secs_f64(t));
+        }
+        assert!(clock.host_step_s * 1.15 > HostClockSync::SLOW_HOST_MAX_DELAY_S);
+        assert!(clock.interp_delay_s <= HostClockSync::SLOW_HOST_MAX_DELAY_S);
     }
 
     #[test]

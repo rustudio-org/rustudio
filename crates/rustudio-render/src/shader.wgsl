@@ -3067,7 +3067,7 @@ fn water_reflection(rel: vec3<f32>, ray: vec3<f32>, env: vec3<f32>, view_d: f32,
 fn fs_water(in: WaterOut) -> @location(0) vec4<f32> {
     let px = in.clip.xy;
     let max_px = vec2<i32>(wp.view.xy) - vec2<i32>(1);
-    let view_d = 1.0 / in.clip.w;
+    let view_d = in.clip.w;
     // Test the opaque scene snapshot before writing the water depth.
     let scene_d0 = water_scene_depth(px, max_px);
     if (scene_d0 < view_d - 0.05) {

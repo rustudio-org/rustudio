@@ -13,7 +13,7 @@ use crate::addons::host::EditorCursorStyle;
 use crate::app::Editor;
 
 pub mod analysis;
-mod autocomplete;
+pub(crate) mod autocomplete;
 pub mod code_assist;
 pub mod color_swatches;
 pub mod decor;

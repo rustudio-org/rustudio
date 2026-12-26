@@ -379,10 +379,11 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
     }
     // `{|}` / `function()|end`: the closer goes one line further down.
     let rest = &text[at..le];
-    let split = {
+    let lead_frame = {
         let mut stack = scan(text, at);
-        leading_closers(&mut stack, rest).is_some_and(|f| f.line == ls)
+        leading_closers(&mut stack, rest)
     };
+    let split = lead_frame.is_some_and(|f| f.line == ls);
     let mut probe = String::with_capacity(text.len() + 2);
     probe.push_str(&text[..at]);
     probe.push_str(nl);
@@ -396,19 +397,52 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
     let mut insert = format!("{nl}{indent}");
     let cursor_in_insert = insert.len();
     if split {
+        // `Connect(function()|)`: the split moves the `)` down, but the
+        // function block still needs its `end` before it. Decide that
+        // first so the outer indent is probed for the `end)` line.
+        let closer = if cfg.auto_close_blocks {
+            super::edit_ops::auto_close_block_keyword(text, at)
+        } else {
+            None
+        };
         let mut probe2 = String::with_capacity(text.len() + 2 * nl.len() + indent.len());
         probe2.push_str(&text[..at]);
         probe2.push_str(nl);
         probe2.push_str(&indent);
         probe2.push_str(nl);
         let ls2 = probe2.len();
+        if let Some(kw) = closer {
+            probe2.push_str(kw);
+        }
         probe2.push_str(&text[at..]);
-        let outer = indent_for_line(&probe2, ls2, cfg).unwrap_or_default();
+        // The split line lines up with the line that opened the outermost
+        // frame it closes (`end)` under `Connect(`, at the statement's own
+        // indent); counting leftover same-line frames would indent it once
+        // per opener still open on that line.
+        let outer = if cfg.rule == Rule::Off {
+            String::new()
+        } else {
+            let content = ls2 + leading_ws(&probe2, ls2).len();
+            let mut st = scan(&probe2, ls2);
+            match leading_closers(&mut st, &probe2[content..line_end(&probe2, ls2)]) {
+                Some(f) => leading_ws(&probe2, f.line).to_string(),
+                None => indent_for_line(&probe2, ls2, cfg).unwrap_or_default(),
+            }
+        };
         insert.push_str(nl);
         insert.push_str(&outer);
-    } else if cfg.auto_close_blocks && rest.trim().is_empty() {
+        if let Some(kw) = closer {
+            insert.push_str(kw);
+        }
+    } else if cfg.auto_close_blocks
+        && (rest.trim().is_empty()
+            || rest.chars().all(|c| matches!(c, ')' | ']' | '}' | ',' | ' ' | '\t')))
+    {
         if let Some(closer) = super::edit_ops::auto_close_block_keyword(text, at) {
-            let outer = leading_ws(text, ls).to_string();
+            let outer = lead_frame.map_or_else(
+                || leading_ws(text, ls).to_string(),
+                |f| leading_ws(text, f.line).to_string(),
+            );
             insert.push_str(nl);
             insert.push_str(&outer);
             insert.push_str(closer);
@@ -1015,13 +1049,36 @@ mod tests {
             "function f()\n\tfor i, g in pairs(workspace:GetChildren()) do\n\t\t|\n\tend\n\tif a then\n\t\tif b then\n\t\t\tx()\n\t\tend\n\tend\nend"
         );
         // Multiline condition ending with `and` or trailing comment does not auto-append `then`.
+        assert_eq!(press_enter("if a and|", &auto), "if a and\n|");
+        assert_eq!(press_enter("if a -- note|", &auto), "if a -- note\n|");
+    }
+
+    #[test]
+    fn enter_inserts_end_before_existing_closing_paren() {
+        let auto = Cfg { auto_close_blocks: true, ..ABS };
+        // The reported case: bracket auto-close already put the `)` after
+        // the cursor; Enter must add `end` before it, not just split it down.
         assert_eq!(
-            press_enter("if a and|", &auto),
-            "if a and\n|"
+            press_enter("foo:Connect(function()|)", &auto),
+            "foo:Connect(function()\n\t|\nend)"
         );
+        // An `end` already after the cursor is moved down, not duplicated.
         assert_eq!(
-            press_enter("if a -- note|", &auto),
-            "if a -- note\n|"
+            press_enter("foo:Connect(function()|end)", &auto),
+            "foo:Connect(function()\n\t|\nend)"
+        );
+        // The call opened on an earlier line: `end` aligns with its line.
+        assert_eq!(
+            press_enter("foo:Connect(\n\tfunction()|)", &auto),
+            "foo:Connect(\n\tfunction()\n\t\t|\nend)"
+        );
+        // Braces get no spurious `end`.
+        assert_eq!(press_enter("local t = {|}", &auto), "local t = {\n\t|\n}");
+        // With auto-close off, the `)` splits down alone (now at the
+        // statement's indent like the `end)` line above).
+        assert_eq!(
+            press_enter("foo:Connect(function()|)", &ABS),
+            "foo:Connect(function()\n\t|\n)"
         );
     }
 }

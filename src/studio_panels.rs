@@ -209,6 +209,19 @@ fn category_of(class: &str) -> String {
 /// category and name. Only classes the Insert Object list can make are
 /// returned.
 pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
+    // Curated first: the classes Studio's "+" menu puts under these parents
+    // even though Studio's ReflectionMetadata gives them no PreferredParent
+    // at all (measured: Script, ModuleScript, Folder, RemoteEvent, … name
+    // no parent, and no class prefers ServerScriptService or
+    // ReplicatedStorage for them). Based on Creator Hub's script-location
+    // guidance (ServerScriptService: Script/ModuleScript/Folder;
+    // ReplicatedStorage: remotes/modules) — an estimate of Studio's list,
+    // and the only recommendations when ReflectionMetadata.xml is absent.
+    let mut out: Vec<&'static str> = fallback_preferred_children(parent_class)
+        .iter()
+        .copied()
+        .filter(|c| rustudio_core::doc::is_creatable(c))
+        .collect();
     let mut exact = Vec::new();
     let mut inherited = Vec::new();
     for (class, meta) in class_meta() {
@@ -239,8 +252,105 @@ pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
     let key = |c: &&'static str| (category_of(c), c.to_string());
     exact.sort_by_key(key);
     inherited.sort_by_key(key);
-    exact.extend(inherited);
-    exact
+    for c in exact.into_iter().chain(inherited) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The classes Studio's "+" menu recommends under well-known parents that
+/// ReflectionMetadata's PreferredParent(s) don't cover (see
+/// `recommended_children`), most-inserted first. Estimate from Creator
+/// Hub's documented patterns — a LocalScript parented to a button scripts
+/// its Activated event (docs/ui/buttons), a Tool takes a Handle part plus
+/// a Script/LocalScript and Sounds, lights/particles/decals/prompts go on
+/// parts (61 classes prefer BasePart in ReflectionMetadata) — and common
+/// Studio use per container.
+fn fallback_preferred_children(parent_class: &str) -> &'static [&'static str] {
+    // Buttons: script the button first (LocalScript), then the sound and
+    // the UI modifiers people add to buttons.
+    if parent_class == "TextButton" {
+        return &[
+            "LocalScript", "Sound", "UITextSizeConstraint", "UICorner", "UIPadding",
+            "UIGradient", "UIStroke",
+        ];
+    }
+    if rustudio_core::doc::is_a(parent_class, "GuiButton") {
+        return &["LocalScript", "Sound", "UICorner", "UIPadding", "UIGradient", "UIStroke"];
+    }
+    match parent_class {
+        "ServerScriptService" => &["Script", "ModuleScript", "Folder"],
+        "ServerStorage" => &["Folder", "ModuleScript", "Model"],
+        "ReplicatedStorage" => &[
+            "RemoteEvent", "RemoteFunction", "ModuleScript", "Folder",
+            "UnreliableRemoteEvent", "BindableEvent", "BindableFunction", "Script",
+        ],
+        "ReplicatedFirst" => &["LocalScript", "Folder", "ModuleScript", "ScreenGui"],
+        "StarterGui" => &["ScreenGui", "BillboardGui", "SurfaceGui", "Folder", "LocalScript"],
+        "StarterPack" => &["Tool", "Folder"],
+        "StarterPlayer" => &["Folder", "LocalScript", "ModuleScript"],
+        "StarterCharacterScripts" | "StarterPlayerScripts" => {
+            &["LocalScript", "Folder", "ModuleScript"]
+        }
+        "Workspace" => &["Part", "MeshPart", "Model", "Folder"],
+        "Lighting" => &[
+            "Atmosphere", "Sky", "Clouds", "SunRaysEffect", "BloomEffect",
+            "BlurEffect", "ColorCorrectionEffect", "DepthOfFieldEffect",
+        ],
+        "Teams" => &["Team", "Folder"],
+        "SoundService" => &["Sound", "SoundGroup", "Folder"],
+        "Model" => &[
+            "Folder", "Script", "ModuleScript", "Part", "MeshPart", "Sound", "Attachment",
+        ],
+        "Folder" => &["Folder", "Script", "ModuleScript", "LocalScript"],
+        "Actor" => &["Script", "LocalScript", "ModuleScript", "Folder"],
+        "TextLabel" | "TextBox" => &[
+            "LocalScript", "UITextSizeConstraint", "UIPadding", "UICorner",
+            "UIGradient", "UIStroke",
+        ],
+        "ScrollingFrame" => &[
+            "LocalScript", "UIListLayout", "UIPadding", "UICorner", "UIGradient", "UIStroke",
+        ],
+        // ScreenGui's own recommendations mostly come from metadata; the
+        // LocalScript that scripts the Gui (Creator Hub button pattern) is
+        // the one class metadata never names here.
+        "ScreenGui" => &["LocalScript"],
+        "BillboardGui" | "SurfaceGui" => &["TextLabel", "Frame", "ImageLabel", "LocalScript"],
+        "PlayerGui" => &["ScreenGui", "BillboardGui", "SurfaceGui", "Folder", "LocalScript"],
+        "Backpack" => &["Tool", "Folder", "LocalScript"],
+        "StarterGear" => &["Tool", "Folder"],
+        "Tool" => &["MeshPart", "Part", "LocalScript", "Script", "Sound", "Folder"],
+        "Humanoid" => &["Script", "LocalScript", "Sound", "Folder"],
+        "Camera" => &["Script", "LocalScript"],
+        "Sound" => &[
+            "EqualizerSoundEffect", "CompressorSoundEffect", "ReverbSoundEffect",
+            "DistortionSoundEffect", "EchoSoundEffect", "ChorusSoundEffect",
+            "PitchShiftSoundEffect", "TremoloSoundEffect", "FlangeSoundEffect",
+        ],
+        "Configuration" => &[
+            "IntValue", "NumberValue", "StringValue", "BoolValue", "ObjectValue",
+            "Folder", "ModuleScript",
+        ],
+        "Attachment" => &[
+            "ProximityPrompt", "ParticleEmitter", "PointLight", "SpotLight", "Sound",
+            "Beam", "Trail",
+        ],
+        _ => {
+            if rustudio_core::doc::is_a(parent_class, "GuiObject") {
+                &["LocalScript", "UICorner", "UIPadding", "UIGradient", "UIStroke", "UIListLayout"]
+            } else if rustudio_core::doc::is_a(parent_class, "BasePart") {
+                &[
+                    "Decal", "Sound", "ParticleEmitter", "PointLight", "Attachment",
+                    "WeldConstraint", "ClickDetector", "ProximityPrompt", "Texture",
+                    "Fire", "Smoke", "Sparkles", "SpotLight", "SurfaceLight", "Beam", "Trail",
+                ]
+            } else {
+                &[]
+            }
+        }
+    }
 }
 
 /// One class row in the Insert Object list: icon, name, hover highlight.
@@ -691,6 +801,84 @@ mod tests {
 
         // No duplicates, and the list only names classes Insert Object can make.
         for (parent, list) in [("ScreenGui", &gui), ("Workspace", &workspace)] {
+            let mut unique = list.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), list.len(), "{parent} has a duplicate recommendation");
+            for class in list {
+                assert!(rustudio_core::doc::is_creatable(class), "{class} is recommended but not creatable");
+            }
+        }
+    }
+
+    /// Studio's "+" menu also recommends the classes each container is for
+    /// (ServerScriptService: Script/ModuleScript/Folder, ReplicatedStorage:
+    /// remotes), which ReflectionMetadata's PreferredParent doesn't express
+    /// — these come from the curated fallback and must work with no Studio
+    /// metadata present.
+    #[test]
+    fn recommended_children_fallback_for_services() {
+        let at = |list: &[&str], c: &str| list.iter().position(|x| *x == c).unwrap_or(usize::MAX);
+        let sss = super::recommended_children("ServerScriptService");
+        assert!(sss.contains(&"Script"), "ServerScriptService should recommend Script: {sss:?}");
+        assert!(sss.contains(&"ModuleScript"), "ServerScriptService should recommend ModuleScript: {sss:?}");
+        assert!(sss.contains(&"Folder"), "ServerScriptService should recommend Folder: {sss:?}");
+        assert!(
+            at(&sss, "Script") < at(&sss, "ModuleScript") && at(&sss, "ModuleScript") < at(&sss, "Folder"),
+            "ServerScriptService order should be Script, ModuleScript, Folder: {sss:?}"
+        );
+        let rs = super::recommended_children("ReplicatedStorage");
+        assert_eq!(rs.first(), Some(&"RemoteEvent"), "ReplicatedStorage should lead with RemoteEvent: {rs:?}");
+        for class in ["RemoteFunction", "ModuleScript", "Folder"] {
+            assert!(rs.contains(&class), "ReplicatedStorage should recommend {class}: {rs:?}");
+        }
+        let pack = super::recommended_children("StarterPack");
+        assert!(pack.contains(&"Tool"), "StarterPack should recommend Tool: {pack:?}");
+        for (parent, list) in [("ServerScriptService", &sss), ("ReplicatedStorage", &rs)] {
+            let mut unique = list.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), list.len(), "{parent} has a duplicate recommendation");
+            for class in list {
+                assert!(rustudio_core::doc::is_creatable(class), "{class} is recommended but not creatable");
+            }
+        }
+    }
+
+    /// Buttons script with a LocalScript (Creator Hub's button pattern),
+    /// parts take decals/sounds/particles/lights/joints/prompts, a Tool
+    /// takes its Handle and scripts, a Sound takes its effects — none of
+    /// which ReflectionMetadata's PreferredParent expresses for the
+    /// scripting classes.
+    #[test]
+    fn recommended_children_fallback_for_gui_and_parts() {
+        for button in ["TextButton", "ImageButton"] {
+            let list = super::recommended_children(button);
+            assert_eq!(list.first(), Some(&"LocalScript"), "{button} should lead with LocalScript: {list:?}");
+            assert!(list.contains(&"UICorner"), "{button} should recommend UICorner: {list:?}");
+        }
+        let text_button = super::recommended_children("TextButton");
+        assert!(text_button.contains(&"UITextSizeConstraint"), "TextButton should recommend UITextSizeConstraint: {text_button:?}");
+        let frame = super::recommended_children("Frame");
+        assert_eq!(frame.first(), Some(&"LocalScript"), "Frame should lead with LocalScript: {frame:?}");
+        assert!(frame.contains(&"UIListLayout"), "Frame should recommend UIListLayout: {frame:?}");
+        let part = super::recommended_children("Part");
+        for class in ["Decal", "ParticleEmitter", "PointLight", "WeldConstraint", "ProximityPrompt", "Sound"] {
+            assert!(part.contains(&class), "Part should recommend {class}: {part:?}");
+        }
+        assert!(
+            part.iter().position(|x| *x == "Decal").unwrap() < part.iter().position(|x| *x == "ParticleEmitter").unwrap(),
+            "Part order should put Decal before ParticleEmitter: {part:?}"
+        );
+        let tool = super::recommended_children("Tool");
+        for class in ["MeshPart", "LocalScript", "Script", "Sound"] {
+            assert!(tool.contains(&class), "Tool should recommend {class}: {tool:?}");
+        }
+        let sound = super::recommended_children("Sound");
+        for class in ["EqualizerSoundEffect", "CompressorSoundEffect"] {
+            assert!(sound.contains(&class), "Sound should recommend {class}: {sound:?}");
+        }
+        for (parent, list) in [("TextButton", &text_button), ("Part", &part), ("Tool", &tool)] {
             let mut unique = list.clone();
             unique.sort_unstable();
             unique.dedup();

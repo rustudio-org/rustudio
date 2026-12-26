@@ -2221,6 +2221,28 @@ fn in_dead_character(d: &Document, r: Ref) -> bool {
 
 // ------------------------------------------------------------------ hooks
 
+/// `Workspace:CalculateJumpHeight(gravity, jumpPower)` (RobloxScriptSecurity):
+/// the apex of a jump leaving at JumpPower × `mech::JUMP_TAKEOFF_FACTOR`
+/// (Studio's 1.06 take-off factor, also what the Humanoid's own jump uses).
+/// Measured in Studio: CalculateJumpHeight(196.2, 50) = 7.1585116386414,
+/// which is exactly 53² / (2 × 196.2).
+fn jump_height(gravity: f64, jump_power: f64) -> f64 {
+    let v = jump_power * rustudio_core::mech::JUMP_TAKEOFF_FACTOR as f64;
+    v * v / (2.0 * gravity)
+}
+
+/// `Workspace:CalculateJumpPower(gravity, jumpHeight)`: the inverse.
+fn jump_power_for_height(gravity: f64, jump_height: f64) -> f64 {
+    (2.0 * gravity * jump_height).sqrt() / rustudio_core::mech::JUMP_TAKEOFF_FACTOR as f64
+}
+
+/// `Workspace:CalculateJumpDistance(gravity, jumpPower, walkSpeed)`:
+/// horizontal distance at walkSpeed over the jump's full airtime
+/// (2 × take-off velocity / gravity).
+fn jump_distance(gravity: f64, jump_power: f64, walk_speed: f64) -> f64 {
+    walk_speed * 2.0 * jump_power * rustudio_core::mech::JUMP_TAKEOFF_FACTOR as f64 / gravity
+}
+
 pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
     let part = doc::is_a(class, "BasePart");
     Some(match name {
@@ -2231,6 +2253,28 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 with_graph(d, |g| eff_mass(d, g, this))
             };
             one(Value::Number(m as f64))
+        }
+        "CalculateJumpHeight" | "CalculateJumpPower" | "CalculateJumpDistance" if class == "Workspace" => {
+            (|| {
+                let num = |idx: usize| -> mlua::Result<f64> {
+                    match arg(args, idx) {
+                        Value::Number(n) => Ok(n),
+                        Value::Integer(n) => Ok(n as f64),
+                        Value::Nil => Err(missing(idx)),
+                        other => Err(rt_err(format!(
+                            "Unable to cast {} to double",
+                            crate::runtime::ext::cast_type_name(&other)
+                        ))),
+                    }
+                };
+                let gravity = num(1)?;
+                let out = match name {
+                    "CalculateJumpHeight" => jump_height(gravity, num(2)?),
+                    "CalculateJumpPower" => jump_power_for_height(gravity, num(2)?),
+                    _ => jump_distance(gravity, num(2)?, num(3)?),
+                };
+                one(Value::Number(out))
+            })()
         }
         "AngularAccelerationToTorque" | "TorqueToAngularAcceleration" if part => {
             (|| {
@@ -4422,6 +4466,18 @@ fn destroy(lua: &Lua, r: Ref) -> mlua::Result<()> {
 mod tests {
     use super::*;
     use crate::runtime::{RunMode, Runtime, World};
+
+    #[test]
+    fn calculate_jump_formulas_match_studio() {
+        // Measured in Studio: workspace:CalculateJumpHeight(196.2, 50) is
+        // 7.1585116386414 (= 53² / (2 × 196.2): JumpPower leaves at 1.06×).
+        assert!((jump_height(196.2, 50.0) - 7.1585116386414).abs() < 1e-9);
+        assert!((jump_power_for_height(196.2, 7.1585116386414) - 50.0).abs() < 1e-9);
+        // Distance: walkSpeed × airtime, airtime = 2 × 53 / 196.2.
+        assert!((jump_distance(196.2, 50.0, 16.0) - 16.0 * 2.0 * 53.0 / 196.2).abs() < 1e-9);
+        // Round trip at another gravity.
+        assert!((jump_power_for_height(50.0, jump_height(50.0, 30.0)) - 30.0).abs() < 1e-9);
+    }
 
     #[test]
     fn moving_a_joint_changes_member_order_and_the_anchored_root() {

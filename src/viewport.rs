@@ -2733,6 +2733,17 @@ impl Editor {
             && !over_ui_layer
             && resp.hovered()
             && notches != 0.0
+            && !ctrl
+            && !alt
+            && resp.hover_pos().is_some_and(|p| self.scroll_edit_gui(rect, p, notches, shift))
+        {
+            // A ScrollingFrame under the pointer took the wheel.
+            ctx.request_repaint();
+        } else if !context_menu_open
+            && !over_selector
+            && !over_ui_layer
+            && resp.hovered()
+            && notches != 0.0
             && !(exclusive_user_plugin && (ctrl || shift || alt))
         {
             if let Some(p) = resp.hover_pos() {

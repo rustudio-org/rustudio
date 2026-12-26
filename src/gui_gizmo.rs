@@ -1111,6 +1111,72 @@ impl Editor {
             .any(|p| p.running && p.name.eq_ignore_ascii_case(&target))
     }
 
+    /// Edit mode: the wheel over a StarterGui ScrollingFrame scrolls its canvas
+    /// (Shift scrolls sideways). Returns true if a frame took the wheel, so the
+    /// camera should not zoom.
+    pub(crate) fn scroll_edit_gui(&mut self, rect: Rect, p: Pos2, notches: f32, shift: bool) -> bool {
+        if self.game.is_playing() || !self.ui.show_gui || !self.starter_gui_shown() {
+            return false;
+        }
+        let at = CanvasMapper::from_editor(self, rect).to_canvas(p);
+        let doc = &self.game.doc;
+        let shown = |mut r: Ref| {
+            while let Some(inst) = doc.dom.get_by_ref(r) {
+                let off = |name| matches!(doc.prop(r, name), Some(Variant::Bool(false)));
+                if off("Visible") || (inst.class.as_str() == "ScreenGui" && off("Enabled")) {
+                    return false;
+                }
+                r = inst.parent();
+            }
+            true
+        };
+
+        // The smallest scrollable frame under the pointer is the innermost one.
+        let target = self
+            .game
+            .gui
+            .layout
+            .iter()
+            .filter_map(|(&r, &gb)| {
+                if doc.class_of(r).as_deref() != Some("ScrollingFrame")
+                    || !is_screen_gui_object(doc, r)
+                    || !point_in_box_canvas(gb, at)
+                    || !shown(r)
+                {
+                    return None;
+                }
+                let canvas = gb.canvas?;
+                let window = gb.window.unwrap_or(gb.size);
+                let max = [(canvas[0] - window[0]).max(0.0), (canvas[1] - window[1]).max(0.0)];
+                (max[0] > 0.0 || max[1] > 0.0).then_some((r, gb.size[0].abs() * gb.size[1].abs(), max))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((r, _, max)) = target else {
+            return false;
+        };
+
+        let mut pos = match doc.prop(r, "CanvasPosition") {
+            Some(Variant::Vector2(v)) => [v.x, v.y],
+            _ => [0.0, 0.0],
+        };
+        let axis = if (shift && max[0] > 0.0) || max[1] <= 0.0 { 0 } else { 1 };
+        let next = (pos[axis].clamp(0.0, max[axis]) - notches * rustudio_core::mech::GUI_SCROLL_PX_PER_NOTCH)
+            .clamp(0.0, max[axis]);
+        if next != pos[axis] {
+            pos[axis] = next;
+            self.game.doc.set_props(
+                "Scroll canvas",
+                vec![(
+                    r,
+                    ustr("CanvasPosition"),
+                    Variant::Vector2(RbxVec2::new(pos[0], pos[1])),
+                )],
+                Some(format!("canvas:{r:?}")),
+            );
+        }
+        true
+    }
+
     fn native_ui_editor_active(&self) -> bool {
         !self.game.is_playing()
             && !self.clean_view

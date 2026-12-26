@@ -25,6 +25,9 @@ use crate::plugin_host::native::{
 use rustudio_engine::theme;
 use crate::studio_settings as settings;
 
+use crate::script_editor::{autocomplete, code_assist, edit_ops};
+use rustudio_core::time::{Duration, Instant};
+
 /// Stable plugin id under [`crate::plugin_host::PluginHost`].
 pub const PLUGIN_ID: &str = "rustudio_CommandBar";
 /// Shell capability / ribbon action id owned by this plugin.
@@ -192,8 +195,16 @@ pub struct CommandBarPlugin {
     initialized: bool,
     /// Path to `command_bar.json` when persistence is active.
     state_path: Option<PathBuf>,
-    /// Cached `(font_name, size_bits, font_pack_rev, FontId)` for `CommandBarFont`.
-    cached_font: Option<(String, u32, u64, FontId)>,
+    /// Autocomplete dropdown state.
+    completion: autocomplete::State,
+    /// Inline AI suggestion (Code Assist) state.
+    assist: code_assist::BufferState,
+    assist_worker: code_assist::CodeAssistManager,
+    /// Signed-in Roblox account, supplied by the host each frame.
+    account_id: Option<u64>,
+    account_client: Option<rustudio_core::assets::SharedClient>,
+    /// Code Assist errors waiting for the host to log them.
+    assist_logs: Vec<String>,
 }
 
 impl Default for CommandBarPlugin {
@@ -211,43 +222,79 @@ impl Default for CommandBarPlugin {
             history_filter: String::new(),
             initialized: false,
             state_path: None,
-            cached_font: None,
+            completion: Default::default(),
+            assist: Default::default(),
+            assist_worker: Default::default(),
+            account_id: None,
+            account_client: None,
+            assist_logs: Vec::new(),
         }
     }
 }
 
 impl CommandBarPlugin {
-    fn command_font(&mut self, ctx: &egui::Context) -> FontId {
-        let size = settings::font_px("Studio", "CommandBarFont");
-        let Some(settings::Val::Font(name, _)) = settings::get("Studio", "CommandBarFont") else {
-            return FontId::monospace(size);
+    pub fn set_account(&mut self, id: Option<u64>, client: Option<rustudio_core::assets::SharedClient>) {
+        self.account_id = id;
+        self.account_client = client;
+    }
+
+    pub fn take_assist_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.assist_logs)
+    }
+
+    /// Tab / Shift+Tab indent and outdent, Alt+Up / Alt+Down move lines.
+    /// Returns true if one of them edited the text.
+    fn handle_edit_keys(&mut self, ctx: &egui::Context, id: egui::Id) -> bool {
+        use egui::text::{CCursor, CCursorRange};
+        use egui::Modifiers;
+
+        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+            return false;
         };
-        let size_bits = size.to_bits();
-        let font_rev = rustudio_engine::ti::font_pack_rev();
-        if let Some((ref cached_name, cached_size, cached_rev, ref cached_id)) = self.cached_font {
-            if cached_name == &name && cached_size == size_bits && cached_rev == font_rev {
-                return cached_id.clone();
-            }
+        let Some(range) = state.cursor.char_range() else {
+            return false;
+        };
+        // Modified keys first: `consume_key(NONE, ..)` also matches Shift / Alt.
+        let (up, down, outdent, tab) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::ALT, Key::ArrowUp),
+                i.consume_key(Modifiers::ALT, Key::ArrowDown),
+                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::NONE, Key::Tab),
+            )
+        });
+        if !(up || down || outdent || tab) {
+            return false;
         }
-        let family = if name.eq_ignore_ascii_case("fira mono")
-            || name.eq_ignore_ascii_case("monospace")
-        {
-            egui::FontFamily::Monospace
-        } else if name.eq_ignore_ascii_case("builder sans")
-            || name.eq_ignore_ascii_case("proportional")
-        {
-            egui::FontFamily::Proportional
+
+        let byte_of = |t: &str, ch: usize| t.char_indices().nth(ch).map_or(t.len(), |(b, _)| b);
+        let pri = byte_of(&self.input, range.primary.index.0);
+        let sec = byte_of(&self.input, range.secondary.index.0);
+        let (a, b) = (sec.min(pri), sec.max(pri));
+        let snapshot = self.input.clone();
+
+        let (new_sec, new_pri, changed) = if up || down {
+            edit_ops::move_lines(&mut self.input, sec, pri, up)
+        } else if outdent || self.input[a..b].contains('\n') {
+            edit_ops::indent_lines(&mut self.input, sec, pri, "\t", 4, outdent)
         } else {
-            ctx.fonts(|fonts| {
-                fonts.families().into_iter().find(|family| {
-                    matches!(family, egui::FontFamily::Name(n) if n.eq_ignore_ascii_case(&name))
-                })
-            })
-            .unwrap_or(egui::FontFamily::Monospace)
+            self.input.replace_range(a..b, "\t");
+            (a + 1, a + 1, true)
         };
-        let font_id = FontId::new(size, family);
-        self.cached_font = Some((name, size_bits, font_rev, font_id.clone()));
-        font_id
+        if changed {
+            edit_ops::push_undo(&mut state, &snapshot, sec, pri);
+            let cursor = |byte: usize| CCursor::new(self.input[..byte].chars().count());
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(cursor(new_sec), cursor(new_pri))));
+            state.store(ctx, id);
+        }
+        changed
+    }
+
+    fn dismiss_suggestions(&mut self) {
+        self.completion.dismiss();
+        self.assist.clear_all();
     }
 
     fn default_state_path() -> PathBuf {
@@ -314,6 +361,7 @@ impl CommandBarPlugin {
         self.history_idx = None;
         self.draft.clear();
         self.popup = ActivePopup::None;
+        self.dismiss_suggestions();
         self.save();
         Some(NativePluginRequest::RunLuau { code: cmd })
     }
@@ -783,8 +831,44 @@ impl NativePlugin for CommandBarPlugin {
                 let is_focused = ctx.memory(|m| m.has_focus(input_id));
                 let is_multiline = self.input.contains('\n');
                 let mut history_step: i8 = 0;
+
+                let ac_cfg = autocomplete::Cfg::from_settings();
+                let ca_cfg = code_assist::Cfg::from_settings();
+                self.assist_worker.ensure_worker(
+                    self.account_id,
+                    self.account_client.clone(),
+                    ca_cfg.enabled,
+                    &ctx,
+                );
+                let logs = self.assist_worker.poll_single(&self.input, &mut self.assist);
+                self.assist_logs.extend(logs);
+
+                let mut before = self.input.clone();
+                let mut ac_action = autocomplete::KeyAction::None;
+                let mut ca_action = code_assist::KeyAction::None;
                 if is_focused {
-                    run_clicked |= ctx.input_mut(|i| consume_run_key(&mut i.events, enter_exec));
+                    // Suggestions get Tab / Enter / Up / Down / Esc before the bar does.
+                    ac_action = autocomplete::handle_keys(
+                        &ctx, input_id, &mut self.input, &mut self.completion, &ac_cfg, "\t", &mut None,
+                    );
+                    ca_action = code_assist::handle_keys(
+                        &ctx, input_id, &mut self.input, &mut self.assist, &ca_cfg, self.completion.open, false,
+                    );
+                    if self.handle_edit_keys(&ctx, input_id) {
+                        self.history_idx = None;
+                        self.dismiss_suggestions();
+                        before = self.input.clone();
+                    }
+
+                    let ctrl_enter = ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::COMMAND, Key::Enter)
+                            || i.consume_key(egui::Modifiers::CTRL, Key::Enter)
+                    });
+                    let plain_enter = !is_multiline
+                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                    if ctrl_enter || plain_enter {
+                        run_clicked = true;
+                    }
                     let up = ctx.input_mut(|i| {
                         i.consume_key(egui::Modifiers::CTRL, Key::ArrowUp)
                             || i.consume_key(egui::Modifiers::COMMAND, Key::ArrowUp)
@@ -805,6 +889,9 @@ impl NativePlugin for CommandBarPlugin {
                     self.history_prev();
                 } else if history_step > 0 {
                     self.history_next();
+                }
+                if history_step != 0 {
+                    self.dismiss_suggestions();
                 }
 
                 // Draw input well with subtle divider border on light themes.
@@ -831,12 +918,11 @@ impl NativePlugin for CommandBarPlugin {
                     job.wrap.max_width = wrap_width;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let edit_resp = egui::ScrollArea::vertical()
+                let edit_out = egui::ScrollArea::vertical()
                     .id_salt("command_bar_scroll")
                     .max_height(inner_input.height())
                     .show(&mut child, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.input)
+                        egui::TextEdit::multiline(&mut self.input)
                                 .id(input_id)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(inner_input.width())
@@ -850,10 +936,25 @@ impl NativePlugin for CommandBarPlugin {
                                     .font(font.clone())
                                     .color(placeholder_fg()),
                                 )
-                                .layouter(&mut layouter),
-                        )
+                                .layouter(&mut layouter)
+                                .lock_focus(true)
+                                .show(ui)
                     })
                     .inner;
+                let caret = edit_out.cursor_range.map(|c| {
+                    let byte = self
+                        .input
+                        .char_indices()
+                        .nth(c.primary.index.0)
+                        .map_or(self.input.len(), |(b, _)| b);
+                    let rect = edit_out
+                        .galley
+                        .pos_from_cursor(c.primary)
+                        .translate(edit_out.galley_pos.to_vec2());
+                    (byte, rect)
+                });
+                let galley_pos = edit_out.galley_pos;
+                let edit_resp = edit_out.response.response;
                 if edit_resp.changed() {
                     self.history_idx = None;
                 }
@@ -863,6 +964,149 @@ impl NativePlugin for CommandBarPlugin {
                 }
                 if is_focused && ctx.input(|i| i.key_pressed(Key::Escape)) && self.popup == ActivePopup::None {
                     edit_resp.surrender_focus();
+                }
+
+                // Autocomplete dropdown and inline AI suggestion.
+                let changed = history_step == 0 && before != self.input;
+                let font = FontId::monospace(13.0);
+                let manual = ac_action == autocomplete::KeyAction::ManualTrigger;
+                if ac_action == autocomplete::KeyAction::Accepted {
+                    self.completion.dismiss();
+                } else if manual || (changed && (ac_cfg.on_type || self.completion.open)) {
+                    match caret {
+                        Some((at, _)) => self.completion.refresh(
+                            &self.input, at, Some(&host_ctx.doc.dom), None, &[], &ac_cfg, manual,
+                        ),
+                        None => self.completion.dismiss(),
+                    }
+                } else if self.completion.open && caret.map(|c| c.0) != self.completion.last_cursor {
+                    self.completion.dismiss();
+                }
+
+                let colors = autocomplete::ThemeColors::from_settings();
+                let caret_rect = caret.map(|c| c.1);
+                if let Some(idx) = autocomplete::show_popup(
+                    &ctx, input_id, caret_rect, ctx.content_rect(), &mut self.completion,
+                    &font, &colors, ac_cfg.show_doc_view,
+                ) {
+                    autocomplete::accept_index(
+                        &ctx, input_id, &mut self.input, &mut self.completion, idx,
+                        autocomplete::AcceptKey::Click, &ac_cfg, "\t", &mut None,
+                    );
+                    ctx.memory_mut(|m| m.request_focus(input_id));
+                    ctx.request_repaint();
+                } else if self.completion.open && !edit_resp.has_focus() {
+                    let over_popup = ctx.input(|i| {
+                        i.pointer.interact_pos().is_some_and(|p| {
+                            self.completion.popup_rect.is_some_and(|r| r.contains(p))
+                                || self.completion.doc_rect.is_some_and(|r| r.contains(p))
+                        })
+                    });
+                    if over_popup {
+                        ctx.memory_mut(|m| m.request_focus(input_id));
+                    } else {
+                        self.completion.dismiss();
+                    }
+                }
+
+                // Schedule an AI request.
+                let at = caret.map(|c| c.0);
+                let manual_ai = ca_action == code_assist::KeyAction::ManualInvoke;
+                if !ca_cfg.enabled {
+                    self.assist.clear_all();
+                } else if manual_ai
+                    || (ca_cfg.auto_trigger && (changed || ca_action == code_assist::KeyAction::Accepted))
+                {
+                    // Keep a streamed continuation that Tab has just promoted.
+                    let keep = ca_action == code_assist::KeyAction::Accepted && self.assist.has_ghost_text();
+                    if !keep {
+                        self.assist.clear_all();
+                        if let Some(at) = at {
+                            if manual_ai || !self.input.trim().is_empty() {
+                                let ctx_type = code_assist::classify_lang_context(&self.input, at);
+                                let reason = if manual_ai {
+                                    code_assist::TriggerReason::Manual
+                                } else {
+                                    code_assist::TriggerReason::OnType
+                                };
+                                let delay = if manual_ai { 0 } else { reason.debounce_ms(ctx_type) };
+                                self.assist.debounce = Some(code_assist::PendingDebounce {
+                                    fire_at: Instant::now() + Duration::from_millis(delay),
+                                    reason,
+                                    ctx_type,
+                                    cursor_byte: at,
+                                    text_len: self.input.len(),
+                                });
+                                ctx.request_repaint_after(Duration::from_millis(delay));
+                            }
+                        }
+                    }
+                } else if at != self.assist.last_cursor_byte && edit_resp.has_focus() {
+                    self.assist.clear_all();
+                }
+                self.assist.last_cursor_byte = at;
+
+                // Send it once the debounce has elapsed.
+                if self.assist.debounce.as_ref().is_some_and(|p| Instant::now() >= p.fire_at) {
+                    if let Some(p) = self.assist.debounce.take() {
+                        if p.text_len == self.input.len() && at == Some(p.cursor_byte) {
+                            let script = rbx_dom_weak::types::Ref::none();
+                            let req = code_assist::build_request(
+                                &host_ctx.doc.dom, script, &self.input, p.cursor_byte,
+                                p.ctx_type, &[], &Default::default(),
+                            );
+                            let request_id = req.request_id.clone();
+                            if self.assist_worker.send_request(script, req, p.reason.is_manual()) {
+                                self.assist.in_flight = Some(code_assist::InFlightRequest {
+                                    request_id,
+                                    anchor_byte: p.cursor_byte,
+                                    started_at: Instant::now(),
+                                    manual: p.reason.is_manual(),
+                                    got_stream_first: false,
+                                    text_snapshot_len: self.input.len(),
+                                });
+                            } else if p.reason.is_manual() && !self.assist_worker.is_signed_in() {
+                                self.assist_logs.push("Sign in to Roblox to use Code Assist".into());
+                            }
+                        }
+                    }
+                } else if let Some(p) = &self.assist.debounce {
+                    ctx.request_repaint_after(p.fire_at.saturating_duration_since(Instant::now()));
+                }
+
+                if let Some((at, rect)) = caret {
+                    let row_h = ctx.fonts_mut(|f| f.row_height(&font));
+                    let action = code_assist::paint_ghost_and_tooltip(
+                        &ctx, child.painter(), inner_input, input_id, &self.input, at, rect,
+                        galley_pos, row_h, &font, input_bg(), placeholder_fg(),
+                        self.completion.open, &mut self.assist,
+                    );
+                    match action {
+                        code_assist::TooltipAction::Accept => {
+                            code_assist::commit_ghost_text(&ctx, input_id, &mut self.input, &mut self.assist);
+                            self.completion.dismiss();
+                        }
+                        code_assist::TooltipAction::Dismiss => {
+                            self.assist.clear_all();
+                            ctx.memory_mut(|m| m.request_focus(input_id));
+                        }
+                        code_assist::TooltipAction::None => {}
+                    }
+                }
+
+                // Stop Escape from dropping focus while there is something to dismiss.
+                let escape = self.completion.open
+                    || self.assist.has_ghost_text()
+                    || self.assist.in_flight.is_some();
+                ctx.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        input_id,
+                        egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape },
+                    )
+                });
+
+                if self.popup != ActivePopup::None {
+                    self.dismiss_suggestions();
                 }
 
                 // Right action pill cluster, vertically centered in the 36px strip.

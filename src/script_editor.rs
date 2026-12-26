@@ -13,7 +13,7 @@ use crate::addons::host::EditorCursorStyle;
 use crate::app::Editor;
 
 pub mod analysis;
-mod autocomplete;
+pub(crate) mod autocomplete;
 pub mod code_assist;
 pub mod color_swatches;
 pub mod decor;
@@ -1970,6 +1970,10 @@ pub struct ScriptBuf {
     last_content_size: egui::Vec2,
     last_code_height: f32,
     pending_scroll_y: Option<f32>,
+    /// Accrued log-zoom from Ctrl+scroll / pinch, in font points pending:
+    /// egui spreads one wheel notch over ~10 smoothed frames, so stepping
+    /// per frame by sign alone zoomed ~10pt per notch.
+    font_zoom_accum: f64,
     touch_select_scroll: TouchSelectScrollState,
     cached_galley: Option<(u64, Arc<egui::Galley>)>,
     cached_gutter: Option<(u64, Arc<egui::Galley>)>,
@@ -2387,6 +2391,7 @@ impl Editor {
             last_content_size: egui::Vec2::ZERO,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            font_zoom_accum: 0.0,
             touch_select_scroll: TouchSelectScrollState::default(),
             cached_galley: None,
             cached_gutter: None,
@@ -2925,6 +2930,7 @@ impl Editor {
             last_content_size: egui::Vec2::ZERO,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            font_zoom_accum: 0.0,
             touch_select_scroll: TouchSelectScrollState::default(),
             cached_galley: None,
             cached_gutter: None,
@@ -4014,8 +4020,16 @@ impl Editor {
         if pointer_in_code && !(touch_editor && self.mobile_ui.script_touch_select) {
             let z = ui.input(|i| i.zoom_delta());
             if (z - 1.0).abs() > 1e-3 {
-                let steps = if z > 1.0 { 1.0 } else { -1.0 };
-                crate::studio_settings::adjust_script_font_pt(steps);
+                // Accumulate log-zoom across egui's smoothed frames and
+                // step 1pt per 0.2 accrued (≈ one wheel notch: 40pt line
+                // delta at egui's 1/200 scroll_zoom_speed). Pinch gestures
+                // arrive as continuous zoom_delta and accrue the same way.
+                buf.font_zoom_accum += (z as f64).ln();
+                let steps = (buf.font_zoom_accum / 0.2).trunc();
+                if steps != 0.0 {
+                    buf.font_zoom_accum -= steps * 0.2;
+                    crate::studio_settings::adjust_script_font_pt(steps);
+                }
             }
         }
         if focused {

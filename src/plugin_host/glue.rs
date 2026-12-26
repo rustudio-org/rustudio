@@ -394,11 +394,15 @@ impl Editor {
         let is_playing = self.game.is_playing();
         let play_side = self.native_play_side_label();
         let interactive = self.harness.plain();
+        let mut assist_logs: Vec<String> = Vec::new();
         for hosted in self.plugins.native_mut().loaded_mut() {
             if !hosted.meta.has_bottom_bar {
                 continue;
             }
             let mut r = Vec::new();
+            if let Some(bar) = hosted.plugin.as_any_mut().downcast_mut::<crate::command_bar::CommandBarPlugin>() {
+                bar.set_account(self.game.account.active_id(), self.game.account.shared_client());
+            }
             let mut ctx = NativeHostCtx {
                 doc: &mut self.game.doc,
                 cam: &mut self.game.cam,
@@ -408,6 +412,9 @@ impl Editor {
                 requests: &mut r,
             };
             hosted.plugin.render_bottom_bar(ui, &mut ctx);
+            if let Some(bar) = hosted.plugin.as_any_mut().downcast_mut::<crate::command_bar::CommandBarPlugin>() {
+                assist_logs.extend(bar.take_assist_logs());
+            }
             if !r.is_empty() {
                 all_reqs.push((hosted.meta.id.to_string(), r));
             }

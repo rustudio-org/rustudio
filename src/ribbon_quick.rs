@@ -1309,14 +1309,18 @@ impl Editor {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let gap = 6.0;
-                            let half_w = (POPUP_INNER_W - gap) * 0.5;
+                            let hide_ai = rustudio_core::rustudio_settings::hide_ai_features();
+                            let button_w = if hide_ai { POPUP_INNER_W } else { (POPUP_INNER_W - gap) * 0.5 };
                             ui.spacing_mut().item_spacing.x = gap;
                             for (icon, text, tip, is_gen) in [
                                 ("texture", "Material Manager", "Open Material Manager", false),
                                 ("palette", "Generator", "Open AI Material Generator", true),
                             ] {
+                                if is_gen && hide_ai {
+                                    continue;
+                                }
                                 let (btn_r, btn_resp) =
-                                    ui.allocate_exact_size(Vec2::new(half_w, 28.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::new(button_w, 28.0), Sense::click());
                                 let bg = if btn_resp.hovered() {
                                     theme::hover_bg()
                                 } else {

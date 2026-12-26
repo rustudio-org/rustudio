@@ -549,19 +549,45 @@ fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut LodRequest>
     let (faces, off) = read_faces(body, off, num_faces, 12)?;
     let lods = read_lods(body, off, num_lods, 4)?;
     let upload = render_lods.as_ref().is_some_and(|r| r.upload);
-    if upload && header_size >= 32 && u32_at(body, 28) != 0 {
-        return Err("Facial animation requires a separate import.".into());
-    }
     let (mut m, render_faces) = build_lods(&verts, &faces, lods, render_lods, lod_type, body[22])?;
     if num_bones > 0 && header_size >= 24 {
         // Header (v4+): …, u16 bones at 14, u32 bone-name bytes at 16, u16
         // subsets at 20. Bones, names and subsets follow the LOD offsets.
         let names_len = u32_at(body, 16) as usize;
         let subsets = u16::from_le_bytes([body[20], body[21]]) as usize;
-        let bones_at = off + num_lods * 4;
-        m.skin = read_skin(body, envelopes, num_verts, bones_at, num_bones, names_len, subsets, render_faces, upload);
+        if let Some(bones_at) = num_lods.checked_mul(4).and_then(|n| off.checked_add(n)) {
+            m.skin = read_skin(body, envelopes, num_verts, bones_at, num_bones, names_len, subsets, render_faces, upload);
+        }
         if upload && m.skin.is_none() {
             return Err("Mesh contains invalid skinning data.".into());
+        }
+    }
+    if upload && header_size >= 32 && u32_at(body, 28) != 0 {
+        // Native v5 uploads preserve the FACS tail verbatim. Require a complete
+        // rig and reject unbound poses instead of falling back to static GLB.
+        let invalid = || "Invalid facial animation data.".to_string();
+        let skin = m.skin.as_ref().ok_or_else(invalid)?;
+        let size = u32_at(body, 28) as usize;
+        let lod_bytes = num_lods.checked_mul(4).ok_or_else(invalid)?;
+        let bone_bytes = num_bones.checked_mul(60).ok_or_else(invalid)?;
+        let names_len = u32_at(body, 16) as usize;
+        let subset_bytes = (u16::from_le_bytes([body[20], body[21]]) as usize)
+            .checked_mul(72)
+            .ok_or_else(invalid)?;
+        let start = off
+            .checked_add(lod_bytes)
+            .and_then(|v| v.checked_add(bone_bytes))
+            .and_then(|v| v.checked_add(names_len))
+            .and_then(|v| v.checked_add(subset_bytes))
+            .ok_or_else(invalid)?;
+        let block = body.get(start..).filter(|b| b.len() == size).ok_or_else(invalid)?;
+        let f = parse_facs_block(block).ok_or_else(invalid)?;
+        if u32_at(body, 24) != 1 || f.bones.is_empty() || f.controls.is_empty()
+            || f.controls.len() + f.two.len() + f.three.len() != f.cols
+            || f.bones.iter().any(|name| !skin.bones.iter().any(|bone| bone.name == *name))
+            || f.mats.iter().any(|m| m.len() != f.bones.len() * f.cols || !m.iter().all(|x| x.is_finite()))
+        {
+            return Err(invalid());
         }
     }
     Ok(m)
@@ -2029,7 +2055,127 @@ pub fn repair_csgmdl_missing_tangents(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// Polygons are fan-triangulated; corners without a normal get the flat face
 /// normal, corners without a texture coordinate get (0,0). OBJ v points up, so
 /// it is flipped to `1 - v`.
-fn parse_obj(bytes: &[u8]) -> Result<MeshData, String> {
+/// One named object/material subset extracted from a Wavefront OBJ file.
+#[derive(Debug, Clone)]
+pub struct ObjGroup {
+    pub name: String,
+    pub material: Option<String>,
+    pub mesh: MeshData,
+}
+
+/// Parses a Wavefront OBJ file into separate object/material groups (`o`/`g`
+/// and `usemtl`) so multi-part models preserve their sub-meshes instead of
+/// collapsing into one single mesh.
+pub fn parse_obj_groups(bytes: &[u8]) -> Result<Vec<ObjGroup>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut verts: Vec<Vec3> = Vec::new();
+    let mut vcols: Vec<glam::Vec4> = Vec::new();
+    let mut vnorms: Vec<Vec3> = Vec::new();
+    let mut vtex: Vec<Vec2> = Vec::new();
+
+    let mut cur_obj = String::new();
+    let mut cur_mat: Option<String> = None;
+    let mut order: Vec<(String, Option<String>)> = Vec::new();
+    let mut builders: std::collections::HashMap<(String, Option<String>), TriBuilder> =
+        std::collections::HashMap::new();
+
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let mut it = line.split_whitespace();
+        let err = |msg: &str| format!("obj line {}: {msg}", lineno + 1);
+        match it.next() {
+            Some("o") | Some("g") => {
+                let name = line[1..].trim();
+                if !name.is_empty() {
+                    cur_obj = name.to_string();
+                }
+            }
+            Some("usemtl") => {
+                let mat = line["usemtl".len()..].trim();
+                cur_mat = (!mat.is_empty()).then(|| mat.to_string());
+            }
+            Some("v") => {
+                verts.push(obj_vec3(&mut it).ok_or_else(|| err("bad vertex"))?);
+                let rest: Vec<f32> = it.map_while(|s| s.parse::<f32>().ok()).collect();
+                vcols.push(match rest.as_slice() {
+                    [r, g, b, a, ..] => glam::Vec4::new(*r, *g, *b, *a),
+                    [r, g, b] => glam::Vec4::new(*r, *g, *b, 1.0),
+                    _ => glam::Vec4::ONE,
+                }.clamp(glam::Vec4::ZERO, glam::Vec4::ONE));
+            }
+            Some("vn") => vnorms.push(obj_vec3(&mut it).ok_or_else(|| err("bad normal"))?),
+            Some("vt") => {
+                let mut f = || it.next().map(str::parse::<f32>);
+                let u = f()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| err("bad texture coordinate"))?;
+                let v = f()
+                    .unwrap_or(Ok(0.0))
+                    .map_err(|_| err("bad texture coordinate"))?;
+                vtex.push(Vec2::new(u, 1.0 - v));
+            }
+            Some("f") => {
+                let mut corners: Vec<(Vec3, Option<Vec3>, Vec2, glam::Vec4)> = Vec::new();
+                for tok in it {
+                    let mut parts = tok.split('/');
+                    let vi = parts.next().unwrap_or("");
+                    let vt = parts.next().filter(|s| !s.is_empty());
+                    let vn = parts.next().filter(|s| !s.is_empty());
+                    let pi = obj_index(vi, verts.len())
+                        .ok_or_else(|| err(&format!("bad vertex index {tok:?}")))?;
+                    let (p, col) = (verts[pi], vcols[pi]);
+                    let n = match vn {
+                        Some(s) => Some(
+                            obj_index(s, vnorms.len())
+                                .map(|i| vnorms[i])
+                                .ok_or_else(|| err(&format!("bad normal index {tok:?}")))?,
+                        ),
+                        None => None,
+                    };
+                    let t = match vt {
+                        Some(s) => obj_index(s, vtex.len())
+                            .map(|i| vtex[i])
+                            .ok_or_else(|| err(&format!("bad texture index {tok:?}")))?,
+                        None => Vec2::ZERO,
+                    };
+                    corners.push((p, n, t, col));
+                }
+                if corners.len() < 3 {
+                    return Err(err("face with fewer than 3 vertices"));
+                }
+                let key = (cur_obj.clone(), cur_mat.clone());
+                let out = builders.entry(key.clone()).or_insert_with(|| {
+                    order.push(key);
+                    TriBuilder::with_capacity(0)
+                });
+                for i in 1..corners.len() - 1 {
+                    let c = [corners[0], corners[i], corners[i + 1]];
+                    out.push(c.map(|c| c.0), c.map(|c| c.1), c.map(|c| c.2));
+                    out.push_colors(c.map(|c| c.3));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut groups = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some(b) = builders.remove(&key) {
+            if !b.positions.is_empty() {
+                groups.push(ObjGroup {
+                    name: key.0,
+                    material: key.1,
+                    mesh: b.finish(),
+                });
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Err("not a Roblox mesh, and no OBJ faces found".into());
+    }
+    Ok(groups)
+}
+
+pub fn parse_obj(bytes: &[u8]) -> Result<MeshData, String> {
     let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
     // `v x y z r g b [a]` (the common vertex-colour extension), 0..1.
@@ -2977,6 +3123,40 @@ mod csg_projection_tests {
         let parsed = parse(&csg).expect("parse CSGMDL v5");
         assert_eq!(parsed.positions.len(), tris.len() * 3);
     }
+
+    #[test]
+    fn parse_v5_rejects_overflowing_names_len_header() {
+        let mut bytes = b"version 5.00\n".to_vec();
+        bytes.extend_from_slice(&32u16.to_le_bytes()); // header_size
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // lod_type
+        bytes.extend_from_slice(&3u32.to_le_bytes()); // num_verts
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // num_faces
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // num_lods
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // num_bones
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // names_len (overflowing on 32-bit, OOB on 64-bit)
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // num_subsets
+        bytes.push(0); // hq_lods
+        bytes.push(0); // pad
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // facs_format
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // facs_size
+        // 3 vertices (40 bytes each)
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in [v[0], v[1], v[2], 0.0, 0.0, 1.0, 0.0, 0.0] {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[127, 127, 254, 254, 255, 255, 255, 255]);
+        }
+        // 3 envelopes (8 bytes each)
+        bytes.extend_from_slice(&[0, 0, 0, 0, 255, 0, 0, 0].repeat(3));
+        // 1 face (12 bytes)
+        for ix in [0u32, 1, 2] {
+            bytes.extend_from_slice(&ix.to_le_bytes());
+        }
+        // Should not panic; render parse drops invalid skin, upload parse rejects it.
+        let m = parse(&bytes).expect("render parse handles invalid skin without panicking");
+        assert!(m.skin.is_none());
+        assert!(parse_for_upload(&bytes).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3072,6 +3252,25 @@ pub struct Facs {
     pub cols: usize,
     pub two: Vec<[u16; 2]>,
     pub three: Vec<[u16; 3]>,
+}
+
+/// Encode a skinned mesh with its facial poses in the native v5 header.
+pub fn encode_dynamic_head(g: &crate::fbx::Geometry, facs: &Facs) -> Result<Vec<u8>, String> {
+    let data = crate::fbx::mesh_v4_skinned(g).ok_or("Could not encode the face weights.")?;
+    // Version 5 extends the v4 skinned header by a format and byte count.
+    let block = encode_facs_block(facs);
+    let block_len = u32::try_from(block.len())
+        .map_err(|_| "Facial animation data exceeds mesh size limit.".to_string())?;
+    let header = b"version 4.00\n".len();
+    let mut out = Vec::with_capacity(data.len() + 8 + block.len());
+    out.extend_from_slice(b"version 5.00\n");
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&data[header + 2..header + 24]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&block_len.to_le_bytes());
+    out.extend_from_slice(&data[header + 24..]);
+    out.extend_from_slice(&block);
+    Ok(out)
 }
 
 struct Rd<'a> {
@@ -3875,7 +4074,8 @@ fn csg_dictionary_blob_in(doc: &Document, service: &str, key: &[u8]) -> Option<V
     }
 }
 
-fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
+/// The data an older file keeps under a `CSGK…` key.
+pub fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
     csg_dictionary_blob_in(doc, "CSGDictionaryService", key)
         .or_else(|| csg_dictionary_blob_in(doc, "NonReplicatedCSGDictionaryService", key))
 }

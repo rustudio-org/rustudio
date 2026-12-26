@@ -90,6 +90,7 @@ impl Tool {
                 | Self::Terrain
                 | Self::Assets
                 | Self::Assistant
+                | Self::Browser
         )
     }
 }
@@ -228,6 +229,14 @@ impl Workspace {
     fn toggle_collapsed(&mut self, tool: Tool) {
         if let Some(p) = self.panels.iter_mut().find(|p| p.tool == tool) {
             p.collapsed = !p.collapsed;
+        }
+    }
+
+    pub(super) fn forget_assistant(&mut self) {
+        self.close(Tool::Assistant);
+        self.frames.retain(|f| f.tool != Tool::Assistant);
+        if self.resizing == Some(Tool::Assistant) {
+            self.resizing = None;
         }
     }
 
@@ -639,12 +648,21 @@ impl Editor {
         title: &str,
     ) {
         if !tool.modular() || self.game.is_playing() {
-            ui.label(
-                egui::RichText::new(title)
-                    .size(13.5)
-                    .strong()
-                    .color(theme::text()),
-            );
+            let font = FontId::proportional(13.5);
+            let text_w = ui
+                .fonts_mut(|f| f.layout_no_wrap(title.to_owned(), font.clone(), theme::text()))
+                .size()
+                .x;
+            let (rect, _) = ui.allocate_exact_size(vec2(text_w + 6.0, 26.0), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                ui.painter().text(
+                    rect.left_center() + vec2(3.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    title,
+                    font,
+                    theme::text(),
+                );
+            }
             return;
         }
         let font = FontId::proportional(13.5);

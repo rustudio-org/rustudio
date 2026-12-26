@@ -97,6 +97,13 @@ const CLOSE_PROTOCOL_ERROR: u32 = 4;
 const CLOSE_SHUTDOWN: u32 = 5;
 const CLOSE_WRONG_VERSION: u32 = 6;
 
+/// Returns true when a disconnect error string indicates a normal, clean peer close.
+pub fn is_clean_peer_close(reason: &str) -> bool {
+    reason.contains("peer disconnected")
+        || reason.contains("connection closed by peer: closed")
+        || reason.contains("application closed: closed")
+}
+
 /// Private playtest QUIC listener.
 ///
 /// Dropping a `Listener` immediately stops accepting new peers while keeping any
@@ -238,8 +245,22 @@ impl fmt::Debug for Link {
 }
 
 impl Link {
+    /// Compare this on both devices before authorizing a lobby connection.
+    /// Bound to this specific TLS connection, never sent on the wire.
+    pub fn pairing_code(&self) -> Result<String, String> {
+        let mut bytes = [0u8; 4];
+        self.channels.connection.export_keying_material(
+            &mut bytes, b"EXPORTER-rustudio-device-play-v1", b""
+        ).map_err(|_| "Cannot verify this connection")?;
+        Ok(format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000))
+    }
+
+    pub fn remote_address(&self) -> SocketAddr {
+        self.channels.connection.remote_address()
+    }
+
     /// Smoothed QUIC round trip, excluding Luau and replication work.
-    pub(crate) fn rtt(&self) -> Duration {
+    pub fn rtt(&self) -> Duration {
         self.channels.connection.rtt()
     }
 
@@ -249,7 +270,8 @@ impl Link {
         Self::connect_with_timeout(addr, invite, DEFAULT_CONNECT_TIMEOUT)
     }
 
-    fn connect_with_timeout(addr: SocketAddr, invite: &str, timeout: Duration) -> Result<Self, String> {
+    /// Connect with a caller-supplied handshake + admission timeout.
+    pub fn connect_with_timeout(addr: SocketAddr, invite: &str, timeout: Duration) -> Result<Self, String> {
         Self::connect_speaking(AUTH_MAGIC, addr, invite, timeout)
     }
 
@@ -365,7 +387,7 @@ impl Link {
 
     /// Room left on the outbound reliable queue: free message slots and
     /// free bytes. A sender pacing a long transfer waits while either is low.
-    pub(crate) fn reliable_headroom(&self) -> (usize, usize) {
+    pub fn reliable_headroom(&self) -> (usize, usize) {
         let slots = self.channels.reliable_tx.as_ref().map_or(0, |tx| tx.capacity());
         (slots, self.channels.outbound_bytes.available_permits())
     }
@@ -383,23 +405,20 @@ impl Link {
         // within each queue.
         let reliable_first = self.channels.poll_toggle.fetch_xor(true, Ordering::Relaxed);
 
-        let (first, second) = if reliable_first {
-            (self.try_recv_reliable(), self.try_recv_unreliable())
-        } else {
-            (self.try_recv_unreliable(), self.try_recv_reliable())
+        // Polling removes a message. Only poll the second queue if the
+        // first did not deliver one, or a datagram can discard the welcome.
+        let poll = |reliable| {
+            if reliable { self.try_recv_reliable() } else { self.try_recv_unreliable() }
         };
-
-        match first {
+        let first_closed = match poll(reliable_first) {
+            QueuePoll::Message(data) => return Ok(Some(data)),
+            QueuePoll::Empty => false,
+            QueuePoll::Disconnected => true,
+        };
+        match poll(!reliable_first) {
             QueuePoll::Message(data) => Ok(Some(data)),
-            QueuePoll::Empty => match second {
-                QueuePoll::Message(data) => Ok(Some(data)),
-                QueuePoll::Empty | QueuePoll::Disconnected => Ok(None),
-            },
-            QueuePoll::Disconnected => match second {
-                QueuePoll::Message(data) => Ok(Some(data)),
-                QueuePoll::Empty => Ok(None),
-                QueuePoll::Disconnected => Err(self.channels.disconnect_reason()),
-            },
+            QueuePoll::Disconnected if first_closed => Err(self.channels.disconnect_reason()),
+            _ => Ok(None),
         }
     }
 
@@ -631,11 +650,10 @@ impl Drop for RuntimeHost {
         if let Some(tx) = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
-            }
-        }
+        // Detach the runtime thread instead of blocking the caller (often the UI
+        // thread) on `handle.join()` for up to 280 ms while Quinn flushes and drains.
+        // The runtime thread exits promptly on its own once `shutdown_rx` fires.
+        let _ = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -1126,11 +1144,15 @@ fn spawn_link_io(
                     res = conn_d.read_datagram() => match res {
                         Ok(bytes) => bytes,
                         Err(e) => {
-                            record_disconnect(
-                                &closed_d,
-                                &reason_d,
-                                format!("connection closed: {e}"),
-                            );
+                            let msg = match e {
+                                quinn::ConnectionError::ApplicationClosed(c)
+                                    if c.error_code == quinn::VarInt::from_u32(CLOSE_NORMAL) =>
+                                {
+                                    "peer disconnected".into()
+                                }
+                                other => format!("connection closed: {other}"),
+                            };
+                            record_disconnect(&closed_d, &reason_d, msg);
                             break;
                         }
                     },
@@ -1174,6 +1196,11 @@ fn record_disconnect(closed: &AtomicBool, reason_slot: &Mutex<Option<String>>, r
 
 fn format_conn_close(conn: &quinn::Connection) -> String {
     match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(c))
+            if c.error_code == quinn::VarInt::from_u32(CLOSE_NORMAL) =>
+        {
+            "peer disconnected".into()
+        }
         Some(err) => format!("connection closed: {err}"),
         None => "link disconnected".into(),
     }
@@ -1556,6 +1583,26 @@ mod tests {
     }
 
     #[test]
+    fn queued_datagram_does_not_consume_the_welcome_frame() {
+        let listener = Listener::bind(loopback_v4()).unwrap();
+        let host = Link::connect(listener.addr(), &listener.invite()).unwrap();
+        let guest = wait_accept(&listener, Duration::from_secs(2));
+        host.send(b"welcome".to_vec(), false).unwrap();
+        host.send(b"motion".to_vec(), true).unwrap();
+        let start = Instant::now();
+        while guest.channels.unreliable_rx.lock().unwrap().is_empty()
+            || guest.channels.reliable_rx.lock().unwrap().is_empty()
+        {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The first poll prefers datagrams. The reliable snapshot must still
+        // be available on the next poll, even on a busy first frame.
+        assert_eq!(guest.recv().unwrap(), Some(b"motion".to_vec()));
+        assert_eq!(guest.recv().unwrap(), Some(b"welcome".to_vec()));
+    }
+
+    #[test]
     fn reliable_ordered_and_large_messages() {
         let listener = Listener::bind(loopback_v4()).unwrap();
         let client = Link::connect(listener.addr(), &listener.invite()).unwrap();
@@ -1901,19 +1948,24 @@ mod tests {
         drop(listener);
         assert!(!server_exited.load(Ordering::SeqCst));
 
-        // Dropping client Link immediately shuts down and joins the client runtime thread.
+        // Dropping client Link returns without blocking and shuts down its runtime thread.
         drop(client);
-        assert!(
-            client_exited.load(Ordering::SeqCst),
-            "client runtime thread leaked after drop"
-        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client_exited.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "client runtime thread leaked after drop");
+            thread::sleep(Duration::from_millis(5));
+        }
 
-        // Dropping the last accepted Link immediately shuts down and joins the server runtime thread.
+        // Dropping the last accepted Link shuts down the server runtime thread.
         drop(server);
-        assert!(
-            server_exited.load(Ordering::SeqCst),
-            "server runtime thread leaked after last link drop"
-        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server_exited.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "server runtime thread leaked after last link drop"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

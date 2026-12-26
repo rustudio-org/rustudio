@@ -814,61 +814,137 @@ pub struct PoseLibrary {
 
 impl PoseLibrary {
     pub fn load_with_builtins() -> Self {
-        let mut poses = builtin_poses();
-        for p in load_user_poses() {
-            if !poses.iter().any(|x| !x.builtin && x.name == p.name) {
-                poses.push(p);
-            }
+        Self {
+            poses: load_user_poses(),
         }
-        Self { poses }
     }
 
     pub fn capture(&mut self, state: &EditorState, name: String) -> usize {
-        let tick = state.playback.playhead;
-        let mut joints = BTreeMap::new();
-        for part in state.rig_cache.joints_by_part.keys() {
-            let xf = evaluate_joint_cframe(state, part, tick);
-            let q = Quat::from_mat3(&xf.rot).normalize();
-            let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
-            joints.insert(
-                part.clone(),
-                (
-                    xf.pos.to_array(),
-                    [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
-                ),
-            );
+        self.capture_scoped(state, name, false)
+    }
+
+    pub fn capture_scoped(
+        &mut self,
+        state: &EditorState,
+        name: String,
+        selected_only: bool,
+    ) -> usize {
+        let mut snap = capture_pose_snapshot(state, name, selected_only);
+        if snap.joints.is_empty() {
+            return 0;
         }
-        let clean = if name.trim().is_empty() {
-            format!("Pose {}", self.poses.len() + 1)
-        } else {
-            name.trim().to_string()
-        };
-        let n = joints.len();
-        self.poses.retain(|p| p.builtin || p.name != clean);
-        self.poses.push(SavedPose {
-            name: clean,
-            builtin: false,
-            joints,
-        });
+        if snap.name.trim().is_empty() {
+            snap.name = format!("Pose {}", self.poses.len() + 1);
+        }
+        let n = snap.joints.len();
+        self.poses.retain(|p| p.name != snap.name);
+        self.poses.insert(0, snap);
         save_user_poses(&self.poses);
         n
     }
 
     pub fn delete(&mut self, name: &str) {
-        self.poses.retain(|p| p.builtin || p.name != name);
+        self.poses.retain(|p| p.name != name);
         save_user_poses(&self.poses);
     }
 }
 
+fn target_pose_parts(state: &EditorState, selected_only: bool) -> Vec<String> {
+    if selected_only && !state.selected_tracks.is_empty() {
+        let mut out = BTreeSet::new();
+        for path in &state.selected_tracks {
+            if let Some(first) = path.first() {
+                if state.rig_cache.joints_by_part.contains_key(first) {
+                    out.insert(first.clone());
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out.into_iter().collect();
+        }
+    }
+    state.rig_cache.joints_by_part.keys().cloned().collect()
+}
+
+pub fn capture_pose_snapshot(
+    state: &EditorState,
+    name: String,
+    selected_only: bool,
+) -> SavedPose {
+    let tick = state.playback.playhead;
+    let mut joints = BTreeMap::new();
+    for part in target_pose_parts(state, selected_only) {
+        let xf = evaluate_joint_cframe(state, &part, tick);
+        let q = Quat::from_mat3(&xf.rot).normalize();
+        let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
+        joints.insert(
+            part,
+            (
+                xf.pos.to_array(),
+                [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+            ),
+        );
+    }
+    SavedPose {
+        name: name.trim().to_string(),
+        builtin: false,
+        joints,
+    }
+}
+
+pub fn reset_pose_at_playhead(state: &mut EditorState, selected_only: bool) -> usize {
+    if state.animation_data.is_none() {
+        return 0;
+    }
+    let parts = target_pose_parts(state, selected_only);
+    if parts.is_empty() {
+        return 0;
+    }
+    let tick = state.playback.playhead;
+    let rest = Xform {
+        pos: Vec3::ZERO,
+        rot: Mat3::IDENTITY,
+    };
+    history::add_waypoint(state);
+    for part in &parts {
+        write_joint_cframe(state, part, tick, rest);
+    }
+    state.is_dirty = true;
+    parts.len()
+}
+
 pub fn apply_pose_blended(state: &mut EditorState, pose: &SavedPose, blend: f32) -> usize {
+    apply_pose_blended_scoped(state, pose, blend, false)
+}
+
+pub fn apply_pose_blended_scoped(
+    state: &mut EditorState,
+    pose: &SavedPose,
+    blend: f32,
+    selected_only: bool,
+) -> usize {
     if state.animation_data.is_none() {
         return 0;
     }
     let blend = blend.clamp(0.0, 1.0);
     let tick = state.playback.playhead;
+    let filter: Option<BTreeSet<String>> = if selected_only && !state.selected_tracks.is_empty() {
+        Some(
+            state
+                .selected_tracks
+                .iter()
+                .filter_map(|p| p.first().cloned())
+                .collect(),
+        )
+    } else {
+        None
+    };
     let mut updates = Vec::new();
     for (part, &(t_pos, t_rot)) in &pose.joints {
         if !state.rig_cache.joints_by_part.contains_key(part) {
+            continue;
+        }
+        if filter.as_ref().is_some_and(|set| !set.contains(part)) {
             continue;
         }
         let cur = evaluate_joint_cframe(state, part, tick);
@@ -895,98 +971,6 @@ pub fn apply_pose_blended(state: &mut EditorState, pose: &SavedPose, blend: f32)
     }
     state.is_dirty = true;
     updates.len()
-}
-
-fn pose(name: &str, entries: &[(&str, [f32; 3], [f32; 3])]) -> SavedPose {
-    SavedPose {
-        name: name.to_string(),
-        builtin: true,
-        joints: entries.iter().map(|&(k, p, r)| (k.to_string(), (p, r))).collect(),
-    }
-}
-
-fn builtin_poses() -> Vec<SavedPose> {
-    vec![
-        pose(
-            "Reset / Rest",
-            &[
-                ("LowerTorso", [0.0; 3], [0.0; 3]),
-                ("UpperTorso", [0.0; 3], [0.0; 3]),
-                ("Torso", [0.0; 3], [0.0; 3]),
-                ("Head", [0.0; 3], [0.0; 3]),
-                ("LeftUpperArm", [0.0; 3], [0.0; 3]),
-                ("LeftLowerArm", [0.0; 3], [0.0; 3]),
-                ("RightUpperArm", [0.0; 3], [0.0; 3]),
-                ("RightLowerArm", [0.0; 3], [0.0; 3]),
-                ("LeftUpperLeg", [0.0; 3], [0.0; 3]),
-                ("LeftLowerLeg", [0.0; 3], [0.0; 3]),
-                ("RightUpperLeg", [0.0; 3], [0.0; 3]),
-                ("RightLowerLeg", [0.0; 3], [0.0; 3]),
-                ("Left Arm", [0.0; 3], [0.0; 3]),
-                ("Right Arm", [0.0; 3], [0.0; 3]),
-                ("Left Leg", [0.0; 3], [0.0; 3]),
-                ("Right Leg", [0.0; 3], [0.0; 3]),
-            ],
-        ),
-        pose(
-            "A-Pose",
-            &[
-                ("LeftUpperArm", [0.0; 3], [0.0, 0.0, -35.0]),
-                ("RightUpperArm", [0.0; 3], [0.0, 0.0, 35.0]),
-                ("Left Arm", [0.0; 3], [0.0, 0.0, -35.0]),
-                ("Right Arm", [0.0; 3], [0.0, 0.0, 35.0]),
-            ],
-        ),
-        pose(
-            "T-Pose",
-            &[
-                ("LeftUpperArm", [0.0; 3], [0.0, 0.0, -88.0]),
-                ("RightUpperArm", [0.0; 3], [0.0, 0.0, 88.0]),
-                ("Left Arm", [0.0; 3], [0.0, 0.0, -88.0]),
-                ("Right Arm", [0.0; 3], [0.0, 0.0, 88.0]),
-            ],
-        ),
-        pose(
-            "Combat Guard",
-            &[
-                ("LowerTorso", [0.0, -0.25, 0.0], [0.0, 28.0, 0.0]),
-                ("UpperTorso", [0.0; 3], [-10.0, -18.0, 0.0]),
-                ("Torso", [0.0, -0.2, 0.0], [-8.0, 20.0, 0.0]),
-                ("Head", [0.0; 3], [8.0, -12.0, 0.0]),
-                ("LeftUpperArm", [0.0; 3], [52.0, 18.0, -14.0]),
-                ("LeftLowerArm", [0.0; 3], [72.0, 0.0, 0.0]),
-                ("RightUpperArm", [0.0; 3], [42.0, -24.0, 18.0]),
-                ("RightLowerArm", [0.0; 3], [88.0, 0.0, 0.0]),
-                ("Left Arm", [0.0; 3], [68.0, 15.0, -10.0]),
-                ("Right Arm", [0.0; 3], [58.0, -20.0, 12.0]),
-            ],
-        ),
-        pose(
-            "Run Contact",
-            &[
-                ("LowerTorso", [0.0, -0.15, 0.0], [-10.0, -12.0, 0.0]),
-                ("UpperTorso", [0.0; 3], [-14.0, 18.0, 0.0]),
-                ("LeftUpperArm", [0.0; 3], [45.0, 0.0, -8.0]),
-                ("RightUpperArm", [0.0; 3], [-42.0, 0.0, 8.0]),
-                ("LeftUpperLeg", [0.0; 3], [-38.0, 0.0, 0.0]),
-                ("RightUpperLeg", [0.0; 3], [46.0, 0.0, 0.0]),
-                ("Left Arm", [0.0; 3], [48.0, 0.0, 0.0]),
-                ("Right Arm", [0.0; 3], [-44.0, 0.0, 0.0]),
-                ("Left Leg", [0.0; 3], [-40.0, 0.0, 0.0]),
-                ("Right Leg", [0.0; 3], [42.0, 0.0, 0.0]),
-            ],
-        ),
-        pose(
-            "Jump Apex",
-            &[
-                ("LowerTorso", [0.0, 0.85, 0.0], [6.0, 0.0, 0.0]),
-                ("LeftUpperArm", [0.0; 3], [115.0, 0.0, -24.0]),
-                ("RightUpperArm", [0.0; 3], [115.0, 0.0, 24.0]),
-                ("LeftUpperLeg", [0.0; 3], [52.0, 0.0, -8.0]),
-                ("LeftLowerLeg", [0.0; 3], [-74.0, 0.0, 0.0]),
-            ],
-        ),
-    ]
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]

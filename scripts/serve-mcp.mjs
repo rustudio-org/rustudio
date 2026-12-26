@@ -6,6 +6,11 @@ import { createMcpRelay } from "./mcp-relay.mjs";
 
 const relay = createMcpRelay({ publicOrigin: process.env.MCP_PUBLIC_ORIGIN });
 const server = http.createServer(relay.serveHttp);
+// Cover the entire lifetime, including resets during HTTP parsing and
+// handoff to the WebSocket handler. One lost peer must only cost its socket.
+server.on("connection", (socket) => {
+  socket.on("error", () => socket.destroy());
+});
 server.on("upgrade", (req, socket, head) => {
   if (!relay.handleUpgrade(req, socket, head)) socket.destroy();
 });

@@ -21,6 +21,8 @@ pub(super) struct Frame {
     contacts: Vec<PlayTouch>,
     #[serde(default)]
     state_sim_gen: u64,
+    #[serde(default)]
+    solved_control_seq: u64,
 }
 
 impl Frame {
@@ -67,6 +69,7 @@ pub(super) struct Host {
     states: HashMap<Ref, &'static str>,
     velocities: FxHashMap<Ref, Vec3>,
     last_sim_gen: u64,
+    last_solved_control_seq: u64,
 }
 
 impl Host {
@@ -80,11 +83,14 @@ impl Host {
         })
         .unwrap_or_default();
         let state_sim_gen = peer.state_sim_gen;
+        let solved_control_seq = peer.solved_control_seq;
         let gen_changed = state_sim_gen != self.last_sim_gen;
+        let seq_changed = solved_control_seq != self.last_solved_control_seq;
         if velocities.is_empty()
             && spins.is_empty()
             && states.is_empty()
             && !gen_changed
+            && !seq_changed
             && peer.hum_events.is_empty()
             && peer.touches.is_empty()
             && peer.npc_events.is_empty()
@@ -92,6 +98,7 @@ impl Host {
             return None;
         }
         self.last_sim_gen = state_sim_gen;
+        self.last_solved_control_seq = solved_control_seq;
         Some(Box::new(Frame {
             states,
             velocities,
@@ -100,6 +107,7 @@ impl Host {
             npc_events: std::mem::take(&mut peer.npc_events),
             contacts: std::mem::take(&mut peer.touches),
             state_sim_gen,
+            solved_control_seq,
         }))
     }
 }
@@ -113,6 +121,7 @@ pub(super) struct Guest {
     npc_events: Vec<npc::NpcEvent>,
     contacts: Vec<PlayTouch>,
     pub(super) state_sim_gen: u64,
+    pub(super) solved_control_seq: u64,
 }
 
 impl Guest {
@@ -130,6 +139,7 @@ impl Guest {
 
     pub(super) fn receive(&mut self, frame: Frame, own: Option<Ref>) {
         self.state_sim_gen = self.state_sim_gen.max(frame.state_sim_gen);
+        self.solved_control_seq = self.solved_control_seq.max(frame.solved_control_seq);
         for (id, value) in frame.velocities {
             if let Some(v) = value {
                 self.velocities.insert(id, v);

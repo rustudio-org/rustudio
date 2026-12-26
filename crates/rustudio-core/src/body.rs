@@ -39,6 +39,17 @@ pub fn limb_of(name: &str) -> Option<Limb> {
     })
 }
 
+/// The CanCollide a Humanoid gives the character part of this name as it
+/// enters the Workspace: its torso collides, its arms and legs don't. None
+/// for the parts it leaves alone (Head, HumanoidRootPart, anything else).
+pub fn humanoid_can_collide(name: &str) -> Option<bool> {
+    match limb_of(name)? {
+        Limb::Head | Limb::Root => None,
+        Limb::Torso => Some(true),
+        Limb::LeftArm | Limb::RightArm | Limb::LeftLeg | Limb::RightLeg => Some(false),
+    }
+}
+
 /// Joint classes that can hold two parts rigidly together (one assembly).
 /// Note: `AnimationConstraint` is only rigid when `IsKinematic == true`;
 /// prefer [`is_rigid_joint_inst`] when a [`Document`] is available.

@@ -231,7 +231,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
         let ed = &mut app.ed;
-        ed.cloud.opening = 1;
+        ed.cloud.opening = true;
         assert!(matches!(ed.mcp_call(&ctx, "play", &json!({})), Step::Wait(..)));
         assert!(ed.cloud.play_when_loaded.is_some(), "Play waits for the place");
         let Step::Done(r) = ed.mcp_call(&ctx, "stop", &json!({})) else { panic!("expected an answer") };

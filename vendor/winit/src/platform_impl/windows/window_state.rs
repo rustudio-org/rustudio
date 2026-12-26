@@ -439,70 +439,87 @@ impl WindowFlags {
 
                 // rustudio: provide native DWM drop shadow and Win11 rounded corners for
                 // undecorated windows without corrupting rcClient in WM_NCCALCSIZE.
-                let old_fullscreen = self.intersects(
-                    WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
-                        | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
-                );
-                let new_fullscreen = new.intersects(
-                    WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
-                        | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
-                );
-                let new_margins = windows_frame::undecorated_dwm_shadow_margins(
-                    new.contains(WindowFlags::MARKER_DECORATIONS),
-                    new.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
-                    new.contains(WindowFlags::TRANSPARENT),
-                    new.contains(WindowFlags::CHILD),
-                    new_fullscreen,
-                );
-                let old_margins = if initial_apply {
-                    Some(windows_frame::FrameMargins::ZERO)
-                } else {
+                new.sync_undecorated_dwm_frame(window, (!initial_apply).then_some(self));
+            }
+        }
+    }
+
+    pub(crate) fn sync_undecorated_dwm_frame(self, window: HWND, prev: Option<Self>) {
+        unsafe {
+            let new_fullscreen = self.intersects(
+                WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                    | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+            );
+            let new_maximized = self.contains(WindowFlags::MAXIMIZED);
+            let new_margins = windows_frame::undecorated_dwm_shadow_margins(
+                self.contains(WindowFlags::MARKER_DECORATIONS),
+                self.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
+                self.contains(WindowFlags::TRANSPARENT),
+                self.contains(WindowFlags::CHILD),
+                new_fullscreen,
+                new_maximized,
+            );
+            let old_margins = match prev {
+                None => Some(windows_frame::FrameMargins::ZERO),
+                Some(old) => {
+                    let old_fullscreen = old.intersects(
+                        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                            | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+                    );
                     windows_frame::undecorated_dwm_shadow_margins(
-                        self.contains(WindowFlags::MARKER_DECORATIONS),
-                        self.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
-                        self.contains(WindowFlags::TRANSPARENT),
-                        self.contains(WindowFlags::CHILD),
+                        old.contains(WindowFlags::MARKER_DECORATIONS),
+                        old.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
+                        old.contains(WindowFlags::TRANSPARENT),
+                        old.contains(WindowFlags::CHILD),
                         old_fullscreen,
+                        old.contains(WindowFlags::MAXIMIZED),
                     )
-                };
-                if let Some(m) = new_margins {
-                    if old_margins != Some(m) {
-                        let margins = MARGINS {
-                            cxLeftWidth: m.left,
-                            cxRightWidth: m.right,
-                            cyTopHeight: m.top,
-                            cyBottomHeight: m.bottom,
-                        };
-                        DwmExtendFrameIntoClientArea(window, &margins);
-                    }
                 }
-                let new_round = windows_frame::undecorated_corner_round_override(
-                    new.contains(WindowFlags::MARKER_DECORATIONS),
-                    new.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
-                    new.contains(WindowFlags::CHILD),
-                    new_fullscreen,
-                );
-                let old_round = if initial_apply {
-                    Some(false)
-                } else {
+            };
+            if let Some(m) = new_margins {
+                if old_margins != Some(m) {
+                    let margins = MARGINS {
+                        cxLeftWidth: m.left,
+                        cxRightWidth: m.right,
+                        cyTopHeight: m.top,
+                        cyBottomHeight: m.bottom,
+                    };
+                    DwmExtendFrameIntoClientArea(window, &margins);
+                }
+            }
+            let new_round = windows_frame::undecorated_corner_round_override(
+                self.contains(WindowFlags::MARKER_DECORATIONS),
+                self.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
+                self.contains(WindowFlags::CHILD),
+                new_fullscreen,
+                new_maximized,
+            );
+            let old_round = match prev {
+                None => Some(false),
+                Some(old) => {
+                    let old_fullscreen = old.intersects(
+                        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                            | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+                    );
                     windows_frame::undecorated_corner_round_override(
-                        self.contains(WindowFlags::MARKER_DECORATIONS),
-                        self.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
-                        self.contains(WindowFlags::CHILD),
+                        old.contains(WindowFlags::MARKER_DECORATIONS),
+                        old.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
+                        old.contains(WindowFlags::CHILD),
                         old_fullscreen,
+                        old.contains(WindowFlags::MAXIMIZED),
                     )
-                };
-                if let Some(round) = new_round {
-                    if old_round != Some(round) {
-                        let preference: DWM_WINDOW_CORNER_PREFERENCE =
-                            if round { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
-                        DwmSetWindowAttribute(
-                            window,
-                            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                            &preference as *const _ as _,
-                            mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as _,
-                        );
-                    }
+                }
+            };
+            if let Some(round) = new_round {
+                if old_round != Some(round) {
+                    let preference: DWM_WINDOW_CORNER_PREFERENCE =
+                        if round { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
+                    DwmSetWindowAttribute(
+                        window,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                        &preference as *const _ as _,
+                        mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as _,
+                    );
                 }
             }
         }

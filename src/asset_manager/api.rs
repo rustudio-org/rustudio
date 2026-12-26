@@ -1,6 +1,7 @@
 //! Web API helpers for the Asset Manager: universe places, user/group
 //! inventories and creations, single-asset lookup, and file upload.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
@@ -426,7 +427,8 @@ fn classify_extension(ext: &str) -> Option<(&'static str, AssetKind, &'static st
         "flac" => Some(("Audio", AssetKind::Audio, "audio/flac")),
         "rbxm" | "rbxmx" => Some(("Model", AssetKind::Model, "model/x-rbxm")),
         "fbx" => Some(("Model", AssetKind::MeshPart, "model/fbx")),
-        "obj" => Some(("Model", AssetKind::MeshPart, "model/obj")),
+        // The GLB importer returns the Model ID, not its child mesh ID.
+        "obj" => Some(("Model", AssetKind::Model, "model/obj")),
         "gltf" => Some(("Model", AssetKind::MeshPart, "model/gltf+json")),
         "glb" => Some(("Model", AssetKind::MeshPart, "model/gltf-binary")),
         "zip" => Some(("Model", AssetKind::Model, "application/zip")),
@@ -521,6 +523,68 @@ pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>
     (ids, packs)
 }
 
+/// Keep the original file available for local insertion and retries. Only the
+/// upload payload changes when Roblox requires a different format.
+struct ImportUpload<'a> {
+    item: &'a ImportItem,
+    filename: String,
+    mime: &'static str,
+    bytes: Cow<'a, [u8]>,
+}
+
+impl<'a> ImportUpload<'a> {
+    fn prepare(item: &'a ImportItem) -> Result<Self, String> {
+        if item.mime == "application/zip" {
+            return Err("ZIP archives can be inserted locally; upload individual assets or a .glb to Roblox.".into());
+        }
+        let bytes = match item.bytes.as_deref() {
+            Some(bytes) => Cow::Borrowed(bytes),
+            #[cfg(not(target_arch = "wasm32"))]
+            None => Cow::Owned(std::fs::read(&item.path).map_err(|e| format!("Could not read file: {e}"))?),
+            #[cfg(target_arch = "wasm32")]
+            None => return Err("File bytes unavailable for browser upload".into()),
+        };
+        let filename = item.path.file_name().and_then(|s| s.to_str()).unwrap_or("asset");
+        if item.mime == "model/obj" {
+            if item.asset_type != "Model" {
+                return Err("OBJ files can only be uploaded as Models.".into());
+            }
+            // Roblox rejects raw OBJ. Use the same axis and scale conversion
+            // as Local Assets, without reading or uploading sibling files.
+            let mesh = rustudio_core::mesh::parse_obj(&bytes)?;
+            let glb = crate::mesh_export::local_mesh_pack_glb(&[(&item.display_name, &mesh)])?;
+            return Ok(Self {
+                item,
+                filename: Path::new(filename).with_extension("glb").to_string_lossy().into_owned(),
+                mime: "model/gltf-binary",
+                bytes: Cow::Owned(glb),
+            });
+        }
+        Ok(Self { item, filename: filename.to_owned(), mime: item.mime, bytes })
+    }
+
+    fn request(
+        &self,
+        group_id: Option<u64>,
+        asset_id: Option<u64>,
+        expected_price: Option<u64>,
+        resolve_image_id: bool,
+    ) -> AssetUploadRequest<'_> {
+        AssetUploadRequest {
+            asset_type: self.item.asset_type,
+            display_name: &self.item.display_name,
+            description: &self.item.description,
+            group_id,
+            asset_id,
+            expected_price,
+            filename: &self.filename,
+            mime: self.mime,
+            bytes: &self.bytes,
+            resolve_image_id,
+        }
+    }
+}
+
 /// Upload an import item. Permission grants are separate, explicit operations.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn upload_import_item(
@@ -540,35 +604,10 @@ pub fn upload_import_item_ex(
     expected_price: Option<u64>,
     resolve_image_id: bool,
 ) -> Result<UploadedAsset, String> {
-    if item.mime == "application/zip" {
-        return Err("ZIP archives can be inserted locally; upload individual assets or a .glb to Roblox.".into());
-    }
-    let owned;
-    let bytes: &[u8] = if let Some(b) = &item.bytes {
-        b.as_slice()
-    } else {
-        owned = std::fs::read(&item.path).map_err(|e| format!("Could not read file: {e}"))?;
-        &owned
-    };
-    let filename = item
-        .path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
+    let upload = ImportUpload::prepare(item)?;
+    let request = upload.request(group_id, asset_id, expected_price, resolve_image_id);
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    api.upload_asset_ex(&AssetUploadRequest {
-        asset_type: item.asset_type,
-        display_name: &item.display_name,
-        description: &item.description,
-        group_id,
-        asset_id,
-        expected_price,
-        filename,
-        mime: item.mime,
-        bytes,
-        resolve_image_id,
-    })
-    .map_err(|e| e.0)
+    api.upload_asset_ex(&request).map_err(|e| e.0)
 }
 
 /// Uploads one `ImportItem` from browser memory. Permission grants require a separate review.
@@ -589,39 +628,87 @@ pub async fn upload_import_item_ex_async(
     expected_price: Option<u64>,
     resolve_image_id: bool,
 ) -> Result<UploadedAsset, String> {
-    if item.mime == "application/zip" {
-        return Err("ZIP archives can be inserted locally; upload individual assets or a .glb to Roblox.".into());
-    }
-    let bytes = item
-        .bytes
-        .as_deref()
-        .ok_or_else(|| "File bytes unavailable for browser upload".to_string())?;
-    let filename = item
-        .path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
+    let upload = ImportUpload::prepare(item)?;
+    let request = upload.request(group_id, asset_id, expected_price, resolve_image_id);
     let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-    api.upload_asset_ex_async(&AssetUploadRequest {
-        asset_type: item.asset_type,
-        display_name: &item.display_name,
-        description: &item.description,
-        group_id,
-        asset_id,
-        expected_price,
-        filename,
-        mime: item.mime,
-        bytes,
-        resolve_image_id,
-    })
-    .await
-    .map_err(|e| e.0)
+    api.upload_asset_ex_async(&request).await.map_err(|e| e.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rbx_dom_weak::{types::ContentId, InstanceBuilder, WeakDom};
+
+    const OBJ: &[u8] = b"v 0 0 0 1 0 0\nv 2 0 0\nv 0 3 0\nvt 0.25 0.75\nf 1/1 2/1 3/1\n";
+
+    #[test]
+    fn obj_upload_converts_in_memory_geometry_and_preserves_source() {
+        use rustudio_core::asset_import::{import_local_bytes, TargetKind};
+
+        let mut item = classify_import_bytes("prop.v1.OBJ", OBJ.to_vec()).unwrap();
+        item.display_name = "Triangle".into();
+        item.description = "Test model".into();
+        let upload = ImportUpload::prepare(&item).unwrap();
+        let req = upload.request(None, Some(42), Some(0), false);
+        assert_eq!(item.kind, AssetKind::Model);
+        assert_eq!(req.asset_type, "Model");
+        assert_eq!(req.display_name, "Triangle");
+        assert_eq!(req.description, "Test model");
+        assert_eq!(req.asset_id, Some(42));
+        assert_eq!(req.expected_price, Some(0));
+        assert_eq!(req.filename, "prop.v1.glb");
+        assert_eq!(req.mime, "model/gltf-binary");
+        assert_eq!(&req.bytes[..4], b"glTF");
+        let len = u32::from_le_bytes(req.bytes[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&req.bytes[20..20 + len]).unwrap();
+        assert_eq!(json["nodes"][0]["name"], "Triangle");
+        let attrs = &json["meshes"][0]["primitives"][0]["attributes"];
+        for key in ["POSITION", "NORMAL", "TEXCOORD_0", "COLOR_0"] {
+            assert!(attrs[key].is_number(), "missing {key}");
+        }
+        let dom = import_local_bytes(req.filename, req.bytes, None, TargetKind::Workspace).unwrap();
+        assert_eq!(dom.descendants().filter(|i| i.class == "MeshPart").count(), 1);
+        assert_eq!(item.bytes.as_deref(), Some(OBJ));
+    }
+
+    #[test]
+    fn obj_upload_rejects_invalid_faces_before_network_and_leaves_other_formats_alone() {
+        let bad = classify_import_bytes("broken.obj", b"v 0 0 0\nf 1 2 3".to_vec()).unwrap();
+        assert!(matches!(ImportUpload::prepare(&bad), Err(e) if e.contains("obj line 2")));
+        let png = classify_import_bytes("icon.png", vec![1, 2, 3]).unwrap();
+        let upload = ImportUpload::prepare(&png).unwrap();
+        assert!(matches!(upload.bytes, Cow::Borrowed(_)));
+        assert_eq!(upload.filename, "icon.png");
+        assert_eq!(upload.mime, "image/png");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn obj_upload_from_disk_sends_glb_multipart_to_cloud() {
+        use rustudio_account::{mock::{MockReply, MockServer}, Cookie, Profile};
+
+        let path = std::env::temp_dir().join(format!("rustudio-upload-{}.obj", std::process::id()));
+        std::fs::write(&path, OBJ).unwrap();
+        let item = classify_import_file(&path).unwrap();
+        let upload = ImportUpload::prepare(&item);
+        std::fs::remove_file(&path).unwrap();
+        let upload = upload.unwrap();
+        let server = MockServer::start(std::sync::Arc::new(|_| {
+            MockReply::json(200, r#"{"done":true,"response":{"assetId":"800"}}"#)
+        })).unwrap();
+        let session = Session::unchecked(
+            Cookie::new("mock-obj").unwrap(),
+            Profile { id: 17, name: "demo".into(), display_name: "Demo".into() },
+        );
+        let api = CloudApi::new(session, Endpoints::mock(&server.base), None);
+        let result = api.upload_asset_ex(&upload.request(Some(77), None, None, false)).unwrap();
+        assert_eq!(result.asset_id, 800);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains(".glb\"\r\nContent-Type: model/gltf-binary\r\n\r\nglTF"));
+        assert!(!body.contains("model/obj"));
+    }
 
     #[test]
     fn extract_dom_asset_ids_deduplicates_linearly() {

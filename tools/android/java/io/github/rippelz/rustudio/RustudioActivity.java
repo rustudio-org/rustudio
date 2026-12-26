@@ -72,6 +72,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class RustudioActivity extends NativeActivity {
+    private final BrowserPanel browserPanel = new BrowserPanel(this);
+    public void updateBrowser(String frame) { runOnUiThread(() -> browserPanel.update(frame)); }
+    public String browserStatus() { return browserPanel.status; }
+
+    private final DeviceDiscovery playDiscovery = new DeviceDiscovery();
+    public void browseRustudio(boolean on) { runOnUiThread(() -> playDiscovery.browse(this, on)); }
+    public String nearbyRustudio() { return playDiscovery.snapshot; }
+    public void requestRustudio(int port, String target, String invite) {
+        runOnUiThread(() -> playDiscovery.request(this, port, target, invite));
+    }
     private static final String TAG = "RustudioActivity";
     private static final int REQ_FILE_DIALOG = 41001;
     private static final int REQ_FOLDER_DIALOG = 41002;
@@ -198,6 +208,9 @@ public class RustudioActivity extends NativeActivity {
                 captureView.setClickable(false);
                 addContentView(captureView, new FrameLayout.LayoutParams(1, 1));
                 installCapturedPointerListenerIfNeeded(captureView);
+                if (pointerCaptureDesired) {
+                    activateHardwareMouseCapture();
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "installCaptureView failed", t);
                 captureView = null;
@@ -491,7 +504,7 @@ public class RustudioActivity extends NativeActivity {
         }
         pointerCaptureListenerInstalled = true;
         target.setOnCapturedPointerListener((view, event) -> {
-            if (event == null) {
+            if (event == null || !pointerCaptureDesired || imeDesired || !hasWindowFocus()) {
                 return false;
             }
             int action = event.getActionMasked();
@@ -693,20 +706,18 @@ public class RustudioActivity extends NativeActivity {
     }
 
     /** Called from Rust JNI (`android_ffi::set_pointer_capture`) to request or release capture. */
-    public void setPointerCapture(final boolean capture) {
-        if (Build.VERSION.SDK_INT < 26) {
-            return;
-        }
+    public void setPointerCapture(final boolean mouseActive, final boolean capture) {
         runOnUiThread(() -> {
-            if (capture) {
-                if (!hardwareMouseActive) {
-                    pointerCaptureDesired = false;
-                    return;
-                }
-                pointerCaptureDesired = true;
+            // NativeActivity may consume every uncaptured motion event in
+            // AInputQueue before dispatchGenericMotionEvent ever runs.
+            hardwareMouseActive = mouseActive;
+            if (mouseActive) {
+                registerInputDeviceListener();
+            }
+            pointerCaptureDesired = mouseActive && capture;
+            if (pointerCaptureDesired) {
                 activateHardwareMouseCapture();
             } else {
-                pointerCaptureDesired = false;
                 releaseHardwareMouseCapture(false);
             }
         });
@@ -716,6 +727,11 @@ public class RustudioActivity extends NativeActivity {
     public void onPointerCaptureChanged(boolean hasCapture) {
         super.onPointerCaptureChanged(hasCapture);
         pointerCaptured = hasCapture;
+        // A grant can arrive after a quick RMB release, touch or focus loss.
+        if (hasCapture && (!pointerCaptureDesired || imeDesired || !hasWindowFocus())) {
+            releaseHardwareMouseCapture(false);
+            return;
+        }
         lastUncapturedMouseX = Float.NaN;
         lastUncapturedMouseY = Float.NaN;
         lastTouchpadX = Float.NaN;
@@ -794,6 +810,9 @@ public class RustudioActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        browserPanel.destroy();
+        playDiscovery.browse(this, false);
+        playDiscovery.request(this, 0, "", "");
         stopKeepAliveService();
         // winit 0.30 ignores Android's MainEvent::Destroy, so calling
         // NativeActivity's super.onDestroy() deadlocks the UI thread forever in
@@ -837,7 +856,14 @@ public class RustudioActivity extends NativeActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        browserPanel.onResume();
+    }
+
+    @Override
     protected void onPause() {
+        browserPanel.onPause();
         releaseHardwareMouseCapture(false);
         super.onPause();
     }
@@ -1355,7 +1381,7 @@ public class RustudioActivity extends NativeActivity {
         imeDropSinceUptimeMs = 0L;
         inputBlurred.set(false);
         runOnUiThread(() -> {
-            if (imeDesired) {
+            if (imeDesired || (browserPanel != null && browserPanel.hasFocus())) {
                 return;
             }
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -2112,7 +2138,8 @@ public class RustudioActivity extends NativeActivity {
                         || lower.endsWith(".json")
                         || lower.endsWith(".obj")
                         || lower.endsWith(".gltf")
-                        || lower.endsWith(".glb");
+                        || lower.endsWith(".glb")
+                        || lower.endsWith(".zip");
                 if (!hasKnownExt) {
                     chosenName = chosenName + defExt;
                 }
@@ -2562,6 +2589,16 @@ public class RustudioActivity extends NativeActivity {
                     && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
                     && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
                 return true;
+            }
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
+                if (dev != null
+                        && !dev.isVirtual()
+                        && (dev.getSources() & android.view.InputDevice.SOURCE_KEYBOARD)
+                                == android.view.InputDevice.SOURCE_KEYBOARD
+                        && dev.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                    return true;
+                }
             }
         } catch (Exception ignored) {
         }

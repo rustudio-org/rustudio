@@ -55,6 +55,18 @@ pub struct Plan {
     pub skipped: Vec<(Ref, String)>,
 }
 
+// A live create or reparent under Part resets the connection with 0x104.
+// MeshPart and storage folders both accepted the same SurfaceAppearance.
+pub(crate) const SURFACE_PARENT_WARNING: &str =
+    "Team Create cannot put a SurfaceAppearance under a Part. Select a MeshPart instead.";
+
+pub(crate) fn invalid_surface_parent(doc: &Document, class: &str, parent: Ref) -> bool {
+    class == "SurfaceAppearance"
+        && doc.class_of(parent).is_some_and(|c| {
+            rustudio_core::doc::is_a(&c, "BasePart") && !rustudio_core::doc::is_a(&c, "MeshPart")
+        })
+}
+
 /// Plans one frame's journal marks. `allocate` hands out new instance
 /// referents in this session's namespace.
 pub fn plan(
@@ -140,6 +152,10 @@ pub fn plan(
                 moves.push(r);
                 continue;
             }
+            if invalid_surface_parent(doc, inst.class.as_str(), inst.parent()) {
+                out.unsynced.push((r, format!("{}: {SURFACE_PARENT_WARNING}", path(doc, r))));
+                continue;
+            }
             // DataModel services and NotCreatable classes cannot be created
             // over live replication; sending them resets the Team Create
             // session (receive packet error / 0x104).
@@ -190,6 +206,10 @@ pub fn plan(
             continue;
         }
         let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
+        if invalid_surface_parent(doc, inst.class.as_str(), inst.parent()) {
+            out.unsynced.push((r, format!("{}: {SURFACE_PARENT_WARNING}", path(doc, r))));
+            continue;
+        }
         match model.server_id(inst.parent()) {
             Some(parent) => out.ops.push(LiveOp::Reparent { reference: r, id, parent }),
             None => out.unsynced.push((r, format!("{}: moved under an instance that is not on the server", path(doc, r)))),
@@ -628,6 +648,9 @@ fn canonical_live_props<'a>(class: &str, name: &'a str) -> Vec<&'a str> {
         ("BodyColors", "RightLegColor") => return vec!["RightLegColor3"],
         ("BodyColors", "TorsoColor") => return vec!["TorsoColor3"],
         ("Humanoid", "Health") => return vec!["Health_XML"],
+        ("DoubleConstrainedValue" | "IntConstrainedValue", "Value" | "ConstrainedValue") => {
+            return vec!["value"];
+        }
         ("Sound", "Pitch") => return vec!["PlaybackSpeed"],
         ("Decal" | "Texture", "ColorMap" | "ColorMapContent") => return vec!["TextureContent"],
         ("TrussPart", "style") => return vec!["Style"],
@@ -1315,6 +1338,36 @@ mod tests {
         let id = |r| live.model.server_id(r).unwrap();
         let parents: Vec<u64> = plan.ops.iter().map(|op| match op { LiveOp::Create { parent, .. } => *parent, _ => 0 }).collect();
         assert_eq!(parents, [0x11, id(folder), id(sub)]);
+    }
+
+    #[test]
+    fn surface_appearance_checks_parent_class_before_create_and_move() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let part = live.new_inst(InstanceBuilder::new("Part").with_name("MeshPart"));
+        let mesh = live.new_inst(InstanceBuilder::new("MeshPart").with_name("Part"));
+        live.set_parent(part, server);
+        live.set_parent(mesh, server);
+        let surface = live.new_inst(InstanceBuilder::new("SurfaceAppearance"));
+        live.set_parent(surface, part);
+        let plan = live.plan();
+        assert_eq!(plan.ops.len(), 2);
+        assert_eq!(plan.unsynced[0].0, surface);
+        assert!(live.model.server_id(surface).is_none());
+
+        live.set_parent(surface, mesh);
+        let plan = live.plan();
+        let mesh_id = live.model.server_id(mesh).unwrap();
+        assert!(matches!(plan.ops.as_slice(), [LiveOp::Create { parent, .. }] if *parent == mesh_id));
+        let id = live.model.server_id(surface).unwrap();
+        live.set_parent(surface, part);
+        let plan = live.plan();
+        assert!(plan.ops.is_empty());
+        assert_eq!(plan.unsynced[0].0, surface);
+        assert_eq!(live.model.server_id(surface), Some(id));
+
+        live.set_parent(surface, server);
+        assert!(matches!(live.plan().ops.as_slice(), [LiveOp::Reparent { parent: 0x11, .. }]));
     }
 
     /// Defaults are not sent (the server's NewObject omits them too); a value

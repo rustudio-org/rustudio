@@ -544,6 +544,55 @@ fn multi_client_server_authority_isolation_and_prediction() {
     assert_eq!(mis1, 0, "Client 1 agreed with server and must not mispredict, got {mis1}");
 }
 
+#[test]
+fn properties_sound_playing_controls_client_transport() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    let ws = game.doc.workspace().unwrap();
+    game.doc.dom.insert(ws, InstanceBuilder::new("Sound").with_name("Probe"));
+    game.start_play_joined();
+    tick(&mut game, 4);
+    game.show_play_client(0, &mut ());
+    let r = game.doc.find_child(game.doc.workspace().unwrap(), "Sound").unwrap();
+    for playing in [true, false] {
+        game.doc.set_props("Set Playing", vec![(r, "Playing".into(), rbx_dom_weak::types::Variant::Bool(playing))], None);
+        tick(&mut game, 1);
+        assert_eq!(eval_client(&mut game, 0, "workspace.Probe.IsPlaying"), playing.to_string());
+    }
+    game.stop_play(&mut ());
+}
+
+#[test]
+fn command_bar_keeps_selected_client_after_switching_back_to_server() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 4);
+    game.show_play_client(1, &mut ());
+    game.show_play_side(Side::Server, &mut ());
+    {
+        let session = game.play.as_mut().unwrap();
+        session.multi_window = true;
+        session.inspected_client = Some(1);
+        session.focused_client = Some(0);
+    }
+    let target = game.command_target().unwrap();
+    {
+        let session = game.play.as_mut().unwrap();
+        session.inspected_client = None;
+        session.focused_client = None;
+        session.multi_window = false;
+    }
+    game.command_start(target, r#"Instance.new("Sound", workspace).Name = "ClientProbe"; task.wait(); return true"#, 700).unwrap();
+    tick(&mut game, 6);
+    assert_eq!(game.command_poll(target, 700).unwrap()["ok"], true);
+    let exists = r#"workspace:FindFirstChild("ClientProbe") ~= nil"#;
+    assert_eq!(eval_server(&mut game, exists), "false");
+    assert_eq!(eval_client(&mut game, 0, exists), "false");
+    assert_eq!(eval_client(&mut game, 1, exists), "true");
+    game.stop_play(&mut ());
+}
+
 /// View switching (`Server | Player1 | Player2`) swaps `game.doc` cleanly,
 /// Output lines carry `[Server]`, `[Player1]`, `[Player2]` tags, and `stop_play`
 /// restores the edit DataModel.

@@ -418,6 +418,30 @@ impl BeeAnimatePlugin {
 
         let active_rig = self.inner.state.rig_cache.root_ref;
 
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            if self.inner.state.animation_data.is_some() {
+                let gap = 6.0;
+                let half_w = ((ui.available_width() - gap) * 0.5).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    if ui
+                        .add(egui::Button::new("Body map").min_size(Vec2::new(half_w, 28.0)))
+                        .clicked()
+                    {
+                        self.extras.show_bodymap_window = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("Precision dial").min_size(Vec2::new(half_w, 28.0)))
+                        .clicked()
+                    {
+                        self.extras.show_precision_dial = true;
+                    }
+                });
+            } else if active_rig.is_none() {
+                ui.label("Tap a rig in the scene to start editing it.");
+            }
+        }
+
         // 0. Auto-Fix banner if the active rig has validation issues
         if active_rig.is_some() && !self.inner.state.rig_cache.validation_issues.is_empty() {
             let err_count = self
@@ -455,16 +479,23 @@ impl BeeAnimatePlugin {
 
         let external = active_rig.and_then(|r| rig_setup::selection_attachable_to_rig(ctx.doc, r));
         let candidate = rig_setup::selection_rig_candidate(ctx.doc);
-        let models_first = external.is_some() || candidate.is_some();
+        let has_accessories = active_rig
+            .is_some_and(|r| !rig_setup::scan_rig_accessories(ctx.doc, r).is_empty());
 
-        if models_first {
+        if external.is_some() || candidate.is_some() || active_rig.is_none() {
             self.rig_models_card(ui, ctx, active_rig, &external, &candidate, act);
         }
         if let Some(rig_ref) = active_rig {
-            self.rig_accessories_card(ui, ctx, rig_ref, &theme, act);
-        }
-        if !models_first {
-            self.rig_models_card(ui, ctx, active_rig, &external, &candidate, act);
+            if has_accessories {
+                self.rig_accessories_card(ui, ctx, rig_ref, &theme, act);
+            }
+            super::ui::show_prop_attachments_group(
+                ui,
+                &mut self.inner.state,
+                &mut self.extras,
+                ctx.doc,
+                act,
+            );
         }
 
         // 3. Custom Joints (full-control Motor6D builder + joint list)
@@ -510,10 +541,8 @@ impl BeeAnimatePlugin {
             let mut do_pivot_motor: Option<(Ref, JointPivotMode)> = None;
             let mut do_select_joint: Option<String> = None;
 
-            group(ui, "link", "Custom joints (Motor6D)", |ui| {
-                if free_children.is_empty() {
-                    ui.weak("All parts in this rig are already driven by Motor6Ds.");
-                } else {
+            group(ui, "link", "Motor6D joints", |ui| {
+                if !free_children.is_empty() {
                     egui::Grid::new("bee_custom_motor_grid")
                         .num_columns(3)
                         .spacing([6., 5.])
@@ -601,17 +630,60 @@ impl BeeAnimatePlugin {
                     };
                     for entry in &motors[..limit] {
                         ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(
-                                    self.inner
-                                        .state
-                                        .selected_tracks
-                                        .iter()
-                                        .any(|p| p.first().map(String::as_str) == Some(entry.part1_name.as_str())),
-                                    format!("{} → {}", entry.part0_name, entry.part1_name),
-                                )
-                                .clicked()
-                            {
+                            let selected = self.inner.state.selected_tracks.iter()
+                                .any(|p| p.first() == Some(&entry.part1_name));
+                            let label = format!("{} → {}", entry.part0_name, entry.part1_name);
+                            if rustudio_core::rustudio_settings::mobile_ui() {
+                                let row_w = ui.available_width();
+                                let edit_w = 50.0;
+                                let name_w = (row_w - edit_w - 8.0).max(64.0);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(name_w, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                let fill = if selected {
+                                    rustudio_engine::theme::select_bg()
+                                } else if resp.hovered() {
+                                    rustudio_engine::theme::hover_bg()
+                                } else {
+                                    ui.visuals().widgets.inactive.bg_fill.gamma_multiply(0.45)
+                                };
+                                ui.painter()
+                                    .rect_filled(rect, egui::CornerRadius::same(6), fill);
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    &label,
+                                    egui::FontId::proportional(11.5),
+                                    if selected {
+                                        rustudio_engine::theme::selection_text()
+                                    } else {
+                                        rustudio_engine::theme::text()
+                                    },
+                                );
+                                if resp.clicked() {
+                                    do_select_joint = Some(entry.part1_name.clone());
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.menu_button("Edit", |ui| {
+                                        for (title, pivot) in [
+                                            ("Pivot at child center", JointPivotMode::ChildCenter),
+                                            ("Pivot at midpoint", JointPivotMode::Midpoint),
+                                        ] {
+                                            if ui.button(title).clicked() {
+                                                do_pivot_motor = Some((entry.motor_ref, pivot));
+                                                ui.close();
+                                            }
+                                        }
+                                        if ui.button("Delete joint").clicked() {
+                                            do_delete_motor = Some(entry.motor_ref);
+                                            ui.close();
+                                        }
+                                    });
+                                });
+                                return;
+                            }
+                            if ui.selectable_label(selected, label).clicked() {
                                 do_select_joint = Some(entry.part1_name.clone());
                             }
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -790,7 +862,7 @@ impl BeeAnimatePlugin {
                                     revert_acc = Some(acc.acc_ref);
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.weak("Parent limb");
                                 let mut next_parent = Some(*parent_part_ref);
                                 let non_acc_parts: Vec<Ref> = rig_parts
@@ -1052,7 +1124,7 @@ impl BeeAnimatePlugin {
                         ))
                         .strong(),
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.weak("Under");
                         part_combo(
                             ui,

@@ -42,6 +42,7 @@ struct UploadSpec {
     group_id: Option<u64>,
     asset_id: Option<u64>,
     expected_price: Option<u64>,
+    is_package: bool,
     payload: UploadPayload,
 }
 
@@ -128,7 +129,7 @@ fn nonneg_u64(val: &Value) -> Option<u64> {
 fn parse_request_params(
     params: &Value,
     default_name: &str,
-) -> mlua::Result<(String, String, Option<u64>, Option<u64>)> {
+) -> mlua::Result<(String, String, Option<u64>, Option<u64>, bool)> {
     let mut name = if default_name.is_empty() {
         "Asset".to_string()
     } else {
@@ -138,6 +139,7 @@ fn parse_request_params(
     let mut is_group = false;
     let mut creator_id: Option<u64> = None;
     let mut expected_price: Option<u64> = None;
+    let mut is_package = true;
 
     if let Value::Table(t) = params {
         if let Ok(Value::String(s)) = t.get::<Value>("Name") {
@@ -166,9 +168,14 @@ fn parse_request_params(
         if let Ok(price) = t.get::<Value>("ExpectedPrice") {
             expected_price = nonneg_u64(&price);
         }
+        match t.get::<Value>("IsPackage") {
+            Ok(Value::Boolean(b)) => is_package = b,
+            Ok(Value::Nil) | Err(_) => {}
+            Ok(_) => return Err(rt_err("option 'IsPackage' expects a boolean")),
+        }
     }
     let group_id = if is_group { creator_id } else { None };
-    Ok((name, description, group_id, expected_price))
+    Ok((name, description, group_id, expected_price, is_package))
 }
 
 fn encode_png(rgba: rustudio_core::texture::Rgba) -> Result<Vec<u8>, String> {
@@ -261,7 +268,14 @@ fn execute_upload(spec: UploadSpec) -> CreateOutcome {
         resolve_image_id: spec.asset_type == "Decal" && spec.asset_id.is_none(),
     };
 
-    let uploaded = match api.upload_asset_ex(&req) {
+    let additional_params: &[(&str, &str)] =
+        if spec.asset_type == "Model" && spec.asset_id.is_none() && !spec.is_package {
+            &[("PublishAsPackage", "false")]
+        } else {
+            &[]
+        };
+
+    let uploaded = match api.upload_asset_ex_with_params(&req, additional_params) {
         Ok(u) => u,
         Err(first_err)
             if spec.asset_type == "Image"
@@ -336,7 +350,7 @@ fn begin_upload(
             .ok_or_else(|| rt_err("Object no longer exists"))?;
         (inst.class.to_string(), inst.name.clone())
     };
-    let (display_name, description, group_id, expected_price) =
+    let (display_name, description, group_id, expected_price, is_package) =
         parse_request_params(&params, &default_name)?;
 
     let (filename, mime, payload) = match api_type {
@@ -388,6 +402,7 @@ fn begin_upload(
         group_id,
         asset_id,
         expected_price,
+        is_package,
         payload,
     };
 

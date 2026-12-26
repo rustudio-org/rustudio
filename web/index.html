@@ -12,6 +12,8 @@
   <link data-trunk rel="icon" href="../assets/icons/rustudio-256.png" />
   <link data-trunk rel="copy-file" href="apple-touch-icon.png" />
   <link data-trunk rel="copy-file" href="manifest.webmanifest" />
+  <link data-trunk rel="copy-file" href="offline-worker.js" />
+  <link data-trunk rel="inline" type="js" href="offline.js" />
   <link data-trunk rel="copy-file" href="../assets/icons/rustudio-512.png" />
   <link data-trunk rel="copy-file" href="android-og.png" />
   <link data-trunk rel="inline" type="js" href="script-editor.js" />
@@ -27,7 +29,7 @@
     // #19191b dark bar exposed at the bottom.
     window.__rswCanvasCss = [0, 0];
     window.addEventListener("DOMContentLoaded", () => {
-      const cv = document.getElementById("rustudio_canvas");
+      let cv = document.getElementById("rustudio_canvas");
       if (!cv) return;
       // Harden eframe's hidden text_agent <input> on mobile browsers so iOS/Android
       // keyboards do not auto-correct Luau identifiers or mangle punctuation, and
@@ -363,8 +365,9 @@
         setTimeout(sync, 600);
       };
       sync();
+      let ro = null;
       if (typeof ResizeObserver !== "undefined") {
-        new ResizeObserver((entries) => {
+        ro = new ResizeObserver((entries) => {
           for (const e of entries) {
             const box = e.contentRect;
             if (box && box.width > 0 && box.height > 0) {
@@ -373,8 +376,20 @@
               sync();
             }
           }
-        }).observe(cv);
+        });
+        ro.observe(cv);
       }
+      window.__rswRebindCanvas = (nextCv) => {
+        if (!nextCv) return;
+        if (ro) {
+          try { ro.unobserve(cv); } catch {}
+        }
+        cv = nextCv;
+        if (ro) {
+          try { ro.observe(cv); } catch {}
+        }
+        sync();
+      };
       window.addEventListener("resize", syncStaggered, { passive: true });
       window.addEventListener("orientationchange", syncStaggered, { passive: true });
       window.addEventListener("focusout", syncStaggered, { passive: true });
@@ -1144,6 +1159,72 @@
         }
         return false;
       };
+    })();
+
+    // Unconditional WebGPU init timeout guard: on iOS WebKit (especially
+    // WKWebView / third-party iOS browsers and Safari WebGPU) or stalled GPU
+    // processes, navigator.gpu.requestAdapter() or adapter.requestDevice() can
+    // hang indefinitely without resolving or rejecting, trapping wgpu's
+    // WebGPU-detection probe forever on "Initializing WebGPU / WebGL2...".
+    // Resolve requestAdapter() to null on timeout/error so wgpu falls back to
+    // WebGL2 immediately, and reject requestDevice() on timeout so rustudio-web
+    // retries with WebGL2 on a fresh canvas.
+    (() => {
+      try {
+        if (window.GPU && GPU.prototype && typeof GPU.prototype.requestAdapter === "function") {
+          const origRequestAdapter = GPU.prototype.requestAdapter;
+          GPU.prototype.requestAdapter = function (...args) {
+            const ms = Number(window.__rswWebGpuAdapterTimeoutMs) || 6000;
+            let timer = 0;
+            const timeoutPromise = new Promise((resolve) => {
+              timer = setTimeout(() => {
+                window.__rswWebGpuTimedOut = "requestAdapter";
+                console.warn(`WebGPU requestAdapter() timed out after ${ms}ms; falling back to WebGL2`);
+                resolve(null);
+              }, ms);
+            });
+            let reqPromise;
+            try {
+              reqPromise = Promise.resolve(origRequestAdapter.apply(this, args)).catch((err) => {
+                window.__rswWebGpuTimedOut = `requestAdapter:${(err && err.message) || err}`;
+                console.warn("WebGPU requestAdapter() failed; falling back to WebGL2:", err);
+                return null;
+              });
+            } catch (err) {
+              if (timer) clearTimeout(timer);
+              window.__rswWebGpuTimedOut = `requestAdapter:${(err && err.message) || err}`;
+              return Promise.resolve(null);
+            }
+            return Promise.race([reqPromise, timeoutPromise]).finally(() => {
+              if (timer) clearTimeout(timer);
+            });
+          };
+        }
+        if (window.GPUAdapter && GPUAdapter.prototype && typeof GPUAdapter.prototype.requestDevice === "function") {
+          const origRequestDevice = GPUAdapter.prototype.requestDevice;
+          GPUAdapter.prototype.requestDevice = function (...args) {
+            const ms = Number(window.__rswWebGpuDeviceTimeoutMs) || 8000;
+            let timer = 0;
+            const timeoutPromise = new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                window.__rswWebGpuTimedOut = "requestDevice";
+                console.warn(`WebGPU requestDevice() timed out after ${ms}ms`);
+                reject(new Error(`WebGPU requestDevice() timed out after ${ms}ms`));
+              }, ms);
+            });
+            let reqPromise;
+            try {
+              reqPromise = Promise.resolve(origRequestDevice.apply(this, args));
+            } catch (err) {
+              if (timer) clearTimeout(timer);
+              return Promise.reject(err);
+            }
+            return Promise.race([reqPromise, timeoutPromise]).finally(() => {
+              if (timer) clearTimeout(timer);
+            });
+          };
+        }
+      } catch {}
     })();
 
     // Opt-in remote debug logger (UI-activated & persisted in localStorage `rsw.debug`,
@@ -2542,6 +2623,103 @@
         return link ? link.getAttribute("href") : null;
       };
 
+      const buildWebGlReloadUrl = () => {
+        try {
+          const url = new URL(location.href);
+          url.searchParams.delete("webgpu");
+          if (url.searchParams.get("backend") === "webgpu") {
+            url.searchParams.delete("backend");
+          }
+          url.searchParams.set("webgl", "1");
+          return url.toString();
+        } catch {
+          return "?webgl=1";
+        }
+      };
+
+      const showBootInitError = (errOrDetail, opts = {}) => {
+        if (window.__rswUnsupportedWasm) {
+          showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
+          return;
+        }
+        if (isWasmCompileError(errOrDetail)) {
+          showUnsupportedWasmError(errOrDetail);
+          return;
+        }
+        const overlay = document.getElementById("loading_overlay");
+        if (!overlay || overlay.querySelector(".error-box")) return;
+        const { isIos, iosVer } = detectPlatformForWasmError();
+        const sub = overlay.querySelector(".subtitle");
+        const stage = (sub && sub.textContent) || "Initializing graphics";
+        const glRenderer = typeof window.__rswWebGlRenderer === "function" ? window.__rswWebGlRenderer() : "unknown";
+        const detail =
+          typeof errOrDetail === "string"
+            ? errOrDetail
+            : (errOrDetail && (errOrDetail.message || String(errOrDetail))) || "Graphics initialization failed.";
+        const diagLines = [
+          detail,
+          `Stage: ${stage}`,
+          `Diagnostics: secureContext=${Boolean(window.isSecureContext)}, navigator.gpu=${Boolean(navigator && navigator.gpu)}, webgl2=${glRenderer}` +
+            (window.__rswWebGpuTimedOut ? `, webgpuTimeout=${window.__rswWebGpuTimedOut}` : "") +
+            (isIos && iosVer ? `, iOS=${iosVer}` : ""),
+        ];
+        const heading = opts.timedOut
+          ? "Graphics initialization timed out"
+          : "Failed to initialize Rustudio Web";
+        const bodyHtml = opts.timedOut
+          ? "<p>Rustudio Web finished downloading, but the browser did not finish initializing WebGPU / WebGL2.</p>" +
+            (isIos
+              ? "<p>On iOS / iPadOS, try <strong>Reload with WebGL2</strong> or use the native Rustudio iOS app.</p>"
+              : "<p>Try <strong>Reload with WebGL2</strong>, or check your browser's hardware acceleration settings.</p>")
+          : "<p>Rustudio Web encountered an error while initializing graphics.</p>";
+        const webglUrl = buildWebGlReloadUrl();
+        const actionsHtml =
+          `<a class="error-btn" href="${webglUrl}">Reload with WebGL2</a>` +
+          '<a class="error-btn secondary" href="#" id="rsw_reload_btn">Reload</a>' +
+          (isIos ? '<a class="error-btn secondary" href="/mobile">Native iOS App</a>' : "");
+        overlay.innerHTML =
+          '<div class="error-box">' +
+            `<h2>${heading}</h2>` +
+            bodyHtml +
+            "<pre></pre>" +
+            `<div class="error-actions">${actionsHtml}</div>` +
+          "</div>";
+        const pre = overlay.querySelector("pre");
+        if (pre) pre.textContent = diagLines.join("\n");
+        const btn = overlay.querySelector("#rsw_reload_btn");
+        if (btn) {
+          btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            location.reload();
+          });
+        }
+      };
+
+      let bootWatchdogTimer = 0;
+      const clearBootWatchdog = () => {
+        if (bootWatchdogTimer) {
+          clearTimeout(bootWatchdogTimer);
+          bootWatchdogTimer = 0;
+        }
+      };
+      const markWasmReady = () => {
+        window.__rswWasmReady = true;
+        clearBootWatchdog();
+        const ms = Number(window.__rswBootWatchdogMs) || 25000;
+        bootWatchdogTimer = setTimeout(() => {
+          bootWatchdogTimer = 0;
+          const overlay = document.getElementById("loading_overlay");
+          if (overlay && !overlay.querySelector(".error-box")) {
+            console.error(`Rustudio Web init watchdog fired after ${ms}ms`);
+            showBootInitError(
+              `Timed out after ${Math.round(ms / 1000)}s waiting for graphics startup.`,
+              { timedOut: true }
+            );
+          }
+        }, ms);
+      };
+      window.__rswClearBootWatchdog = clearBootWatchdog;
+
       if (typeof WebAssembly !== "undefined" && typeof WebAssembly.instantiateStreaming === "function") {
         const prevInstStream = WebAssembly.instantiateStreaming;
         WebAssembly.instantiateStreaming = async function (source, imports) {
@@ -2551,7 +2729,7 @@
           }
           try {
             const res = await prevInstStream.call(this, source, imports);
-            window.__rswWasmReady = true;
+            markWasmReady();
             return res;
           } catch (err) {
             if (isWasmCompileError(err)) {
@@ -2575,7 +2753,7 @@
                 throw new Error(`HTTP ${retryResp.status} fetching ${wasmUrl}`);
               }
               const res = await prevInstStream.call(this, retryResp, imports);
-              window.__rswWasmReady = true;
+              markWasmReady();
               return res;
             } catch (retryErr) {
               console.error("WASM retry failed:", retryErr);
@@ -2590,10 +2768,25 @@
         const prevInst = WebAssembly.instantiate;
         WebAssembly.instantiate = async function (...args) {
           const res = await prevInst.apply(this, args);
-          window.__rswWasmReady = true;
+          markWasmReady();
           return res;
         };
       }
+
+      window.addEventListener("error", (e) => {
+        if (!document.getElementById("loading_overlay")) return;
+        if (window.__rswUnsupportedWasm) {
+          showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
+          return;
+        }
+        const err = (e && e.error) || (e && e.message);
+        if (!err) return;
+        if (window.__rswWasmReady) {
+          showBootInitError(err);
+        } else if (isWasmCompileError(err)) {
+          showUnsupportedWasmError(err);
+        }
+      });
 
       window.addEventListener("unhandledrejection", (e) => {
         if (window.__rswUnsupportedWasm) {
@@ -2601,14 +2794,20 @@
           e.preventDefault();
           return;
         }
-        if (!window.__rswWasmReady && document.getElementById("loading_overlay")) {
+        if (document.getElementById("loading_overlay")) {
           if (isWasmCompileError(e && e.reason)) {
             showUnsupportedWasmError(e.reason);
             return;
           }
-          const msg = String((e && e.reason && (e.reason.message || e.reason)) || "");
-          if (/WebAssembly|ReadableStream|Failed to fetch|NetworkError|Load failed|module/i.test(msg)) {
-            showBootLoadError(e.reason);
+          if (!window.__rswWasmReady) {
+            const msg = String((e && e.reason && (e.reason.message || e.reason)) || "");
+            if (/WebAssembly|ReadableStream|Failed to fetch|NetworkError|Load failed|module/i.test(msg)) {
+              showBootLoadError(e.reason);
+            }
+          } else if (e && e.reason) {
+            // Surface uncaught async errors (e.g. WebGPU/WebGL2/WASM RuntimeError)
+            // during startup instead of leaving #loading_overlay stuck at 100%.
+            showBootInitError(e.reason);
           }
         }
       });
@@ -2616,6 +2815,7 @@
       // Re-render once #loading_overlay is removed so any background pill appears cleanly.
       const mo = new MutationObserver(() => {
         if (!document.getElementById("loading_overlay")) {
+          clearBootWatchdog();
           mo.disconnect();
           render();
         }

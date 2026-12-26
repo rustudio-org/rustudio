@@ -17,13 +17,13 @@ egui-wgpu = { version = "0.36", features = ["capture"] }
 # takes (render.rs, world_gui.rs, vf_render.rs, effects.rs, lighting.rs,
 # camera.rs, grass_temporal.rs).
 egui = "0.36"
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
 rbx_dom_weak = "4"
 rustc-hash = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 # matpack's KTX2 / packed-map decoding, and grass_temporal's frame dumps.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 flate2 = "1"
 zstd = "0.13"
 # hsr's per-mesh content hash (the packed look's cache key).

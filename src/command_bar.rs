@@ -4,14 +4,14 @@
 //! - Full-width slim bottom strip (36 px default, vertically resizable for multi-line
 //!  snippets) docked directly above the status bar and below all dock panes.
 //! - Left 3-dot grip (`rgb(100, 102, 110)`), dark input well (`rgb(32, 34, 39)`)
-//!  with monospace Luau syntax highlighting (`crate::script_editor::highlight`),
-//!  and right pill cluster (`rgb(19, 19, 22)`) holding:
-//!  1. Saved commands (bookmark) popup
-//!  2. Command history (clock-arrow) popup
-//!  3. Run button (play triangle + "Run", disabled muted state when blank)
-//! - Shortcuts: `Ctrl+9` opens & focuses; `Enter` (single-line) or `Ctrl+Enter`
-//!  (always) runs at `security::COMMAND` identity; `Shift+Enter` inserts newline;
-//!  `Ctrl+Up/Down` (or `Up/Down` on single-line) cycles command history.
+//!   with monospace Luau syntax highlighting (`crate::script_editor::highlight`),
+//!   and right pill cluster (`rgb(19, 19, 22)`) holding:
+//!   1. Saved commands (bookmark) popup
+//!   2. Command history (clock-arrow) popup
+//!   3. Run button (play triangle + "Run", disabled muted state when blank)
+//! - Shortcuts: `Ctrl+9` opens & focuses; `Enter` (when enabled) or `Ctrl+Enter`
+//!   (always) runs at `security::COMMAND` identity; `Shift+Enter` inserts newline;
+//!   `Ctrl+Up/Down` (or `Up/Down` on single-line) cycles command history.
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use crate::plugin_host::native::{
     NativeHostCtx, NativePlugin, NativePluginEntry, NativePluginMeta, NativePluginRequest,
 };
 use rustudio_engine::theme;
+use crate::studio_settings as settings;
 
 use crate::script_editor::{autocomplete, code_assist, edit_ops};
 use rustudio_core::time::{Duration, Instant};
@@ -32,7 +33,22 @@ pub const PLUGIN_ID: &str = "rustudio_CommandBar";
 /// Shell capability / ribbon action id owned by this plugin.
 pub const CAPABILITY: &str = "command_bar";
 
-const MAX_HISTORY: usize = 100;
+// egui's consume_key(NONE, Enter) also matches Shift+Enter. Leave modified
+// newlines for TextEdit and never run a command on a held key's repeats.
+fn consume_run_key(events: &mut Vec<egui::Event>, enter_exec: bool) -> bool {
+    let mut run = false;
+    events.retain(|event| {
+        if let egui::Event::Key { key: Key::Enter, pressed: true, modifiers, repeat, .. } = event {
+            if !modifiers.shift && !modifiers.alt && (modifiers.command || modifiers.ctrl || enter_exec) {
+                run |= !repeat;
+                return false;
+            }
+        }
+        true
+    });
+    run
+}
+
 const DEFAULT_HEIGHT: f32 = 36.0;
 const MIN_HEIGHT: f32 = 36.0;
 const MAX_HEIGHT: f32 = 220.0;
@@ -297,8 +313,18 @@ impl CommandBarPlugin {
             let loaded = load_state(&path);
             self.open = loaded.open;
             self.history = loaded.history;
+            self.limit_history();
             self.bookmarks = loaded.bookmarks;
             self.state_path = Some(path);
+        }
+    }
+
+    fn limit_history(&mut self) {
+        let limit = settings::studio("CommandBarHistoryLen", 50.0).max(0.0) as usize;
+        let excess = self.history.len().saturating_sub(limit);
+        if excess > 0 {
+            self.history.drain(..excess);
+            self.history_idx = None;
         }
     }
 
@@ -331,10 +357,7 @@ impl CommandBarPlugin {
             self.history.remove(pos);
         }
         self.history.push(cmd.clone());
-        if self.history.len() > MAX_HISTORY {
-            let drop_n = self.history.len() - MAX_HISTORY;
-            self.history.drain(0..drop_n);
-        }
+        self.limit_history();
         self.history_idx = None;
         self.draft.clear();
         self.popup = ActivePopup::None;
@@ -394,13 +417,9 @@ impl CommandBarPlugin {
         !trimmed.is_empty() && self.bookmarks.iter().any(|b| b == trimmed)
     }
 
-    fn desired_bar_height(&self) -> f32 {
-        let lines = self.input.lines().count().max(1);
-        let auto_h = if lines <= 1 {
-            DEFAULT_HEIGHT
-        } else {
-            (18.0 * lines as f32 + 16.0).clamp(DEFAULT_HEIGHT, MAX_HEIGHT)
-        };
+    fn desired_bar_height(&self, row_height: f32) -> f32 {
+        let lines = self.input.split('\n').count();
+        let auto_h = (row_height.max(18.0) * lines as f32 + 17.0).max(DEFAULT_HEIGHT);
         self.bar_height.max(auto_h).clamp(MIN_HEIGHT, MAX_HEIGHT)
     }
 
@@ -744,7 +763,10 @@ impl NativePlugin for CommandBarPlugin {
             return;
         }
 
-        let height = self.desired_bar_height();
+        self.limit_history();
+        let font = self.command_font(&ctx);
+        let height = self.desired_bar_height(ctx.fonts_mut(|f| f.row_height(&font)));
+        let enter_exec = settings::flag("Studio", "CommandBarEnterExec", false);
         let mut run_clicked = false;
         let mut history_anchor: Option<Rect> = None;
         let mut bookmark_anchor: Option<Rect> = None;
@@ -892,8 +914,7 @@ impl NativePlugin for CommandBarPlugin {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_input));
                 child.set_clip_rect(inner_input);
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let font = FontId::monospace(13.0);
-                    let mut job = crate::script_editor::highlight(text.as_str(), None, font);
+                    let mut job = crate::script_editor::highlight(text.as_str(), None, font.clone());
                     job.wrap.max_width = wrap_width;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
@@ -906,12 +927,13 @@ impl NativePlugin for CommandBarPlugin {
                                 .frame(egui::Frame::NONE)
                                 .desired_width(inner_input.width())
                                 .desired_rows(1)
-                                .font(FontId::monospace(13.0))
+                                .font(font.clone())
                                 .hint_text(
                                     RichText::new(
-                                        "Execute a command with Ctrl+Enter or use Ctrl+Up/Down for history",
+                                        if enter_exec { "Enter to run, Shift+Enter for a new line" }
+                                        else { "Ctrl+Enter to run, Ctrl+Up/Down for history" },
                                     )
-                                    .font(FontId::monospace(12.5))
+                                    .font(font.clone())
                                     .color(placeholder_fg()),
                                 )
                                 .layouter(&mut layouter)
@@ -1235,6 +1257,24 @@ impl NativePlugin for CommandBarPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn return_shortcut_respects_setting_and_preserves_shift_enter() {
+        use egui::Modifiers;
+        for (modifiers, enabled, run) in [
+            (Modifiers::NONE, false, false),
+            (Modifiers::NONE, true, true),
+            (Modifiers::SHIFT, true, false),
+            (Modifiers::CTRL, false, true),
+            (Modifiers::COMMAND, false, true),
+        ] {
+            let mut events = vec![egui::Event::Key {
+                key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers,
+            }];
+            assert_eq!(consume_run_key(&mut events, enabled), run);
+            assert_eq!(events.is_empty(), run);
+        }
+    }
 
     #[test]
     fn history_cycling_preserves_unsent_draft_and_deduplicates() {

@@ -456,17 +456,27 @@ pub(crate) fn build_ios_text_selection_payload(
     snap.sel_end_utf16.hash(&mut hasher);
     snap.text.hash(&mut hasher);
     snap.rows.len().hash(&mut hasher);
-    if let Some(first) = snap.rows.first() {
-        for v in map_rect(first.rect) {
+    for row in &snap.rows {
+        for v in map_rect(row.rect) {
             v.to_bits().hash(&mut hasher);
         }
-        first.start_utf16.hash(&mut hasher);
-    }
-    if let Some(last) = snap.rows.last() {
-        for v in map_rect(last.rect) {
-            v.to_bits().hash(&mut hasher);
+        row.start_utf16.hash(&mut hasher);
+        row.end_utf16.hash(&mut hasher);
+        row.ends_with_newline.hash(&mut hasher);
+        row.x_offsets.len().hash(&mut hasher);
+        if let Some(&first_x) = row.x_offsets.first() {
+            ((first_x * scale * 10.0).round() * 0.1).to_bits().hash(&mut hasher);
         }
-        last.end_utf16.hash(&mut hasher);
+        if let Some(&last_x) = row.x_offsets.last() {
+            ((last_x * scale * 10.0).round() * 0.1).to_bits().hash(&mut hasher);
+        }
+        // Hash exact glyph X coordinates on rows containing the caret/selection
+        // so horizontal edits or reflows on any line always resync UIKit's caret.
+        if snap.sel_end_utf16 >= row.start_utf16 && snap.sel_start_utf16 <= row.end_utf16 {
+            for &gx in &row.x_offsets {
+                ((gx * scale * 10.0).round() * 0.1).to_bits().hash(&mut hasher);
+            }
+        }
     }
     let fingerprint = hasher.finish();
 
@@ -534,6 +544,40 @@ pub(crate) fn build_ios_text_selection_payload(
     (fingerprint, json)
 }
 
+/// Mirror the editable responder branches in IosBridge.applySyncedSnapshot.
+/// Only that widget should defer caret painting to UITextInteraction.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn sync_ios_caret_owner(
+    ctx: &eframe::egui::Context,
+    snap: Option<&eframe::egui::widgets::text_edit::RustudioFocusedTextSnapshot>,
+    want_keyboard: bool,
+) {
+    use eframe::egui::Id;
+    let key = Id::new(eframe::egui::widgets::text_edit::RUSTUDIO_NATIVE_CARET_OWNER_KEY);
+    let changed = ctx.data_mut(|d| {
+        let owner = snap.filter(|s| {
+            s.editable
+                && s.requires_egui_focus
+                && s.field_rect.is_positive()
+                && (want_keyboard || s.keep_selection_responder || s.sel_start_utf16 < s.sel_end_utf16)
+                && d.get_temp::<bool>(Id::new("rustudio_ios_native_sel_enabled")).unwrap_or(true)
+        }).map(|s| s.widget_id);
+        if d.get_temp::<Id>(key) == owner {
+            return false;
+        }
+        if let Some(id) = owner {
+            d.insert_temp(key, id);
+        } else {
+            d.remove::<Id>(key);
+        }
+        true
+    });
+    // The current frame has already been painted. Redraw once on handoff.
+    if changed {
+        ctx.request_repaint();
+    }
+}
+
 /// Edge-triggered, debounced iOS keyboard controller + native UIKit
 /// `UITextInput` / `UITextInteraction` text-selection synchronizer.
 ///
@@ -587,6 +631,7 @@ pub fn sync_ios_keyboard_and_selection(ctx: &eframe::egui::Context, lift_delta: 
                     .shown_at
                     .is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450)));
         if applied {
+            sync_ios_caret_owner(ctx, None, false);
             st.shown = false;
             st.shown_at = None;
             st.hide_since = None;
@@ -653,6 +698,7 @@ pub fn sync_ios_keyboard_and_selection(ctx: &eframe::egui::Context, lift_delta: 
         effective_want_keyboard = false;
     }
 
+    sync_ios_caret_owner(ctx, snap.as_ref(), effective_want_keyboard);
     // Sync focused `TextEdit` snapshot (or clear when no TextEdit is focused).
     if let Some(ref s) = snap {
         // Collect any visible egui Areas painted strictly above `s.layer_id` that
@@ -1432,5 +1478,65 @@ mod tests {
         });
         out2.textures_delta.clear();
         assert!(!saw_frame2);
+    }
+
+    #[test]
+    fn ios_text_selection_payload_fingerprint_tracks_middle_row_caret_geometry() {
+        use eframe::egui::widgets::text_edit::{RustudioFocusedTextRow, RustudioFocusedTextSnapshot};
+        let mut snap = RustudioFocusedTextSnapshot {
+            frame: 1,
+            widget_id: egui::Id::new("script_edit"),
+            layer_id: egui::LayerId::new(egui::Order::Middle, egui::Id::new("editor")),
+            editable: true,
+            multiline: true,
+            password: false,
+            field_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 240.0)),
+            window_base_char: 0,
+            total_chars: 11,
+            text: "aaa\nbbb\nccc".into(),
+            sel_start_utf16: 6,
+            sel_end_utf16: 6,
+            sel_start_char: 6,
+            sel_end_char: 6,
+            rows: vec![
+                RustudioFocusedTextRow {
+                    rect: egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(24.0, 16.0)),
+                    start_utf16: 0,
+                    end_utf16: 3,
+                    ends_with_newline: true,
+                    x_offsets: vec![10.0, 18.0, 26.0, 34.0],
+                },
+                RustudioFocusedTextRow {
+                    rect: egui::Rect::from_min_size(egui::pos2(10.0, 26.0), egui::vec2(24.0, 16.0)),
+                    start_utf16: 4,
+                    end_utf16: 7,
+                    ends_with_newline: true,
+                    x_offsets: vec![10.0, 18.0, 26.0, 34.0],
+                },
+                RustudioFocusedTextRow {
+                    rect: egui::Rect::from_min_size(egui::pos2(10.0, 42.0), egui::vec2(24.0, 16.0)),
+                    start_utf16: 8,
+                    end_utf16: 11,
+                    ends_with_newline: false,
+                    x_offsets: vec![10.0, 18.0, 26.0, 34.0],
+                },
+            ],
+            keep_selection_responder: false,
+            requires_egui_focus: true,
+        };
+        let (fp1, _) = build_ios_text_selection_payload(&snap, true, false, 0.0, 1.0, &[]);
+        // Mutate only the middle row's caret glyph X offset (first & last rows unchanged).
+        snap.rows[1].x_offsets[2] = 28.0;
+        let (fp2, _) = build_ios_text_selection_payload(&snap, true, false, 0.0, 1.0, &[]);
+        assert_ne!(fp1, fp2, "middle-row caret X change must invalidate sync fingerprint");
+
+        // Non-positive field_rect must not claim native caret ownership (egui keeps drawing its caret).
+        let ctx = egui::Context::default();
+        let owner_key = egui::Id::new(eframe::egui::widgets::text_edit::RUSTUDIO_NATIVE_CARET_OWNER_KEY);
+        sync_ios_caret_owner(&ctx, Some(&snap), true);
+        assert_eq!(ctx.data(|d| d.get_temp::<egui::Id>(owner_key)), Some(snap.widget_id));
+        snap.field_rect = egui::Rect::ZERO;
+        sync_ios_caret_owner(&ctx, Some(&snap), true);
+        assert_eq!(ctx.data(|d| d.get_temp::<egui::Id>(owner_key)), None);
     }
 }

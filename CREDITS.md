@@ -81,6 +81,14 @@ with a notice at the top of each file:
 | `crates/rustudio-engine/src/runtime_json.rs` (JSONEncode number writer, JSONDecode parser and typed objects) | `src/services/json.rs` |
 | `crates/rustudio-physics/src/query_shapes.rs` (wedge/corner-wedge hull and truss ray tests) | `src/world/convex.rs`, `src/world/query.rs` |
 
+## rbx_mesh
+
+[rbx_mesh](https://github.com/krakow10/rbx_mesh) by krakow10, MIT or
+Apache-2.0, was the reference for the layouts of the collision data in unions
+and MeshParts (`CSGPHS` versions 3 to 8 and `CSGK` keys) that
+`crates/rustudio-physics/src/csgphs.rs` reads. The reader is rustudio's own;
+no code of rbx_mesh is copied or built in.
+
 ## ReShade FX language
 
 `crates/rustudio-reshade-fx` compiles ReShade FX effects (`.fx`) to WGSL. Its

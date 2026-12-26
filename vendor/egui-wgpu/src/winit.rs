@@ -450,7 +450,7 @@ impl Painter {
                 if let Some((fallback_backend, primary_name, fallback_name)) =
                     android_fallback_backend
                 {
-                    let primary_res: Result<(), crate::WgpuError> = match self
+                    let mut primary_res: Result<(), crate::WgpuError> = match self
                         .try_create_surface(Arc::clone(&window))
                     {
                         Ok(surface) => self.add_surface(surface, viewport_id, size).await,
@@ -460,6 +460,23 @@ impl Painter {
                         .surfaces
                         .get(&viewport_id)
                         .is_some_and(|s| s.needs_recreate);
+                    if primary_res.is_ok() && !configure_failed {
+                        if let (
+                            crate::WgpuSetup::CreateNew(setup),
+                            Some(rs),
+                        ) = (&self.config.wgpu_setup, self.render_state.as_ref())
+                        {
+                            if rs.adapter.get_info().backend == wgpu::Backend::Gl {
+                                if let Some(probe) = &setup.android_device_probe {
+                                    if let Err(err) = probe(&rs.adapter, &rs.device, &rs.queue) {
+                                        primary_res = Err(
+                                            crate::WgpuError::CustomNativeAdapterSelectionError(err),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if primary_res.is_ok() && !configure_failed {
                         return Ok(());
                     }

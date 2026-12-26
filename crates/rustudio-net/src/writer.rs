@@ -194,6 +194,7 @@ pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
         ("Model", "Scale") => return "ScaleFactor",
         ("TrussPart", "Style") => return "style",
         ("Humanoid", "Health") => return "Health_XML",
+        ("DoubleConstrainedValue" | "IntConstrainedValue", "Value" | "ConstrainedValue") => return "value",
         ("Sound", "PlaybackSpeed") => return "Pitch",
         ("MaterialService", "Use2022Materials") => return "Use2022MaterialsXml",
         ("WeldConstraint", "Part0") => return "Part0Internal",

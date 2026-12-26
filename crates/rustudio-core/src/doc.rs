@@ -287,6 +287,9 @@ pub struct Document {
     /// (`Name`, `Tags`, `Interactable`, `StyleSheet`) change (excluding
     /// `StyleRule` rule/token edits, which defer to the next PreRender pass).
     pub selector_revision: u64,
+    /// Bumped when a part's `PhysicsData` or an entry of the CSG dictionaries
+    /// changes (the collision geometry found for a part is kept against it).
+    pub physics_data_revision: u64,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -713,6 +716,21 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
             });
             folder.default_properties.entry("IconTint").or_insert(black);
         }
+        // A mesh part or union without mass values of its own has NaN in
+        // Studio: its mass then comes from its collision data or its box.
+        let unknown = Vector3::new(f32::NAN, f32::NAN, f32::NAN);
+        for (name, default) in [
+            ("UnscaledVolume", Variant::Float32(f32::NAN)),
+            ("UnscaledCofm", Variant::Vector3(unknown)),
+            ("UnscaledVolInertiaDiags", Variant::Vector3(unknown)),
+            ("UnscaledVolInertiaOffDiags", Variant::Vector3(unknown)),
+        ] {
+            for class in db.classes.values_mut() {
+                if let Some(value) = class.default_properties.get_mut(name) {
+                    *value = default.clone();
+                }
+            }
+        }
         db
     })
 }
@@ -731,6 +749,12 @@ pub fn is_creatable_class(class: &str) -> bool {
         // `creatable` is false for services too.
         None => crate::api::get().and_then(|a| a.classes.get(class)).is_some_and(|c| c.creatable),
     }
+}
+
+/// Whether `class` is present in Roblox's reflection database or API dump.
+pub fn is_known_class(class: &str) -> bool {
+    db().classes.contains_key(class)
+        || crate::api::get().is_some_and(|a| a.classes.contains_key(class))
 }
 
 /// Reflection database sanitized for `rbx_binary` serialization.
@@ -993,15 +1017,37 @@ fn untyped_text(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
     inst.properties.iter().filter_map(text).collect()
 }
 
+/// A union or MeshPart of an older file: its collision data is in PhysicsData,
+/// which Studio uses only while PhysicalConfigData is empty. The class default
+/// of the latter is a box, so it must not stand in for the missing value.
+fn has_only_physics_data(inst: &rbx_dom_weak::Instance) -> bool {
+    matches!(
+        inst.properties.get(&crate::ukey!("PhysicsData")),
+        Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(b).is_empty()
+    ) && !inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"))
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
     let decal = crate::ukey!("Decal");
     let texture = crate::ukey!("Texture");
+    let terrain_cls = crate::ukey!("Terrain");
+    let smooth_grid_key = crate::ukey!("SmoothGrid");
+    let physics_grid_key = crate::ukey!("PhysicsGrid");
     let mut decals = Vec::new();
     let mut upgrade_unions = Vec::new();
+    let mut terrain_physics_grids: Vec<(Ref, Vec<u8>)> = Vec::new();
     let mut texts = Vec::new();
     let mut mesh_sizes = Vec::new();
+    let mut constrained_values: Vec<(Ref, Variant)> = Vec::new();
+    let dcv_cls = crate::ukey!("DoubleConstrainedValue");
+    let icv_cls = crate::ukey!("IntConstrainedValue");
+    let value_upper_key = crate::ukey!("Value");
+    let value_lower_key = crate::ukey!("value");
+    let constrained_key = crate::ukey!("ConstrainedValue");
+    let mut physics_data = Vec::new();
+    let mut config_data = false;
     let mut known_meshes = std::collections::HashMap::new();
     let packages = crate::ukey!("Packages");
     let mut nested_packages = Vec::new();
@@ -1043,16 +1089,75 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             if needs_solid_mesh_upgrade(inst) {
                 upgrade_unions.push(cur);
             }
+            if inst.class == terrain_cls {
+                let sg_bytes = match inst.properties.get(&smooth_grid_key) {
+                    Some(Variant::BinaryString(b)) => Some(b.as_ref()),
+                    Some(Variant::SharedString(s)) => Some(s.data()),
+                    _ => None,
+                };
+                if let Some(sg) = sg_bytes {
+                    if let Ok(voxels) = crate::terrain::Voxels::decode(sg) {
+                        let expected_pg = voxels.encode_physics_grid();
+                        let matches_existing = matches!(
+                            inst.properties.get(&physics_grid_key),
+                            Some(Variant::BinaryString(pg)) if AsRef::<[u8]>::as_ref(pg) == expected_pg.as_slice()
+                        );
+                        if !matches_existing {
+                            terrain_physics_grids.push((cur, expected_pg));
+                        }
+                    }
+                } else if let Some(Variant::BinaryString(pg)) = inst.properties.get(&physics_grid_key) {
+                    if AsRef::<[u8]>::as_ref(pg) != crate::terrain::Voxels::EMPTY_PHYSICS_GRID.as_slice() {
+                        terrain_physics_grids
+                            .push((cur, crate::terrain::Voxels::EMPTY_PHYSICS_GRID.to_vec()));
+                    }
+                }
+            }
             // Roblox draws a MeshPart at Size / InitialSize: without the
             // latter, a mesh whose id was typed in shows as a huge box.
             if let Some(size) = crate::mesh::missing_initial_size(inst, &mut known_meshes) {
                 mesh_sizes.push((cur, size));
+            }
+            if (inst.class == dcv_cls || inst.class == icv_cls)
+                && !inst.properties.contains_key(&value_lower_key)
+            {
+                if let Some(v) = inst
+                    .properties
+                    .get(&value_upper_key)
+                    .or_else(|| inst.properties.get(&constrained_key))
+                {
+                    let coerced = if inst.class == icv_cls {
+                        match *v {
+                            Variant::Int64(n) => Some(Variant::Int64(n)),
+                            Variant::Int32(n) => Some(Variant::Int64(n as i64)),
+                            Variant::Float64(n) => Some(Variant::Int64(n.round() as i64)),
+                            Variant::Float32(n) => Some(Variant::Int64(n.round() as i64)),
+                            _ => None,
+                        }
+                    } else {
+                        match *v {
+                            Variant::Float64(n) => Some(Variant::Float64(n)),
+                            Variant::Float32(n) => Some(Variant::Float64(n as f64)),
+                            Variant::Int64(n) => Some(Variant::Float64(n as f64)),
+                            Variant::Int32(n) => Some(Variant::Float64(n as f64)),
+                            _ => None,
+                        }
+                    };
+                    if let Some(val) = coerced {
+                        constrained_values.push((cur, val));
+                    }
+                }
             }
             if xml {
                 let found = untyped_text(inst);
                 if !found.is_empty() {
                     texts.push((cur, found));
                 }
+            } else {
+                if has_only_physics_data(inst) {
+                    physics_data.push(cur);
+                }
+                config_data = config_data || inst.properties.contains_key(&crate::ukey!("PhysicalConfigData"));
             }
             colors = colors || has_legacy_color(inst);
             for &child in inst.children().iter().rev() {
@@ -1060,14 +1165,21 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
             }
         }
     }
+    if !config_data {
+        // No instance has the property, so the file won't either.
+        physics_data.clear();
+    }
     if !skipped_roots
+        && physics_data.is_empty()
         && non_archivable_descendants.is_empty()
         && !colors
         && decals.is_empty()
         && nested_packages.is_empty()
         && upgrade_unions.is_empty()
+        && terrain_physics_grids.is_empty()
         && texts.is_empty()
         && mesh_sizes.is_empty()
+        && constrained_values.is_empty()
     {
         return None;
     }
@@ -1096,6 +1208,17 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     for (r, size) in mesh_sizes {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
             inst.properties.insert(crate::ukey!("InitialSize"), Variant::Vector3(crate::math::rv3(size)));
+        }
+    }
+    for (r, val) in constrained_values {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            inst.properties.insert(value_lower_key, val);
+        }
+    }
+    for r in physics_data {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            let empty = rbx_dom_weak::types::SharedString::new(Vec::new());
+            inst.properties.insert(crate::ukey!("PhysicalConfigData"), Variant::SharedString(empty));
         }
     }
     for (r, values) in texts {
@@ -1176,6 +1299,16 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                 if let Some(v) = inst.properties.get(&fluid_key).cloned() {
                     inst.properties.insert(fluid_int_key, v);
                 }
+            }
+        }
+    }
+    for (r, pg) in terrain_physics_grids {
+        if let Some(&mapped) = map.get(&r) {
+            if let Some(inst) = clean.get_by_ref_mut(mapped) {
+                inst.properties.insert(
+                    physics_grid_key,
+                    Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(pg)),
+                );
             }
         }
     }
@@ -1882,10 +2015,14 @@ pub fn is_singleton(class: &str) -> bool {
 /// serializable geometry classes such as `UnionOperation`, `NegateOperation`,
 /// `IntersectOperation`, and `MeshPart` are preserved.
 pub fn is_model_deserializable(class: &str) -> bool {
-    !is_singleton(class)
+    // Model insertion creates instances. Leave whole-place deserialization
+    // permissive so newer classes survive opening and saving an existing place.
+    is_known_class(class)
+        && !is_singleton(class)
         && !matches!(
             class,
-            "DataModel"
+            "Instance"
+                | "DataModel"
                 | "Player"
                 | "CoreGui"
                 | "CorePackages"
@@ -2151,6 +2288,7 @@ impl Document {
             place_attributes_revision: 0,
             style_revision: 0,
             selector_revision: 0,
+            physics_data_revision: 0,
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -2234,6 +2372,9 @@ impl Document {
             self.icon_revision = self.icon_revision.wrapping_add(1);
         } else if s == "Attributes" && !in_unsaved {
             self.place_attributes_revision += 1;
+        }
+        if s == "PhysicsData" || matches!(s, "Name" | "Value") && class == Some("BinaryStringValue") {
+            self.physics_data_revision += 1;
         }
         let mark = Mark::Prop(r, name);
         if matches!(s, "Name" | "Tags" | "Interactable" | "StyleSheet") {
@@ -2468,9 +2609,11 @@ impl Document {
         self.tree_revision += 1;
         self.selector_revision += 1;
         self.structure_revision += 1;
-        let is_local_only = in_unsaved
-            || in_plugin
-            || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
+        let class = self.dom.get_by_ref(r).map(|i| i.class.as_str());
+        if matches!(class, Some("BinaryStringValue" | "CSGDictionaryService" | "NonReplicatedCSGDictionaryService")) {
+            self.physics_data_revision += 1;
+        }
+        let is_local_only = in_unsaved || in_plugin || class == Some("Camera");
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
         }
@@ -2526,6 +2669,7 @@ impl Document {
 
     fn reset_general_marks(&mut self) {
         self.revision += 1;
+        self.physics_data_revision += 1;
         self.tree_revision += 1;
         self.place_tree_revision += 1;
         self.place_attributes_revision += 1;
@@ -4616,7 +4760,7 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 21]> = std::sync::OnceLock::new();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 25]> = std::sync::OnceLock::new();
         let [
             k_enabled,
             k_disabled,
@@ -4639,6 +4783,10 @@ impl Document {
             k_use2022_xml,
             k_mesh_size,
             k_initial_size,
+            k_value,
+            k_value_lower,
+            k_constrained_value,
+            k_collision,
         ] = *SPECIAL_KEYS.get_or_init(|| {
             [
                 ustr("Enabled"),
@@ -4662,6 +4810,10 @@ impl Document {
                 ustr("Use2022MaterialsXml"),
                 ustr("MeshSize"),
                 ustr("InitialSize"),
+                ustr("Value"),
+                ustr("value"),
+                ustr("ConstrainedValue"),
+                ustr("PhysicalConfigData"),
             ]
         });
         let inst = self.dom.get_by_ref(r)?;
@@ -4748,6 +4900,26 @@ impl Document {
             if let Some(v) = inst.properties.get(&alt) {
                 return Some(v.clone());
             }
+        } else if (key == k_value || key == k_value_lower || key == k_constrained_value)
+            && matches!(inst.class.as_str(), "DoubleConstrainedValue" | "IntConstrainedValue")
+        {
+            // Roblox .rbxl/.rbxlx serializes `DoubleConstrainedValue` / `IntConstrainedValue`
+            // under lowercase `value` while scripts & Properties access `Value` / `ConstrainedValue`.
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
+            }
+            for alt in [k_value, k_value_lower, k_constrained_value] {
+                if alt != key {
+                    if let Some(v) = inst.properties.get(&alt) {
+                        return Some(v.clone());
+                    }
+                }
+            }
+            return Some(if inst.class == "IntConstrainedValue" {
+                Variant::Int64(0)
+            } else {
+                Variant::Float64(0.0)
+            });
         } else if inst.class == "BodyColors" {
             if let Some(v) = body_colors_read(inst, key.as_str()) {
                 return Some(v);
@@ -4769,6 +4941,9 @@ impl Document {
         }
         if let Some(v) = inst.properties.get(&key) {
             return Some(v.clone());
+        }
+        if key == k_collision && has_only_physics_data(inst) {
+            return Some(Variant::SharedString(rbx_dom_weak::types::SharedString::new(Vec::new())));
         }
         // Content properties (AudioContent, ImageContent, SkyboxBackContent…)
         // fall back to any stored legacy ContentId twin before the class default.
@@ -5563,11 +5738,14 @@ impl Document {
             if !self.can_edit_structure(r) {
                 continue;
             }
-            let parent = self
+            let Some(parent) = self
                 .dom
                 .get_by_ref(r)
                 .map(|i| i.parent())
-                .unwrap_or_else(Ref::none);
+                .filter(|&p| self.exists(p))
+            else {
+                continue;
+            };
             let Ok(bytes) = self.encode(&[r], false) else {
                 continue;
             };
@@ -5640,12 +5818,18 @@ impl Document {
         let top: Vec<Ref> = self
             .top_level(refs)
             .into_iter()
-            .filter(|r| self.can_edit_structure(*r))
+            .filter(|r| {
+                self.can_edit_structure(*r)
+                    && self
+                        .dom
+                        .get_by_ref(*r)
+                        .is_some_and(|i| self.exists(i.parent()))
+            })
             .collect();
         if top.is_empty() {
             return None;
         }
-        let parent = self.common_parent(&top)?;
+        let parent = self.common_parent(&top).filter(|&p| self.exists(p))?;
         let mut builder = InstanceBuilder::new(class).with_name(class);
         if class == "Frame" {
             // Studio `GroupSelectionAction`:
@@ -5687,11 +5871,14 @@ impl Document {
             if !(class == "Model" || class == "Folder") || !self.can_edit_structure(r) {
                 continue;
             }
-            let parent = self
+            let Some(parent) = self
                 .dom
                 .get_by_ref(r)
                 .map(|i| i.parent())
-                .unwrap_or_else(Ref::none);
+                .filter(|&p| self.exists(p))
+            else {
+                continue;
+            };
             for c in self
                 .dom
                 .get_by_ref(r)
@@ -7010,6 +7197,40 @@ fn property_aliases(
             _ => {}
         }
     }
+    if class == "DoubleConstrainedValue" {
+        let num = match *value {
+            Variant::Float64(n) => Some(n),
+            Variant::Float32(n) => Some(n as f64),
+            Variant::Int64(n) => Some(n as f64),
+            Variant::Int32(n) => Some(n as f64),
+            _ => None,
+        };
+        if let Some(n) = num {
+            match name {
+                "Value" => return vec![("value", Variant::Float64(n))],
+                "value" => return vec![("Value", Variant::Float64(n))],
+                "ConstrainedValue" => return vec![("Value", Variant::Float64(n)), ("value", Variant::Float64(n))],
+                _ => {}
+            }
+        }
+    }
+    if class == "IntConstrainedValue" {
+        let num = match *value {
+            Variant::Int64(n) => Some(n),
+            Variant::Int32(n) => Some(n as i64),
+            Variant::Float64(n) => Some(n.round() as i64),
+            Variant::Float32(n) => Some(n.round() as i64),
+            _ => None,
+        };
+        if let Some(n) = num {
+            match name {
+                "Value" => return vec![("value", Variant::Int64(n))],
+                "value" => return vec![("Value", Variant::Int64(n))],
+                "ConstrainedValue" => return vec![("Value", Variant::Int64(n)), ("value", Variant::Int64(n))],
+                _ => {}
+            }
+        }
+    }
     if class == "UICorner" && name == "CornerRadius" {
         if let Variant::UDim(u) = value {
             return UICORNER_RADII.iter().map(|&r| (r, Variant::UDim(*u))).collect();
@@ -7964,6 +8185,48 @@ mod studio_defaults_tests {
     }
 
     #[test]
+    fn unknown_classes_round_trip_but_are_rejected_at_paste() {
+        let xml = br#"<roblox version="4">
+            <Item class="newclasslel" referent="RBX0">
+                <Properties><string name="Name">UnknownParent</string></Properties>
+                <Item class="Part" referent="RBX1">
+                    <Properties><string name="Name">KnownChild</string></Properties>
+                </Item>
+            </Item>
+        </roblox>"#;
+
+        let decoded = Document::decode(xml).expect("forward-compatible XML must open safely");
+        assert!(decoded.descendants().any(|inst| inst.class == "newclasslel"));
+        assert!(decoded.descendants().any(|inst| inst.class == "Part"));
+
+        let roots: Vec<Ref> = decoded.root().children().to_vec();
+        let mut saved = Vec::new();
+        xml_to_writer(&decoded, &roots, &mut saved).expect("unknown classes must save safely");
+        let reopened = Document::decode(&saved).expect("saved forward-compatible XML must reopen safely");
+        assert!(reopened.descendants().any(|inst| inst.class == "newclasslel"));
+        assert!(reopened.descendants().any(|inst| inst.class == "Part"));
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let inserted = doc.try_paste(xml, ws, "Insert").expect("unknown paste must not fail decoding");
+        assert!(inserted.is_empty());
+
+        // Classes newer than rbx_reflection_database but present in the API dump
+        // must still paste intact.
+        let newer_xml = br#"<roblox version="4">
+            <Item class="NavigationModifier" referent="RBX0">
+                <Properties><string name="Name">Blocker</string></Properties>
+                <Item class="Part" referent="RBX1">
+                    <Properties><string name="Name">KnownChild</string></Properties>
+                </Item>
+            </Item>
+        </roblox>"#;
+        let inserted = doc.try_paste(newer_xml, ws, "Insert").expect("API-dump class must paste");
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(doc.dom.get_by_ref(inserted[0]).unwrap().class, "NavigationModifier");
+    }
+
+    #[test]
     fn decode_handles_bom_and_xml_declaration() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
@@ -8481,7 +8744,8 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
                 let block_end = open_end + close_end;
                 let outer_non_canonical =
                     name_slice != canon_tag || close_slice != format!("</{canon_tag}>");
-                if let Some(rewritten) = normalize_compound(inner) {
+                let (body, was_wrapped) = unwrap_xml_struct_body(inner);
+                if let Some(rewritten) = normalize_compound(body.as_ref()) {
                     out.push('<');
                     out.push_str(canon_tag);
                     out.push_str(attrs);
@@ -8493,12 +8757,12 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
                     pos = block_end;
                     changed = true;
                     continue;
-                } else if outer_non_canonical {
+                } else if outer_non_canonical || was_wrapped {
                     out.push('<');
                     out.push_str(canon_tag);
                     out.push_str(attrs);
                     out.push('>');
-                    out.push_str(inner);
+                    out.push_str(body.as_ref());
                     out.push_str("</");
                     out.push_str(canon_tag);
                     out.push('>');
@@ -8557,7 +8821,8 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
                 let block_end = open_end + close_end;
                 let outer_non_canonical =
                     name_slice != canon_tag || close_slice != format!("</{canon_tag}>");
-                if inner.trim().is_empty() {
+                let (body, was_wrapped) = unwrap_xml_struct_body(inner);
+                if body.trim().is_empty() {
                     out.push('<');
                     out.push_str(canon_tag);
                     out.push_str(attrs);
@@ -8569,8 +8834,8 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
                     pos = block_end;
                     changed = true;
                     continue;
-                } else if inner.trim_start().starts_with('<') {
-                    if let Some(rewritten) = canonicalize_xml_struct_inner(inner, fields) {
+                } else if body.trim_start().starts_with('<') {
+                    if let Some(rewritten) = canonicalize_xml_struct_inner(body.as_ref(), fields) {
                         out.push('<');
                         out.push_str(canon_tag);
                         out.push_str(attrs);
@@ -8582,12 +8847,12 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
                         pos = block_end;
                         changed = true;
                         continue;
-                    } else if outer_non_canonical {
+                    } else if outer_non_canonical || was_wrapped {
                         out.push('<');
                         out.push_str(canon_tag);
                         out.push_str(attrs);
                         out.push('>');
-                        out.push_str(inner);
+                        out.push_str(body.as_ref());
                         out.push_str("</");
                         out.push_str(canon_tag);
                         out.push('>');
@@ -8599,12 +8864,12 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
                         pos = block_end;
                         continue;
                     }
-                } else if outer_non_canonical {
+                } else if outer_non_canonical || was_wrapped {
                     out.push('<');
                     out.push_str(canon_tag);
                     out.push_str(attrs);
                     out.push('>');
-                    out.push_str(inner);
+                    out.push_str(body.as_ref());
                     out.push_str("</");
                     out.push_str(canon_tag);
                     out.push('>');
@@ -8624,6 +8889,90 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 
     changed.then(|| out.into_bytes())
+}
+
+fn unescape_xml_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Unwraps struct inner XML that a third-party serializer (such as Studio Lite)
+/// accidentally wrapped in `<![CDATA[...]]>` or XML-entity-escaped as
+/// `&lt;Y&gt;0&lt;/Y&gt;&lt;X&gt;0&lt;/X&gt;&lt;Z&gt;0&lt;/Z&gt;`.
+/// Returns `(body, was_wrapped)`.
+fn unwrap_xml_struct_body(inner: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    let trimmed = inner.trim();
+    if trimmed.starts_with("<![CDATA[") {
+        let mut cur = trimmed;
+        let mut buf = String::new();
+        let mut all_cdata = true;
+        while !cur.is_empty() {
+            if let Some(after_open) = cur.strip_prefix("<![CDATA[") {
+                if let Some(end) = after_open.find("]]>") {
+                    buf.push_str(&after_open[..end]);
+                    cur = after_open[end + 3..].trim_start();
+                    continue;
+                }
+            }
+            all_cdata = false;
+            break;
+        }
+        if all_cdata {
+            let t = buf.trim();
+            if !t.contains('<')
+                && (t.contains("&lt;")
+                    || t.contains("&#60;")
+                    || t.contains("&#x3c;")
+                    || t.contains("&#x3C;"))
+            {
+                let unescaped = unescape_xml_entities(&buf);
+                if unescaped.trim_start().starts_with('<') {
+                    return (std::borrow::Cow::Owned(unescaped), true);
+                }
+            }
+            return (std::borrow::Cow::Owned(buf), true);
+        }
+    }
+    if !trimmed.contains('<')
+        && (trimmed.contains("&lt;")
+            || trimmed.contains("&#60;")
+            || trimmed.contains("&#x3c;")
+            || trimmed.contains("&#x3C;"))
+    {
+        let unescaped = unescape_xml_entities(inner);
+        if unescaped.trim_start().starts_with('<') {
+            return (std::borrow::Cow::Owned(unescaped), true);
+        }
+    }
+    (std::borrow::Cow::Borrowed(inner), false)
 }
 
 fn find_closing_tag(haystack: &str, tag_name: &str) -> Option<(usize, usize)> {
@@ -8741,6 +9090,8 @@ fn parse_xml_children(body: &str) -> Option<Vec<XmlChild<'_>>> {
 /// Normalizes the inner XML of `<Content>`, `<ContentId>`, `<Font><Family>`,
 /// or `<Font><CachedFaceId>`. Returns `(canonical_xml, already_canonical)`.
 fn normalize_content_inner(raw: &str, allow_uri: bool) -> (String, bool) {
+    let (body, was_wrapped) = unwrap_xml_struct_body(raw);
+    let raw = body.as_ref();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return ("<null></null>".to_string(), false);
@@ -8749,11 +9100,13 @@ fn normalize_content_inner(raw: &str, allow_uri: bool) -> (String, bool) {
         if children.len() == 1 {
             let c = &children[0];
             if c.name.eq_ignore_ascii_case("null") {
-                let ok = c.name == "null" && c.closing_exact && c.inner.is_empty();
+                let ok = !was_wrapped && c.name == "null" && c.closing_exact && c.inner.is_empty();
                 return ("<null></null>".to_string(), ok);
             }
             if c.name.eq_ignore_ascii_case("url") || c.name.eq_ignore_ascii_case("uri") {
-                let tag_ok = (c.name == "url" || (allow_uri && c.name == "uri")) && c.closing_exact;
+                let tag_ok = !was_wrapped
+                    && (c.name == "url" || (allow_uri && c.name == "uri"))
+                    && c.closing_exact;
                 if c.self_closing {
                     return ("<null></null>".to_string(), tag_ok);
                 }
@@ -9010,6 +9363,8 @@ fn normalize_physical_properties_inner(inner: &str) -> Option<String> {
 }
 
 fn canonicalize_or_default_struct(inner: &str, fields: &[(&str, &str)]) -> (String, bool) {
+    let (body, was_wrapped) = unwrap_xml_struct_body(inner);
+    let inner = body.as_ref();
     if inner.trim().is_empty() {
         let mut s = String::new();
         write_xml_struct_defaults(&mut s, fields);
@@ -9030,7 +9385,7 @@ fn canonicalize_or_default_struct(inner: &str, fields: &[(&str, &str)]) -> (Stri
                     && c.inner == c.inner.trim()
             });
         if exact {
-            return (inner.to_string(), true);
+            return (inner.to_string(), !was_wrapped);
         }
     }
     let mut s = String::new();
@@ -9645,6 +10000,120 @@ mod xml_normalize_tests {
             )))
         );
     }
+
+    #[test]
+    fn decode_recovers_studio_lite_escaped_and_cdata_struct_fields() {
+        // Reproduces Studio Lite XML places (e.g. 92133596880602 / 89349268764389)
+        // where both out-of-order CoordinateFrame (`StartElement(R11)`) AND
+        // XML-escaped or CDATA-wrapped out-of-order Vector3/struct inner tags
+        // (`Unexpected XML event Characters(\n<Y>0</Y>\n<X>0</X>\n<Z>0</Z>\n)`)
+        // appear in the same document.
+        let xml = br#"<roblox version="4">
+  <Item class="Part" referent="RBX0">
+    <Properties>
+      <string name="Name">StudioLitePart</string>
+      <CoordinateFrame name="CFrame">
+        <X>10</X><Y>20</Y><Z>30</Z>
+        <R00>1</R00><R01>0</R01><R02>0</R02>
+        <R11>1</R11><R12>0</R12>
+        <R20>0</R20><R21>0</R21><R22>1</R22>
+      </CoordinateFrame>
+      <Vector3 name="RotVelocity">
+&lt;Y&gt;5&lt;/Y&gt;
+&lt;X&gt;1&lt;/X&gt;
+&lt;Z&gt;9&lt;/Z&gt;
+      </Vector3>
+      <Vector3 name="size">&lt;X&gt;4&lt;/X&gt;&lt;Y&gt;2&lt;/Y&gt;&lt;Z&gt;6&lt;/Z&gt;</Vector3>
+      <Vector3 name="Velocity"><![CDATA[
+<Y>0</Y>
+<X>0</X>
+<Z>0</Z>
+]]></Vector3>
+      <Color3 name="Color">&lt;B&gt;0.75&lt;/B&gt;&lt;R&gt;0.25&lt;/R&gt;&lt;G&gt;0.5&lt;/G&gt;</Color3>
+      <OptionalCoordinateFrame name="PivotOffset">&lt;CFrame&gt;&lt;Z&gt;3&lt;/Z&gt;&lt;X&gt;1&lt;/X&gt;&lt;Y&gt;2&lt;/Y&gt;&lt;/CFrame&gt;</OptionalCoordinateFrame>
+    </Properties>
+  </Item>
+  <Item class="Frame" referent="RBX1">
+    <Properties>
+      <string name="Name">StudioLiteGui</string>
+      <UDim2 name="Size">&lt;YO&gt;40&lt;/YO&gt;&lt;XS&gt;0.5&lt;/XS&gt;&lt;YS&gt;0.25&lt;/YS&gt;&lt;XO&gt;10&lt;/XO&gt;</UDim2>
+      <Vector2 name="AnchorPoint">&#60;Y&#62;0.5&#60;/Y&#62;&#60;X&#62;0.25&#60;/X&#62;</Vector2>
+    </Properties>
+  </Item>
+  <Item class="RayValue" referent="RBX2">
+    <Properties>
+      <string name="Name">NestedEscapedRay</string>
+      <Ray name="Value">
+        <origin>&lt;Y&gt;2&lt;/Y&gt;&lt;X&gt;1&lt;/X&gt;&lt;Z&gt;3&lt;/Z&gt;</origin>
+        <direction><![CDATA[<Z>1</Z><X>0</X><Y>0</Y>]]></direction>
+      </Ray>
+    </Properties>
+  </Item>
+  <Item class="Script" referent="RBX3">
+    <Properties>
+      <ProtectedString name="Source"><![CDATA[local xml = "<Vector3>&lt;Y&gt;0&lt;/Y&gt;&lt;X&gt;0&lt;/X&gt;&lt;Z&gt;0&lt;/Z&gt;</Vector3>"]]></ProtectedString>
+    </Properties>
+  </Item>
+</roblox>"#;
+        let dom = Document::decode(xml).expect("Studio Lite escaped/CDATA structs must decode");
+        let kids = dom.root().children();
+        assert_eq!(kids.len(), 4);
+
+        let p0 = dom.get_by_ref(kids[0]).unwrap();
+        assert_eq!(
+            p0.properties.get(&"RotVelocity".into()),
+            Some(&Variant::Vector3(Vector3::new(1.0, 5.0, 9.0)))
+        );
+        assert_eq!(
+            p0.properties.get(&"Size".into()),
+            Some(&Variant::Vector3(Vector3::new(4.0, 2.0, 6.0)))
+        );
+        assert_eq!(
+            p0.properties.get(&"Velocity".into()),
+            Some(&Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)))
+        );
+        assert_eq!(
+            p0.properties.get(&"Color".into()),
+            Some(&Variant::Color3(rbx_dom_weak::types::Color3::new(0.25, 0.5, 0.75)))
+        );
+        match p0.properties.get(&"PivotOffset".into()) {
+            Some(Variant::OptionalCFrame(Some(cf))) => {
+                assert_eq!(cf.position, Vector3::new(1.0, 2.0, 3.0));
+            }
+            other => panic!("expected OptionalCFrame(Some), got {other:?}"),
+        }
+
+        let gui = dom.get_by_ref(kids[1]).unwrap();
+        assert_eq!(
+            gui.properties.get(&"Size".into()),
+            Some(&Variant::UDim2(rbx_dom_weak::types::UDim2::new(
+                rbx_dom_weak::types::UDim::new(0.5, 10),
+                rbx_dom_weak::types::UDim::new(0.25, 40),
+            )))
+        );
+        assert_eq!(
+            gui.properties.get(&"AnchorPoint".into()),
+            Some(&Variant::Vector2(rbx_dom_weak::types::Vector2::new(0.25, 0.5)))
+        );
+
+        let ray = dom.get_by_ref(kids[2]).unwrap();
+        assert_eq!(
+            ray.properties.get(&"Value".into()),
+            Some(&Variant::Ray(rbx_dom_weak::types::Ray::new(
+                Vector3::new(1.0, 2.0, 3.0),
+                Vector3::new(0.0, 0.0, 1.0),
+            )))
+        );
+
+        let script = dom.get_by_ref(kids[3]).unwrap();
+        assert_eq!(
+            script.properties.get(&"Source".into()),
+            Some(&Variant::String(
+                r#"local xml = "<Vector3>&lt;Y&gt;0&lt;/Y&gt;&lt;X&gt;0&lt;/X&gt;&lt;Z&gt;0&lt;/Z&gt;</Vector3>""#
+                    .into()
+            ))
+        );
+    }
 }
 
 
@@ -10085,8 +10554,11 @@ mod spill_tests {
         let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
 
         // Dropping a model XML with Player, ServerScriptService, ServerStorage,
-        // and DataModel into Workspace must insert none of them.
+        // DataModel, and Studio's root Instance singleton FilteredSelection
+        // into Workspace must insert none of them.
         let bad_xml = br#"<roblox version="4">
+            <Item class="newclasslel"><Properties><string name="Name">MadeUp</string></Properties></Item>
+            <Item class="Instance"><Properties><string name="Name">FilteredSelection</string></Properties></Item>
             <Item class="Player"><Properties><string name="Name">Player</string></Properties></Item>
             <Item class="ServerScriptService"><Properties><string name="Name">ServerScriptService</string></Properties></Item>
             <Item class="ServerStorage"><Properties><string name="Name">ServerStorage</string></Properties></Item>
@@ -10101,6 +10573,7 @@ mod spill_tests {
                 <Properties><string name="Name">ValidModel</string></Properties>
                 <Item class="Part"><Properties><string name="Name">KeepPart</string></Properties></Item>
                 <Item class="UnionOperation"><Properties><string name="Name">KeepUnion</string></Properties></Item>
+                <Item class="Instance"><Properties><string name="Name">FilteredSelection</string></Properties></Item>
                 <Item class="Player"><Properties><string name="Name">DropPlayer</string></Properties></Item>
                 <Item class="ServerScriptService"><Properties><string name="Name">DropSSS</string></Properties></Item>
                 <Item class="DataModel"><Properties><string name="Name">DropDM</string></Properties></Item>
@@ -10145,6 +10618,54 @@ mod spill_tests {
                 .unwrap();
             assert_eq!(rt.prop(rt_snd, "PlaybackSpeed"), Some(Variant::Float32(0.5)));
         }
+    }
+
+    /// A binary file has a value of each property for every union. One without
+    /// mass values must not get any, which Studio would take for its own.
+    #[test]
+    fn saving_unions_together_gives_none_a_made_up_mass() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("Own").with_property("UnscaledVolume", 8.0f32));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("None"));
+        let saved = Document::from_place_bytes(&doc.encode_all(false).unwrap(), "unions.rbxl".into()).unwrap();
+        let volume = |name: &str| {
+            let union = saved.dom.descendants().find(|i| i.name == name).unwrap();
+            match union.properties.get(&ustr("UnscaledVolume")) {
+                Some(&Variant::Float32(v)) => v,
+                other => panic!("{name}: {other:?}"),
+            }
+        };
+        assert_eq!(volume("Own"), 8.0);
+        assert!(volume("None").is_nan());
+    }
+
+    /// A binary file has a value of each property for every union. The one it
+    /// gets for a union that only has the older PhysicsData must not be a box,
+    /// which Studio would use instead; one without any data still is a box.
+    #[test]
+    fn saving_old_and_new_unions_together_keeps_the_old_collision_data() {
+        use rbx_dom_weak::types::{BinaryString, SharedString};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let new = Variant::SharedString(SharedString::new(b"CSGPHS new".to_vec()));
+        let old = Variant::BinaryString(BinaryString::from(b"CSGPHS old".to_vec()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("New").with_property("PhysicalConfigData", new.clone()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("Old").with_property("PhysicsData", old.clone()));
+        doc.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("None"));
+        let empty = Some(Variant::SharedString(SharedString::new(Vec::new())));
+        let block = Some(Variant::SharedString(SharedString::new(b"CSGPHS\0\0\0\0BLOCK".to_vec())));
+        let old_union = doc.dom.descendants().find(|i| i.name == "Old").unwrap().referent();
+        assert_eq!(doc.prop(old_union, "PhysicalConfigData"), empty);
+        let saved = Document::from_place_bytes(&doc.encode_all(false).unwrap(), "unions.rbxl".into()).unwrap();
+        let prop = |name: &str, key: &str| {
+            let union = saved.dom.descendants().find(|i| i.name == name).unwrap();
+            saved.prop(union.referent(), key)
+        };
+        assert_eq!(prop("New", "PhysicalConfigData"), Some(new));
+        assert_eq!(prop("Old", "PhysicsData"), Some(old));
+        assert_eq!(prop("Old", "PhysicalConfigData"), empty);
+        assert_eq!(prop("None", "PhysicalConfigData"), block);
     }
 
     #[test]
@@ -11215,6 +11736,105 @@ mod spill_tests {
     }
 
     #[test]
+    fn terrain_serialization_synthesizes_and_updates_physics_grid() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let terrain = doc.find_child(ws, "Terrain").unwrap();
+
+        // Simulate a Baseplate template that originally carried an empty
+        // 14-byte PhysicsGrid, then had terrain painted into SmoothGrid.
+        let mut vox = crate::terrain::Voxels::empty();
+        vox.fill_box([-16, -8, -16], [16, 4, 16], 2);
+        let expected_pg = vox.encode_physics_grid();
+        assert!(expected_pg.len() > crate::terrain::Voxels::EMPTY_PHYSICS_GRID.len());
+        {
+            let t = doc.dom.get_by_ref_mut(terrain).unwrap();
+            t.properties.insert(
+                ustr("PhysicsGrid"),
+                Variant::BinaryString(crate::terrain::Voxels::EMPTY_PHYSICS_GRID.to_vec().into()),
+            );
+            t.properties.insert(
+                ustr("SmoothGrid"),
+                Variant::BinaryString(vox.encode().into()),
+            );
+        }
+
+        // Both local binary/XML saves and async cloud-publish snapshots must
+        // write the matching PhysicsGrid so Roblox server physics (NPCs) see
+        // terrain collision.
+        for xml in [false, true] {
+            let encoded = doc.encode_all(xml).expect("encode_all");
+            let rt = Document::decode(&encoded).expect("decode");
+            let rt_t = rt.descendants().find(|i| i.class == "Terrain").unwrap();
+            match rt_t.properties.get(&ustr("PhysicsGrid")) {
+                Some(Variant::BinaryString(b)) => assert_eq!(
+                    AsRef::<[u8]>::as_ref(b),
+                    expected_pg.as_slice(),
+                    "PhysicsGrid mismatch for xml={xml}"
+                ),
+                other => panic!("expected BinaryString PhysicsGrid for xml={xml}, got {other:?}"),
+            }
+        }
+        let mut zstd_bytes = Vec::new();
+        doc.save_snapshot_async()
+            .encode_binary_zstd(&mut zstd_bytes)
+            .expect("encode_binary_zstd");
+        let rt = Document::decode(&zstd_bytes).expect("decode zstd");
+        let rt_t = rt.descendants().find(|i| i.class == "Terrain").unwrap();
+        match rt_t.properties.get(&ustr("PhysicsGrid")) {
+            Some(Variant::BinaryString(b)) => assert_eq!(AsRef::<[u8]>::as_ref(b), expected_pg.as_slice()),
+            other => panic!("expected BinaryString PhysicsGrid in snapshot, got {other:?}"),
+        }
+
+        // Clearing SmoothGrid resets a previously populated PhysicsGrid back to
+        // the empty 14-byte header (no ghost server collision left behind).
+        {
+            let t = doc.dom.get_by_ref_mut(terrain).unwrap();
+            t.properties.insert(
+                ustr("PhysicsGrid"),
+                Variant::BinaryString(expected_pg.into()),
+            );
+            t.properties.insert(
+                ustr("SmoothGrid"),
+                Variant::BinaryString(crate::terrain::Voxels::empty().encode().into()),
+            );
+        }
+        let cleared = doc.encode_all(false).expect("encode cleared");
+        let rt = Document::decode(&cleared).expect("decode cleared");
+        let rt_t = rt.descendants().find(|i| i.class == "Terrain").unwrap();
+        match rt_t.properties.get(&ustr("PhysicsGrid")) {
+            Some(Variant::BinaryString(b)) => {
+                assert_eq!(AsRef::<[u8]>::as_ref(b), crate::terrain::Voxels::EMPTY_PHYSICS_GRID.as_slice());
+            }
+            other => panic!("expected empty PhysicsGrid after clear, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_group_and_ungroup_skip_detached_instances() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let live = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Live"));
+        let orphan = doc.dom.insert(Ref::none(), InstanceBuilder::new("Part").with_name("Orphan"));
+        let orphan_model = doc.dom.insert(Ref::none(), InstanceBuilder::new("Model").with_name("OrphanModel"));
+        let _orphan_child = doc.dom.insert(orphan_model, InstanceBuilder::new("Part").with_name("Child"));
+
+        // Duplicating a parentless/detached instance (e.g. Play `Parent = nil`
+        // or unlimboed ref) must skip it instead of panicking in WeakDom::transfer.
+        assert!(doc.duplicate(&[orphan]).is_empty());
+
+        // Mixed selection skips the orphan and duplicates the live instance.
+        let duped = doc.duplicate(&[orphan, live]);
+        assert_eq!(duped.len(), 1);
+        assert_eq!(doc.dom.get_by_ref(duped[0]).unwrap().parent(), ws);
+
+        // Group / ungroup must also skip detached instances cleanly.
+        assert!(doc.group_as(&[orphan], "Model").is_none());
+        assert!(doc.ungroup(&[orphan_model]).is_empty());
+        assert!(doc.exists(orphan_model));
+    }
+
+    #[test]
     fn media_reader_receives_sound_id_and_audio_content_prop_marks() {
         use rbx_dom_weak::InstanceBuilder;
         let mut doc = Document::new_place();
@@ -11239,5 +11859,60 @@ mod spill_tests {
         doc.mark_prop(snd, ustr("AudioContent"));
         let (_, _, dirty3) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
         assert_eq!(dirty3, Some(vec![snd]));
+    }
+
+    #[test]
+    fn constrained_value_aliases_and_binary_xml_roundtrip() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // Roblox .rbxl/.rbxlx files store the value under lowercase `value`.
+        let dcv = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("DoubleConstrainedValue")
+                .with_name("LimbHealth")
+                .with_property("MinValue", 0.0f64)
+                .with_property("MaxValue", 100.0f64)
+                .with_property("value", 75.5f64),
+        );
+        let icv = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("IntConstrainedValue")
+                .with_name("DoorState")
+                .with_property("MinValue", 0i64)
+                .with_property("MaxValue", 5i64)
+                .with_property("Value", 3i64),
+        );
+
+        assert_eq!(doc.prop(dcv, "Value"), Some(Variant::Float64(75.5)));
+        assert_eq!(doc.prop(dcv, "ConstrainedValue"), Some(Variant::Float64(75.5)));
+        assert_eq!(doc.prop(dcv, "value"), Some(Variant::Float64(75.5)));
+        assert_eq!(doc.prop(icv, "Value"), Some(Variant::Int64(3)));
+        assert_eq!(doc.prop(icv, "value"), Some(Variant::Int64(3)));
+
+        // Editing Value via set_props updates both `Value` and serialized `value`.
+        doc.set_props("Edit LimbHealth", vec![(dcv, ustr("Value"), Variant::Float64(42.25))], None);
+        assert_eq!(doc.dom.get_by_ref(dcv).unwrap().properties.get(&ustr("value")), Some(&Variant::Float64(42.25)));
+
+        // Binary (.rbxl) roundtrip preserves both DoubleConstrainedValue and IntConstrainedValue.
+        let mut bin = Vec::new();
+        let roots = doc.dom.root().children().to_vec();
+        binary_to_writer(&mut bin, &doc.dom, &roots).unwrap();
+        let reloaded = Document::from_dom(Document::decode(&bin).unwrap(), DocKind::Place, None, "test".into());
+        let ws2 = reloaded.workspace().unwrap();
+        let dcv2 = reloaded.find_named(ws2, "LimbHealth").unwrap();
+        let icv2 = reloaded.find_named(ws2, "DoorState").unwrap();
+        assert_eq!(reloaded.prop(dcv2, "Value"), Some(Variant::Float64(42.25)));
+        assert_eq!(reloaded.prop(icv2, "Value"), Some(Variant::Int64(3)));
+
+        // XML (.rbxlx) roundtrip preserves both as well.
+        let mut xml = Vec::new();
+        xml_to_writer(&doc.dom, &roots, &mut xml).unwrap();
+        let reloaded_xml = Document::from_dom(Document::decode(&xml).unwrap(), DocKind::Place, None, "test".into());
+        let ws3 = reloaded_xml.workspace().unwrap();
+        let dcv3 = reloaded_xml.find_named(ws3, "LimbHealth").unwrap();
+        let icv3 = reloaded_xml.find_named(ws3, "DoorState").unwrap();
+        assert_eq!(reloaded_xml.prop(dcv3, "Value"), Some(Variant::Float64(42.25)));
+        assert_eq!(reloaded_xml.prop(icv3, "Value"), Some(Variant::Int64(3)));
     }
 }

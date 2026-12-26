@@ -464,11 +464,16 @@ impl AnimationEditorPlugin {
                             .creators
                             .get(ps.creator_index)
                             .and_then(|c| c.group_id);
+                        let want_group = if ps.creator_index == 0 {
+                            prev_group.or(ps.preferred_group_id)
+                        } else {
+                            prev_group
+                        };
                         ps.creators = creators;
                         ps.creator_index = ps
                             .creators
                             .iter()
-                            .position(|c| c.group_id == prev_group)
+                            .position(|c| c.group_id == want_group)
                             .unwrap_or(0);
                         ps.loading_creators = false;
                     }
@@ -1066,11 +1071,21 @@ impl AnimationEditorPlugin {
                         group_id: None,
                         label: me_label.unwrap_or_else(|| "Me".to_string()),
                     }];
+                    let preferred_group_id = ctx
+                        .doc
+                        .cloud
+                        .as_ref()
+                        .filter(|c| {
+                            c.creator_type == rustudio_account::cloud::CreatorKind::Group
+                                && c.creator_id > 0
+                        })
+                        .map(|c| c.creator_id);
                     self.state.active_dialog =
                         ActiveDialog::PublishToRoblox(PublishToRobloxState {
                             title,
                             description: String::new(),
                             creator_index: 0,
+                            preferred_group_id,
                             creators,
                             loading_creators: signed_in,
                             overwrite_mode: false,
@@ -1316,12 +1331,19 @@ impl AnimationEditorPlugin {
                 match serialization::encode_clip_to_rbxm_bytes(&data, rig_opt) {
                     Ok(rbxm_bytes) => {
                         let tx = self.publish_sender();
+                        let universe_id = ctx
+                            .doc
+                            .cloud
+                            .as_ref()
+                            .map(|c| c.universe_id)
+                            .filter(|&u| u > 0);
                         publish::spawn_upload(
                             PublishRequest {
                                 title,
                                 description,
                                 group_id,
                                 overwrite_asset_id,
+                                universe_id,
                                 rbxm_bytes,
                             },
                             tx,

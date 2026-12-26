@@ -349,7 +349,7 @@ impl ClientBroadphase {
 }
 
 /// Collision and mass proof for a delegated `MeshPart` (either stored `BLOCK`
-/// box fidelity or stored `CSGPHS` v8 convex pieces). Both peers verify this
+/// box fidelity or stored `CSGPHS` convex pieces). Both peers verify this
 /// against their live solver collider and mass before sharing motion.
 #[derive(Clone, Debug, PartialEq)]
 enum MeshShapeProof {
@@ -399,6 +399,9 @@ impl MeshProof {
         else {
             return None;
         };
+        if s.data().is_empty() {
+            return None;
+        }
         let size = part_size(d, r)?;
         let mass = studio_part_mass(d, r)?;
         let massless = matches!(
@@ -411,8 +414,8 @@ impl MeshProof {
             _ => return None,
         };
         if s.data() == BOX_BLOB {
-            // The reflection default for an absent PhysicalConfigData is also
-            // BLOCK. Only an actual stored record certifies the collider.
+            // A part without PhysicalConfigData is a box too. Only an actual
+            // stored record certifies the collider.
             if explicit_fidelity.is_some_and(|f| f != FIDELITY_BOX) {
                 return None;
             }
@@ -423,7 +426,7 @@ impl MeshProof {
                 shape: MeshShapeProof::Box,
             });
         }
-        // Stored CSGPHS v8 convex pieces: physics.rs only constructs the stored
+        // Stored CSGPHS convex pieces: physics.rs only constructs the stored
         // convex collider when MeshId is non-empty and fidelity != Box.
         if !has_mesh_id(d, r) {
             return None;

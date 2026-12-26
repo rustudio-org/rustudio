@@ -1213,6 +1213,8 @@ struct Hit {
     painted: bool,
     /// True when this hit came from a `CoreGui` root (e.g. SettingsHub, Topbar).
     core: bool,
+    /// On a SurfaceGui, which takes clicks but not mouse movement.
+    surface: bool,
 }
 
 enum Img {
@@ -1384,6 +1386,8 @@ pub struct Gui {
     /// Mouse-as-touch: the finger the pointer is (its touch id). The GUI
     /// then gets Touch InputObjects, no hover, and no right button or wheel.
     pub touch_id: Option<u32>,
+    /// Finger supplying a plugin click when the platform sent no primary pointer down.
+    pub(crate) plugin_touch: Option<u64>,
     /// Per-finger pressed GUI target `(ref, is_button)` for real multi-touch input (`Gui::input_touches`).
     pub(crate) touch_pressed: HashMap<u32, (Ref, bool)>,
     /// Per-finger hovered GUI targets for real multi-touch input (`Gui::input_touches`).
@@ -1519,6 +1523,8 @@ pub struct Gui {
     pressed: Option<(Ref, u8)>,
     /// Whether the pointer was over a sinking GuiObject on the last `input` call.
     last_over_sink: bool,
+    /// Whether `last_over_sink` was only because of a SurfaceGui.
+    last_sink_on_surface: bool,
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
     /// The object being dragged with the left button.
@@ -4296,13 +4302,21 @@ fn face_file(
     }
 }
 
-/// Fonts for glyphs a game font lacks, matching Roblox Studio's fallback order:
-/// Builder Sans & Source Sans Pro (for display fonts lacking Latin/symbols),
-/// RobloxEmoji (Robux/Verified/Premium PUA), TwemojiMozilla (colour emoji,
-/// before Arimo/CJK so emoji render in colour), Arimo (Hebrew/Cyrillic/Greek),
-/// Studio's Noto UI script faces (Arabic, Bengali, Devanagari, Georgian,
-/// Khmer, Myanmar, Sinhala, Thai), Studio's PlatformContent NotoSansCJK
-/// (Chinese/Japanese/Korean) or OS CJK fallback, then system symbol fonts.
+/// Fonts for glyphs a game font lacks, matching Roblox Studio's bundled
+/// fallback chain (`FontSubsystem`): Builder Sans & Source Sans Pro (for
+/// display fonts lacking Latin/symbols), RobloxEmoji (Robux/Verified/Premium
+/// PUA), TwemojiMozilla (colour emoji, before Arimo/CJK so emoji render in
+/// colour), Arimo (Hebrew/Cyrillic/Greek), Studio's Noto UI script faces
+/// (Arabic, Bengali, Devanagari, Georgian, Khmer, Myanmar, Sinhala, Thai),
+/// and Studio's PlatformContent NotoSansCJK (or cached/OS CJK fallback when
+/// Studio's CJK font is absent).
+///
+/// Intentionally excludes OS system symbol fonts (`AppleSymbols`,
+/// `NotoSansSymbols*`, `DejaVuSans`, `seguisym`) so Roblox GUI text in the
+/// viewport matches Roblox Client glyph coverage instead of silently hiding
+/// symbols like `♛` (U+265B) or `⌖` (U+2316) that turn into missing-glyph
+/// boxes after publishing. Editor UI chrome and the Script Editor append
+/// [`editor_extra_fallback_fonts`] separately in `ti.rs`.
 pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
     static CACHE: std::sync::Mutex<Option<(u64, u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
     let vfs_gen = rustudio_core::studio_vfs::generation();
@@ -4418,30 +4432,6 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             }
         }
 
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        let mut sys_budget: u64 = 8 * 1024 * 1024;
-        for p in rustudio_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                let is_ttc = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
-                if is_ttc {
-                    continue;
-                }
-                let Ok(meta) = std::fs::metadata(&p) else {
-                    continue;
-                };
-                let len = meta.len();
-                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
-                    continue;
-                }
-                sys_budget -= len;
-            }
-            files.push(p);
-        }
-
         for p in &files {
             if let Ok(b) = std::fs::read(p) {
                 if !b.is_empty() {
@@ -4461,6 +4451,51 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
         *guard = Some((vfs_gen, content_gen, studio_ready, leaked));
     }
     leaked
+}
+
+/// Extra OS system symbol fallback fonts (`AppleSymbols`, `NotoSansSymbols*`,
+/// `DejaVuSans`, `seguisym`) used ONLY by Rustudio's own editor UI and Script
+/// Editor (`ti.rs`), kept out of Roblox game GUI `rbx:*` families so glyphs
+/// unsupported by Roblox Client surface immediately before publishing.
+pub(crate) fn editor_extra_fallback_fonts() -> &'static [&'static [u8]] {
+    static CACHE: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        if cfg!(target_arch = "wasm32") {
+            return &[];
+        }
+        let mut out: Vec<&'static [u8]> = Vec::new();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let mut sys_budget: u64 = 8 * 1024 * 1024;
+        for p in rustudio_core::platform::fallback_font_files()
+            .iter()
+            .map(std::path::PathBuf::from)
+        {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let is_ttc = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"));
+                if is_ttc {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&p) else {
+                    continue;
+                };
+                let len = meta.len();
+                if len == 0 || len > 6 * 1024 * 1024 || len > sys_budget {
+                    continue;
+                }
+                sys_budget -= len;
+            }
+            if let Ok(b) = std::fs::read(&p) {
+                if !b.is_empty() {
+                    out.push(Box::leak(b.into_boxed_slice()));
+                }
+            }
+        }
+        Box::leak(out.into_boxed_slice())
+    })
 }
 
 /// Non-blocking fallback font lookup for realtime Play/UI frames: returns
@@ -7127,6 +7162,24 @@ mod calibrate {
             let g = ui.ctx().fonts_mut(|fo| fo.layout_job(job));
             let first_chr = g.rows[0].row.glyphs.first().map(|gl| gl.chr);
             assert_eq!(first_chr, Some('H'), "RTL paragraph should place 'Hello 42' on the left");
+
+            // 3. Roblox game GUI fallback excludes OS system symbol fonts so glyphs
+            // absent from Roblox's bundled fonts (e.g. ♛ U+265B, ⌖ U+2316) surface
+            // as missing in the viewport instead of silently breaking after publish.
+            for non_roblox in ['\u{265B}', '\u{2316}'] {
+                assert!(
+                    !ui.ctx().fonts_mut(|fo| fo.has_glyph(&font_id, non_roblox)),
+                    "Roblox GUI fallback must not include OS-only symbol U+{:04X}",
+                    non_roblox as u32
+                );
+            }
+            for roblox_bundled in ['\u{25B6}', '\u{2699}', '\u{2714}', '\u{1F3AE}'] {
+                assert!(
+                    ui.ctx().fonts_mut(|fo| fo.has_glyph(&font_id, roblox_bundled)),
+                    "Roblox GUI fallback must preserve bundled glyph U+{:04X}",
+                    roblox_bundled as u32
+                );
+            }
         });
         output.textures_delta.clear();
     }
@@ -8005,6 +8058,21 @@ pub fn content_text(src: &str) -> String {
 #[cfg(test)]
 mod unbound_font_tests {
     use super::*;
+
+    #[test]
+    fn direct_play_layout_survives_unbound_web_fonts() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        ctx.fonts_mut(|f| {
+            for family in ["rbxasset://fonts/SourceSanPro-Regular.ttf",
+                           "rbx:rbxasset://fonts/BuilderSans-Medium.otf"] {
+                let font = egui::FontId::new(15.0, FontFamily::Name(family.into()));
+                assert!(f.row_height(&font) > 0.0);
+                let galley = f.layout_no_wrap("Play".into(), font, Color32::WHITE);
+                assert!(galley.rect.width() > 0.0);
+            }
+        });
+    }
 
     #[test]
     fn measured_layout_falls_back_when_rbx_font_family_is_unbound() {

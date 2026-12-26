@@ -65,8 +65,8 @@ const DEBUG_REPORT_RATE_LIMIT = envPositiveInt("DEBUG_REPORT_RATE_LIMIT", 30, 1)
 const DEBUG_REPORT_MAX_BATCH_BYTES = 64 * 1024;
 const DEBUG_REPORT_MAX_BATCH_LINES = 200;
 const DEBUG_REPORT_MAX_FILE_BYTES = envPositiveInt("DEBUG_REPORT_MAX_FILE_BYTES", 512 * 1024, 1024);
-const DEBUG_REPORT_MAX_FILES = envPositiveInt("DEBUG_REPORT_MAX_FILES", 500, 1);
-const DEBUG_REPORT_MAX_TOTAL_BYTES = envPositiveInt("DEBUG_REPORT_MAX_TOTAL_BYTES", 32 * 1024 * 1024, 4096);
+const DEBUG_REPORT_MAX_FILES = envPositiveInt("DEBUG_REPORT_MAX_FILES", 2500, 1);
+const DEBUG_REPORT_MAX_TOTAL_BYTES = envPositiveInt("DEBUG_REPORT_MAX_TOTAL_BYTES", 64 * 1024 * 1024, 4096);
 const debugReportRate = new Map();
 
 function rateAllow(bucket, ip, windowMs, limit) {
@@ -306,8 +306,13 @@ const MIME = {
 };
 
 function cacheHeader(urlPath) {
-  if (urlPath === "/" || urlPath === "/index.html" || urlPath === "/android/latest.json") {
-    // Always fetch fresh index.html and Android update manifest.
+  if (
+    urlPath === "/" ||
+    urlPath === "/index.html" ||
+    urlPath === "/offline-worker.js" ||
+    urlPath === "/android/latest.json"
+  ) {
+    // Always fetch fresh index.html, offline service worker, and Android update manifest.
     return "no-cache, no-store, must-revalidate";
   }
   if (urlPath.endsWith(".pack.gz") || urlPath === "/DataModelPatch.rbxm") {
@@ -324,26 +329,88 @@ function cacheHeader(urlPath) {
 }
 
 const RBX_HOST_RE = /^([a-z0-9-]+\.)+(roblox\.com|rbxcdn\.com)$/i;
-const PRESIGNED_S3_HOST_RE = /^([a-z0-9-]+\.)+s3([.-][a-z0-9-]+)?\.amazonaws\.com$/i;
+const ROBLOX_COOKIE_HOST_RE = /^([a-z0-9-]+\.)+roblox\.com$/i;
+const PRESIGNED_S3_HOST_RE =
+  /^([a-z0-9-]+\.)+s3(?:[.-](?:us|eu|ap|ca|sa|me|af|il)-[a-z0-9-]+-\d+)?\.amazonaws\.com$/i;
+const MAX_PROXY_REDIRECTS = 5;
+const MAX_PROXY_RESPONSE_BYTES = 128 * 1024 * 1024;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const PROXY_ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGINS || "https://web.rustudio.org,https://rustudio.org")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
+
+function isProxyOriginAllowed(origin, req) {
+  if (!origin) return true;
+  if (origin === requestPublicOrigin(req) || PROXY_ALLOWED_ORIGINS.has(origin)) return true;
+  if (req.headers.host) {
+    const directOrigin = `${req.socket?.encrypted ? "https" : "http"}://${req.headers.host}`;
+    if (origin === directOrigin) return true;
+  }
+  return false;
+}
+
+function isAllowedProxyTarget(url, method) {
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+  const host = url.hostname.toLowerCase();
+  if (RBX_HOST_RE.test(host)) return true;
+  return (
+    (method === "GET" || method === "HEAD") &&
+    PRESIGNED_S3_HOST_RE.test(host) &&
+    url.searchParams.has("X-Amz-Signature")
+  );
+}
 
 async function handleRbxProxy(req, res, rawUrl) {
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (
+    !isProxyOriginAllowed(origin, req) ||
+    (secFetchSite === "cross-site" && (!origin || !PROXY_ALLOWED_ORIGINS.has(origin)))
+  ) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("Forbidden origin");
+    return;
+  }
+
+  const secFetchMode = String(req.headers["sec-fetch-mode"] || "").toLowerCase();
+  const secFetchDest = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
+  if (
+    secFetchMode === "navigate" ||
+    (secFetchDest && !["empty", "image", "audio", "video", "font"].includes(secFetchDest))
+  ) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("Unsupported proxy destination");
+    return;
+  }
+
   // Format: /__rbx/<host>/<path>?<query>
-  const rest = rawUrl.slice("/__rbx/".length);
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl, "http://localhost");
+  } catch {
+    res.writeHead(400, { "Content-Type": "text/plain" });
+    res.end("Invalid proxy URL");
+    return;
+  }
+  const rest = parsedUrl.pathname.slice("/__rbx/".length);
   const slash = rest.indexOf("/");
   const host = (slash === -1 ? rest : rest.slice(0, slash)).toLowerCase();
-  const pathAndQuery = slash === -1 ? "/" : rest.slice(slash);
+  const upstreamPath = slash === -1 ? "/" : rest.slice(slash);
   const method = (req.method || "GET").toUpperCase();
   const isPresignedS3Get =
     (method === "GET" || method === "HEAD") &&
     PRESIGNED_S3_HOST_RE.test(host) &&
-    pathAndQuery.includes("X-Amz-Signature=");
+    parsedUrl.searchParams.has("X-Amz-Signature");
   if (!RBX_HOST_RE.test(host) && !isPresignedS3Get) {
     res.writeHead(403, { "Content-Type": "text/plain" });
     res.end("Disallowed proxy host");
     return;
   }
 
-  const targetUrl = `https://${host}${pathAndQuery}`;
+  const targetUrl = `https://${host}${upstreamPath}${parsedUrl.search}`;
   let bodyBuf = null;
   if (method !== "GET" && method !== "HEAD") {
     const chunks = [];
@@ -410,18 +477,86 @@ async function handleRbxProxy(req, res, rawUrl) {
   }
 
   try {
-    const upstream = await fetch(targetUrl, {
-      method,
-      headers,
-      body: bodyBuf && bodyBuf.length > 0 ? bodyBuf : method === "POST" ? "" : undefined,
-      redirect: "follow",
-    });
+    let currentUrl = targetUrl;
+    let currentMethod = method;
+    let currentBody = bodyBuf && bodyBuf.length > 0 ? bodyBuf : method === "POST" ? "" : undefined;
+    const currentHeaders = new Headers(headers);
+    let upstream;
 
+    for (let hop = 0; ; hop++) {
+      upstream = await fetch(currentUrl, {
+        method: currentMethod,
+        headers: currentHeaders,
+        body: currentMethod !== "GET" && currentMethod !== "HEAD" ? currentBody : undefined,
+        redirect: "manual",
+      });
+
+      const location = upstream.headers.get("location");
+      if (!REDIRECT_STATUSES.has(upstream.status) || !location) {
+        break;
+      }
+      upstream.body?.cancel?.().catch(() => {});
+      if (hop >= MAX_PROXY_REDIRECTS) {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+        res.end("Too many proxy redirects");
+        return;
+      }
+
+      let nextUrl;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+        res.end("Invalid redirect location");
+        return;
+      }
+
+      let nextMethod = currentMethod;
+      if (
+        (upstream.status === 303 && currentMethod !== "GET" && currentMethod !== "HEAD") ||
+        ((upstream.status === 301 || upstream.status === 302) && currentMethod === "POST")
+      ) {
+        nextMethod = "GET";
+        currentBody = undefined;
+        currentHeaders.delete("Content-Type");
+        currentHeaders.delete("Content-Length");
+      }
+
+      if (!isAllowedProxyTarget(nextUrl, nextMethod)) {
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end("Disallowed redirect host");
+        return;
+      }
+
+      if (!ROBLOX_COOKIE_HOST_RE.test(nextUrl.hostname)) {
+        currentHeaders.delete("Cookie");
+        currentHeaders.delete("x-csrf-token");
+      }
+
+      currentUrl = nextUrl.toString();
+      currentMethod = nextMethod;
+    }
+
+    const declaredLength = Number(upstream.headers.get("content-length"));
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_PROXY_RESPONSE_BYTES) {
+      upstream.body?.cancel?.().catch(() => {});
+      res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end("Upstream response too large");
+      return;
+    }
+
+    // Proxy responses are data for the editor, never active documents.
     const outHeaders = {
       "Cache-Control": "no-store",
+      "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Disposition": "attachment",
+      "Content-Type": "application/octet-stream",
     };
     const ct = upstream.headers.get("content-type");
-    if (ct) outHeaders["Content-Type"] = ct;
+    if (ct && /^(?:application\/json|text\/plain|image\/(?:png|jpeg|webp|gif))(?:;|$)/i.test(ct)) {
+      outHeaders["Content-Type"] = ct;
+    }
     const csrf = upstream.headers.get("x-csrf-token");
     if (csrf) outHeaders["x-csrf-token"] = csrf;
     const chal = upstream.headers.get("rblx-challenge-id");
@@ -452,13 +587,51 @@ async function handleRbxProxy(req, res, rawUrl) {
       }
     }
 
-    const bytes = Buffer.from(await upstream.arrayBuffer());
-    outHeaders["Content-Length"] = bytes.length;
     res.writeHead(upstream.status, outHeaders);
-    res.end(bytes);
+    if (method === "HEAD" || !upstream.body) {
+      upstream.body?.cancel?.().catch(() => {});
+      res.end();
+      return;
+    }
+
+    const reader = upstream.body.getReader();
+    let totalBytes = 0;
+    const onClose = () => {
+      reader.cancel().catch(() => {});
+    };
+    res.on("close", onClose);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_PROXY_RESPONSE_BYTES) {
+          await reader.cancel().catch(() => {});
+          res.destroy(new Error("Upstream response too large"));
+          return;
+        }
+        if (!res.write(value)) {
+          await new Promise((resolve) => {
+            res.once("drain", resolve);
+            res.once("close", resolve);
+          });
+          if (res.destroyed || res.writableEnded) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+        }
+      }
+      res.end();
+    } finally {
+      res.off("close", onClose);
+    }
   } catch (err) {
-    res.writeHead(502, { "Content-Type": "text/plain" });
-    res.end(`Roblox proxy error: ${err?.message || err}`);
+    if (!res.headersSent) {
+      res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end(`Roblox proxy error: ${err?.message || err}`);
+    } else {
+      res.destroy();
+    }
   }
 }
 
@@ -1207,6 +1380,7 @@ function handle(req, res) {
 const servers = [];
 for (const host of HOSTS) {
   const srv = http.createServer(handle);
+  srv.on("connection", (socket) => socket.on("error", () => socket.destroy()));
   attachUdpRelay(srv, {
     onLog: (msg) => {
       const line = `[relay ${new Date().toISOString()}] ${msg}\n`;

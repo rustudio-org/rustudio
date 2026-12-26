@@ -400,6 +400,20 @@ pub mod audio_scene {
         pub settings: Settings,
     }
 
+    fn number_any(d: &Document, r: Ref, keys: &[&str], default: f32) -> f32 {
+        if let Some(inst) = d.dom.get_by_ref(r) {
+            for &k in keys {
+                match inst.properties.get(&rbx_dom_weak::ustr(k)) {
+                    Some(Variant::Float32(x)) => return *x,
+                    Some(Variant::Float64(x)) => return *x as f32,
+                    Some(Variant::Int32(x)) => return *x as f32,
+                    _ => {}
+                }
+            }
+        }
+        keys.first().map_or(default, |&k| number(d, r, k, default))
+    }
+
     fn number(d: &Document, r: Ref, k: &str, default: f32) -> f32 {
         match d.prop(r, k) {
             Some(Variant::Float32(x)) => x,
@@ -539,8 +553,8 @@ pub mod audio_scene {
                 s.gain = rolloff(
                     scene::enum_u32(d.prop(r, "RollOffMode")).unwrap_or(0),
                     distance,
-                    number(d, r, "RollOffMinDistance", 10.0),
-                    number(d, r, "RollOffMaxDistance", 10000.0),
+                    number_any(d, r, &["RollOffMinDistance", "EmitterSize", "MinDistance"], 10.0),
+                    number_any(d, r, &["RollOffMaxDistance", "MaxDistance"], 10000.0),
                     scale,
                 );
                 s.pan = delta.normalize_or_zero().dot(right).clamp(-1.0, 1.0);

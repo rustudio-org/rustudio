@@ -169,6 +169,32 @@ impl ThermalPressure {
         }
     }
 
+    /// Effective FPS ceiling combining the pressure tier with the actual OS
+    /// [`ThermalStatus`]. Noisy Android `getThermalHeadroom` forecasts can
+    /// briefly cross `0.95` while the OS itself only reports `Light` or
+    /// `Moderate` (even on an empty Baseplate); proactive quality & DPR
+    /// scaling still engage, while the hard 30 FPS cap waits for actual OS
+    /// `Severe` throttling or `Critical` pressure.
+    pub const fn fps_cap_for(self, status: ThermalStatus) -> Option<f32> {
+        match self {
+            Self::Nominal | Self::Light | Self::Moderate => None,
+            Self::Severe => {
+                if matches!(
+                    status,
+                    ThermalStatus::Severe
+                        | ThermalStatus::Critical
+                        | ThermalStatus::Emergency
+                        | ThermalStatus::Shutdown
+                ) {
+                    Some(30.0)
+                } else {
+                    None
+                }
+            }
+            Self::Critical => Some(30.0),
+        }
+    }
+
     /// Whether ADPF performance hint sessions should hint power-efficient
     /// scheduling (`APerformanceHint_setPreferPowerEfficiency`, API 35+).
     pub const fn prefer_power_efficiency(self) -> bool {
@@ -399,7 +425,7 @@ fn recompute_pressure_locked(state: &mut PolicyState) {
             next.as_str(),
             next.quality_cap(),
             next.render_dpr_cap(),
-            next.fps_cap(),
+            next.fps_cap_for(status),
         );
     }
 }
@@ -483,7 +509,8 @@ pub fn render_dpr_cap() -> Option<f32> {
 /// Optional FPS ceiling requested by the current thermal state.
 #[inline]
 pub fn fps_cap() -> Option<f32> {
-    pressure().fps_cap()
+    let status = ThermalStatus::from_u8(STATUS.load(Ordering::Acquire));
+    pressure().fps_cap_for(status)
 }
 
 /// Consumes a pending one-shot loose-cache trim triggered by escalating into
@@ -739,6 +766,11 @@ mod tests {
         assert_eq!(ThermalPressure::Moderate.fps_cap(), None);
         assert_eq!(ThermalPressure::Severe.fps_cap(), Some(30.0));
         assert_eq!(ThermalPressure::Critical.fps_cap(), Some(30.0));
+        assert_eq!(ThermalPressure::Severe.fps_cap_for(ThermalStatus::None), None);
+        assert_eq!(ThermalPressure::Severe.fps_cap_for(ThermalStatus::Light), None);
+        assert_eq!(ThermalPressure::Severe.fps_cap_for(ThermalStatus::Moderate), None);
+        assert_eq!(ThermalPressure::Severe.fps_cap_for(ThermalStatus::Severe), Some(30.0));
+        assert_eq!(ThermalPressure::Critical.fps_cap_for(ThermalStatus::Light), Some(30.0));
         assert_eq!(ThermalPressure::Nominal.render_dpr_cap(), None);
         assert_eq!(ThermalPressure::Moderate.render_dpr_cap(), Some(1.5));
         assert_eq!(ThermalPressure::Severe.render_dpr_cap(), Some(1.25));

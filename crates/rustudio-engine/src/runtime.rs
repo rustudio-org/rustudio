@@ -381,6 +381,12 @@ pub struct PlayPeer {
     pub angular_velocity: Option<glam::Vec3>,
     /// Host character state transition generation mirrored into `simulation::Frame`.
     pub state_sim_gen: u64,
+    /// Latest `CharacterControl.control_seq` received from this peer for its
+    /// current character.
+    pub latest_control_seq: u64,
+    /// Highest `CharacterControl.control_seq` whose movers/velocity writes have
+    /// been solved by host physics and published into `w.velocities`.
+    pub solved_control_seq: u64,
     /// Client-created or client-edited character movers.
     pub movers: Vec<rustudio_physics::physics::ClientMoverSpec>,
     /// Active `VehicleSeat` driving input `(wire_seat_ref, throttle_float, steer_float)`.
@@ -796,6 +802,10 @@ side {
     /// Unparented instances the collector (`Runtime::collect`) looks at:
     /// freed with their subtree once no Lua value of any of them is left.
     pub orphans: HashSet<Ref>,
+    /// Instances that left the DataModel, and what was taken out of them
+    /// since. The document's readers may not have caught up with those moves
+    /// yet, so moves out of these are still marked (`set_parent_opts`).
+    pub departed: rustc_hash::FxHashSet<Ref>,
     /// Instances freed so far (`collect`), for RUSTUDIO_MEMSTATS.
     pub freed: u64,
     /// Scripts parented (or enabled) where Roblox runs them, started at the next dispatch.
@@ -2655,6 +2665,7 @@ impl World {
             input: Default::default(),
             started: HashSet::new(),
             orphans: HashSet::new(),
+            departed: Default::default(),
             freed: 0,
             to_start: Vec::new(),
             queued_sources: HashMap::new(),
@@ -7226,8 +7237,24 @@ fn set_parent_opts(
                 w.record(RepOp::ParentTo(r, new_parent, inside));
             }
         }
+        // Out of a tree that left the DataModel itself: a reader that hasn't
+        // caught up looks for what left under that tree's root, and this is
+        // no longer there (a part would stay drawn).
+        let from_departed = !old_walk.in_dm
+            && !w.departed.is_empty()
+            && old_walk.as_slice().iter().any(|a| w.departed.contains(a));
+        if new_walk.in_dm {
+            if !w.departed.is_empty() {
+                for &d in desc_slice {
+                    w.departed.remove(&d);
+                }
+            }
+        } else if old_walk.in_dm || from_departed {
+            w.departed.insert(r);
+        }
         if !old_walk.in_dm
             && !new_walk.in_dm
+            && !from_departed
             && !old_walk.plugin
             && !new_walk.plugin
             && !matches!(class_str, "Camera" | "Plugin")
@@ -8484,6 +8511,13 @@ fn store_prop_in_world(
         let unset = old.is_none();
         if let Some((twin, tv)) = twin {
             inst.properties.insert(ustr(twin), tv);
+        }
+        if matches!(inst.class.as_str(), "DoubleConstrainedValue" | "IntConstrainedValue") {
+            if name == "Value" {
+                inst.properties.insert(ustr("value"), v.clone());
+            } else if name == "value" {
+                inst.properties.insert(ustr("Value"), v.clone());
+            }
         }
         // A legacy asset id and its Content twin are one property in Roblox
         // (Texture / TextureContent …): keep the twin in step, or readers that
@@ -11460,7 +11494,7 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                 w.rep_ranks.remove(&s);
             }
         }
-        if w.side == Side::Server && w.has_peer && crate::replicate::replicated(w.d(), r) {
+        if w.side == Side::Server && w.has_peer && w.d().exists(r) && crate::replicate::replicated(w.d(), r) {
             let below: Vec<(Ref, Ref)> = w.d().dom.descendants_of(r).skip(1).map(|i| (i.referent(), i.parent())).collect();
             if !below.is_empty() {
                 w.destroyed_trees.insert(r, below);
@@ -11474,6 +11508,7 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         if old.is_some() {
             w.dm().dom.transfer_within(r, Ref::none());
             w.orphans.insert(r);
+            w.departed.insert(r);
             w.dm().mark_tree(r);
             w.structure_changed = true;
         }
@@ -11490,6 +11525,7 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         }
         w.signal_mode == signal_timing::SignalMode::Immediate
             && !w.listening.is_empty()
+            && w.d().exists(r)
             && w.d().dom.descendants_of(r).any(|i| {
                 let d = i.referent();
                 w.listening.contains(&d) && hears(lua, d, "AncestryChanged")
@@ -11503,10 +11539,11 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     }
     let observable_descendants = immediate && {
         let w = world(lua)?;
-        w.d().dom.descendants_of(r).skip(1).any(|i| {
-            let d = i.referent();
-            w.listening.contains(&d) && hears(lua, d, "AncestryChanged")
-        })
+        w.d().exists(r)
+            && w.d().dom.descendants_of(r).skip(1).any(|i| {
+                let d = i.referent();
+                w.listening.contains(&d) && hears(lua, d, "AncestryChanged")
+            })
     };
     let order = if observable_descendants {
         let mut order = Vec::new();
@@ -17888,8 +17925,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         ext::flush_terrain(lua);
     }
 
-    /// An Actor VM's frame: only its due waits and delays (the side's VM
-    /// runs the domains and dispatches).
+    /// An Actor VM's frame: its due waits, delays, and Debris items (the side's
+    /// VM runs the domains and dispatches).
     fn step_actor_timers(&self, _dt: f64) {
         let lua = &self.lua;
         let Some((now, realtime)) = lua.app_data_ref::<World>().map(|w| (w.time, w.realtime)) else { return };
@@ -17897,6 +17934,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             s.step += 1;
         }
         self.resume_due_timers(now, realtime, !realtime && fixed_dt_env(), Due::All);
+        if let Ok(Some(f)) = lua.globals().raw_get::<Option<Function>>("__rs_debris_step") {
+            if let Err(e) = f.call::<()>(()) {
+                report(lua, &e);
+            }
+        }
         self.resume_ended_child_waits();
     }
 
@@ -18120,9 +18162,59 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// document's journal so every reader drops it.
     pub fn collect(&self, pinned: &dyn Fn(Ref) -> bool, budget: usize) -> Vec<Ref> {
         let lua = &self.lua;
+        let started = Instant::now();
         crate::sharedtable::prune_originals(lua);
+        let actor_fresh = actor_scheduler::fresh(lua);
+        let need_actor_roots = {
+            let Some(mut c) = lua.app_data_mut::<Cache>() else {
+                return Vec::new();
+            };
+            let Some(mut w) = lua.app_data_mut::<World>() else {
+                return Vec::new();
+            };
+            if w.doc.is_none() {
+                return Vec::new();
+            }
+            for r in c.fresh.drain(..).chain(actor_fresh) {
+                if w.d().dom.get_by_ref(r).is_some_and(|i| i.parent().is_none()) {
+                    if w.orphans.insert(r) && !w.gc_queue.is_empty() {
+                        w.gc_queue.push(r);
+                    }
+                }
+            }
+            w.gc_cut = false;
+            if w.orphans.is_empty() {
+                w.gc_queue.clear();
+                w.gc_held.clear();
+                w.orphans_seen = 0;
+                w.gc_busy = false;
+                return Vec::new();
+            }
+            // Slot 0 of the weak cache holds an otherwise unreachable table. Its
+            // disappearance proves that a collection cleared weak values after
+            // every orphan in `gc_held` was found held.
+            if let Some(weak) = c.weak.as_ref() {
+                if matches!(weak.raw_get::<Value>(0), Ok(Value::Nil)) {
+                    w.gc_held.clear();
+                    if let Ok(probe) = lua.create_table() {
+                        let _ = weak.raw_set(0, probe);
+                    }
+                }
+            }
+            if w.gc_queue.is_empty() {
+                let World { gc_queue, orphans, gc_held, .. } = &mut *w;
+                gc_queue.extend(orphans.iter().copied().filter(|r| !gc_held.contains(r)));
+            }
+            w.has_actors && !w.gc_queue.is_empty()
+        };
         // Instances an Actor's VM still holds stay, as this VM's own do.
-        let (actor_roots, actor_fresh) = actor_scheduler::roots(lua);
+        // Only scan Actor weak caches when there are actually unheld orphan
+        // candidates to inspect.
+        let actor_roots = if need_actor_roots {
+            actor_scheduler::roots(lua)
+        } else {
+            rustc_hash::FxHashSet::default()
+        };
         let Some(mut c) = lua.app_data_mut::<Cache>() else {
             return Vec::new();
         };
@@ -18132,46 +18224,15 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if w.doc.is_none() {
             return Vec::new();
         }
-        for r in c.fresh.drain(..).chain(actor_fresh) {
-            if w.d().dom.get_by_ref(r).is_some_and(|i| i.parent().is_none()) {
-                if w.orphans.insert(r) && !w.gc_queue.is_empty() {
-                    w.gc_queue.push(r);
-                }
-            }
-        }
         // Many new unparented instances since the last pass: garbage is
         // being made, so the Luau collector is stepped at the fast rate
         // (`gc_step`). A trickle (a GUI script swapping a few labels) isn't.
         let arrived = w.orphans.len().saturating_sub(w.orphans_seen) >= mech::GC_BUSY_ORPHANS;
-        w.gc_cut = false;
-        if w.orphans.is_empty() {
-            w.gc_queue.clear();
-            w.gc_held.clear();
-            w.orphans_seen = 0;
-            w.gc_busy = false;
-            return Vec::new();
-        }
-        // Slot 0 of the weak cache holds an otherwise unreachable table. Its
-        // disappearance proves that a collection cleared weak values after
-        // every orphan in `gc_held` was found held.
-        if let Some(weak) = c.weak.as_ref() {
-            if matches!(weak.raw_get::<Value>(0), Ok(Value::Nil)) {
-                w.gc_held.clear();
-                if let Ok(probe) = lua.create_table() {
-                    let _ = weak.raw_set(0, probe);
-                }
-            }
-        }
-        if w.gc_queue.is_empty() {
-            let World { gc_queue, orphans, gc_held, .. } = &mut *w;
-            gc_queue.extend(orphans.iter().copied().filter(|r| !gc_held.contains(r)));
-        }
         let root = w.d().dom.root_ref();
         let mut looked = 0usize;
         let mut freed: Vec<Ref> = Vec::new();
         let mut subtree = Vec::new();
         let mut internal = HashMap::<Ref, usize>::new();
-        let started = Instant::now();
         let limit = Duration::from_secs_f64(mech::GC_PASS_MS / 1000.0);
         let deterministic = rbx_dom_weak::deterministic();
         while let Some(r) = w.gc_queue.pop() {
@@ -18288,6 +18349,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.abs_holders.remove(x);
                 w.started.remove(x);
                 w.orphans.remove(x);
+                w.departed.remove(x);
                 w.stub_written.remove(x);
                 w.input.sound_pos.remove(x);
                 if let Some(edges) = w.prop_ref_edges.remove(x) {
@@ -18862,6 +18924,11 @@ fn note_errored_script(lua: &Lua, thread: *mut mlua::ffi::lua_State) {
 pub(crate) fn in_actor_vm(lua: &Lua) -> bool {
     unsafe { lua.with_fast_slot_ref::<SLOT_WORLD, World, _>(|w| w.actor_owner.is_some()) }
         .unwrap_or_else(|| lua.app_data_ref::<actor_vm::Local>().is_some())
+}
+
+/// Steps active tweens in any Actor VM belonging to this side.
+pub(crate) fn step_actor_tweens(lua: &Lua, dt: f64) {
+    actor_scheduler::step_tweens(lua, dt);
 }
 
 /// The `Thread` handle of suspended coroutine `co`.
@@ -21054,6 +21121,7 @@ impl Runtime {
         world.dm().dom.detach_matching_children(workspace, |r| departing.contains(&r));
         for &r in parts {
             world.orphans.insert(r);
+            world.departed.insert(r);
             world.note_rep_rank(r, workspace);
             world.record(RepOp::Parent(r));
             world.dm().mark_tree(r);
@@ -21068,6 +21136,29 @@ impl Runtime {
             }
         }
         true
+    }
+
+    /// Properties writes arrive as document edits. Sound transport and loading
+    /// also have live VM state, separate from the serialized property values.
+    pub fn sync_editor_sound(&self, r: Ref, key: &str) {
+        let result = match key {
+            "SoundId" | "AudioContent" => domains::media::touch_sound(&self.lua, r),
+            "Playing" => {
+                let on = {
+                    let Some(w) = self.world_mut() else { return };
+                    if w.mode == RunMode::Edit || w.d().class_of(r).as_deref() != Some("Sound") {
+                        return;
+                    }
+                    matches!(w.d().prop(r, key), Some(Variant::Bool(true)))
+                };
+                let cmd = if on { ext::SoundCmd::Resume } else { ext::SoundCmd::Pause };
+                ext::sound_ev(&self.lua, r, cmd, false)
+            }
+            _ => return,
+        };
+        if let Err(e) = result {
+            report(&self.lua, &e);
+        }
     }
 
     /// A property the editor (or undo, Team Create, a file sync) changed
@@ -23401,6 +23492,53 @@ mod tests {
         rt.dispatch();
         let hits: (bool, bool) = rt.lua.load("return hits.stale == true, hits.fresh == true").eval().unwrap();
         assert_eq!(hits, (false, true));
+    }
+
+    /// A part taken out of a model that has just left the DataModel is marked
+    /// for the document's readers: they look under the model, no longer find
+    /// the part there, and would go on drawing it. Destroy takes a model apart
+    /// like this when something in it listens to AncestryChanged. What was
+    /// never in the DataModel stays unmarked.
+    #[test]
+    fn parts_taken_out_of_a_departed_model_are_marked() {
+        use rustudio_core::doc::{Mark, Marks, Reader};
+        for (how, listens) in [
+            ("model.Parent = nil; part.Parent = nil", false),
+            ("model.Parent = nil; part.Parent = other", false),
+            ("model.Parent = nil; arm.Parent = nil; part.Parent = nil", false),
+            ("model:Destroy()", false),
+            ("model:Destroy()", true),
+        ] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            d.dom.get_by_ref_mut(ws).unwrap().properties.insert(
+                rbx_dom_weak::ustr("SignalBehavior"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+            );
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            rt.lua.globals().set("listens", listens).unwrap();
+            rt.lua.load(r#"
+                model, other = Instance.new("Model"), Instance.new("Model")
+                arm = Instance.new("Part", model)
+                part = Instance.new("Part", arm)
+                loose = Instance.new("Part", other)
+                model.Parent = workspace
+                if listens then part.AncestryChanged:Connect(function() end) end
+            "#).exec().unwrap();
+            let read = || rt.world_mut().unwrap().dm().marks_for(Reader::Scene);
+            read();
+            rt.lua.load(format!("{how}; loose.Parent = nil")).exec().unwrap();
+            let Marks::Some(marks) = read() else { panic!("{how}: the reader starts over") };
+            let marked = |name: &str| {
+                let r = opt_inst(&rt.lua.globals().get::<Value>(name).unwrap()).unwrap();
+                marks.iter().any(|m| matches!(m, Mark::Tree(t) if *t == r))
+            };
+            assert!(marked("model"), "{how}, listens {listens}: model");
+            assert!(marked("part"), "{how}, listens {listens}: part");
+            assert!(!marked("loose"), "{how}, listens {listens}: loose was never in the DataModel");
+        }
     }
 
     /// `:Once` fire cutoffs are kept only for signals with a :Once

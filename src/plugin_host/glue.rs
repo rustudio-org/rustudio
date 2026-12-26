@@ -301,14 +301,8 @@ impl Editor {
         self.command_eval_seq = self.command_eval_seq.wrapping_add(1);
         let id = (1u64 << 62) | self.command_eval_seq;
 
-        if self.game.is_playing() {
-            // The view in front: the focused window when each client has its
-            // own (`showing` stays on the server there), else the side shown.
-            let side = match self.game.focused_play_client() {
-                Some(_) => rustudio_engine::runtime::Side::Client,
-                None => rustudio_engine::runtime::Side::Server,
-            };
-            match self.game.mcp_eval_start(side, code, id) {
+        if let Some(side) = self.game.command_target() {
+            match self.game.command_start(side, code, id) {
                 Ok(()) => {
                     self.command_evals.push((Some(side), id));
                 }
@@ -375,7 +369,7 @@ impl Editor {
                             .unwrap_or_else(|e| Some(serde_json::json!({ "ok": false, "error": e })))
                     }
                 }
-                Some(s) => self.game.mcp_eval_poll(s, id),
+                Some(s) => self.game.command_poll(s, id),
             };
             match outcome {
                 Some(val) => {
@@ -985,7 +979,11 @@ impl Editor {
     }
 
     fn edit_audio_with_previews(&mut self, sounds: Vec<rbx_dom_weak::types::Ref>) {
-        if self.game.play.is_some() || self.place_loading() {
+        if self.place_loading() {
+            return;
+        }
+        if self.game.play.is_some() {
+            self.game.edit_audio_tick(Vec::new(), Vec::new(), None);
             return;
         }
         let (mut cmds, seeks, listener) = self.plugins.take_edit_audio_requests();

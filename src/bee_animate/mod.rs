@@ -2,6 +2,8 @@
 //! (`AnimationEditorPlugin`), enhanced with mobile UI fixes and Eclipse-style
 //! animation tools while running side-by-side next to Clip Editor.
 
+mod camera_path;
+mod mobile_tools;
 pub mod extras;
 pub mod host;
 pub mod ops;

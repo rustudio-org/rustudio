@@ -280,7 +280,146 @@ pub fn unregister_generated(id:&str){
     if let Ok(mut generated)=GENERATED.lock(){if let Some(generated)=generated.as_mut(){generated.remove(id);}}
 }
 
+// The guest resolves verified media on demand while a network playtest runs.
+// Clone the reader before doing I/O so stopping a session never waits for disk.
+pub type DeviceContent = Arc<dyn Fn(&str) -> Option<Arc<Vec<u8>>> + Send + Sync>;
+static DEVICE_CONTENT: std::sync::RwLock<Option<DeviceContent>> = std::sync::RwLock::new(None);
+pub type DeviceLocalFetch = Arc<dyn Fn(&str, u8) -> Fetch + Send + Sync>;
+static DEVICE_LOCAL_FETCH: std::sync::RwLock<Option<DeviceLocalFetch>> =
+    std::sync::RwLock::new(None);
+static DEVICE_CONTENT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub const LOCAL_PRIO_URGENT: u8 = 0;
+pub const LOCAL_PRIO_HIGH: u8 = 1;
+pub const LOCAL_PRIO_NORMAL: u8 = 2;
+pub const LOCAL_PRIO_BACKGROUND: u8 = 3;
+
+/// Classifies a local place-folder asset path into a streaming priority tier:
+/// `0` = audio / blocking requests, `1` = UI & textures, `2` = character & prop
+/// meshes, `3` = bulk level/world meshes.
+pub fn classify_local_priority(id: &str) -> u8 {
+    let trimmed = id.trim();
+    let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let lower = stripped.replace('\\', "/").to_ascii_lowercase();
+    let rel = lower.strip_prefix("./").unwrap_or(&lower);
+    if rel.starts_with("sounds/")
+        || rel.starts_with("audio/")
+        || rel.starts_with("music/")
+        || rel.ends_with(".wav")
+        || rel.ends_with(".ogg")
+        || rel.ends_with(".mp3")
+        || rel.ends_with(".flac")
+        || rel.ends_with(".opus")
+        || rel.ends_with(".m4a")
+    {
+        return LOCAL_PRIO_URGENT;
+    }
+    if rel.starts_with("textures/")
+        || rel.starts_with("ui/")
+        || rel.starts_with("hud/")
+        || rel.starts_with("icons/")
+        || rel.starts_with("vfx/")
+        || rel.starts_with("particles/")
+        || rel.ends_with(".png")
+        || rel.ends_with(".jpg")
+        || rel.ends_with(".jpeg")
+        || rel.ends_with(".webp")
+        || rel.ends_with(".dds")
+        || rel.ends_with(".tga")
+        || rel.ends_with(".bmp")
+        || rel.ends_with(".otf")
+        || rel.ends_with(".ttf")
+    {
+        return LOCAL_PRIO_HIGH;
+    }
+    if rel.starts_with("characters/")
+        || rel.starts_with("tokens/")
+        || rel.starts_with("locks/")
+        || rel.starts_with("meshes/door-markers/")
+    {
+        return LOCAL_PRIO_NORMAL;
+    }
+    LOCAL_PRIO_BACKGROUND
+}
+
+pub fn set_device_content(content: Option<DeviceContent>) {
+    *DEVICE_CONTENT.write().unwrap_or_else(|e| e.into_inner()) = content;
+    clear_mesh_triangles_cache();
+    bump_device_content_generation();
+}
+
+pub fn set_device_local_fetch(fetcher: Option<DeviceLocalFetch>) {
+    *DEVICE_LOCAL_FETCH.write().unwrap_or_else(|e| e.into_inner()) = fetcher;
+    clear_mesh_triangles_cache();
+    bump_device_content_generation();
+}
+
+pub fn device_content_generation() -> u64 {
+    DEVICE_CONTENT_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn bump_device_content_generation() {
+    DEVICE_CONTENT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+pub fn has_device_local_fetch() -> bool {
+    DEVICE_LOCAL_FETCH
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+pub fn device_local_fetch(id: &str) -> Option<Fetch> {
+    device_local_fetch_with_priority(id, classify_local_priority(id))
+}
+
+pub fn device_local_fetch_with_priority(id: &str, priority: u8) -> Option<Fetch> {
+    let id = id.trim();
+    if !is_local_path(id) {
+        return None;
+    }
+    let fetcher = DEVICE_LOCAL_FETCH
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    Some(fetcher(id, priority.min(classify_local_priority(id))))
+}
+
+fn device_local_fetch_blocking(id: &str) -> Option<Result<Arc<Vec<u8>>, String>> {
+    match device_local_fetch_with_priority(id, LOCAL_PRIO_URGENT)? {
+        Fetch::Ready(b) => Some(Ok(b)),
+        Fetch::Unavailable(e) => Some(Err(e)),
+        Fetch::Pending => {
+            let start = crate::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_secs(10) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                match device_local_fetch_with_priority(id, LOCAL_PRIO_URGENT) {
+                    Some(Fetch::Ready(b)) => return Some(Ok(b)),
+                    Some(Fetch::Unavailable(e)) => return Some(Err(e)),
+                    Some(Fetch::Pending) => {}
+                    None => return Some(Err(format!("{id}: device session ended"))),
+                }
+            }
+            Some(Err(format!("{id}: timed out fetching local asset from host")))
+        }
+    }
+}
+
+pub fn device_content_id(id: &str) -> bool {
+    id.starts_with("rbxtemp://rustudio/") || project_content(id).is_some()
+}
+
 pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
+    let id = id.trim();
+    if strip_rbxasset_prefix(id).is_some() || id.starts_with("rbxtemp://") {
+        let reader = DEVICE_CONTENT
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(data) = reader.and_then(|read| read(id)) {
+            return Some(data);
+        }
+    }
     if !id.starts_with("rbxtemp://") {
         return None;
     }
@@ -607,6 +746,12 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
 pub fn read_local_bytes(id: &str, doc_dir: Option<&Path>) -> Option<Arc<Vec<u8>>> {
     if let Some(b) = generated(id) {
         return Some(b);
+    }
+    if let Some(fetch) = device_local_fetch(id) {
+        return match fetch {
+            Fetch::Ready(b) => Some(b),
+            Fetch::Pending | Fetch::Unavailable(_) => None,
+        };
     }
     if let Some(b) = crate::studio_vfs::read_uri(id) {
         return Some(b);
@@ -3086,7 +3231,11 @@ fn opted_in_file(id: &str) -> Option<PathBuf> {
 /// CreateEditableImageAsync, GetWaveformAsync, AudioAnalyzer, raycasts and
 /// unions against a mesh). Checked before any cache keyed by id (#16).
 pub fn place_content_allowed(id: &str, running: bool) -> bool {
-    !running || !is_local_path(id) || local_content_opt_in() || opted_in_file(id).is_some()
+    !running
+        || !is_local_path(id)
+        || local_content_opt_in()
+        || opted_in_file(id).is_some()
+        || has_device_local_fetch()
 }
 
 /// [`place_content_allowed`] for the live Play state.
@@ -3108,6 +3257,11 @@ const LOCAL_IN_PLAY: &str = "local files aren't place content while scripts run 
 /// canonical-prefix check in [`opted_in_file`]).
 pub fn script_content_blocking(id: &str) -> Result<Arc<Vec<u8>>, String> {
     if is_local_path(id) {
+        if let Some(res) = device_local_fetch_blocking(id) {
+            content_track(id, 1);
+            content_track(id, if res.is_ok() { 2 } else { 3 });
+            return res;
+        }
         if let Some(p) = opted_in_file(id) {
             content_track(id, 1);
             let r = std::fs::read(&p).map(Arc::new).map_err(|e| format!("{}: {e}", p.display()));
@@ -3130,6 +3284,9 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
     }
     if let Some(b) = generated(id) {
         return Ok(b);
+    }
+    if let Some(res) = device_local_fetch_blocking(id) {
+        return res;
     }
     if let Some(b) = crate::studio_vfs::read_uri(id) {
         return Ok(b);
@@ -4398,6 +4555,9 @@ impl AssetStore {
     fn content_inner(&mut self, id: &str, doc_dir: Option<&Path>, priority: Priority) -> Fetch {
         if let Some(b) = generated(id) {
             return Fetch::Ready(b);
+        }
+        if let Some(fetch) = device_local_fetch(id) {
+            return fetch;
         }
         if let Some(b) = crate::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
@@ -8030,7 +8190,12 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
     if let Some(hit) = MESH_TRIANGLES_CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
         return Some(hit.clone());
     }
-    let bytes: Option<Vec<u8>> =
+    let bytes: Option<Vec<u8>> = if let Some(fetch) = device_local_fetch(id) {
+        match fetch {
+            Fetch::Ready(b) => Some(b.to_vec()),
+            Fetch::Pending | Fetch::Unavailable(_) => None,
+        }
+    } else {
         generated(id)
             .map(|b| b.to_vec())
             .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
@@ -8040,7 +8205,8 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
                     .or_else(|| local_asset(a.id))
                     .or_else(|| std::fs::read(cache_path(a)).ok()),
                 None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
-            });
+            })
+    };
     let tris = bytes.and_then(|b| mesh::parse(&b).ok()).map(|m| {
         let ext = (m.max - m.min).max(Vec3::splat(1e-4));
         let c = (m.max + m.min) * 0.5;
@@ -8083,16 +8249,23 @@ pub fn mesh_colored_triangles(id: &str) -> Option<Vec<([Vec3; 3], Option<[f32; 3
     if !place_content_ok(id) {
         return None;
     }
-    let bytes: Vec<u8> = generated(id)
-        .map(|b| b.to_vec())
-        .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
-        .or_else(|| match asset_ref(id) {
-            Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
-                .map(|b| (*b).clone())
-                .or_else(|| local_asset(a.id))
-                .or_else(|| std::fs::read(cache_path(a)).ok()),
-            None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
-        })?;
+    let bytes: Vec<u8> = if let Some(fetch) = device_local_fetch(id) {
+        match fetch {
+            Fetch::Ready(b) => b.to_vec(),
+            Fetch::Pending | Fetch::Unavailable(_) => return None,
+        }
+    } else {
+        generated(id)
+            .map(|b| b.to_vec())
+            .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
+            .or_else(|| match asset_ref(id) {
+                Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
+                    .map(|b| (*b).clone())
+                    .or_else(|| local_asset(a.id))
+                    .or_else(|| std::fs::read(cache_path(a)).ok()),
+                None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
+            })?
+    };
     let m = mesh::parse(&bytes).ok()?;
     let ext = (m.max - m.min).max(Vec3::splat(1e-4));
     let c = (m.max + m.min) * 0.5;

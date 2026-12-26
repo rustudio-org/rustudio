@@ -359,6 +359,34 @@ pub fn uniforms(c: &[Cascade; CASCADES]) -> ([[[f32; 4]; 4]; CASCADES], [[f32; 4
     )
 }
 
+// GLES 3.2 §8.17: a depth texture without comparison requires nearest
+// filtering. A samplerless texelFetch leaves GL's default filters in effect,
+// so an incomplete texture can return zero for every caster (even clear sky).
+// Sample texel centres in the full depth texture, not the smaller active tile.
+pub(crate) fn blur_shader(gl: bool) -> String {
+    let read = if gl {
+        r#"
+@group(0) @binding(1) var depth_tex: texture_2d<f32>;
+@group(0) @binding(2) var depth_sampler: sampler;
+fn read_depth(px: vec2<i32>) -> f32 {
+    let uv = (vec2<f32>(px) + 0.5) / vec2<f32>(textureDimensions(depth_tex));
+    return textureSampleLevel(depth_tex, depth_sampler, uv, 0.0).x;
+}
+"#
+    } else {
+        r#"
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+fn read_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(depth_tex, px, 0);
+}
+"#
+    };
+    format!(
+        "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{read}{BLUR_WGSL}",
+        mech::EVSM_POS_EXP, mech::EVSM_NEG_EXP
+    )
+}
+
 const BLUR_WGSL: &str = r#"
 struct SunPass {
     vp: mat4x4<f32>,
@@ -369,7 +397,6 @@ struct SunPass {
     centre: vec4<f32>,          // the cascade's sphere centre (grass sink)
 };
 @group(0) @binding(0) var<uniform> u: SunPass;
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
 @group(1) @binding(0) var moments_tex: texture_2d<f32>;
 @group(1) @binding(1) var moments_sampler: sampler;
 
@@ -380,7 +407,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 fn moments(px: vec2<i32>) -> vec4<f32> {
     let hi = i32(u.rect.x) - 1;
-    let z = 2.0 * textureLoad(depth_tex, clamp(px, vec2<i32>(0), vec2<i32>(hi)), 0) - 1.0;
+    let z = 2.0 * read_depth(clamp(px, vec2<i32>(0), vec2<i32>(hi))) - 1.0;
     let ep = exp(EVSM_POS_EXP * z);
     let en = -exp(-EVSM_NEG_EXP * z);
     return vec4<f32>(ep, ep * ep, en, en * en);
@@ -479,6 +506,7 @@ pub struct SunShadows {
     pub pass_layout: wgpu::BindGroupLayout,
     pass_bg: wgpu::BindGroup,
     h_layout: wgpu::BindGroupLayout,
+    depth_sampler: Option<wgpu::Sampler>,
     h_bg: wgpu::BindGroup,
     v_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -522,8 +550,9 @@ impl SunShadows {
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            // 1/4th VRAM (1600x1024 + 1024x1024 = ~20 MB instead of ~86 MB) on mobile unified memory.
-            scale = scale.max(2);
+            // 1/16th VRAM (~5 MB) on 2 GB ultra-low-RAM iOS devices (matching
+            // mobile WebGL2), 1/4th VRAM (~20 MB) on other mobile devices.
+            scale = scale.max(mobile_sun_shadow_scale(rustudio_core::platform::ios_is_ultra_low_ram()));
         }
         let make_tex = |label: &str, [w, h]: [u32; 2]| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -581,14 +610,6 @@ impl SunShadows {
             },
             count: None,
         };
-        let pass_binding = wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &pass_buf,
-                offset: 0,
-                size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
-            }),
-        };
         let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow pass"),
             entries: &[pass_entry],
@@ -596,29 +617,31 @@ impl SunShadows {
         let pass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sun shadow pass"),
             layout: &pass_layout,
-            entries: &[pass_binding.clone()],
+            entries: &[Self::pass_binding(&pass_buf)],
+        });
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let mut h_entries = vec![
+            pass_entry,
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ];
+        let depth_sampler = gl.then(|| {
+            h_entries.push(crate::gpu_caps::depth_sampler_layout_entry(2));
+            crate::gpu_caps::depth_nearest_sampler(device)
         });
         let h_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow blur across"),
-            entries: &[
-                pass_entry,
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &h_entries,
         });
-        let h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow blur across"),
-            layout: &h_layout,
-            entries: &[pass_binding, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) }],
-        });
+        let h_bg = Self::depth_group(device, &h_layout, &pass_buf, depth, depth_sampler.as_ref());
         let v_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow blur down"),
             entries: &[
@@ -649,12 +672,7 @@ impl SunShadows {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sun shadow blur"),
             source: wgpu::ShaderSource::Wgsl(
-                crate::gpu_caps::shader_for(device, &format!(
-                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{BLUR_WGSL}",
-                    mech::EVSM_POS_EXP,
-                    mech::EVSM_NEG_EXP
-                ))
-                .into(),
+                crate::gpu_caps::shader_for(device, &blur_shader(gl)).into(),
             ),
         });
         let pipe = |label: &str, entry: &str, layouts: &[Option<&wgpu::BindGroupLayout>]| {
@@ -697,6 +715,7 @@ impl SunShadows {
             pass_layout,
             pass_bg,
             h_layout,
+            depth_sampler,
             h_bg,
             v_layout,
             sampler,
@@ -897,23 +916,38 @@ impl SunShadows {
     /// Creates a horizontal-blur bind group reading an alternate depth map
     /// (such as a `SunCache` slot's exact-sized `side x side` depth texture).
     pub fn bind_depth(&self, device: &wgpu::Device, depth: &wgpu::TextureView) -> wgpu::BindGroup {
+        Self::depth_group(device, &self.h_layout, &self.pass_buf, depth, self.depth_sampler.as_ref())
+    }
+
+    fn pass_binding(pass_buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: pass_buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
+            }),
+        }
+    }
+
+    fn depth_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        pass_buf: &wgpu::Buffer,
+        depth: &wgpu::TextureView,
+        sampler: Option<&wgpu::Sampler>,
+    ) -> wgpu::BindGroup {
+        let mut entries = vec![
+            Self::pass_binding(pass_buf),
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+        ];
+        if let Some(sampler) = sampler {
+            entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) });
+        }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow blur across (cached)"),
-            layout: &self.h_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.pass_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth),
-                },
-            ],
+            label: Some("sun shadow blur across"),
+            layout,
+            entries: &entries,
         })
     }
 
@@ -982,6 +1016,14 @@ impl SunShadows {
         pass.set_bind_group(1, &temp.v_bg, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// Downscale divisor applied to the sun-shadow EVSM atlas on mobile devices.
+/// 2 GB ultra-low-RAM iOS devices use `4` (~5 MiB, matching mobile WebGL2);
+/// other mobile devices use `2` (~20 MiB).
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+fn mobile_sun_shadow_scale(ultra_low_ram_ios: bool) -> u32 {
+    if ultra_low_ram_ios { 4 } else { 2 }
 }
 
 #[cfg(test)]
@@ -1092,6 +1134,12 @@ mod tests {
         let uv = rel_m.project_point3(p_rel);
         let want_u = 0.5 + 5.0 * 0.5 / c[0].radius;
         assert!((uv.x - want_u).abs() < 1e-6, "UV error at 1M studs: got {}, want {want_u}", uv.x);
+    }
+
+    #[test]
+    fn mobile_sun_shadow_scale_compacts_ultra_low_ram_ios() {
+        assert_eq!(mobile_sun_shadow_scale(false), 2);
+        assert_eq!(mobile_sun_shadow_scale(true), 4);
     }
 
     #[test]

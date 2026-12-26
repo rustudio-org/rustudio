@@ -199,6 +199,7 @@ pub struct Game {
     pub wrap_gen: u64,
     pub skin_gen: u64,
     pub vfs_gen: u64,
+    pub device_content_gen: u64,
     /// Uploaded layered-clothing pieces: (fitting, piece) → (mesh, centre, extent).
     pub wrap_meshes: HashMap<(usize, usize), (u32, glam::Vec3, glam::Vec3)>,
     /// Fitting failures already reported.
@@ -335,7 +336,10 @@ impl Game {
             return true;
         }
         #[cfg(target_os = "android")]
-        if rustudio_core::android_ffi::is_chromeos() && !rustudio_core::rustudio_settings::mobile_ui() {
+        if (rustudio_core::android_ffi::is_chromeos()
+            && !rustudio_core::rustudio_settings::mobile_ui())
+            || rustudio_core::android_ffi::has_hardware_keyboard()
+        {
             return false;
         }
         #[cfg(target_os = "ios")]
@@ -611,6 +615,7 @@ impl Game {
             wrap_gen: 0,
             skin_gen: 0,
             vfs_gen: 0,
+            device_content_gen: 0,
             wrap_meshes: HashMap::new(),
             wrap_warned: Default::default(),
             terrain_tris: 0,
@@ -901,6 +906,14 @@ impl Game {
         let vfs_gen = rustudio_core::studio_vfs::generation();
         if vfs_gen != self.vfs_gen {
             self.vfs_gen = vfs_gen;
+            self.meshes.retry_local();
+            self.textures.retry_local();
+            self.asset_gen += 1;
+        }
+        // Device Play streamed local assets arrive on demand over the LAN link.
+        let dev_gen = rustudio_core::assets::device_content_generation();
+        if dev_gen != self.device_content_gen {
+            self.device_content_gen = dev_gen;
             self.meshes.retry_local();
             self.textures.retry_local();
             self.asset_gen += 1;

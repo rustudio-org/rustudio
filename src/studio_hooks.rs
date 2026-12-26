@@ -94,7 +94,7 @@ impl GameHost for StudioGameHost<'_> {
 }
 
 impl Editor {
-    fn with_game_host(&mut self, play: impl FnOnce(&mut crate::game::Game, &mut dyn GameHost)) {
+    pub(crate) fn with_game_host(&mut self, play: impl FnOnce(&mut crate::game::Game, &mut dyn GameHost)) {
         let mut host = StudioGameHost {
             plugins: &mut self.plugins,
             explorer: &mut self.explorer,
@@ -166,6 +166,8 @@ impl Editor {
         self.weld_place = None;
         self.suspend_edit_tools();
         self.release_anim_editor_for_play();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.autosave_before_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_game_host(|game, host| {
             if async_start {
@@ -214,6 +216,8 @@ impl Editor {
         self.weld_place = None;
         self.suspend_edit_tools();
         self.release_anim_editor_for_play();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.autosave_before_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
         let default_hq = self.ui.play_clients_default_hq;
@@ -291,6 +295,10 @@ impl Editor {
     }
 
     pub fn stop_play(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let device_guest = self.device_play.stop();
+        #[cfg(target_arch = "wasm32")]
+        let device_guest = false;
         self.with_game_host(|game, host| game.stop_play(host));
         self.sync_play_tools();
         self.flush_pending_asset_retries_for_play();
@@ -305,6 +313,10 @@ impl Editor {
             self.game.assets.trim_memory();
         }
         self.restore_place_context();
+        if device_guest {
+            self.game.reset_place_caches();
+            self.show_start_page();
+        }
     }
 
     /// After a teleported session: asset delivery answers for the open place again.
@@ -366,6 +378,11 @@ impl Editor {
     /// run up to the shutdown deadline); one while that runs ends it now.
     /// (`stop_play` stays the immediate stop for everything else.)
     pub fn request_stop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.device_play.running() {
+            self.stop_play();
+            return;
+        }
         if !self.game.is_playing() {
             return;
         }

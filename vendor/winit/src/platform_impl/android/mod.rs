@@ -538,6 +538,17 @@ impl<T: 'static> EventLoop<T> {
                 // (e.g. Shift+Click, Alt+Drag, Ctrl+Scroll).
                 self.sync_modifiers(modifiers_from_meta(motion_event.meta_state()), callback);
 
+                // rustudio: NativeActivity gets first refusal before ViewRootImpl
+                // dispatches to the focused View's OnCapturedPointerListener.
+                // Consuming relative X/Y here as screen positions swallows the
+                // captured stream and jumps the cursor to the top-left.
+                if motion_event.source() == Source::MouseRelative
+                    || (motion_event.source() == Source::Touchpad
+                        && POINTER_CAPTURE_ACTIVE.load(Ordering::Relaxed))
+                {
+                    return InputStatus::Unhandled;
+                }
+
                 let is_mouse_device = motion_event.source() == Source::Mouse
                     || (motion_event.pointer_count() > 0
                         && motion_event.pointer_at_index(0).tool_type() == ToolType::Mouse);

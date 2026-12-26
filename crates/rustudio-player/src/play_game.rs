@@ -2567,6 +2567,9 @@ impl Game {
         self.unequip_client_tool(true);
         let Some(s) = self.play.as_mut() else { return };
         let Some(cd) = s.other_doc.as_ref() else { return };
+        if !cd.exists(tool) {
+            return;
+        }
         let parts: Vec<Ref> = cd.dom.descendants_of(tool).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()).collect();
         let handle = tool_handle(cd, tool);
         let base = handle.and_then(|h| rustudio_render::scene::xform_of(cd, h));
@@ -2639,6 +2642,9 @@ impl Game {
     fn follow_client_tool_welds(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         let (Some(e), Some(cd)) = (s.game.client_tool.as_mut(), s.other_doc.as_ref()) else { return };
+        if !cd.exists(e.tool) {
+            return;
+        }
         let Some(handle) = tool_handle(cd, e.tool) else { return };
         let Some(hx) = rustudio_render::scene::xform_of(cd, handle) else { return };
         let mut edges: Vec<(Ref, Ref)> = Vec::new();
@@ -3543,12 +3549,24 @@ impl Game {
         if !rustudio_core::assets::place_content_ok(id) {
             return Fetch::Unavailable(format!("{id}: local files aren't place content while scripts run"));
         }
+        if let Some(b) = rustudio_core::assets::generated(id) {
+            return Fetch::Ready(b);
+        }
+        if let Some(fetch) = rustudio_core::assets::device_local_fetch_with_priority(
+            id,
+            rustudio_core::assets::LOCAL_PRIO_URGENT,
+        ) {
+            return fetch;
+        }
         let dir = self
             .doc
             .path
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
+        if let Some(b) = rustudio_core::assets::generated(id) {
+            return Fetch::Ready(b);
+        }
         if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
         }
@@ -3624,6 +3642,9 @@ impl Game {
             if let Some(aud) = s.game.audio.as_mut() {
                 aud.set_local_muted(!a);
             }
+            if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+                w.input.audio_muted = !a;
+            }
             return;
         }
         let multi = s.multi_client || s.client_count > 1;
@@ -3648,8 +3669,12 @@ impl Game {
             .as_ref()
             .and_then(|c| c.world.as_ref())
             .is_some_and(|w| w.play_peer.is_some());
+        let active_aud = is_audible(active_idx, active_is_peer);
         if let Some(a) = s.game.audio.as_mut() {
-            a.set_local_muted(!is_audible(active_idx, active_is_peer));
+            a.set_local_muted(!active_aud);
+        }
+        if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+            w.input.audio_muted = !active_aud;
         }
         for (idx, slot) in s.client_slots.iter_mut().enumerate() {
             if let Some(slot) = slot.as_mut() {
@@ -3658,8 +3683,12 @@ impl Game {
                     .as_ref()
                     .and_then(|c| c.world.as_ref())
                     .is_some_and(|w| w.play_peer.is_some());
+                let slot_aud = is_audible(idx, slot_is_peer);
                 if let Some(a) = slot.game.audio.as_mut() {
-                    a.set_local_muted(!is_audible(idx, slot_is_peer));
+                    a.set_local_muted(!slot_aud);
+                }
+                if let Some(w) = slot.side.as_mut().and_then(|c| c.world.as_mut()) {
+                    w.input.audio_muted = !slot_aud;
                 }
             }
         }
@@ -3789,6 +3818,7 @@ impl Game {
                         a.stop(key);
                     }
                     s.game.tracks.remove(&key);
+                    s.game.occlusion_ema.remove(&key);
                 }
             }
         }
@@ -4320,8 +4350,13 @@ impl Game {
 
     pub(super) fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
         let audible = self.active_client_audible();
-        if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
-            a.set_local_muted(!audible);
+        if let Some(s) = self.play.as_mut() {
+            if let Some(a) = s.game.audio.as_mut() {
+                a.set_local_muted(!audible);
+            }
+            if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+                w.input.audio_muted = !audible;
+            }
         }
 
         if self
@@ -4354,6 +4389,7 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     for k in gone {
                         s.game.tracks.remove(&k);
+                        s.game.occlusion_ema.remove(&k);
                         if let Some(a) = s.game.audio.as_mut() {
                             a.stop(k);
                         }
@@ -4393,6 +4429,9 @@ impl Game {
                 self.fire_sound_event(server.filter(|_| update_server), client, "DidLoop", &id, Some(count));
             }
             for k in done {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.occlusion_ema.remove(&k);
+                }
                 let Some((server, client, detached, id)) = self
                     .play
                     .as_mut()
@@ -4479,11 +4518,29 @@ impl Game {
                     );
                     let (groups, s_cfg) =
                         rustudio_engine::audio_scene::settings(d, r, ear, right, None);
-                    let occ_raw = if let Some((emit_pos, emit_part)) = emitter {
-                        self.play
-                            .as_ref()
-                            .map(|ps| ps.physics.acoustic_occlusion(d, ear, emit_pos, emit_part))
-                            .unwrap_or(0.0)
+                    // Legacy Sound occlusion only runs when AcousticSimulationEnabled is opted in
+                    // (Roblox defaults SoundService.AcousticSimulationEnabled to false).
+                    let acoustic_on = d
+                        .find_child(d.dom.root_ref(), "SoundService")
+                        .is_some_and(|ss| {
+                            matches!(
+                                d.prop(ss, "AcousticSimulationEnabled"),
+                                Some(Variant::Bool(true))
+                            )
+                        })
+                        && !matches!(
+                            d.prop(r, "AcousticSimulationEnabled"),
+                            Some(Variant::Bool(false))
+                        );
+                    let occ_raw = if acoustic_on {
+                        if let Some((emit_pos, emit_part)) = emitter {
+                            self.play
+                                .as_ref()
+                                .map(|ps| ps.physics.acoustic_occlusion(d, ear, emit_pos, emit_part))
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        }
                     } else {
                         0.0
                     };
@@ -7341,5 +7398,19 @@ end)
         assert!(formatted.ends_with("\n(Error Code: 267)"));
         assert!(formatted.contains(&"a".repeat(200)));
         assert!(!formatted.contains(&"a".repeat(201)));
+    }
+
+    #[test]
+    fn play_sound_bytes_resolves_imported_generated_audio() {
+        let uri = "rbxtemp://rustudio/import/test-play-sound-bytes/step.wav";
+        let payload = b"RIFFtest-audio".to_vec();
+        rustudio_core::assets::register_generated(uri, payload.clone());
+        let mut game = Game::new(None);
+        let fetched = game.sound_bytes(uri);
+        rustudio_core::assets::unregister_generated(uri);
+        match fetched {
+            rustudio_core::assets::Fetch::Ready(bytes) => assert_eq!(bytes.as_slice(), payload.as_slice()),
+            other => panic!("expected Fetch::Ready for imported generated sound, got {:?}", std::mem::discriminant(&other)),
+        }
     }
 }

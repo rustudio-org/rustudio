@@ -71,8 +71,10 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSBonjourServices</key>
+	<array><string>_rustudio._udp</string><string>_rustudio-join._udp</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Rustudio uses the local network for Rojo/Argon File Sync and local development relays.</string>
+	<string>Rustudio uses the local network for nearby PC playtests, Rojo/Argon File Sync and local development relays.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

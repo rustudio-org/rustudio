@@ -609,6 +609,7 @@ pub struct ShortcutBindings {
     cached_script_editor: Option<Vec<(KeyboardShortcut, &'static str)>>,
     /// Last `crate::addons::keymap_rev()` observed when building the caches.
     cached_keymap_rev: u64,
+    cached_hide_ai: bool,
     // --- Dialog state ---
     search: String,
     filter: FilterMode,
@@ -638,7 +639,9 @@ impl ShortcutBindings {
 
     fn check_keymap_rev(&mut self) {
         let rev = crate::addons::keymap_rev();
-        if rev != self.cached_keymap_rev {
+        if rev != self.cached_keymap_rev
+            || self.cached_hide_ai != rustudio_core::rustudio_settings::hide_ai_features()
+        {
             self.invalidate_cache();
         }
     }
@@ -658,7 +661,11 @@ impl ShortcutBindings {
         let mut non_global = Vec::new();
         let mut script_editor = Vec::new();
 
+        self.cached_hide_ai = rustudio_core::rustudio_settings::hide_ai_features();
         for a in builtin_actions() {
+            if self.cached_hide_ai && crate::studio_ui::is_ai_action(a.id) {
+                continue;
+            }
             let target = match a.scope {
                 ShortcutScope::Global => &mut global,
                 ShortcutScope::Workspace => &mut non_global,
@@ -1045,6 +1052,9 @@ impl Editor {
         let addon_km = crate::addons::active_keymap_bindings();
         let mut rows = Vec::new();
         for a in builtin_actions() {
+            if crate::studio_ui::is_ai_action(a.id) && rustudio_core::rustudio_settings::hide_ai_features() {
+                continue;
+            }
             let preset_default = addon_km
                 .get(a.id)
                 .map(|list| list.first().cloned().unwrap_or_default());

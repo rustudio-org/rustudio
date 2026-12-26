@@ -1830,6 +1830,194 @@ impl Voxels {
         out
     }
 
+    /// Empty Roblox `Terrain.PhysicsGrid` blob (version 2, 8³ chunks, zero entries).
+    pub const EMPTY_PHYSICS_GRID: [u8; 14] = [2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    /// Encodes `Terrain.PhysicsGrid` (version 2, chunk size `1 << 3 = 8` voxels)
+    /// matching Roblox Studio's serializer.
+    ///
+    /// Roblox server physics (RCCService, which simulates server-owned Humanoid
+    /// NPCs) reads `Terrain.PhysicsGrid` to populate terrain collision chunks.
+    /// If `PhysicsGrid` is missing or left at the empty 14-byte default while
+    /// `SmoothGrid` has voxels, clients still stand on streamed `SmoothGrid`
+    /// terrain while server-owned NPCs fall straight through it.
+    ///
+    /// Wire layout:
+    /// * `[0x02, 0x03]` — version 2, chunk shift 3 (8³ voxels = 32³ studs).
+    /// * Three lists of 8³ chunk coordinates, each prefixed by a big-endian
+    ///   `u32` count and encoded as 12-byte interleaved big-endian deltas from
+    ///   `[0, 0, 0]` in ascending lexicographic `[x, y, z]` order:
+    ///   - list 0: mixed / surface chunks (10³ padded box `[8c-1 ..= 8c+8]` has
+    ///     more than one kind among air, water, and solid),
+    ///   - list 1: interior water chunks (entire 10³ box is Water),
+    ///   - list 2: interior solid chunks (entire 10³ box is solid, non-Water).
+    pub fn encode_physics_grid(&self) -> Vec<u8> {
+        const BIT_AIR: u8 = 1;
+        const BIT_WATER: u8 = 2;
+        const BIT_SOLID: u8 = 4;
+
+        if self.chunks.is_empty() {
+            return Self::EMPTY_PHYSICS_GRID.to_vec();
+        }
+
+        #[inline]
+        fn voxel_bit(mat: u8) -> u8 {
+            if mat == 0 {
+                BIT_AIR
+            } else if mat == WATER {
+                BIT_WATER
+            } else {
+                BIT_SOLID
+            }
+        }
+
+        #[inline]
+        fn axis_slots(l: usize) -> (usize, Option<usize>) {
+            let s = (l >> 3) + 1; // 1..=4
+            let extra = match l & 7 {
+                0 => Some(s - 1),
+                7 => Some(s + 1),
+                _ => None,
+            };
+            (s, extra)
+        }
+
+        let mut masks: rustc_hash::FxHashMap<[i32; 3], u8> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(
+                self.chunks.len().saturating_mul(64),
+                Default::default(),
+            );
+
+        for (&ck, chunk) in &self.chunks {
+            let mut local = [0u8; 6 * 6 * 6];
+            for ly in 0..CS {
+                let (sy, sy2) = axis_slots(ly);
+                match &chunk.layers[ly] {
+                    Layer::Same(m, _, _) => {
+                        let bit = voxel_bit(*m);
+                        let mut apply_y = |dy: usize| {
+                            for dx in 0..6 {
+                                let base = (dx * 6 + dy) * 6;
+                                for dz in 0..6 {
+                                    local[base + dz] |= bit;
+                                }
+                            }
+                        };
+                        apply_y(sy);
+                        if let Some(dy2) = sy2 {
+                            apply_y(dy2);
+                        }
+                    }
+                    Layer::Mixed(l) => {
+                        // Accumulate this 32×32 layer into a 6×6 (dx, dz) mask,
+                        // then OR into the 1 or 2 touched `dy` slices.
+                        let mut plane = [0u8; 6 * 6];
+                        for lz in 0..CS {
+                            let (sz, sz2) = axis_slots(lz);
+                            let row = lz * CS;
+                            for lx in 0..CS {
+                                let bit = voxel_bit(l.mat[row + lx]);
+                                let (sx, sx2) = axis_slots(lx);
+                                plane[sx * 6 + sz] |= bit;
+                                if let Some(dz2) = sz2 {
+                                    plane[sx * 6 + dz2] |= bit;
+                                }
+                                if let Some(dx2) = sx2 {
+                                    plane[dx2 * 6 + sz] |= bit;
+                                    if let Some(dz2) = sz2 {
+                                        plane[dx2 * 6 + dz2] |= bit;
+                                    }
+                                }
+                            }
+                        }
+                        let mut apply_y = |dy: usize| {
+                            for dx in 0..6 {
+                                let p_base = dx * 6;
+                                let l_base = (dx * 6 + dy) * 6;
+                                for dz in 0..6 {
+                                    local[l_base + dz] |= plane[p_base + dz];
+                                }
+                            }
+                        };
+                        apply_y(sy);
+                        if let Some(dy2) = sy2 {
+                            apply_y(dy2);
+                        }
+                    }
+                }
+            }
+
+            let bx = ck[0] * 4 - 1;
+            let by = ck[1] * 4 - 1;
+            let bz = ck[2] * 4 - 1;
+            for dx in 0..6 {
+                for dy in 0..6 {
+                    let base = (dx * 6 + dy) * 6;
+                    for dz in 0..6 {
+                        let m = local[base + dz];
+                        if m != 0 {
+                            *masks.entry([bx + dx as i32, by + dy as i32, bz + dz as i32]).or_insert(0) |= m;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut lists: [Vec<[i32; 3]>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (p, mut mask) in masks {
+            if mask == BIT_AIR {
+                continue;
+            }
+            // If any corner of the 10³ padded box `[8p - 1 ..= 8p + 8]` falls
+            // in an absent 32³ chunk, those voxels are Air.
+            if (mask & BIT_AIR) == 0 {
+                let x0 = (p[0] * 8 - 1) >> CHUNK_SHIFT;
+                let x1 = (p[0] * 8 + 8) >> CHUNK_SHIFT;
+                let y0 = (p[1] * 8 - 1) >> CHUNK_SHIFT;
+                let y1 = (p[1] * 8 + 8) >> CHUNK_SHIFT;
+                let z0 = (p[2] * 8 - 1) >> CHUNK_SHIFT;
+                let z1 = (p[2] * 8 + 8) >> CHUNK_SHIFT;
+                'missing: for cx in x0..=x1 {
+                    for cy in y0..=y1 {
+                        for cz in z0..=z1 {
+                            if !self.chunks.contains_key(&[cx, cy, cz]) {
+                                mask |= BIT_AIR;
+                                break 'missing;
+                            }
+                        }
+                    }
+                }
+            }
+            if mask == BIT_SOLID {
+                lists[2].push(p);
+            } else if mask == BIT_WATER {
+                lists[1].push(p);
+            } else {
+                lists[0].push(p);
+            }
+        }
+
+        let total: usize = lists.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(14 + total * 12);
+        out.push(2u8);
+        out.push(3u8);
+        for list in &mut lists {
+            list.sort_unstable();
+            out.extend_from_slice(&(list.len() as u32).to_be_bytes());
+            let mut prev = [0i32; 3];
+            for &c in list.iter() {
+                let d = [0, 1, 2].map(|a| c[a].wrapping_sub(prev[a]) as u32);
+                prev = c;
+                for k in 0..4 {
+                    for v in d {
+                        out.push((v >> (24 - 8 * k)) as u8);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Terrain:Fill*: every voxel near `lo..hi` (world studs) takes the
     /// share of it inside the shape, from `inside` (signed distance in studs
     /// from the voxel's centre to the shape's surface, negative inside) as
@@ -7860,6 +8048,71 @@ mod tests {
 
         v.set_raw_many([([100, 5, 100], (0, 0, 0))]);
         assert_matches_finish(&v, "set_raw_many clear");
+    }
+
+    #[test]
+    fn encode_physics_grid_classifies_mixed_water_and_solid_chunks() {
+        fn decode_pg(b: &[u8]) -> [Vec<[i32; 3]>; 3] {
+            assert_eq!(b[0], 2, "PhysicsGrid version 2");
+            assert_eq!(b[1], 3, "PhysicsGrid chunk shift 3");
+            let mut pos = 2usize;
+            let mut lists: [Vec<[i32; 3]>; 3] = Default::default();
+            for list in &mut lists {
+                let count = u32::from_be_bytes(b[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let mut cur = [0i32; 3];
+                for _ in 0..count {
+                    let off = &b[pos..pos + 12];
+                    pos += 12;
+                    let mut d = [0u32; 3];
+                    for k in 0..4 {
+                        for a in 0..3 {
+                            d[a] = (d[a] << 8) | off[k * 3 + a] as u32;
+                        }
+                    }
+                    for a in 0..3 {
+                        cur[a] = cur[a].wrapping_add(d[a] as i32);
+                    }
+                    list.push(cur);
+                }
+            }
+            assert_eq!(pos, b.len(), "no trailing bytes");
+            lists
+        }
+
+        // 1. Empty terrain encodes to the 14-byte empty header.
+        assert_eq!(Voxels::empty().encode_physics_grid(), Voxels::EMPTY_PHYSICS_GRID);
+
+        // 2. A single solid voxel at (0,0,0) touches chunk (0,0,0) and its
+        //    (-1) neighbors via the 1-voxel halo: all 8 chunks [-1..=0]^3 are mixed.
+        let mut single = Voxels::empty();
+        single.set([0, 0, 0], 2, 1.0);
+        let [mixed, water, solid] = decode_pg(&single.encode_physics_grid());
+        assert_eq!(mixed.len(), 8);
+        assert_eq!(mixed[0], [-1, -1, -1]);
+        assert_eq!(mixed[7], [0, 0, 0]);
+        assert!(water.is_empty());
+        assert!(solid.is_empty());
+
+        // 3. A 24x24x24 solid block covering voxels [-8..16)^3 (chunks [-1..=1]^3)
+        //    makes center chunk (0,0,0) fully enclosed (10^3 box [-1..=8] all solid)
+        //    -> list[2] has (0,0,0), while surrounding chunks are in list[0].
+        let mut block = Voxels::empty();
+        block.fill_box([-8, -8, -8], [16, 16, 16], 2);
+        let [mixed, water, solid] = decode_pg(&block.encode_physics_grid());
+        assert_eq!(solid, vec![[0, 0, 0]]);
+        assert!(water.is_empty());
+        assert!(!mixed.contains(&[0, 0, 0]));
+        assert!(mixed.contains(&[-2, -2, -2]));
+        assert!(mixed.contains(&[2, 2, 2]));
+
+        // 4. A 24x24x24 water block puts its interior chunk (0,0,0) in list[1].
+        let mut pool = Voxels::empty();
+        pool.fill_box([-8, -8, -8], [16, 16, 16], WATER);
+        let [mixed, water, solid] = decode_pg(&pool.encode_physics_grid());
+        assert_eq!(water, vec![[0, 0, 0]]);
+        assert!(solid.is_empty());
+        assert!(!mixed.contains(&[0, 0, 0]));
     }
 
     #[test]

@@ -393,6 +393,9 @@ pub fn build_palette_items(
 
     // 3. Curated built-in Studio commands.
     for spec in BUILTIN_PALETTE_SPECS {
+        if crate::studio_ui::is_ai_action(spec.id) && rustudio_core::rustudio_settings::hide_ai_features() {
+            continue;
+        }
         let sc = shortcuts.effective_shortcut(spec.id);
         items.push(PaletteItem {
             title: spec.title.to_string(),

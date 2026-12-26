@@ -350,8 +350,10 @@ impl Kind {
             | "DisplayImage"
             | "CameraButtonIcon"
             | "CameraButtonIconContent" => Ok(Self::Image),
-            // MeshPart scales the mesh to its Size. Keep SpecialMesh (native
-            // scale), wrap cages and reference geometry out of this path.
+            // Wrap geometry requires native mesh delivery. Never let the
+            // static GLB packer recenter or rescale a cage.
+            "CageMeshContent" if matches!(class, "WrapLayer" | "WrapTarget") => Ok(Self::Mesh),
+            "ReferenceMeshContent" if class == "WrapLayer" => Ok(Self::Mesh),
             "MeshContent" if class == "MeshPart" => Ok(Self::Mesh),
             _ => Err(format!(
                 "Cannot publish local {class}.{property}. Upload it separately and assign a Roblox asset ID first."
@@ -409,8 +411,22 @@ pub struct LocalAsset {
 }
 
 impl LocalAsset {
+    fn is_cage(&self) -> bool {
+        self.kind == Ok(Kind::Mesh) && self.props.iter().any(|(_, key, _)| {
+            matches!(key.as_str(), "CageMeshId" | "CageMeshContent" | "ReferenceMeshId" | "ReferenceMeshContent")
+        })
+    }
+
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// All distinct content URIs referencing this local asset.
+    pub fn sources(&self) -> impl Iterator<Item = &str> {
+        let mut seen = std::collections::HashSet::new();
+        std::iter::once(self.source.as_str())
+            .chain(self.props.iter().map(|(_, _, uri)| uri.as_ref()))
+            .filter(move |s| seen.insert(*s))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -433,7 +449,7 @@ impl LocalAsset {
             return Err("File changed. Refresh Local Assets and review it again.".into());
         }
         let data = assets::generated(self.source.trim()).ok_or("Missing imported file")?;
-        if blake3::hash(&data).to_hex().as_str() != self.key() {
+        if Some(blake3::hash(&data).to_hex().as_str()) != digest(self.source.trim()) {
             return Err("Imported asset checksum mismatch".into());
         }
         Ok(data)
@@ -590,6 +606,12 @@ fn scan_with(snapshot: &SaveSnapshot, dir: Option<&Path>, content: &Path) -> Vec
             row.props.push((id, *key, original));
         }
     });
+    // Never reuse an earlier GLB receipt for a mesh now used as a cage.
+    for row in &mut rows {
+        if row.is_cage() {
+            row.key.insert_str(0, "cage:");
+        }
+    }
     rows.sort_by(|a, b| a.name.cmp(&b.name).then(a.source.cmp(&b.source)));
     rows
 }
@@ -880,7 +902,17 @@ impl Upload {
         let data = asset.bytes()?;
         let raw = mesh_bytes(data.as_slice())?;
         let (mesh, lods) = mesh::parse_for_upload(&raw)?;
-        if mesh.skin.is_some() || !lods.face_offsets.is_empty() {
+        let cage = asset.is_cage();
+        if cage || mesh.skin.is_some() || !lods.face_offsets.is_empty() {
+            // Imported OBJ cages have no native envelope. Reuse the FBX
+            // writer so their stud coordinates and UV order survive.
+            let raw = if cage && !raw.starts_with(b"version ") && mesh.skin.is_none() && lods.face_offsets.is_empty() {
+                std::borrow::Cow::Owned(crate::fbx::mesh_v2(&crate::fbx::Geometry {
+                    positions: mesh.positions.clone(), normals: mesh.normals.clone(), uvs: mesh.uvs.clone(), skin: None,
+                }))
+            } else {
+                raw
+            };
             // Studio mesh upload serializes FileMeshData
             // (type 4). Keep the original envelopes, subset palettes,
             // bind frames and LOD table together in one Mesh.

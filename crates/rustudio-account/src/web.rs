@@ -1079,6 +1079,16 @@ pub mod web_http {
         content_type: &str,
         bytes: &[u8],
     ) -> (String, Vec<u8>) {
+        multipart_with_params(request, &[], filename, content_type, bytes)
+    }
+
+    pub fn multipart_with_params(
+        request: &serde_json::Value,
+        additional_parameters: &[(&str, &str)],
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> (String, Vec<u8>) {
         let mut boundary = "----rustudio-asset-upload-7c1f".to_owned();
         while bytes
             .windows(boundary.len())
@@ -1087,9 +1097,28 @@ pub mod web_http {
             boundary.push('x');
         }
         let mut body = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n{request}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n{request}\r\n"
         )
         .into_bytes();
+        if !additional_parameters.is_empty() {
+            let mut map = serde_json::Map::with_capacity(additional_parameters.len());
+            for &(k, v) in additional_parameters {
+                map.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
+            }
+            let params_json = serde_json::Value::Object(map);
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"additionalParameters\"\r\n\r\n{params_json}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         (format!("multipart/form-data; boundary={boundary}"), body)
@@ -2736,14 +2765,27 @@ pub mod cloud {
             &self,
             req: &AssetUploadRequest<'_>,
         ) -> Result<UploadedAsset> {
-            self.upload_asset_with_policy(req, true).await
+            self.upload_asset_with_policy(req, &[], true).await
+        }
+
+        pub async fn upload_asset_ex_with_params_async(
+            &self,
+            req: &AssetUploadRequest<'_>,
+            additional_parameters: &[(&str, &str)],
+        ) -> Result<UploadedAsset> {
+            self.upload_asset_with_policy(req, additional_parameters, true).await
         }
 
         pub async fn upload_asset_ex_once_async(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
-            self.upload_asset_with_policy(req, false).await
+            self.upload_asset_with_policy(req, &[], false).await
         }
 
-        async fn upload_asset_with_policy(&self, req: &AssetUploadRequest<'_>, retry: bool) -> Result<UploadedAsset> {
+        async fn upload_asset_with_policy(
+            &self,
+            req: &AssetUploadRequest<'_>,
+            additional_parameters: &[(&str, &str)],
+            retry: bool,
+        ) -> Result<UploadedAsset> {
             if req.bytes.is_empty() {
                 return Err(Error("Asset upload: file is empty".into()));
             }
@@ -2794,8 +2836,13 @@ pub mod cloud {
                 )
             };
 
-            let (content_type, body) =
-                web_http::multipart(&request, req.filename, req.mime, req.bytes);
+            let (content_type, body) = web_http::multipart_with_params(
+                &request,
+                additional_parameters,
+                req.filename,
+                req.mime,
+                req.bytes,
+            );
             let mut initial = None;
             for attempt in 0..=4u32 {
                 let (status, text) = self

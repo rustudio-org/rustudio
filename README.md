@@ -39,6 +39,10 @@ and GUIs, without Wine.
   Web UI, with a dedicated Mobile UI, Virtual Cursor (Box & Full-Screen
   Trackpad modes), floating Virtual Keyboard, two-gizmo & pinch-to-scale touch
   editing, and USB/Bluetooth keyboard and mouse support.
+- On Android and iOS, tap **Tab** next to **AI** to open Google. Tap the
+  address bar to enter another HTTPS site or **Home** to return to Google.
+  Switch to **Scripts** and back to **Tab** to continue on the same page.
+  Website sign-in is separate from your Rustudio account.
 - **Files & File Sync:** `.rbxl` / `.rbxlx` places, `.rbxm` / `.rbxmx` models,
   FBX/OBJ import, Rojo/Argon-style project folders (`File > Save as Project Folder…`),
   and live Rojo/Argon File Sync (including in Team Create sessions).
@@ -173,7 +177,11 @@ CI builds and tests on Linux (x86_64 and ARM64), Windows, macOS (Apple Silicon a
   caches in `~/Library/Caches/rustudio`. Shortcuts follow Studio for Mac.
   Video playback needs `brew install libvpx opus`.
 - **Android:** supports Vulkan and OpenGL ES 3, in-app APK updates, SAF file
-  saving, and hardware USB/Bluetooth keyboards and mice.
+  saving, and hardware USB/Bluetooth keyboards and mice. To keep the pointer
+  inside the editor, enable **Studio Settings → rustudio → Interface → Keep
+  mouse in app**. Touch the screen to release the pointer and move the mouse
+  to capture it again. **Ctrl+R** rotates a selection or turns a part during
+  a free drag. **Ctrl+T** tilts it.
 - **iOS / iPadOS:** sideloadable universal `.ipa` with Files/Share Sheet
   import, hardware keyboard support, and background Team Create keepalive.
 

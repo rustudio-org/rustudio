@@ -5,7 +5,7 @@ use rustudio_net::{model::LiveModel, replicator::{split_stream, Decoder, NetAsse
 use rbx_dom_weak::types::Variant;
 
 fn frames() -> Vec<&'static [u8]> {
-    split_stream(include_bytes!("fixtures/csg-solidmesh.rtcio")).unwrap().2
+    split_stream(include_bytes!("../fixtures/csg-solidmesh.rtcio")).unwrap().2
 }
 
 fn asset() -> (NetAssetId, Vec<u8>) {

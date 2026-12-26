@@ -79,6 +79,14 @@ fn row_sel_fg(base: Color32) -> Color32 {
     )
 }
 
+/// Left indent of top-level property labels: tighter on narrow (< 240 px)
+/// mobile/touch-desktop panels so property names like `BackgroundColor3` have
+/// extra room before eliding.
+#[inline]
+fn prop_indent(row_w: f32) -> f32 {
+    if row_w < 240.0 { 16.0 } else { INDENT }
+}
+
 /// Computes the x-coordinate of the vertical divider between the property name
 /// and value columns inside row rect `r`.
 pub(crate) fn divider_x(r: Rect) -> f32 {
@@ -1902,10 +1910,11 @@ impl Editor {
         if !crate::editor_chrome::paint(painter, r, rustudio_addons::chrome::Role::Band) {
             painter.rect_filled(r, 0.0, band());
         }
-        let tri = Rect::from_center_size(Pos2::new(r.min.x + 10.0, r.center().y), Vec2::splat(12.0));
+        let indent = prop_indent(r.width());
+        let tri = Rect::from_center_size(Pos2::new(r.min.x + indent * 0.45, r.center().y), Vec2::splat(11.0));
         rustudio_engine::ti::paint(painter, tri, if folded { "caret-right-filled" } else { "caret-down-filled" }, text());
         painter.text(
-            Pos2::new(r.min.x + INDENT, r.center().y),
+            Pos2::new(r.min.x + indent, r.center().y),
             egui::Align2::LEFT_CENTER,
             name,
             FontId::new(FONT, egui::FontFamily::Name("bold".into())),
@@ -1983,9 +1992,11 @@ impl Editor {
             )
         };
         let painter = p.ui.painter_at(clip);
-        let x = r.min.x + INDENT + depth * 18.0;
+        let indent = prop_indent(r.width());
+        let x = r.min.x + indent + depth * if r.width() < 240.0 { 12.0 } else { 18.0 };
         if let Some(open) = arrow {
-            let tri = Rect::from_center_size(Pos2::new(x - 15.0, r.center().y), Vec2::splat(11.0));
+            let tri_off = if r.width() < 240.0 { 10.0 } else { 15.0 };
+            let tri = Rect::from_center_size(Pos2::new(x - tri_off, r.center().y), Vec2::splat(11.0));
             rustudio_engine::ti::paint(&painter, tri, if open { "caret-down-filled" } else { "caret-right-filled" }, color);
         }
         let font = if bold {
@@ -2097,6 +2108,9 @@ impl Editor {
                     | "style"
                     | "Use2022Materials"
                     | "Use2022MaterialsXml"
+                    | "Value"
+                    | "value"
+                    | "ConstrainedValue"
                     | "AbsolutePosition"
                     | "AbsoluteSize"
                     | "AbsoluteRotation"
@@ -2476,6 +2490,18 @@ impl Editor {
                 self.game.doc.prop(r, name),
                 Some(Variant::PhysicalProperties(PhysicalProperties::Custom(_)))
             ))),
+            "TimeLength"
+                if matches!(class, "Sound" | "AudioPlayer")
+                    && (self.game.play.is_none() || self.game.edit_audio.is_loaded(r)) =>
+            {
+                Some(Variant::Float64(self.game.edit_audio.time_length(r)))
+            }
+            "IsLoaded" if class == "Sound" && (self.game.play.is_none() || self.game.edit_audio.is_loaded(r)) => {
+                Some(Variant::Bool(self.game.edit_audio.is_loaded(r)))
+            }
+            "IsReady" if class == "AudioPlayer" && (self.game.play.is_none() || self.game.edit_audio.is_loaded(r)) => {
+                Some(Variant::Bool(self.game.edit_audio.is_loaded(r)))
+            }
             "AudioContent" if matches!(class, "Sound" | "AudioPlayer") => {
                 let read = |prop: &str| match self.game.doc.prop(r, prop) {
                     Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
@@ -2591,6 +2617,7 @@ impl Editor {
         let mixed = self.is_prop_mixed(sel, value.as_ref(), name);
         let ro = ro_api
             || matches!(name, "ClassName" | "UniqueId" | "IsInSandbox")
+            || (name == "Name" && class == "Terrain")
             || (name == "Parent" && parent_is_root);
         let color = if ro { read_only() } else { text() };
         let bold = value
@@ -4051,7 +4078,6 @@ impl Editor {
         Self::name_text(p, row_rect, 1.0, "Preview", text(), None);
         self.props.drawn.push("Preview".to_string());
 
-        let edit = self.game.play.is_none();
         let (playing, pos, len) = self.game.edit_audio.preview_state(r);
         let btn = Rect::from_min_size(Pos2::new(v.min.x + 1.0, v.center().y - 9.0), Vec2::splat(18.0));
         let slider = Rect::from_min_max(Pos2::new(btn.max.x + 6.0, v.min.y + 1.0), Pos2::new(v.max.x, v.max.y - 1.0));
@@ -4061,10 +4087,10 @@ impl Editor {
         let btn_resp = p.ui.interact(
             btn,
             p.ui.id().with(("audio_preview_btn", r)),
-            if edit { Sense::click() } else { Sense::hover() },
+            Sense::click(),
         );
         let painter = p.ui.painter().clone();
-        if edit && btn_resp.hovered() {
+        if btn_resp.hovered() {
             painter.rect_filled(btn, 2.0, rustudio_engine::theme::panel_alt());
         }
         if playing {
@@ -4080,7 +4106,7 @@ impl Editor {
             }
         } else {
             // Studio 0.748 Play icon: green right-pointing triangle.
-            let green = if edit && len > 0.0 {
+            let green = if len > 0.0 {
                 rustudio_engine::theme::success()
             } else {
                 Color32::from_rgb(65, 118, 78)
@@ -4096,7 +4122,7 @@ impl Editor {
                 Stroke::new(1.0, band()),
             ));
         }
-        if edit && btn_resp.clicked() {
+        if btn_resp.clicked() {
             self.game.edit_audio_preview_toggle(r);
         }
 
@@ -4106,9 +4132,9 @@ impl Editor {
             let sresp = p.ui.interact(
                 slider,
                 p.ui.id().with(("audio_preview_slider", r)),
-                if edit && len > 0.0 { Sense::click_and_drag() } else { Sense::hover() },
+                if len > 0.0 { Sense::click_and_drag() } else { Sense::hover() },
             );
-            if edit && len > 0.0 && (sresp.clicked() || sresp.dragged() || sresp.drag_started()) {
+            if len > 0.0 && (sresp.clicked() || sresp.dragged() || sresp.drag_started()) {
                 if let Some(q) = sresp.interact_pointer_pos() {
                     let seek = crate::prop_slider::fraction_at(slider, q.x) * len;
                     self.game.edit_audio_preview_seek(r, seek);
@@ -9289,6 +9315,51 @@ mod tests {
             },
             "RemoveAttribute must still remove SharedKey from part_with_attr"
         );
+    }
+
+    #[test]
+    fn touch_property_menu_and_handles_stay_above_landscape_keyboard() {
+        let _mode = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(true));
+        let ctx = egui::Context::default();
+        let mut props = super::PropertiesState::default();
+        let cell = egui::Rect::from_min_size(egui::pos2(180.0, 240.0), egui::vec2(120.0, 24.0));
+        let key = "CharacterAppearanceId";
+        let id = egui::Id::new(("prop_edit", key));
+        let keyboard = 300.0;
+        for n in 1..30 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 480.0))),
+                ..Default::default()
+            };
+            if n == 1 {
+                for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+                    raw.events.push(egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                        phase, pos: cell.center(), force: None,
+                    });
+                }
+            }
+            let mut out = ctx.run_ui(raw, |ui| {
+                let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+                super::text_cell_on(&mut props, n, &mut p, key, cell, "607642388", false, n == 1);
+                crate::touch_text_menu::suppress_for(&ctx, egui::Id::new("other_script_editor"));
+                crate::touch_text_menu::show(&ctx);
+                crate::app::lift_for_keyboard_height(&ctx, keyboard);
+            });
+            out.textures_delta.clear();
+            if n == 29 {
+                let caret = out.platform_output.ime.unwrap().cursor_rect;
+                assert!(caret.bottom() <= 165.0, "caret still covered: {caret:?}");
+                let menu = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(
+                    crate::touch_text_menu::TOUCH_TEXT_MENU_RECT_KEY,
+                ))).expect("selected property needs clipboard actions");
+                assert!(menu.top() >= 0.0 && menu.bottom() < caret.top());
+                for suffix in ["rustudio_sel_handle_start", "rustudio_sel_handle_end"] {
+                    let layer = egui::LayerId::new(egui::Order::Foreground, id.with(suffix));
+                    assert_eq!(ctx.layer_transform_to_global(layer).unwrap_or_default().translation.y, 0.0);
+                }
+            }
+        }
     }
 
     #[test]

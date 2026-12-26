@@ -22,7 +22,113 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
+import dns from "node:dns";
+import https from "node:https";
+import { BlockList, isIP } from "node:net";
 import path from "node:path";
+
+// Metadata is supplied by a third party. Resolve once in the socket's
+// lookup callback, allow only globally routable addresses, and never follow
+// redirects. Keep TLS hostname verification on the original HTTPS name.
+const nonPublic = new BlockList();
+for (const [prefix, bits] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15],
+  ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 3],
+]) nonPublic.addSubnet(prefix, bits);
+const globalV6 = new BlockList();
+globalV6.addSubnet("2000::", 3, "ipv6");
+for (const [prefix, bits] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20]]) {
+  nonPublic.addSubnet(prefix, bits, "ipv6");
+}
+
+export function isPublicMetadataAddress(address) {
+  switch (isIP(address)) {
+    case 4: return !nonPublic.check(address);
+    case 6: return globalV6.check(address, "ipv6") && !nonPublic.check(address, "ipv6");
+    default: return false;
+  }
+}
+
+function metadataLookup(host, options, callback) {
+  dns.lookup(host, { all: true }, (error, records) => {
+    if (error) return callback(error);
+    if (!records.length || !records.every(({ address }) => isPublicMetadataAddress(address))) {
+      return callback(new Error("Metadata requires a public host"));
+    }
+    if (options.all) callback(null, records);
+    else callback(null, records[0].address, records[0].family);
+  });
+}
+
+export function isAllowedRedirectUri(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length >= 2048) return false;
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (!u.hostname || u.username || u.password || u.hash) return false;
+  if (u.protocol === "https:") return true;
+  if (
+    u.protocol === "http:" &&
+    (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const MAX_INFLIGHT_METADATA = 32;
+const inflightMetadataFetches = new Map();
+
+async function readClientMetadata(id) {
+  const url = new URL(id);
+  if (url.protocol !== "https:" || url.username || url.password || url.port || url.hash ||
+      isIP(url.hostname.replace(/^\[|\]$/g, "")) || !url.hostname.includes(".")) {
+    throw new Error("Invalid metadata URL");
+  }
+  const key = url.href;
+  const existing = inflightMetadataFetches.get(key);
+  if (existing) return existing;
+  if (inflightMetadataFetches.size >= MAX_INFLIGHT_METADATA) {
+    throw new Error("Too many concurrent metadata fetches");
+  }
+  const task = (async () => {
+    const response = await new Promise((resolve, reject) => {
+      https.get(url, {
+        agent: false, lookup: metadataLookup, signal: AbortSignal.timeout(5000),
+        headers: { Accept: "application/json" },
+      }, resolve).on("error", reject);
+    });
+    if (response.statusCode !== 200) {
+      response.destroy();
+      throw new Error("Metadata unavailable");
+    }
+    const contentLength = Number(response.headers["content-length"]);
+    if (Number.isFinite(contentLength) && contentLength > 65536) {
+      response.destroy();
+      throw new Error("Metadata too large");
+    }
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of response) {
+      size += chunk.length;
+      if (size > 65536) {
+        response.destroy();
+        throw new Error("Metadata too large");
+      }
+      chunks.push(chunk);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  })().finally(() => {
+    inflightMetadataFetches.delete(key);
+  });
+  inflightMetadataFetches.set(key, task);
+  return task;
+}
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PAYLOAD = 32 * 1024 * 1024; // 32 MiB (screenshots / large places)
@@ -41,13 +147,21 @@ const SESSION_IDLE_EVICT_MS = 15 * 60 * 1000;
 const MAX_SESSIONS_DEFAULT = 2000;
 const MAX_WS_PER_IP_DEFAULT = 16;
 const MAX_OAUTH_CLIENTS = 1000;
+const MAX_PENDING_AUTHS_DEFAULT = 2000;
+const MAX_PENDING_AUTHS_PER_SESSION_DEFAULT = 10;
+const MAX_ACCESS_TOKENS_PER_CLIENT = 2;
 const RATE_WINDOW_MS = 60_000;
 const AUTH_FAIL_LIMIT_DEFAULT = 30;
 const DCR_LIMIT_DEFAULT = 20;
+const AUTHORIZE_LIMIT_DEFAULT = 30;
+const TOKEN_LIMIT_DEFAULT = 60;
 const STATE_SAVE_DEBOUNCE_MS = Math.max(
   500,
-  Number(process.env.MCP_STATE_SAVE_DEBOUNCE_MS || 5000) || 5000,
+  Number(process.env.MCP_STATE_SAVE_DEBOUNCE_MS || 500) || 500,
 );
+// Presence and client lists can be rebuilt on reconnect. Don't rewrite the
+// entire state file for every connection. Auth changes keep the short delay.
+const PRESENCE_SAVE_MS = 30_000;
 
 function isLoopbackAddr(addr) {
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
@@ -168,6 +282,17 @@ function sendJson(req, res, status, obj, extraHeaders = {}) {
   res.end(req.method === "HEAD" ? undefined : body);
 }
 
+function sendSameOriginJson(req, res, status, obj, extraHeaders = {}) {
+  const body = Buffer.from(JSON.stringify(obj));
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": body.length,
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(req.method === "HEAD" ? undefined : body);
+}
+
 function parseBasicAuth(req) {
   const h = req.headers.authorization;
   if (typeof h !== "string" || !/^Basic\s+/i.test(h)) return null;
@@ -193,6 +318,8 @@ function sendHtml(req, res, status, html, extraHeaders = {}) {
     "Content-Type": "text/html; charset=utf-8",
     "Content-Length": body.length,
     "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
     ...extraHeaders,
   });
   res.end(body);
@@ -238,17 +365,22 @@ function encodeWsFrame(opcode, payloadBuf) {
 }
 
 function rejectUpgrade(socket, status, reasonText, body = reasonText) {
+  // Rejected upgrades never get a WsConn to handle a peer reset.
+  socket.on("error", () => socket.destroy());
   socket.end(
     `HTTP/1.1 ${status} ${reasonText}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
   );
 }
 
+const EMPTY_BUFFER = Buffer.alloc(0);
+
 class WsConn {
-  constructor(socket, head, handlers) {
+  constructor(socket, handlers) {
     this.socket = socket;
     this.handlers = handlers;
     this.closed = false;
-    this.buf = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+    this.buf = EMPTY_BUFFER;
+    this.partial = null;
     this.fragOpcode = 0;
     this.fragChunks = [];
     this.fragBytes = 0;
@@ -257,9 +389,6 @@ class WsConn {
     socket.on("data", (chunk) => this._onData(chunk));
     socket.on("close", () => this._onClose());
     socket.on("error", () => this._onClose());
-    if (this.buf.length > 0) {
-      this._drainFrames();
-    }
   }
 
   sendJson(obj) {
@@ -283,6 +412,11 @@ class WsConn {
   close(code = 1000, reason = "") {
     if (this.closed) return;
     this.closed = true;
+    this.buf = EMPTY_BUFFER;
+    this.partial = null;
+    this.fragOpcode = 0;
+    this.fragChunks = [];
+    this.fragBytes = 0;
     try {
       const rbuf = Buffer.from(reason, "utf8");
       const payload = Buffer.alloc(2 + rbuf.length);
@@ -300,12 +434,30 @@ class WsConn {
   _onClose() {
     if (this.closed) return;
     this.closed = true;
+    this.buf = EMPTY_BUFFER;
+    this.partial = null;
+    this.fragOpcode = 0;
+    this.fragChunks = [];
+    this.fragBytes = 0;
     this.handlers.onClose?.();
   }
 
   _onData(chunk) {
     if (this.closed) return;
-    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
+    // A screenshot can span hundreds of reads. Grow geometrically instead
+    // of copying the entire prefix on every read. Only reserve as data arrives.
+    if (this.buf.length === 0) {
+      this.buf = chunk;
+    } else {
+      const size = this.buf.length + chunk.length;
+      if (!this.partial || size > this.partial.length) {
+        const doubled = Math.min(2 * this.buf.length, MAX_WS_PAYLOAD + 14);
+        this.partial = Buffer.allocUnsafe(Math.max(size, doubled));
+        this.buf.copy(this.partial);
+      }
+      chunk.copy(this.partial, this.buf.length);
+      this.buf = this.partial.subarray(0, size);
+    }
     this._drainFrames();
   }
 
@@ -346,8 +498,17 @@ class WsConn {
       if (this.buf.length < need) return;
 
       const mask = this.buf.subarray(off, off + 4);
-      const raw = Buffer.from(this.buf.subarray(off + 4, need));
-      this.buf = this.buf.subarray(need);
+      const raw = this.buf.subarray(off + 4, need);
+      if (need === this.buf.length) {
+        this.buf = EMPTY_BUFFER;
+      } else {
+        const rem = this.buf.subarray(need);
+        this.buf =
+          this.buf.buffer.byteLength > 65536 && rem.length * 4 < this.buf.buffer.byteLength
+            ? Buffer.from(rem)
+            : rem;
+      }
+      this.partial = null;
 
       for (let i = 0; i < raw.length; i++) {
         raw[i] ^= mask[i & 3];
@@ -381,7 +542,7 @@ class WsConn {
           this.close(1009, "Message too big");
           return;
         }
-        this.fragChunks.push(raw);
+        this.fragChunks.push(Buffer.from(raw));
         if (fin) {
           const full = Buffer.concat(this.fragChunks);
           const op = this.fragOpcode;
@@ -395,7 +556,7 @@ class WsConn {
           if (opcode === 0x1) this._emitText(raw);
         } else {
           this.fragOpcode = opcode;
-          this.fragChunks = [raw];
+          this.fragChunks = [Buffer.from(raw)];
           this.fragBytes = raw.length;
         }
       }
@@ -430,6 +591,22 @@ export function createMcpRelay(opts = {}) {
   const dcrLimiter = makeRateLimiter(
     Math.max(1, Number(opts.dcrLimit ?? DCR_LIMIT_DEFAULT) || DCR_LIMIT_DEFAULT),
   );
+  const authorizeLimiter = makeRateLimiter(
+    Math.max(1, Number(opts.authorizeLimit ?? AUTHORIZE_LIMIT_DEFAULT) || AUTHORIZE_LIMIT_DEFAULT),
+  );
+  const tokenLimiter = makeRateLimiter(
+    Math.max(1, Number(opts.tokenLimit ?? TOKEN_LIMIT_DEFAULT) || TOKEN_LIMIT_DEFAULT),
+  );
+  const maxPendingAuths = Math.max(
+    1,
+    Number(opts.maxPendingAuths ?? MAX_PENDING_AUTHS_DEFAULT) || MAX_PENDING_AUTHS_DEFAULT,
+  );
+  const maxPendingAuthsPerSession = Math.max(
+    1,
+    Number(opts.maxPendingAuthsPerSession ?? MAX_PENDING_AUTHS_PER_SESSION_DEFAULT) ||
+      MAX_PENDING_AUTHS_PER_SESSION_DEFAULT,
+  );
+  const readMetadata = typeof opts.readClientMetadata === "function" ? opts.readClientMetadata : readClientMetadata;
   const wsConnsByIp = new Map();
 
   const rawStateFile = opts.stateFile !== undefined ? opts.stateFile : process.env.MCP_STATE_FILE;
@@ -454,6 +631,7 @@ export function createMcpRelay(opts = {}) {
 
   let relayClosed = false;
   let saveTimer = null;
+  let presenceTimer = null;
   let saveDirty = false;
   let saveInFlight = false;
   let saveQueued = false;
@@ -526,6 +704,8 @@ export function createMcpRelay(opts = {}) {
   }
 
   function clearSaveTimer() {
+    clearTimeout(presenceTimer);
+    presenceTimer = null;
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
@@ -584,8 +764,19 @@ export function createMcpRelay(opts = {}) {
     }
   }
 
+  function schedulePresenceSave() {
+    if (!stateFile || relayClosed || saveTimer || presenceTimer) return;
+    presenceTimer = setTimeout(() => {
+      presenceTimer = null;
+      scheduleSave();
+    }, PRESENCE_SAVE_MS);
+    presenceTimer.unref();
+  }
+
   function scheduleSave() {
     if (!stateFile || relayClosed) return;
+    clearTimeout(presenceTimer);
+    presenceTimer = null;
     saveDirty = true;
     if (saveTimer) return;
     saveTimer = setTimeout(() => {
@@ -759,6 +950,8 @@ export function createMcpRelay(opts = {}) {
     for (const [id, c] of session.mcpClients) {
       if (now - c.lastSeen < 10 * 60 * 1000) {
         list.push({ id, name: c.name, last_seen_ms: now - c.lastSeen });
+      } else {
+        session.mcpClients.delete(id);
       }
     }
     const oauthList = [];
@@ -785,6 +978,31 @@ export function createMcpRelay(opts = {}) {
         refreshTokens.delete(k);
       }
     }
+  }
+
+  function mintAccessToken(sessionId, clientId, clientName, now = Date.now()) {
+    const matching = [];
+    for (const [k, v] of accessTokens) {
+      if (v.sessionId === sessionId && v.clientId === clientId) {
+        if (v.expiresAt <= now) {
+          accessTokens.delete(k);
+        } else {
+          matching.push(k);
+        }
+      }
+    }
+    while (matching.length >= MAX_ACCESS_TOKENS_PER_CLIENT) {
+      const oldest = matching.shift();
+      accessTokens.delete(oldest);
+    }
+    const access = `rsw_at_${randomHex(24)}`;
+    accessTokens.set(access, {
+      sessionId,
+      clientId,
+      clientName,
+      expiresAt: now + ACCESS_TOKEN_TTL_SEC * 1000,
+    });
+    return access;
   }
 
   function verifyAuth(session, authHeader) {
@@ -954,7 +1172,7 @@ export function createMcpRelay(opts = {}) {
     );
 
     let boundSession = null;
-    const conn = new WsConn(socket, head, {
+    const conn = new WsConn(socket, {
       onMessage(msg) {
         if (!msg || typeof msg !== "object") return;
         const type = msg.type;
@@ -1001,6 +1219,7 @@ export function createMcpRelay(opts = {}) {
           }
 
           const s = getOrCreateSession(sid);
+          const authChanged = s.token !== token || s.requireToken !== (msg.require_token !== false);
           // Replace any stale socket for this session (owner verified above).
           if (s.ws && s.ws !== conn) {
             try {
@@ -1028,8 +1247,13 @@ export function createMcpRelay(opts = {}) {
           for (const w of s.reconnectWaiters.splice(0)) {
             w.resolve(true);
           }
+          // A mobile app can be suspended when the consent page opens.
+          for (const pa of pendingAuths.values()) {
+            if (pa.sessionId === sid) deliverApproval(conn, pa);
+          }
           notifyTabClients(s);
-          scheduleSave();
+          if (authChanged) scheduleSave();
+          else schedulePresenceSave();
           return;
         }
 
@@ -1042,13 +1266,17 @@ export function createMcpRelay(opts = {}) {
         if (type === "ping") {
           conn.sendJson({ type: "pong" });
         } else if (type === "settings") {
+          const authChanged =
+            (typeof msg.token === "string" && msg.token !== boundSession.token) ||
+            (typeof msg.require_token === "boolean" && msg.require_token !== boundSession.requireToken);
           if (typeof msg.token === "string") {
             boundSession.token = msg.token;
             if (msg.token) boundSession.ownerToken = msg.token;
           }
           if (typeof msg.require_token === "boolean") boundSession.requireToken = msg.require_token;
           if (msg.info && typeof msg.info === "object") boundSession.info = msg.info;
-          scheduleSave();
+          if (authChanged) scheduleSave();
+          else schedulePresenceSave();
         } else if (type === "visibility") {
           boundSession.visible = Boolean(msg.visible);
         } else if (type === "response") {
@@ -1096,10 +1324,12 @@ export function createMcpRelay(opts = {}) {
             );
             boundSession.pendingCalls.delete(id);
           }
-          scheduleSave();
+          schedulePresenceSave();
         }
       },
     });
+    // Handlers refer to conn, so dispatch pipelined bytes only after construction.
+    if (head?.length) conn._onData(head);
 
     return true;
   }
@@ -1109,6 +1339,9 @@ export function createMcpRelay(opts = {}) {
   // -------------------------------------------------------------------------
 
   async function resolveClientInfo(clientId, redirectUri) {
+    if (!isAllowedRedirectUri(redirectUri)) {
+      return { error: "Invalid redirect_uri" };
+    }
     // 1. Registered via DCR
     const reg = oauthClients.get(clientId);
     if (reg) {
@@ -1120,32 +1353,25 @@ export function createMcpRelay(opts = {}) {
     // 2. CIMD (MCP 2025-11-25): client_id is an HTTPS URL hosting metadata JSON
     if (typeof clientId === "string" && clientId.startsWith("https://")) {
       try {
-        const res = await fetch(clientId, { headers: { Accept: "application/json" } });
-        if (res.ok) {
-          const doc = await res.json();
-          const uris = Array.isArray(doc.redirect_uris) ? doc.redirect_uris : [];
-          if (uris.length > 0 && !uris.includes(redirectUri)) {
-            return { error: "redirect_uri not listed in client metadata document" };
-          }
-          return { clientName: String(doc.client_name || new URL(clientId).hostname), redirectUri };
+        const doc = await readMetadata(clientId);
+        if (
+          doc.client_id !== clientId ||
+          !Array.isArray(doc.redirect_uris) ||
+          !doc.redirect_uris.includes(redirectUri) ||
+          !isAllowedRedirectUri(redirectUri)
+        ) {
+          return { error: "Client metadata does not match the requested client and redirect" };
         }
+        return { clientName: String(doc.client_name || new URL(clientId).hostname), redirectUri };
       } catch {
-        // Fall through to allow HTTPS redirect_uri on user-consented flow
+        return { error: "Could not verify HTTPS client metadata" };
       }
-      try {
-        const u = new URL(redirectUri);
-        if (u.protocol === "https:" || u.hostname === "localhost" || u.hostname === "127.0.0.1") {
-          return { clientName: new URL(clientId).hostname, redirectUri };
-        }
-      } catch {}
     }
     // 3. Fallback for pre-configured or well-known redirect URIs (still requires user approval/token!)
-    try {
+    if (isAllowedRedirectUri(redirectUri)) {
       const u = new URL(redirectUri);
-      if (u.protocol === "https:" || u.hostname === "localhost" || u.hostname === "127.0.0.1") {
-        return { clientName: clientId || u.hostname, redirectUri };
-      }
-    } catch {}
+      return { clientName: clientId || u.hostname, redirectUri };
+    }
     return { error: "Invalid redirect_uri" };
   }
 
@@ -1162,6 +1388,9 @@ export function createMcpRelay(opts = {}) {
   }
 
   function mintAuthCodeRedirect(pa, origin) {
+    if (!isAllowedRedirectUri(pa.redirectUri)) {
+      throw new Error("Invalid redirect_uri");
+    }
     const code = randomHex(24);
     authCodes.set(code, {
       sessionId: pa.sessionId,
@@ -1177,6 +1406,25 @@ export function createMcpRelay(opts = {}) {
     if (pa.state) redir.searchParams.set("state", pa.state);
     if (origin) redir.searchParams.set("iss", origin);
     return redir.toString();
+  }
+
+  function buildDeniedRedirect(pa, origin) {
+    if (!isAllowedRedirectUri(pa.redirectUri)) {
+      throw new Error("Invalid redirect_uri");
+    }
+    const redir = new URL(pa.redirectUri);
+    redir.searchParams.set("error", "access_denied");
+    if (pa.state) redir.searchParams.set("state", pa.state);
+    if (origin) redir.searchParams.set("iss", origin);
+    return redir.toString();
+  }
+
+  function deliverApproval(socket, pa) {
+    if (!socket || pa.decision !== null || pa.expiresAt <= Date.now()) return;
+    socket.sendJson({
+      type: "auth_request", auth_id: pa.authId,
+      client_name: pa.clientName, client_id: pa.clientId,
+    });
   }
 
   function sendConsent(req, res, pa, status = 200, error = "", retrySession = "") {
@@ -1203,7 +1451,8 @@ export function createMcpRelay(opts = {}) {
   <h1>Connect ${escapeHtml(pa.clientName)} to Rustudio</h1>
   <p>This client will be able to use the MCP tools you enabled in Rustudio.</p>
   ${error ? `<p role="alert">${escapeHtml(error)}</p>` : ""}
-  ${tabConnected ? `<div class="badge" id="status">Approve in Rustudio or enter your token below.</div>` : ""}
+  ${tabConnected ? `<div class="badge" id="status">Approve in Rustudio or enter your token below.</div>` :
+    sessionId ? "<p>Open Rustudio and wait for MCP to reconnect. You can approve this request there.</p>" : ""}
   <form method="POST" action="/__mcp_oauth/authorize">
     <input type="hidden" name="auth_id" value="${escapeHtml(authId)}">
     ${sessionId ? "" : `<label for="endpoint">Endpoint URL or session ID</label>
@@ -1216,8 +1465,8 @@ export function createMcpRelay(opts = {}) {
     </div>
   </form>
 </div>
-${tabConnected ? `<script>
-setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${encodeURIComponent(authId)}');const j=await r.json();if(j.redirect){location.href=j.redirect;}}catch{}},1000);
+${sessionId ? `<script>
+setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${encodeURIComponent(authId)}');const j=await r.json();if(typeof j.redirect==='string'&&/^https?:\\/\\//i.test(j.redirect)){location.href=j.redirect;}}catch{}},1000);
 </script>` : ""}
 </body></html>`;
     sendHtml(req, res, status, html);
@@ -1229,6 +1478,11 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
     const isRead = req.method === "GET" || req.method === "HEAD";
 
     if (req.method === "OPTIONS") {
+      if (pathname === "/__mcp_oauth/status") {
+        res.writeHead(204, { "Cache-Control": "no-store" });
+        res.end();
+        return true;
+      }
       res.writeHead(204, corsHeaders(req));
       res.end();
       return true;
@@ -1314,9 +1568,18 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         sendJson(req, res, 400, { error: "invalid_client_metadata" });
         return true;
       }
-      const redirectUris = Array.isArray(body.redirect_uris)
-        ? body.redirect_uris.filter((u) => typeof u === "string" && u.length < 2048)
-        : [];
+      if (body.redirect_uris !== undefined && !Array.isArray(body.redirect_uris)) {
+        logRelay(`oauth-dcr -> 400 invalid_redirect_uris ua=${shortUa(req)}`);
+        sendJson(req, res, 400, { error: "invalid_redirect_uri" });
+        return true;
+      }
+      const rawRedirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+      if (rawRedirectUris.some((u) => !isAllowedRedirectUri(u))) {
+        logRelay(`oauth-dcr -> 400 disallowed_redirect_uri ua=${shortUa(req)}`);
+        sendJson(req, res, 400, { error: "invalid_redirect_uri" });
+        return true;
+      }
+      const redirectUris = rawRedirectUris;
       const clientId = `rsw_${randomHex(12)}`;
       const clientName = String(body.client_name || "MCP Web Client").slice(0, 120);
       const requestedAuthMethod =
@@ -1350,34 +1613,46 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
       return true;
     }
 
-    // Authorization endpoint: poll status for in-tab approval
+    // Authorization endpoint: poll status for in-tab approval (same-origin only)
     if (req.method === "GET" && pathname === "/__mcp_oauth/status") {
       const authId = url.searchParams.get("auth_id") || "";
       const pa = pendingAuths.get(authId);
       if (!pa || pa.expiresAt < Date.now()) {
-        sendJson(req, res, 404, { status: "expired" });
+        sendSameOriginJson(req, res, 404, { status: "expired" });
         return true;
       }
       if (pa.decision === "approved") {
         pendingAuths.delete(authId);
-        sendJson(req, res, 200, { status: "approved", redirect: mintAuthCodeRedirect(pa, origin) });
+        if (!isAllowedRedirectUri(pa.redirectUri)) {
+          sendSameOriginJson(req, res, 400, { status: "error", error: "invalid_redirect_uri" });
+          return true;
+        }
+        sendSameOriginJson(req, res, 200, { status: "approved", redirect: mintAuthCodeRedirect(pa, origin) });
         return true;
       }
       if (pa.decision === "denied") {
         pendingAuths.delete(authId);
-        const redir = new URL(pa.redirectUri);
-        redir.searchParams.set("error", "access_denied");
-        if (pa.state) redir.searchParams.set("state", pa.state);
-        redir.searchParams.set("iss", origin);
-        sendJson(req, res, 200, { status: "denied", redirect: redir.toString() });
+        if (!isAllowedRedirectUri(pa.redirectUri)) {
+          sendSameOriginJson(req, res, 400, { status: "error", error: "invalid_redirect_uri" });
+          return true;
+        }
+        sendSameOriginJson(req, res, 200, { status: "denied", redirect: buildDeniedRedirect(pa, origin) });
         return true;
       }
-      sendJson(req, res, 200, { status: "pending" });
+      sendSameOriginJson(req, res, 200, { status: "pending" });
       return true;
     }
 
     // OAuth 2.1 Authorization page (GET)
     if (req.method === "GET" && pathname === "/__mcp_oauth/authorize") {
+      const clientIp = getClientIp(req);
+      if (!authorizeLimiter.hit(clientIp)) {
+        logRelay(`oauth-authz -> 429 ip=${clientIp} ua=${shortUa(req)}`);
+        sendHtml(req, res, 429, "<h1>Too many requests</h1><p>Please wait a minute and try again.</p>", {
+          "Retry-After": "60",
+        });
+        return true;
+      }
       const clientId = url.searchParams.get("client_id") || "";
       const redirectUri = url.searchParams.get("redirect_uri") || "";
       const responseType = url.searchParams.get("response_type") || "";
@@ -1408,6 +1683,38 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
 
       const explicit = url.searchParams.get("session") || "";
       const sessionId = SESSION_ID_RE.test(explicit) ? explicit : endpointSession(resource, origin) || "";
+
+      const now = Date.now();
+      if (pendingAuths.size >= maxPendingAuths) {
+        for (const [k, v] of pendingAuths) {
+          if (v.expiresAt < now) pendingAuths.delete(k);
+        }
+      }
+      if (pendingAuths.size >= maxPendingAuths) {
+        logRelay(`oauth-authz -> 429 pending_global_cap ua=${shortUa(req)}`);
+        sendHtml(req, res, 429, "<h1>Busy</h1><p>Too many pending authorization requests. Please try again shortly.</p>", {
+          "Retry-After": "60",
+        });
+        return true;
+      }
+      if (sessionId) {
+        let sessionPending = 0;
+        for (const [k, v] of pendingAuths) {
+          if (v.expiresAt < now) {
+            pendingAuths.delete(k);
+          } else if (v.sessionId === sessionId) {
+            sessionPending += 1;
+          }
+        }
+        if (sessionPending >= maxPendingAuthsPerSession) {
+          logRelay(`oauth-authz -> 429 pending_session_cap sid=${sidShort(sessionId)} ua=${shortUa(req)}`);
+          sendHtml(req, res, 429, "<h1>Too many requests</h1><p>Too many pending authorization requests for this session. Approve or wait for existing prompts to expire.</p>", {
+            "Retry-After": "60",
+          });
+          return true;
+        }
+      }
+
       logRelay(
         `oauth-authz -> 200 client=${JSON.stringify(clientInfo.clientName)} sid=${sidShort(sessionId) || "none"} hasRes=${resource ? 1 : 0} pkce=${codeChallenge ? codeChallengeMethod : "none"} ua=${shortUa(req)}`,
       );
@@ -1421,19 +1728,11 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         state,
         codeChallenge,
         decision: null,
-        expiresAt: Date.now() + AUTH_CODE_TTL_MS,
+        expiresAt: now + AUTH_CODE_TTL_MS,
       };
       pendingAuths.set(authId, pa);
 
-      const liveSession = sessions.get(sessionId);
-      if (liveSession?.ws) {
-        liveSession.ws.sendJson({
-          type: "auth_request",
-          auth_id: authId,
-          client_name: clientInfo.clientName,
-          client_id: clientId,
-        });
-      }
+      deliverApproval(sessions.get(sessionId)?.ws, pa);
 
       sendConsent(req, res, pa);
       return true;
@@ -1441,6 +1740,13 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
 
     // OAuth 2.1 Authorization submission (POST)
     if (req.method === "POST" && pathname === "/__mcp_oauth/authorize") {
+      const clientIp = getClientIp(req);
+      if (!authFailLimiter.check(clientIp)) {
+        sendHtml(req, res, 429, "<h1>Too many failed attempts</h1><p>Try again in a minute.</p>", {
+          "Retry-After": "60",
+        });
+        return true;
+      }
       const raw = (await readBody(req, 32 * 1024)).toString("utf8");
       const form = new URLSearchParams(raw);
       const authId = form.get("auth_id") || "";
@@ -1450,32 +1756,41 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
 
       const pa = pendingAuths.get(authId);
       if (!pa || pa.expiresAt < Date.now()) {
+        authFailLimiter.hit(clientIp);
         sendHtml(req, res, 400, "<h1>Authorization expired</h1><p>Please restart the connection.</p>");
+        return true;
+      }
+      if (!isAllowedRedirectUri(pa.redirectUri)) {
+        pendingAuths.delete(authId);
+        sendHtml(req, res, 400, "<h1>Invalid redirect_uri</h1><p>Please restart the connection.</p>");
         return true;
       }
       if (action !== "allow") {
         pendingAuths.delete(authId);
-        const redir = new URL(pa.redirectUri);
-        redir.searchParams.set("error", "access_denied");
-        if (pa.state) redir.searchParams.set("state", pa.state);
-        redir.searchParams.set("iss", origin);
-        res.writeHead(302, { Location: redir.toString() });
+        res.writeHead(302, { Location: buildDeniedRedirect(pa, origin) });
         res.end();
         return true;
       }
 
       // A form submission cannot override a client-specified session.
       const sid = pa.sessionId || (SESSION_ID_RE.test(formSession) ? formSession : endpointSession(formSession, origin));
-      const session = sessions.get(sid);
-      if (!session) {
-        sendConsent(req, res, pa, 404, pa.sessionId
-          ? "Session not found. Reopen Rustudio with MCP enabled and retry. If the URL changed, use Copy URL to update your client and reconnect."
-          : "Session not found. In Rustudio, open MCP → General, check that the relay is connected and use Copy URL for the first field.");
-        return true;
-      }
-      if (session.requireToken && (!token || !timingSafeEqualStr(token, session.token))) {
-        // Keep the resolved ID for a retry without reflecting either submitted field.
-        sendConsent(req, res, pa, 403, "Wrong bearer token. Use Copy Token in MCP → General and try again.", session.id);
+      const session = sid ? sessions.get(sid) : null;
+      const tokenOk = Boolean(
+        session && (!session.requireToken || (token && timingSafeEqualStr(token, session.token))),
+      );
+      if (!session || !tokenOk) {
+        // Return identical status and message whether the session exists or the token is wrong
+        // (prevents session ID enumeration).
+        authFailLimiter.hit(clientIp);
+        sendConsent(
+          req,
+          res,
+          pa,
+          403,
+          pa.sessionId
+            ? "Invalid session or bearer token. Reopen Rustudio with MCP enabled and check MCP → General (Copy URL / Copy Token) before trying again."
+            : "Invalid session or bearer token. In Rustudio, open MCP → General, check that the relay is connected, and use Copy URL and Copy Token.",
+        );
         return true;
       }
 
@@ -1489,6 +1804,12 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
 
     // OAuth 2.1 Token endpoint (POST)
     if (req.method === "POST" && pathname === "/__mcp_oauth/token") {
+      const clientIp = getClientIp(req);
+      if (!tokenLimiter.hit(clientIp) || !authFailLimiter.check(clientIp)) {
+        logRelay(`oauth-token -> 429 ip=${clientIp} ua=${shortUa(req)}`);
+        sendJson(req, res, 429, { error: "too_many_requests" }, { "Retry-After": "60" });
+        return true;
+      }
       const raw = (await readBody(req, 32 * 1024)).toString("utf8");
       const ct = String(req.headers["content-type"] || "");
       let params;
@@ -1497,6 +1818,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
           const j = JSON.parse(raw);
           params = new URLSearchParams(Object.entries(j).map(([k, v]) => [k, String(v ?? "")]));
         } catch {
+          authFailLimiter.hit(clientIp);
           sendJson(req, res, 400, { error: "invalid_request" });
           return true;
         }
@@ -1529,16 +1851,19 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         const rec = authCodes.get(code);
         authCodes.delete(code); // single-use
         if (!rec || rec.expiresAt < Date.now()) {
+          authFailLimiter.hit(clientIp);
           logRelay(`oauth-token grant=authorization_code -> 400 invalid_grant auth=${authMode} ua=${shortUa(req)}`);
           sendJson(req, res, 400, { error: "invalid_grant", error_description: "Authorization code expired or invalid" });
           return true;
         }
         if (!verifyClientCredentials(rec.clientId)) {
+          authFailLimiter.hit(clientIp);
           logRelay(`oauth-token grant=authorization_code -> 401 invalid_client auth=${authMode} ua=${shortUa(req)}`);
           sendJson(req, res, 401, { error: "invalid_client", error_description: "Client authentication failed" });
           return true;
         }
         if (redirectUri && redirectUri !== rec.redirectUri) {
+          authFailLimiter.hit(clientIp);
           logRelay(`oauth-token grant=authorization_code -> 400 redirect_uri_mismatch auth=${authMode} ua=${shortUa(req)}`);
           sendJson(req, res, 400, { error: "invalid_grant", error_description: "redirect_uri mismatch" });
           return true;
@@ -1546,24 +1871,20 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         if (rec.codeChallenge) {
           const computed = base64url(crypto.createHash("sha256").update(verifier).digest());
           if (!timingSafeEqualStr(computed, rec.codeChallenge)) {
+            authFailLimiter.hit(clientIp);
             logRelay(`oauth-token grant=authorization_code -> 400 pkce_failed auth=${authMode} ua=${shortUa(req)}`);
             sendJson(req, res, 400, { error: "invalid_grant", error_description: "PKCE verification failed" });
             return true;
           }
         }
-        const access = `rsw_at_${randomHex(24)}`;
+        const now = Date.now();
+        const access = mintAccessToken(rec.sessionId, rec.clientId, rec.clientName, now);
         const refresh = `rsw_rt_${randomHex(24)}`;
-        accessTokens.set(access, {
-          sessionId: rec.sessionId,
-          clientId: rec.clientId,
-          clientName: rec.clientName,
-          expiresAt: Date.now() + ACCESS_TOKEN_TTL_SEC * 1000,
-        });
         refreshTokens.set(refresh, {
           sessionId: rec.sessionId,
           clientId: rec.clientId,
           clientName: rec.clientName,
-          expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
+          expiresAt: now + REFRESH_TOKEN_TTL_MS,
         });
         const s = sessions.get(rec.sessionId);
         if (s) notifyTabClients(s);
@@ -1583,25 +1904,21 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         const rt = params.get("refresh_token") || "";
         const rec = refreshTokens.get(rt);
         if (!rec || rec.expiresAt < Date.now()) {
+          authFailLimiter.hit(clientIp);
           if (refreshTokens.delete(rt)) scheduleSave();
           logRelay(`oauth-token grant=refresh_token -> 400 invalid_grant auth=${authMode} ua=${shortUa(req)}`);
           sendJson(req, res, 400, { error: "invalid_grant", error_description: "Refresh token expired or revoked" });
           return true;
         }
         if (!verifyClientCredentials(rec.clientId)) {
+          authFailLimiter.hit(clientIp);
           logRelay(`oauth-token grant=refresh_token -> 401 invalid_client auth=${authMode} ua=${shortUa(req)}`);
           sendJson(req, res, 401, { error: "invalid_client", error_description: "Client authentication failed" });
           return true;
         }
-        const access = `rsw_at_${randomHex(24)}`;
         const now = Date.now();
         rec.expiresAt = now + REFRESH_TOKEN_TTL_MS;
-        accessTokens.set(access, {
-          sessionId: rec.sessionId,
-          clientId: rec.clientId,
-          clientName: rec.clientName,
-          expiresAt: now + ACCESS_TOKEN_TTL_SEC * 1000,
-        });
+        const access = mintAccessToken(rec.sessionId, rec.clientId, rec.clientName, now);
         scheduleSave();
         logRelay(`oauth-token grant=refresh_token -> 200 sid=${sidShort(rec.sessionId)} auth=${authMode} ua=${shortUa(req)}`);
         sendJson(req, res, 200, {
@@ -1614,6 +1931,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         return true;
       }
 
+      authFailLimiter.hit(clientIp);
       logRelay(`oauth-token grant=${grantType || "-"} -> 400 unsupported_grant_type ua=${shortUa(req)}`);
       sendJson(req, res, 400, { error: "unsupported_grant_type" });
       return true;
@@ -1660,6 +1978,11 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
 
     const sessionId = match[1];
     if (req.method === "OPTIONS") {
+      if (pathname === "/__mcp_oauth/status") {
+        res.writeHead(204, { "Cache-Control": "no-store" });
+        res.end();
+        return true;
+      }
       res.writeHead(204, corsHeaders(req));
       res.end();
       return true;
@@ -1712,7 +2035,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
     if (req.method === "DELETE") {
       const mcpSid = req.headers["mcp-session-id"];
       if (typeof mcpSid === "string" && mcpSid) {
-        if (session.mcpClients.delete(mcpSid)) scheduleSave();
+        if (session.mcpClients.delete(mcpSid)) schedulePresenceSave();
         notifyTabClients(session);
       }
       res.writeHead(200, { ...corsHeaders(req) });
@@ -1800,7 +2123,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
           extraHeaders["Mcp-Protocol-Version"] = reply.response.result.protocolVersion;
         }
         notifyTabClients(session);
-        scheduleSave();
+        schedulePresenceSave();
       }
 
       if (sseStarted) {

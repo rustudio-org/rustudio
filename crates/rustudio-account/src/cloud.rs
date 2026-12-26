@@ -1086,20 +1086,37 @@ impl CloudApi {
     /// `:multipartUpload` over 7 MiB and optionally resolving the underlying
     /// Image asset ID for `Decal` uploads.
     pub fn upload_asset_ex(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
-        self.upload_asset_ex_with_policy(req, true)
+        self.upload_asset_ex_with_policy(req, &[], true)
+    }
+
+    /// Creates or updates an asset with Studio-style `additionalParameters`
+    /// (for example `[("PublishAsPackage", "false")]` when saving a plain
+    /// Model instead of a Package).
+    pub fn upload_asset_ex_with_params(
+        &self,
+        req: &AssetUploadRequest<'_>,
+        additional_parameters: &[(&str, &str)],
+    ) -> Result<UploadedAsset> {
+        self.upload_asset_ex_with_policy(req, additional_parameters, true)
     }
 
     /// For local imports, a transient server error may follow a successful
     /// creation. Keep operation polling retries but never replay the create.
     pub fn upload_asset_ex_once(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
-        self.upload_asset_ex_with_policy(req, false)
+        self.upload_asset_ex_with_policy(req, &[], false)
     }
 
-    fn upload_asset_ex_with_policy(&self, req: &AssetUploadRequest<'_>, retry: bool) -> Result<UploadedAsset> {
-        let mut out = upload_asset_inner(
+    fn upload_asset_ex_with_policy(
+        &self,
+        req: &AssetUploadRequest<'_>,
+        additional_parameters: &[(&str, &str)],
+        retry: bool,
+    ) -> Result<UploadedAsset> {
+        let mut out = upload_asset_inner_with_params(
             &self.session,
             &self.ep.apis,
             req,
+            additional_parameters,
             asset_upload::MULTIPART_THRESHOLD,
             asset_upload::MULTIPART_THRESHOLD,
             retry,
@@ -1289,6 +1306,18 @@ fn upload_asset_inner(
     chunk_size: usize,
     retry: bool,
 ) -> Result<UploadedAsset> {
+    upload_asset_inner_with_params(session, apis, req, &[], multipart_threshold, chunk_size, retry)
+}
+
+fn upload_asset_inner_with_params(
+    session: &Session,
+    apis: &str,
+    req: &AssetUploadRequest<'_>,
+    additional_parameters: &[(&str, &str)],
+    multipart_threshold: usize,
+    chunk_size: usize,
+    retry: bool,
+) -> Result<UploadedAsset> {
     if req.bytes.is_empty() {
         return Err(Error::new("Asset upload: file is empty"));
     }
@@ -1350,12 +1379,13 @@ fn upload_asset_inner(
     };
     const MAX_RETRIES: usize = 4;
     let initial = if req.bytes.len() > multipart_threshold {
-        asset_upload::multipart_upload_chunks(
+        asset_upload::multipart_upload_chunks_with_params(
             session,
             apis,
             method,
             &format!("{url}:multipartUpload"),
             &request,
+            additional_parameters,
             req.mime,
             req.bytes,
             chunk_size,
@@ -1363,7 +1393,13 @@ fn upload_asset_inner(
             check_reply,
         )?
     } else {
-        let (content_type, body) = asset_upload::multipart(&request, req.filename, req.mime, req.bytes);
+        let (content_type, body) = asset_upload::multipart_with_params(
+            &request,
+            additional_parameters,
+            req.filename,
+            req.mime,
+            req.bytes,
+        );
         let mut attempt = 0;
         loop {
             let (status, text) = session
@@ -3277,5 +3313,54 @@ mod live {
         for (i, e) in errs.iter().take(10) {
             println!("  err #{i}: {e}");
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CloudApi {
+    /// A bundle part belongs to an itemconfiguration creation operation.
+    /// Do not retry a POST after a timeout or submit an unassociated part.
+    pub fn upload_avatar_part(&self, parent: &str, req: &AssetUploadRequest<'_>) -> Result<u64> {
+        if parent.is_empty() || !parent.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_')) {
+            return Err(Error::new("Invalid bundle operation ID"));
+        }
+        let creator = match req.group_id {
+            Some(group) => json!({"groupId": group.to_string()}),
+            None => json!({"userId": self.session.profile.id.to_string()}),
+        };
+        let request = json!({
+            "assetType":req.asset_type, "displayName":req.display_name, "description":req.description,
+            "creationContext":{"creator":creator}
+        });
+        let (content_type, body) = asset_upload::multipart(&request, "part.rbxm", "model/x-rbxm", req.bytes);
+        let check = |(status, body): (u16, String)| {
+            if (200..300).contains(&status) {
+                Ok(body)
+            } else {
+                let why = error_message(&body)
+                    .filter(|m| !self.session.cookie().appears_in(m))
+                    .map(|m| {
+                        let clipped: String = m.chars().take(280).collect();
+                        format!(" — {clipped}")
+                    })
+                    .unwrap_or_default();
+                Err(Error::new(format!(
+                    "{} upload failed (HTTP {status}){why}",
+                    req.asset_type
+                )))
+            }
+        };
+        let initial = check(self.session.post_csrf_with_timeout(
+            &format!("{}{ASSETS_PATH}",self.ep.apis), &content_type, &body,
+            &[("x-parent-operation-id",parent)],Some(Duration::from_secs(120)),
+        )?)?;
+        let operation = asset_upload::wait_for_operation(
+            &initial, &format!("{}{OPERATIONS_PATH}",self.ep.apis),
+            |url| check(self.session.get_with_timeout(url,Some(Duration::from_secs(20)))?),
+            Error::new,
+        )?;
+        let id = &operation["response"]["assetId"];
+        id.as_u64().or_else(||id.as_str()?.parse().ok()).filter(|id| *id > 0)
+            .ok_or_else(||Error::new("No bundle part ID in the upload result"))
     }
 }

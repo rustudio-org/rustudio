@@ -12,6 +12,8 @@
 //!   Long-Press Quick Context Popover (part actions or empty-space Insert Here).
 //! - Native Android haptic feedback (`Tick`, `Click`, `Heavy`, `Double`).
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+pub(crate) mod browser;
 mod workspace;
 
 use std::collections::HashMap;
@@ -46,10 +48,11 @@ pub enum MobileDrawer {
     Rigs,
     Profiler,
     Controller,
+    Browser,
 }
 
 impl MobileDrawer {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Explorer,
         Self::Properties,
         Self::Output,
@@ -61,6 +64,7 @@ impl MobileDrawer {
         Self::Plugins,
         Self::Assets,
         Self::Assistant,
+        Self::Browser,
         Self::Rigs,
         Self::Profiler,
         Self::Controller,
@@ -68,6 +72,7 @@ impl MobileDrawer {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Browser => "Tab",
             Self::Explorer => "Explorer",
             Self::Properties => "Props",
             Self::Output => "Output",
@@ -87,6 +92,7 @@ impl MobileDrawer {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::Browser => "Browser",
             Self::Explorer => "Explorer",
             Self::Properties => "Properties",
             Self::Output => "Output & Command Bar",
@@ -106,6 +112,7 @@ impl MobileDrawer {
 
     pub fn icon(self) -> &'static str {
         match self {
+            Self::Browser => "world",
             Self::Explorer => "list-tree",
             Self::Properties => "list-details",
             Self::Output => "terminal",
@@ -132,6 +139,7 @@ impl MobileDrawer {
 
     fn from_action(a: MobileAction) -> Option<Self> {
         match a {
+            MobileAction::DrawerBrowser => Some(Self::Browser),
             MobileAction::DrawerExplorer => Some(Self::Explorer),
             MobileAction::DrawerProps => Some(Self::Properties),
             MobileAction::DrawerOutput => Some(Self::Output),
@@ -148,6 +156,42 @@ impl MobileDrawer {
             MobileAction::DrawerController => Some(Self::Controller),
             _ => None,
         }
+    }
+}
+
+fn mobile_action_visible(action: MobileAction) -> bool {
+    match action {
+        MobileAction::DrawerAssistant => !rustudio_core::rustudio_settings::hide_ai_features(),
+        MobileAction::DrawerBrowser => cfg!(any(target_os = "ios", target_os = "android")),
+        _ => true,
+    }
+}
+
+// Filter the display copy only. Keep custom bar placements intact for re-enabling AI.
+fn filter_panel_items(items: &mut Vec<MenuItem>, visible: impl Fn(MobileAction) -> bool) {
+    items.retain_mut(|item| match item {
+        MenuItem::Action { action } => visible(*action),
+        MenuItem::Dropdown { items, .. } => {
+            items.retain(|&a| visible(a));
+            !items.is_empty()
+        }
+        MenuItem::Separator => true,
+    });
+    let mut prev_sep = true;
+    items.retain(|item| {
+        if matches!(item, MenuItem::Separator) {
+            if prev_sep {
+                return false;
+            }
+            prev_sep = true;
+            true
+        } else {
+            prev_sep = false;
+            true
+        }
+    });
+    while matches!(items.last(), Some(MenuItem::Separator)) {
+        items.pop();
     }
 }
 
@@ -1495,6 +1539,7 @@ pub struct MobileUiState {
     pub cmd_input: String,
     pub open_scripts: Vec<Ref>,
     pub active_script: Option<Ref>,
+    browser_fullscreen: bool,
     pub scripts_fullscreen: bool,
     pub wide_drawer_fullscreen: bool,
     /// Side-by-side Split View for the Animation Editor (hides HUD chrome,
@@ -1526,6 +1571,17 @@ pub struct MobileUiState {
 impl MobileUiState {
     pub(crate) fn panel_view(&self) -> Option<Rect> {
         self.workspace.view
+    }
+
+    pub(crate) fn close_assistant(&mut self) {
+        if self.open_drawer == Some(MobileDrawer::Assistant) {
+            self.open_drawer = None;
+        }
+        if self.anims.last_drawer == Some(MobileDrawer::Assistant) {
+            self.anims.last_drawer = None;
+            self.anims.drawer = 0.0;
+        }
+        self.workspace.forget_assistant();
     }
 
     /// Currently open drawer, or the drawer still animating closed.
@@ -1646,6 +1702,7 @@ impl Default for MobileUiState {
             cmd_input: String::new(),
             open_scripts: Vec::new(),
             active_script: None,
+            browser_fullscreen: false,
             scripts_fullscreen: saved_scripts_fullscreen,
             wide_drawer_fullscreen: saved_wide_drawer_fullscreen,
             anim_split_view: saved_anim_split_view,
@@ -2004,6 +2061,118 @@ fn safe_bounds(screen: Rect, insets: [f32; 4], right_reserved: f32) -> [f32; 4] 
         (screen.max.x - insets[2].max(4.0) - right_reserved).max(screen.min.x + 180.0),
         screen.max.y - insets[3].max(4.0),
     ]
+}
+
+fn estimate_top_bar_pill_width(
+    items_len: usize,
+    scale: f32,
+    compact_top: bool,
+    portrait: bool,
+    screen_h: f32,
+) -> f32 {
+    let base_btn = if compact_top {
+        27.0
+    } else if portrait || screen_h < 430.0 {
+        30.0
+    } else {
+        32.0
+    };
+    let btn_sz = (base_btn * scale).clamp(22.0, 52.0);
+    let n = items_len.max(1) as f32;
+    n * btn_sz + (n - 1.0) * 3.0 + 14.0
+}
+
+fn top_row_neighbor_edges(
+    widgets: &[rustudio_core::mobile_layout::HudWidget],
+    widget_rects: &HashMap<String, Rect>,
+    full_bounds: [f32; 4],
+    screen_h: f32,
+    portrait: bool,
+    compact_top: bool,
+    customizing: bool,
+) -> (Option<f32>, Option<f32>) {
+    use rustudio_core::mobile_layout::{AnchorH, AnchorV, WidgetKind};
+    let row1_limit = full_bounds[1] + 44.0;
+    let mut left_right: Option<f32> = None;
+    let mut right_left: Option<f32> = None;
+    for w in widgets {
+        let pl = w.placement(portrait);
+        if (!pl.visible && !customizing) || pl.anchor_v != AnchorV::Top || pl.offset_y >= 36.0 {
+            continue;
+        }
+        let items_len = match &w.kind {
+            WidgetKind::Bar { items, .. } => items.len(),
+            _ => continue,
+        };
+        if w.id == "top_left" && pl.anchor_h == AnchorH::Left {
+            let rx = widget_rects
+                .get("top_left")
+                .filter(|r| r.is_positive() && r.min.y < row1_limit)
+                .map(|r| r.max.x)
+                .unwrap_or_else(|| {
+                    full_bounds[0]
+                        + pl.offset_x
+                        + estimate_top_bar_pill_width(items_len, pl.scale, compact_top, portrait, screen_h)
+                });
+            left_right = Some(left_right.map_or(rx, |cur| cur.max(rx)));
+        } else if w.id == "top_right" && pl.anchor_h == AnchorH::Right {
+            let lx = widget_rects
+                .get("top_right")
+                .filter(|r| r.is_positive() && r.min.y < row1_limit)
+                .map(|r| r.min.x)
+                .unwrap_or_else(|| {
+                    full_bounds[2]
+                        - pl.offset_x
+                        - estimate_top_bar_pill_width(items_len, pl.scale, compact_top, portrait, screen_h)
+                });
+            right_left = Some(right_left.map_or(lx, |cur| cur.min(lx)));
+        }
+    }
+    (left_right, right_left)
+}
+
+/// Resolves the top-row `PlayPill` position and whether its FPS readout fits
+/// cleanly between `top_left` and `top_right` (Quick Insert + Account) without
+/// overlapping either pill on narrow screens or scaled layouts.
+fn resolve_top_row_play_pill_layout(
+    pl: &WidgetPlacement,
+    screen: Rect,
+    bounds: [f32; 4],
+    right_reserved: f32,
+    pill_base_w: f32,
+    fps_extra_w: f32,
+    pill_h: f32,
+    top_left_right: Option<f32>,
+    top_right_left: Option<f32>,
+    allow_fps_by_width: bool,
+) -> ([f32; 2], bool, f32) {
+    use rustudio_core::mobile_layout::AnchorV;
+    let on_row1 = pl.anchor_v == AnchorV::Top && pl.offset_y < 36.0;
+    if !on_row1 {
+        let show_fps = allow_fps_by_width;
+        let pill_w = if show_fps { pill_base_w + fps_extra_w } else { pill_base_w };
+        let pos = resolve_widget_top_left(pl, screen, bounds, right_reserved, [pill_w, pill_h]);
+        return (pos, show_fps, pill_w);
+    }
+
+    const GAP: f32 = 6.0;
+    let slot_min_x = top_left_right.map_or(bounds[0], |rx| (rx + GAP).max(bounds[0]));
+    let slot_max_x = top_right_left.map_or(bounds[2], |lx| (lx - GAP).min(bounds[2]));
+    let avail_w = (slot_max_x - slot_min_x).max(0.0);
+    let show_fps = allow_fps_by_width && (pill_base_w + fps_extra_w) <= avail_w + 0.5;
+    let pill_w = if show_fps { pill_base_w + fps_extra_w } else { pill_base_w };
+
+    let [mut x, y] = resolve_widget_top_left(pl, screen, bounds, right_reserved, [pill_w, pill_h]);
+    if slot_max_x > slot_min_x {
+        if pill_w <= avail_w {
+            x = x.clamp(slot_min_x, slot_max_x - pill_w);
+        } else {
+            // Even without FPS on an ultra-narrow viewport, prioritize keeping
+            // clear of the top-right account/insert pill.
+            x = (slot_max_x - pill_w).max(bounds[0]);
+        }
+    }
+    ([x, y], show_fps, pill_w)
 }
 
 fn resolve_widget_top_left(
@@ -3823,11 +3992,19 @@ impl Editor {
             self.mobile_ui.insert_open = false;
             return true;
         }
+        if self.bee_tools_open() {
+            if let Some(bee) = self.mobile_bee_mut() {
+                bee.back_from_tools();
+            }
+            return true;
+        }
         if self.mobile_ui.open_drawer.is_some() {
             if self.mobile_ui.open_drawer == Some(MobileDrawer::Controller) {
                 self.device_sim.controller = false;
             }
             self.mobile_ui.open_drawer = None;
+            self.mobile_ui.browser_fullscreen = false;
+            self.mobile_ui.wide_drawer_fullscreen = false;
             return true;
         }
         false
@@ -3858,6 +4035,7 @@ impl Editor {
             }
         }
         self.mobile_ui.open_scripts.retain(|r| self.game.doc.exists(*r));
+        self.scripts.sync_analysis(&self.mobile_ui.open_scripts, rustudio_core::rustudio_settings::luau_analysis());
         if self.mobile_ui.active_script.is_some_and(|r| !self.game.doc.exists(r)) {
             self.mobile_ui.active_script = self.mobile_ui.open_scripts.first().copied();
         }
@@ -4003,6 +4181,9 @@ impl Editor {
         }
 
         self.game.cam.ndc_offset = glam::Vec2::ZERO;
+        if let Some(bee) = self.mobile_bee_mut() {
+            bee.mobile_view = None;
+        }
         if self.mobile_anim_split_active() {
             self.mobile_anim_split_ui(ui, ctx, screen, insets, portrait);
             self.mobile_virtual_keyboard_ui(ctx, screen, insets, portrait);
@@ -4069,14 +4250,10 @@ impl Editor {
                                 d.insert_temp(key, zones);
                             });
                         }
-                        self.game.render_client_window_opts(
-                            ui,
-                            idx,
-                            self.harness.run.started,
-                            self.ui.play_client_frame_dt,
-                            true,
-                            true,
-                        );
+                        let client_screen = self.play_client_viewport_ui(ui, idx, true, true, false);
+                        if client_screen.is_positive() {
+                            self.game.viewport_rect = client_screen;
+                        }
                         return;
                     }
                 }
@@ -4255,6 +4432,18 @@ impl Editor {
         self.mobile_ui.multi_select_add = false;
     }
 
+    fn bee_tools_open(&self) -> bool {
+        self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate)
+            && self.plugins.native().find(crate::bee_animate::PLUGIN_ID)
+                .and_then(|h| h.plugin.as_any().downcast_ref::<crate::bee_animate::BeeAnimatePlugin>())
+                .is_some_and(|b| b.tools_open())
+    }
+
+    fn mobile_bee_mut(&mut self) -> Option<&mut crate::bee_animate::BeeAnimatePlugin> {
+        self.plugins.native_mut().find_mut(crate::bee_animate::PLUGIN_ID)?
+            .plugin.as_any_mut().downcast_mut()
+    }
+
     /// True when the Animation Editor or Clip Editor+ distraction-free Split View is active.
     pub fn mobile_anim_split_active(&self) -> bool {
         !self.game.is_playing()
@@ -4307,7 +4496,7 @@ impl Editor {
                 _ => None,
             };
             self.mobile_ui.hud_hidden_anim_drawer = preserve_anim;
-            if preserve_anim.is_some_and(|(_, split)| split) {
+            if preserve_anim.is_some_and(|(_, split)| split) || self.bee_tools_open() {
                 self.mobile_ui.anims.drawer = 0.0;
                 self.mobile_ui.anims.last_drawer = None;
             }
@@ -4410,7 +4599,10 @@ impl Editor {
         if self.mobile_ui.customize_mode || self.mobile_client_playing() {
             return false;
         }
-        (self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
+        (self.mobile_ui.open_drawer == Some(MobileDrawer::Browser) && self.mobile_ui.browser_fullscreen)
+            || (self.mobile_ui.open_drawer == Some(MobileDrawer::Browser)
+                && (self.mobile_ui.browser_fullscreen || self.mobile_ui.was_ime_open))
+            || (self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
             || (self
                 .mobile_ui
                 .open_drawer
@@ -4721,7 +4913,6 @@ impl Editor {
         let mut do_redo = false;
         let mut open_duration = false;
         let is_bee = self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate);
-        let split_title = if is_bee { "Clip+" } else { "Anim" };
         let split_plugin_id = if is_bee {
             crate::bee_animate::host::PLUGIN_ID
         } else {
@@ -4757,6 +4948,15 @@ impl Editor {
             (card, open_3d)
         };
 
+        if is_bee {
+            if let Some(bee) = self.mobile_bee_mut() {
+                bee.mobile_split = true;
+                bee.mobile_view = Some(open_3d_rect.intersect(Rect::from_min_max(
+                    screen.min + egui::vec2(edge_l, edge_t),
+                    screen.max - egui::vec2(edge_r, edge_b),
+                )));
+            }
+        }
         // Shift the camera's NDC optical center to the exact middle of the unobstructed
         // 3D half while keeping the 3D scene full-bleed behind the rounded card corners.
         if screen.width() > 1.0 && screen.height() > 1.0 {
@@ -4799,84 +4999,99 @@ impl Editor {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
-                            ui.label(
-                                RichText::new(split_title)
-                                    .size(13.0)
-                                    .strong()
-                                    .color(theme::text()),
-                            );
-                            ui.add_space(3.0);
-                            if icon_pill(
-                                ui,
-                                "rotate-clockwise-2",
-                                24.0,
-                                cur_tool == crate::anim_editor::state::ToolMode::Rotate,
-                                theme::text(),
-                                "Rotate Joint (R)",
-                            )
-                            .clicked()
-                            {
-                                set_tool = Some(crate::anim_editor::state::ToolMode::Rotate);
-                            }
-                            if icon_pill(
-                                ui,
-                                "arrows-move",
-                                24.0,
-                                cur_tool == crate::anim_editor::state::ToolMode::Move,
-                                theme::text(),
-                                "Move Joint (R)",
-                            )
-                            .clicked()
-                            {
-                                set_tool = Some(crate::anim_editor::state::ToolMode::Move);
-                            }
-                            if icon_pill(
-                                ui,
-                                "world",
-                                24.0,
-                                cur_world,
-                                theme::text(),
-                                if cur_world {
-                                    "Space: World (tap for Local)"
-                                } else {
-                                    "Space: Local (tap for World)"
-                                },
-                            )
-                            .clicked()
-                            {
-                                toggle_world = true;
-                            }
-                            ui.add_space(2.0);
-                            if icon_pill(ui, "arrow-back-up", 24.0, false, theme::text(), "Undo")
+                            if is_bee {
+                                let title = "Clip Editor+";
+                                let font = FontId::proportional(13.0);
+                                let tw = ui
+                                    .fonts_mut(|f| {
+                                        f.layout_no_wrap(title.to_owned(), font.clone(), theme::text())
+                                    })
+                                    .size()
+                                    .x;
+                                let (tr, _) =
+                                    ui.allocate_exact_size(Vec2::new(tw + 6.0, 24.0), Sense::hover());
+                                ui.painter().text(
+                                    tr.left_center() + Vec2::new(3.0, 0.0),
+                                    Align2::LEFT_CENTER,
+                                    title,
+                                    font,
+                                    theme::text(),
+                                );
+                            } else {
+                                ui.label(RichText::new("Anim").size(13.).strong().color(theme::text()));
+                                ui.add_space(3.0);
+                                if icon_pill(
+                                    ui,
+                                    "rotate-clockwise-2",
+                                    24.0,
+                                    cur_tool == crate::anim_editor::state::ToolMode::Rotate,
+                                    theme::text(),
+                                    "Rotate Joint (R)",
+                                )
                                 .clicked()
-                            {
-                                do_undo = true;
-                            }
-                            if icon_pill(ui, "arrow-forward-up", 24.0, false, theme::text(), "Redo")
+                                {
+                                    set_tool = Some(crate::anim_editor::state::ToolMode::Rotate);
+                                }
+                                if icon_pill(
+                                    ui,
+                                    "arrows-move",
+                                    24.0,
+                                    cur_tool == crate::anim_editor::state::ToolMode::Move,
+                                    theme::text(),
+                                    "Move Joint (R)",
+                                )
                                 .clicked()
-                            {
-                                do_redo = true;
-                            }
-                            if let Some(ref tl) = time_label {
-                                if ui.available_width() > 140.0 {
-                                    ui.add_space(4.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(tl)
-                                                    .size(11.0)
-                                                    .monospace()
-                                                    .color(theme::text()),
+                                {
+                                    set_tool = Some(crate::anim_editor::state::ToolMode::Move);
+                                }
+                                if icon_pill(
+                                    ui,
+                                    "world",
+                                    24.0,
+                                    cur_world,
+                                    theme::text(),
+                                    if cur_world {
+                                        "Space: World (tap for Local)"
+                                    } else {
+                                        "Space: Local (tap for World)"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    toggle_world = true;
+                                }
+                                ui.add_space(2.0);
+                                if icon_pill(ui, "arrow-back-up", 24.0, false, theme::text(), "Undo")
+                                    .clicked()
+                                {
+                                    do_undo = true;
+                                }
+                                if icon_pill(ui, "arrow-forward-up", 24.0, false, theme::text(), "Redo")
+                                    .clicked()
+                                {
+                                    do_redo = true;
+                                }
+                                if let Some(ref tl) = time_label {
+                                    if ui.available_width() > 140.0 {
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(tl)
+                                                        .size(11.0)
+                                                        .monospace()
+                                                        .color(theme::text()),
+                                                )
+                                                .fill(theme::panel())
+                                                .stroke(Stroke::new(1.0, theme::divider()))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .min_size(Vec2::new(0.0, 22.0)),
                                             )
-                                            .fill(theme::panel())
-                                            .stroke(Stroke::new(1.0, theme::divider()))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .min_size(Vec2::new(0.0, 22.0)),
-                                        )
-                                        .on_hover_text("Playhead / Duration (tap to change duration)")
-                                        .clicked()
-                                    {
-                                        open_duration = true;
+                                            .on_hover_text("Playhead / Duration (tap to change duration)")
+                                            .clicked()
+                                        {
+                                            open_duration = true;
+                                        }
                                     }
                                 }
                             }
@@ -5100,6 +5315,8 @@ impl Editor {
             || self.cloud.settings_open
             || self.plugin_store.ui.open
             || self.game.account.open
+            || (self.mobile_ui.open_drawer == Some(MobileDrawer::Browser)
+                && (self.mobile_ui.browser_fullscreen || self.mobile_ui.was_ime_open))
             || (self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
             || (self.mobile_ui.open_drawer.is_some_and(MobileDrawer::is_wide_bottom_in_landscape)
                 && self.mobile_ui.wide_drawer_fullscreen)
@@ -5251,6 +5468,11 @@ impl Editor {
         .corner_radius(12.0);
         if ui.add_sized([stop_w, btn_h], stop_btn).clicked() && mode.is_some() {
             actions.stop = true;
+        }
+        // A device guest has no local server or second viewport to switch to.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.device_play.running() {
+            return actions;
         }
         if let Some((side, multi_client, multi_window, client_count, viewed_client, focused_client, client_names, client_open, client_hq, server_hq)) = self
             .game
@@ -5571,16 +5793,51 @@ impl Editor {
         let right_pad = insets[2].max(if portrait { 8.0 } else { 16.0 });
         let btn_h = if portrait { 26.0 } else { 28.0 };
         let sub_fs = if portrait { 10.5 } else { 11.5 };
+        let fps_w = if portrait { 52.0 } else { 58.0 };
+        let full_bounds = safe_bounds(screen, insets, 0.0);
+        let compact_top = portrait && screen.width() < 370.0;
+        let (top_left_right, top_right_left) = if self.mobile_ui.play_editor_ui_open
+            && self.mobile_ui.play_pill_pos.is_none()
+        {
+            top_row_neighbor_edges(
+                &self.mobile_ui.layout.widgets,
+                &self.mobile_ui.widget_rects,
+                full_bounds,
+                screen.height(),
+                portrait,
+                compact_top,
+                self.mobile_ui.customize_mode,
+            )
+        } else {
+            (None, None)
+        };
+        let min_x = screen.min.x + insets[0].max(6.0);
+        let slot_min_x = top_left_right.map_or(min_x, |rx| (rx + 6.0).max(min_x));
+        let slot_max_x = top_right_left
+            .map(|lx| (lx - 6.0).max(slot_min_x))
+            .unwrap_or_else(|| screen.max.x - right_pad);
+        let controls_est_w = if portrait { 138.0 } else { 160.0 };
+        let fps_extra_w = fps_w + if portrait { 5.0 } else { 6.0 };
+        let show_fps = !self.mobile_ui.play_editor_ui_open
+            || self.mobile_ui.play_pill_pos.is_some()
+            || (controls_est_w + fps_extra_w) <= (slot_max_x - slot_min_x).max(0.0) + 0.5;
         let est = if self.mobile_ui.play_pill_size.x > 1.0 && self.mobile_ui.play_pill_size.y > 1.0 {
             self.mobile_ui.play_pill_size
         } else {
-            Vec2::new(if portrait { 196.0 } else { 224.0 }, btn_h + 8.0)
+            Vec2::new(
+                if show_fps { controls_est_w + fps_extra_w } else { controls_est_w },
+                btn_h + 8.0,
+            )
         };
-        let min_x = screen.min.x + insets[0].max(6.0);
         let max_x = (screen.max.x - insets[2].max(6.0) - est.x).max(min_x);
         let min_y = screen.min.y + insets[1].max(6.0);
         let max_y = (screen.max.y - insets[3].max(6.0) - est.y).max(min_y);
-        let default_pos = Pos2::new((screen.max.x - right_pad - est.x).clamp(min_x, max_x), top_y.clamp(min_y, max_y));
+        let default_x = if self.mobile_ui.play_editor_ui_open {
+            (slot_max_x - est.x).clamp(slot_min_x.min(max_x), max_x)
+        } else {
+            (screen.max.x - right_pad - est.x).clamp(min_x, max_x)
+        };
+        let default_pos = Pos2::new(default_x, top_y.clamp(min_y, max_y));
         let pill_pos = match self.mobile_ui.play_pill_pos {
             Some(p) => Pos2::new(p.x.clamp(min_x, max_x), p.y.clamp(min_y, max_y)),
             None => default_pos,
@@ -5608,36 +5865,37 @@ impl Editor {
                             show_play_drawers,
                             "mobile_play_clients_picker",
                         );
-                        // Draggable FPS handle: drag here to reposition the Stop/FPS pill anywhere.
-                        let fps_w = if portrait { 52.0 } else { 58.0 };
-                        let (fr, fps_resp) = ui.allocate_exact_size(Vec2::new(fps_w, btn_h), Sense::drag());
-                        if fps_resp.dragged() {
-                            ui.painter().rect_filled(fr, 10.0, glass_ink(28));
-                        }
-                        let text_center = Pos2::new(fr.center().x - 4.0, fr.center().y);
-                        ui.painter().text(
-                            text_center,
-                            Align2::CENTER_CENTER,
-                            format!("{:.0} fps", self.fps),
-                            FontId::monospace(sub_fs),
-                            if fps_resp.dragged() { theme::text() } else { theme::text_dim() },
-                        );
-                        // Subtle 2x3 grip dots on the right edge to hint draggability.
-                        let dot_col = theme::text_dim().gamma_multiply(if fps_resp.dragged() { 0.9 } else { 0.45 });
-                        for row in -1i32..=1 {
-                            for col in 0i32..=1 {
-                                let dp = Pos2::new(fr.max.x - 6.0 + col as f32 * 3.0, fr.center().y + row as f32 * 3.5);
-                                ui.painter().circle_filled(dp, 1.0, dot_col);
+                        if show_fps {
+                            // Draggable FPS handle: drag here to reposition the Stop/FPS pill anywhere.
+                            let (fr, fps_resp) = ui.allocate_exact_size(Vec2::new(fps_w, btn_h), Sense::drag());
+                            if fps_resp.dragged() {
+                                ui.painter().rect_filled(fr, 10.0, glass_ink(28));
                             }
-                        }
-                        if fps_resp.drag_started() {
-                            android_bridge::haptic(HapticKind::Tick);
-                        }
-                        if fps_resp.dragged() {
-                            dragged_delta = Some(fps_resp.drag_delta());
-                        }
-                        if fps_resp.drag_stopped() {
-                            drag_finished = true;
+                            let text_center = Pos2::new(fr.center().x - 4.0, fr.center().y);
+                            ui.painter().text(
+                                text_center,
+                                Align2::CENTER_CENTER,
+                                format!("{:.0} fps", self.fps),
+                                FontId::monospace(sub_fs),
+                                if fps_resp.dragged() { theme::text() } else { theme::text_dim() },
+                            );
+                            // Subtle 2x3 grip dots on the right edge to hint draggability.
+                            let dot_col = theme::text_dim().gamma_multiply(if fps_resp.dragged() { 0.9 } else { 0.45 });
+                            for row in -1i32..=1 {
+                                for col in 0i32..=1 {
+                                    let dp = Pos2::new(fr.max.x - 6.0 + col as f32 * 3.0, fr.center().y + row as f32 * 3.5);
+                                    ui.painter().circle_filled(dp, 1.0, dot_col);
+                                }
+                            }
+                            if fps_resp.drag_started() {
+                                android_bridge::haptic(HapticKind::Tick);
+                            }
+                            if fps_resp.dragged() {
+                                dragged_delta = Some(fps_resp.drag_delta());
+                            }
+                            if fps_resp.drag_stopped() {
+                                drag_finished = true;
+                            }
                         }
                     });
                 });
@@ -5660,6 +5918,13 @@ impl Editor {
     }
 
     pub(crate) fn mobile_open_drawer(&mut self, drawer: MobileDrawer) {
+        if drawer == MobileDrawer::Assistant && rustudio_core::rustudio_settings::hide_ai_features() {
+            return;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
+        if drawer == MobileDrawer::Browser {
+            return;
+        }
         let prev = self.mobile_ui.open_drawer;
         self.mobile_ui.open_drawer = Some(drawer);
         self.mobile_ui.hud_hidden_anim_drawer = None;
@@ -6255,6 +6520,9 @@ impl Editor {
     }
 
     fn execute_mobile_action(&mut self, ctx: &egui::Context, action: MobileAction) {
+        if !mobile_action_visible(action) {
+            return;
+        }
         match action {
             MobileAction::Menu => {
                 android_bridge::haptic(HapticKind::Tick);
@@ -6531,6 +6799,7 @@ impl Editor {
                 self.ui_action(ctx, "separate");
             }
             MobileAction::DrawerExplorer
+            | MobileAction::DrawerBrowser
             | MobileAction::DrawerProps
             | MobileAction::DrawerOutput
             | MobileAction::DrawerToolbox
@@ -6724,6 +6993,9 @@ impl Editor {
     }
 
     pub(crate) fn is_mobile_action_enabled(&self, action: MobileAction) -> bool {
+        if !mobile_action_visible(action) {
+            return false;
+        }
         match action {
             MobileAction::Union => self.action_state("union").0,
             MobileAction::Intersect => self.action_state("intersect").0,
@@ -6740,6 +7012,8 @@ impl Editor {
             MobileAction::Undo => self.action_state("undo").0,
             MobileAction::Redo => self.action_state("redo").0,
             MobileAction::Copy => self.action_state("copy").0,
+            MobileAction::Duplicate => self.action_state("duplicate").0,
+            MobileAction::Delete => self.action_state("delete").0,
             MobileAction::Paste => self.action_state("paste").0,
             MobileAction::PasteInto => self.action_state("paste_into").0,
             MobileAction::DeviceSimulator
@@ -6899,7 +7173,16 @@ impl Editor {
         }
 
         // Clone widget metadata list so we can mutate `self` when an action fires.
-        let widgets = self.mobile_ui.layout.widgets.clone();
+        let mut widgets = self.mobile_ui.layout.widgets.clone();
+        if !mobile_action_visible(MobileAction::DrawerBrowser) || !mobile_action_visible(MobileAction::DrawerAssistant) {
+            widgets.retain_mut(|w| {
+                if let WidgetKind::Bar { items, .. } = &mut w.kind {
+                    filter_panel_items(items, mobile_action_visible);
+                    return !items.is_empty();
+                }
+                true
+            });
+        }
         let mut pending_action: Option<MobileAction> = None;
         let mut pending_dropdown: Option<(String, Pos2)> = None;
         let mut pending_play = false;
@@ -6928,18 +7211,55 @@ impl Editor {
                         play_pill_drawn = true;
                         continue;
                     }
-                    let est = self
+                    let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;
+                    let play_h = (if compact_top { 26.0 } else { 28.0 }) * pl.scale;
+                    let pill_spacing = if portrait { 5.0 } else { 6.0 };
+                    let fps_w = 56.0 * pl.scale.clamp(0.85, 1.25);
+                    let fps_extra_w = fps_w + pill_spacing;
+                    let pill_base_w = if playing && has_play_side_switcher {
+                        (if portrait { 114.0 } else { 126.0 }) * pl.scale + 14.0
+                    } else {
+                        play_w + 14.0
+                    };
+                    let pill_h = self
                         .mobile_ui
                         .widget_rects
                         .get(&w.id)
-                        .map(|r| [r.width(), r.height()])
-                        .unwrap_or([
-                            (if playing && has_play_side_switcher { 164.0 } else { 118.0 }) * pl.scale,
-                            36.0 * pl.scale,
-                        ]);
-                    let use_full = w.id == "play_pill" && !portrait;
+                        .map(|r| r.height())
+                        .unwrap_or(play_h + 10.0);
+                    let allow_fps_by_width = if playing && has_play_side_switcher {
+                        !portrait || screen.width() >= 400.0
+                    } else {
+                        !portrait || screen.width() >= 340.0
+                    };
+                    let use_full = w.id == "play_pill";
                     let b = if use_full { full_bounds } else { bounds };
-                    let [x, y] = resolve_widget_top_left(pl, screen, b, if use_full { 0.0 } else { drawer_w }, est);
+                    let (top_left_right, top_right_left) = if w.id == "play_pill" {
+                        top_row_neighbor_edges(
+                            &widgets,
+                            &self.mobile_ui.widget_rects,
+                            full_bounds,
+                            screen.height(),
+                            portrait,
+                            compact_top,
+                            customizing,
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    let ([x, y], show_fps, resolved_w) = resolve_top_row_play_pill_layout(
+                        pl,
+                        screen,
+                        b,
+                        if use_full { 0.0 } else { drawer_w },
+                        pill_base_w,
+                        fps_extra_w,
+                        pill_h,
+                        top_left_right,
+                        top_right_left,
+                        allow_fps_by_width,
+                    );
+                    let est = [resolved_w, pill_h];
                     let slide = hud_hide_offset(pl, Pos2::new(x, y), est, screen, true, hud_hide);
                     let pill_interact = !customizing && !hud_hidden && hud_hide < 0.05;
                     if pill_interact {
@@ -6956,11 +7276,9 @@ impl Editor {
                                 ui.multiply_opacity(hud_alpha);
                             }
                             glass_frame(Margin::symmetric(6, 4), 16, effective_op).show(ui, |ui| {
-                                let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;
-                                let play_h = (if compact_top { 26.0 } else { 28.0 }) * pl.scale;
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.set_min_height(play_h);
-                                    ui.spacing_mut().item_spacing = Vec2::new(if portrait { 5.0 } else { 6.0 }, 0.0);
+                                    ui.spacing_mut().item_spacing = Vec2::new(pill_spacing, 0.0);
                                     if playing {
                                         pending_live_play = self.draw_live_play_pill_controls(
                                             ui,
@@ -6979,13 +7297,7 @@ impl Editor {
                                             pending_play = true;
                                         }
                                     }
-                                    let show_fps = if playing && has_play_side_switcher {
-                                        !portrait || screen.width() >= 400.0
-                                    } else {
-                                        !portrait || screen.width() >= 340.0
-                                    };
                                     if show_fps {
-                                        let fps_w = 56.0 * pl.scale.clamp(0.85, 1.25);
                                         let (fr, fps_resp) = ui.allocate_exact_size(
                                             Vec2::new(fps_w, play_h),
                                             if pill_interact { Sense::drag() } else { Sense::hover() },
@@ -8587,7 +8899,8 @@ impl Editor {
             let WidgetKind::Bar { items, .. } = &w.kind else { return None };
             items.iter().find_map(|it| match it {
                 MenuItem::Dropdown { id, label, items, .. } if *id == dd_id => {
-                    Some((label.clone(), items.clone()))
+                    let actions: Vec<_> = items.iter().copied().filter(|&a| mobile_action_visible(a)).collect();
+                    (!actions.is_empty()).then(|| (label.clone(), actions))
                 }
                 _ => None,
             })
@@ -9734,6 +10047,7 @@ impl Editor {
                                 let mut move_dn = None;
                                 let mut rem = None;
                                 for (idx, act) in ditems.iter().enumerate() {
+                                    if !mobile_action_visible(*act) { continue; }
                                     ui.horizontal(|ui| {
                                         ui.label(act.label());
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -9751,6 +10065,7 @@ impl Editor {
                                 ui.label(RichText::new("Tap to Add Action:").size(12.0).strong());
                                 ui.horizontal_wrapped(|ui| {
                                     for &act in MobileAction::ALL {
+                                        if !mobile_action_visible(act) { continue; }
                                         if ui.small_button(format!("+ {}", act.label())).clicked() {
                                             if !ditems.contains(&act) {
                                                 ditems.push(act);
@@ -9779,6 +10094,9 @@ impl Editor {
                         let mut rem = None;
                         let mut open_dd = None;
                         for (idx, it) in items.iter().enumerate() {
+                            if matches!(it, MenuItem::Action { action } if !mobile_action_visible(*action)) {
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 match it {
                                     MenuItem::Action { action } => {
@@ -9840,6 +10158,7 @@ impl Editor {
                         let active_cat = cats[self.mobile_ui.add_action_category.min(cats.len() - 1)];
                         ui.horizontal_wrapped(|ui| {
                             for &act in MobileAction::ALL.iter().filter(|a| a.category() == active_cat) {
+                                if !mobile_action_visible(act) { continue; }
                                 if ui.small_button(format!("+ {}", act.label())).clicked() {
                                     items.push(MenuItem::Action { action: act });
                                     changed = true;
@@ -10154,8 +10473,9 @@ impl Editor {
         let scripts_typing_ime =
             drawer == MobileDrawer::Scripts && !scripts_browsing && (ime_open || dom_script_focused);
         let assistant_typing_ime = drawer == MobileDrawer::Assistant && ime_open;
-        let scripts_expanded = drawer == MobileDrawer::Scripts
-            && (self.mobile_ui.scripts_fullscreen || scripts_typing_ime);
+        let browser_expanded = drawer == MobileDrawer::Browser && (self.mobile_ui.browser_fullscreen || ime_open);
+        let sheet_expanded = browser_expanded || (drawer == MobileDrawer::Scripts
+            && (self.mobile_ui.scripts_fullscreen || scripts_typing_ime));
         let wide_bottom = drawer.is_wide_bottom_in_landscape();
         let wide_expanded = wide_bottom && self.mobile_ui.wide_drawer_fullscreen;
         let bee_mini = drawer == MobileDrawer::BeeAnimate
@@ -10173,7 +10493,7 @@ impl Editor {
         let drawer_rect = if portrait {
             let safe_top = screen.min.y
                 + insets[1].max(2.0)
-                + if scripts_expanded || wide_expanded { 2.0 } else { 48.0 };
+                + if sheet_expanded || wide_expanded { 2.0 } else { 48.0 };
             let dock_top = self
                 .mobile_ui
                 .widget_rects
@@ -10188,7 +10508,7 @@ impl Editor {
             };
             let top = if bee_mini {
                 (bottom - 94.0).max(safe_top)
-            } else if scripts_expanded || wide_expanded {
+            } else if sheet_expanded || wide_expanded {
                 safe_top
             } else {
                 let frac = if wide_bottom { 0.48 } else { 0.44 };
@@ -10230,14 +10550,14 @@ impl Editor {
             Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
         } else {
             let avail_w = (screen.width() - insets[0].max(4.0) - insets[2].max(4.0)).max(240.0);
-            let w = if scripts_expanded {
+            let w = if sheet_expanded {
                 avail_w
             } else {
                 self.mobile_ui.landscape_drawer_width(screen.width()).min(avail_w)
             };
             let top = screen.min.y
                 + insets[1].max(2.0)
-                + if scripts_expanded || assistant_typing_ime || ime_open { 2.0 } else { 46.0 };
+                + if sheet_expanded || assistant_typing_ime || ime_open { 2.0 } else { 46.0 };
             let bottom = if ime_open {
                 (screen.max.y - ime_h - ime_gap).max(top + 84.0)
             } else {
@@ -10274,7 +10594,7 @@ impl Editor {
             && !scripts_browsing
             && (ime_open || drawer_rect.height() < 260.0))
             || (assistant_typing_ime && drawer_rect.height() < 260.0)
-            || (ime_open && drawer_rect.height() < 230.0);
+            || (ime_open && drawer != MobileDrawer::Browser && drawer_rect.height() < 230.0);
         let slide_off = if portrait || wide_bottom {
             Vec2::new(0.0, (1.0 - ease) * (drawer_rect.height() * 0.45 + 32.0))
         } else {
@@ -10284,14 +10604,19 @@ impl Editor {
         // Keep LayerId/Order stable across IME open/close so TextEdits inside the
         // drawer never lose focus when the mobile soft keyboard animates in or out.
         let area_pos = drawer_rect.min + slide_off;
-        let is_fullscreen_sheet = scripts_expanded || wide_expanded;
+        let is_fullscreen_sheet = sheet_expanded || wide_expanded;
         let mut rendered_sheet_rect = Rect::NOTHING;
         egui::Area::new(egui::Id::new("mobile_drawer_sheet"))
-            .order(if drawer == MobileDrawer::Scripts || wide_expanded {
-                egui::Order::Foreground
-            } else {
-                egui::Order::Middle
-            })
+            .order(
+                if drawer == MobileDrawer::Browser
+                    || drawer == MobileDrawer::Scripts
+                    || wide_expanded
+                {
+                    egui::Order::Foreground
+                } else {
+                    egui::Order::Middle
+                },
+            )
             .fixed_pos(area_pos)
             .default_size(drawer_rect.size())
             .constrain(false)
@@ -10347,6 +10672,7 @@ impl Editor {
                                         self.device_sim.controller = false;
                                     }
                                     self.mobile_ui.open_drawer = None;
+                                    self.mobile_ui.browser_fullscreen = false;
                                     self.mobile_ui.wide_drawer_fullscreen = false;
                                     self.mobile_ui.anim_split_view = false;
                                 }
@@ -10357,6 +10683,13 @@ impl Editor {
                                         230.0
                                     };
                                 self.mobile_dock_button(ui, drawer, show_dock_label);
+                                if drawer == MobileDrawer::Browser {
+                                    let full = &mut self.mobile_ui.browser_fullscreen;
+                                    let (icon, tip) = if *full { ("minimize", "Restore size") } else { ("maximize", "Fullscreen") };
+                                    if icon_pill(ui, icon, 28.0, *full, theme::text(), tip).clicked() {
+                                        *full = !*full;
+                                    }
+                                }
                                 if wide_bottom {
                                     let icon = if self.mobile_ui.wide_drawer_fullscreen { "minimize" } else { "maximize" };
                                     let tip = if self.mobile_ui.wide_drawer_fullscreen { "Restore Size" } else { "Fullscreen" };
@@ -10388,6 +10721,8 @@ impl Editor {
                                             }
                                             self.focus_anim_target();
                                         }
+                                    }
+                                    if drawer == MobileDrawer::Anim {
                                         if icon_pill(
                                             ui,
                                             "arrow-forward-up",
@@ -10682,6 +11017,9 @@ impl Editor {
                                     .corner_radius(8.0);
                                     if ui.add_sized([68.0, 24.0], manage_btn).clicked() {
                                         android_bridge::haptic(HapticKind::Tick);
+                                        if portrait {
+                                            self.mobile_ui.open_drawer = None;
+                                        }
                                         self.ui_action(ctx, "manage_plugins");
                                     }
                                 }
@@ -10703,7 +11041,7 @@ impl Editor {
                             match drawer {
                                 MobileDrawer::Explorer | MobileDrawer::Properties | MobileDrawer::Output
                                 | MobileDrawer::Toolbox | MobileDrawer::Terrain | MobileDrawer::Assets
-                                | MobileDrawer::Assistant => self.mobile_panel_body(drawer, ui),
+                                | MobileDrawer::Assistant | MobileDrawer::Browser => self.mobile_panel_body(drawer, ui),
                                 MobileDrawer::Scripts => self.mobile_scripts_body(
                                     ui,
                                     compact_script_chrome,
@@ -10717,6 +11055,10 @@ impl Editor {
                                     );
                                 }
                                 MobileDrawer::BeeAnimate => {
+                                    if let Some(bee) = self.mobile_bee_mut() {
+                                        bee.mobile_split = false;
+                                        bee.mobile_view = None;
+                                    }
                                     self.native_plugin_render_widget(
                                         crate::bee_animate::host::PLUGIN_ID,
                                         ui,
@@ -10785,6 +11127,8 @@ impl Editor {
             MobileDrawer::Terrain => self.terrain_editor_ui(ui),
             MobileDrawer::Assets => self.asset_manager_ui(ui),
             MobileDrawer::Assistant => self.assistant_ui(ui),
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            MobileDrawer::Browser => browser::show(ui),
             _ => unreachable!("specialized drawer has its own editor"),
         }
     }
@@ -11042,6 +11386,9 @@ impl Editor {
         }
         if let Some(act) = pending_action {
             android_bridge::haptic(HapticKind::Tick);
+            if act == "manage_plugins" && ctx.content_rect().height() > ctx.content_rect().width() {
+                self.mobile_ui.open_drawer = None;
+            }
             self.ui_action(ctx, act);
         }
     }
@@ -13565,6 +13912,28 @@ mod tests {
     use rustudio_core::mobile_layout::{AnchorH, AnchorV, WidgetPlacement};
 
     #[test]
+    fn hide_ai_features_preserves_custom_mobile_layout() {
+        use rustudio_core::mobile_layout::{MenuItem, MobileAction::*};
+        let bar = vec![
+            MenuItem::Action { action: DrawerAssistant },
+            MenuItem::Dropdown {
+                id: "tools".into(), label: "Tools".into(), icon: "settings".into(),
+                items: vec![DrawerExplorer, DrawerAssistant, DrawerScripts],
+            },
+            MenuItem::Dropdown {
+                id: "ai".into(), label: "AI".into(), icon: "sparkles".into(),
+                items: vec![DrawerAssistant],
+            },
+        ];
+        let mut shown = bar.clone();
+        super::filter_panel_items(&mut shown, |a| a != DrawerAssistant);
+        assert_eq!(shown.len(), 1);
+        assert!(matches!(&shown[0], MenuItem::Dropdown { items, .. }
+            if items == &[DrawerExplorer, DrawerScripts]));
+        assert_eq!(bar.len(), 3);
+    }
+
+    #[test]
     fn mobile_find_all_opens_unopened_script_at_matching_line() {
         use crate::app::{Harness, RustudioApp};
         use egui::{Event, PointerButton, RawInput, Shape};
@@ -13719,6 +14088,113 @@ mod tests {
         let tab_bounds = safe_bounds(tab_screen, [0.0; 4], 0.0);
         let tab_max = compute_tools_scroll_max_inner_w(&land_pl, false, tab_bounds, Some(1024.0), false, 12.0);
         assert!(tab_max >= content_w, "wide screen should fit all tools + settings directly");
+    }
+
+    #[test]
+    fn play_pill_and_fps_never_overlap_account_controls_on_narrow_phones() {
+        use super::{resolve_top_row_play_pill_layout, top_row_neighbor_edges};
+        use rustudio_core::mobile_layout::MobileLayoutConfig;
+
+        let cfg = MobileLayoutConfig::default_ergonomic();
+        let play_widget = cfg.widget("play_pill").expect("play_pill widget");
+        let empty_rects = std::collections::HashMap::new();
+
+        // Sweep narrow-to-standard portrait phone widths (Edit mode & Play mode with side switcher).
+        for &(w, h) in &[(320.0_f32, 690.0_f32), (344.0, 740.0), (360.0, 800.0), (375.0, 812.0), (390.0, 844.0), (430.0, 932.0)] {
+            let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(w, h));
+            let bounds = safe_bounds(screen, [0.0; 4], 0.0);
+            let compact_top = w < 370.0;
+            let pl = play_widget.placement(true);
+            let (left_r, right_l) =
+                top_row_neighbor_edges(&cfg.widgets, &empty_rects, bounds, h, true, compact_top, false);
+            let left_r = left_r.expect("top_left right edge");
+            let right_l = right_l.expect("top_right left edge");
+
+            for &playing_with_switcher in &[false, true] {
+                let play_w = (if compact_top { 62.0 } else { 70.0 }) * pl.scale;
+                let pill_base_w = if playing_with_switcher { 114.0 * pl.scale + 14.0 } else { play_w + 14.0 };
+                let fps_extra_w = 56.0 * pl.scale.clamp(0.85, 1.25) + 5.0;
+                let allow_fps = if playing_with_switcher { w >= 400.0 } else { w >= 340.0 };
+                let ([x, _y], show_fps, pill_w) = resolve_top_row_play_pill_layout(
+                    pl,
+                    screen,
+                    bounds,
+                    0.0,
+                    pill_base_w,
+                    fps_extra_w,
+                    36.0,
+                    Some(left_r),
+                    Some(right_l),
+                    allow_fps,
+                );
+                assert!(
+                    x + pill_w <= right_l - 5.5,
+                    "w={w} playing={playing_with_switcher} show_fps={show_fps}: play pill [{x}, {}] overlapped top_right at {right_l}",
+                    x + pill_w
+                );
+                if pill_w <= (right_l - left_r - 12.0) {
+                    assert!(
+                        x >= left_r + 5.5,
+                        "w={w} playing={playing_with_switcher} show_fps={show_fps}: play pill [{x}, {}] overlapped top_left ending at {left_r}",
+                        x + pill_w
+                    );
+                }
+            }
+        }
+
+        // Scaled portrait (e.g. Tablet Pro / accessibility zoom) on narrow 375px phone:
+        // FPS must hide rather than overlapping the account pill.
+        let mut scaled_cfg = MobileLayoutConfig::preset_tablet_pro();
+        if let Some(p) = scaled_cfg.widget_mut("play_pill") {
+            p.portrait.scale = 1.15;
+        }
+        let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(375.0, 812.0));
+        let bounds = safe_bounds(screen, [0.0; 4], 0.0);
+        let pl = scaled_cfg.widget("play_pill").unwrap().placement(true);
+        let (left_r, right_l) =
+            top_row_neighbor_edges(&scaled_cfg.widgets, &empty_rects, bounds, 812.0, true, false, false);
+        let ([x, _], show_fps, pill_w) = resolve_top_row_play_pill_layout(
+            pl,
+            screen,
+            bounds,
+            0.0,
+            70.0 * pl.scale + 14.0,
+            56.0 * pl.scale.clamp(0.85, 1.25) + 5.0,
+            40.0,
+            left_r,
+            right_l,
+            true,
+        );
+        assert!(!show_fps, "FPS must hide when scaled play pill would overlap account controls");
+        assert!(x + pill_w <= right_l.unwrap() - 5.5);
+
+        // Landscape with wide scaled `top_right`: play pill right edge stays strictly left of account controls.
+        let land_screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(667.0, 375.0));
+        let land_bounds = safe_bounds(land_screen, [0.0; 4], 0.0);
+        let land_pl = scaled_cfg.widget("play_pill").unwrap().placement(false);
+        let mut rects = std::collections::HashMap::new();
+        // Simulate a wide top_right (e.g. 3 buttons / large scale) starting at x = 520.
+        rects.insert("top_right".into(), Rect::from_min_max(Pos2::new(520.0, 6.0), Pos2::new(655.0, 46.0)));
+        let (left_r, right_l) =
+            top_row_neighbor_edges(&scaled_cfg.widgets, &rects, land_bounds, 375.0, false, false, false);
+        let ([lx, _], show_fps, l_w) = resolve_top_row_play_pill_layout(
+            land_pl,
+            land_screen,
+            land_bounds,
+            0.0,
+            70.0 * land_pl.scale + 14.0,
+            56.0 * land_pl.scale.clamp(0.85, 1.25) + 6.0,
+            40.0,
+            left_r,
+            right_l,
+            true,
+        );
+        assert!(show_fps, "landscape has ample room to shift left of wide top_right and keep FPS");
+        assert!(
+            lx + l_w <= 520.0 - 5.5,
+            "landscape play pill [{lx}, {}] must stay left of wide top_right (520)",
+            lx + l_w
+        );
     }
 
     #[test]
@@ -14216,6 +14692,26 @@ mod tests {
             ActiveDialog::ChangeDuration { .. }
         ));
         assert_eq!(bee.extras.collapse_mode, CollapseMode::Standard);
+
+        // Tools stay non-intrusive (popover in bottom sheet, upper pane in split view)
+        // without hijacking Split View, and Back unwinds BodyMap -> Dial -> Inspector.
+        for split in [false, true] {
+            ed.mobile_ui.anim_split_view = split;
+            let bee = ed.mobile_bee_mut().unwrap();
+            bee.extras.inspector_open = true;
+            bee.extras.show_precision_dial = true;
+            bee.extras.show_bodymap_window = true;
+            assert_eq!(ed.mobile_anim_split_active(), split);
+            assert!(ed.mobile_handle_back());
+            assert!(!ed.mobile_bee_mut().unwrap().extras.show_bodymap_window);
+            assert!(ed.mobile_bee_mut().unwrap().extras.show_precision_dial);
+            assert!(ed.mobile_handle_back());
+            assert!(ed.bee_tools_open());
+            assert!(ed.mobile_handle_back());
+            assert!(!ed.bee_tools_open());
+            assert_eq!(ed.mobile_ui.open_drawer, Some(MobileDrawer::BeeAnimate));
+            assert_eq!(ed.mobile_anim_split_active(), split);
+        }
     }
 
     #[test]

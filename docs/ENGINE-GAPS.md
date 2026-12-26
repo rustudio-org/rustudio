@@ -287,7 +287,7 @@ touch one open gap in all: Place A `UserInputService.GamepadDisconnected`
 (demo and control: none). Output free of errors in all three.
 
 Also implemented while working the list: Humanoid:SetStateEnabled /
-GetStateEnabled (a disabled state is never entered), ChangeState beyond
+GetStateEnabled (a disabled state is only entered by ChangeState), ChangeState beyond
 Jumping (Seated, Dead, FallingDown, GettingUp, Ragdoll, Physics, the
 walking states), Seat:Sit / VehicleSeat:Sit, client-side HealthChanged /
 Died from a replicated Health, Lighting.ClockTime / TimeOfDay /

@@ -1356,6 +1356,22 @@ impl Editor {
         let at = self.plugin_ui.slots[n].at;
         let _ch = rustudio_engine::gui::share_channel(channel(at));
         let state = self.plugin_ui.slots[n].state.clone();
+        // Match Gui::input_pointer on touch-only presses and on release frames
+        // where PointerGone already cleared the hover position.
+        let (any_pressed, pointer_pos) = ctx.input(|i| {
+            let button = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::PointerButton { pos, .. } => Some(pos),
+                _ => None,
+            });
+            let touch = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::Touch { pos, phase, .. } => Some((pos, phase)),
+                _ => None,
+            });
+            (
+                i.pointer.any_pressed() || touch.is_some_and(|(_, phase)| phase == egui::TouchPhase::Start),
+                button.or_else(|| touch.map(|(p, _)| p)).or_else(|| i.pointer.latest_pos()),
+            )
+        });
         // Explorer instances dragged over the widget (see explorer_drag_widget).
         let xd = crate::explorer::explorer_drag_active(&ctx);
         {
@@ -1366,8 +1382,7 @@ impl Editor {
             // `0 <= p.x < size.x && 0 <= p.y < size.y` accurately detect when
             // the pointer moved out to the 3D viewport). Only falls back to
             // `(0, 0)` when no pointer position exists yet (F47).
-            let rel = ctx
-                .input(|i| i.pointer.latest_pos())
+            let rel = pointer_pos
                 .map(|p| [(p.x - rect.min.x).floor(), (p.y - rect.min.y).floor()]);
             g.live.insert(
                 r,
@@ -1436,10 +1451,9 @@ impl Editor {
         // Window focus: a press in the panel focuses it; elsewhere releases.
         // On touchscreens `resp.hovered()` can be false on touch-down, so also
         // check `is_pointer_button_down_on` and `interact_pos` inside `rect`.
-        let (any_pressed, interact_pos) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
         let in_panel = resp.hovered()
             || resp.is_pointer_button_down_on()
-            || interact_pos.is_some_and(|p| rect.contains(p) && ctx.layer_id_at(p) == Some(resp.layer_id));
+            || pointer_pos.is_some_and(|p| rect.contains(p) && ctx.layer_id_at(p) == Some(resp.layer_id));
         let pressed_in = any_pressed && in_panel;
         let pressed_out = any_pressed && !in_panel;
         if pressed_in && !slot.focused {
@@ -1465,7 +1479,7 @@ impl Editor {
         }
         // (UserInputService hears nothing of input inside a widget: Studio
         // 0.747, captures/studio-widgets.txt)
-        if slot.gui.layout.len() > 0 || plugin_ui.drag_over.is_some() || xd {
+        if !q.is_empty() || typing || plugin_ui.drag_over.is_some() || xd {
             ctx.request_repaint();
         }
         plugin_ui.q(at).extend(q);

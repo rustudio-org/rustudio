@@ -754,6 +754,12 @@ fn step_one(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<bool> {
     Ok(true)
 }
 
+/// Whether this Luau VM has any active or pending-cancel tweens to step.
+pub fn has_pending(lua: &Lua) -> bool {
+    lua.app_data_ref::<Tweens>()
+        .is_some_and(|t| !t.active.is_empty() || !t.pending_cancel.is_empty())
+}
+
 /// The frame's tween step (frame hook `\0tween`): Studio's
 /// updateGenericTweens.
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {

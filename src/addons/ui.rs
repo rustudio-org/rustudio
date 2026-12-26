@@ -22,7 +22,7 @@ use egui::{
 };
 use rustudio_addons::{
     AddonSource, Capability, DEFAULT_UI_THEME_ID, DiagnosticLevel, LoadedAddon,
-    STUDIO_SETTINGS_SCRIPT_THEME_ID, UiTheme,
+    UiTheme,
 };
 use rustudio_core::rustudio_settings as rs;
 use rustudio_engine::{theme, ti};
@@ -1012,7 +1012,7 @@ impl ManageAddonsDialog {
                     });
                 });
                 ui.add_space(6.0);
-                draw_script_theme_preview(ui, snap, content_w);
+                draw_script_theme_preview(ui, content_w);
 
                 ui.add_space(14.0);
                 ui.separator();
@@ -2093,14 +2093,8 @@ local function greet(self, info: PlayerInfo): boolean
     return info.score >= 100
 end";
 
-fn draw_script_theme_preview(ui: &mut egui::Ui, snap: &AddonsSnapshot, content_w: f32) {
-    let resolved = if snap.active_script_theme_id == STUDIO_SETTINGS_SCRIPT_THEME_ID {
-        crate::script_editor::ResolvedScriptTheme::from_studio_settings(
-            &crate::studio_settings::script_colors(),
-        )
-    } else {
-        crate::script_editor::ResolvedScriptTheme::active()
-    };
+fn draw_script_theme_preview(ui: &mut egui::Ui, content_w: f32) {
+    let resolved = crate::script_editor::ResolvedScriptTheme::active();
 
     let font = FontId::monospace(11.5);
     let job = crate::script_editor::highlight_with_theme(

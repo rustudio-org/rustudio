@@ -89,6 +89,7 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Line Thickness"),
     ("Studio", "DraggerSoftSnapMarginFactor"),
     ("Studio", "Use Bounding Box Move Handles"),
+    ("Studio", "DraggerMaxSoftSnaps"),
     ("Studio", "DraggerShowTargetSnap"),
     ("Studio", "DraggerShowMeasurement"),
     ("Studio", "GizmoSizePercent"),
@@ -107,6 +108,56 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Hover Line Thickness"),
     ("Studio", "Font"),
     ("Studio", "Text Wrapping"),
+    ("Studio", "Show plus button on hover in Explorer"),
+    ("Studio", "CommandBarFont"),
+    ("Studio", "CommandBarEnterExec"),
+    ("Studio", "CommandBarHistoryLen"),
+    ("Studio", "Highlight Current Line"),
+    ("Studio", "Current Line Highlight Color"),
+    ("Studio", "EnableIndentationRulers"),
+    ("Studio", "IndentationRulerColor"),
+    ("Studio", "Enable Signature Help"),
+    ("Studio", "Enable Type Hover"),
+    ("Studio", "Enable Scrollbar Markers"),
+    ("Studio", "Show Whitespace"),
+    ("Studio", "Whitespace Color"),
+    ("Studio", "Rulers"),
+    ("Studio", "Ruler Color"),
+    ("Studio", "Scroll Past Last Line"),
+    ("Studio", "Auto Closing Brackets"),
+    ("Studio", "Auto Closing Quotes"),
+    ("Studio", "Auto Delete Closing Brackets and Quotes"),
+    ("Studio", "Skip Closing Brackets and Quotes"),
+    ("Studio", "Enable Autocomplete"),
+    ("Studio", "EnableOnTypeAutocomplete"),
+    ("Studio", "ScriptEditorShouldShowPluginMethods"),
+    ("Studio", "Enable Autocomplete Doc View"),
+    ("Studio", "AutocompleteAcceptanceBehavior"),
+    ("Studio", "Menu Item Background Color"),
+    ("Studio", "Selected Menu Item Background Color"),
+    ("Studio", "Primary Text Color"),
+    ("Studio", "Secondary Text Color"),
+    ("Studio", "Selected Text Color"),
+    ("Studio", "Script Editor Scrollbar Background Color"),
+    ("Studio", "Script Editor Scrollbar Handle Color"),
+    ("Studio", "EnableCodeAssist"),
+    ("Studio", "Automatically trigger AI Code Completion"),
+    ("Studio", "Bool Color"),
+    ("Studio", "Luau Keyword Color"),
+    ("Studio", "Function Name Color"),
+    ("Studio", "Method Color"),
+    ("Studio", "Property Color"),
+    ("Studio", "Bracket Color"),
+    ("Studio", "TypeColor"),
+    ("Studio", "Error Color"),
+    ("Studio", "Warning Color"),
+    ("Studio", "Find Selection Background Color"),
+    ("Studio", "MaxFindReplaceAllResults"),
+    ("Studio", "EnableFindOnType"),
+    ("Studio", "Highlight Occurances"),
+    ("Studio", "Matching Word Background Color"),
+    ("Studio", "Selection Color"),
+    ("Studio", "Selection Background Color"),
     ("Studio", "Text Color"),
     ("Studio", "Background Color"),
     ("Studio", "Keyword Color"),
@@ -125,6 +176,9 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Auto Closing Quotes"),
     ("Studio", "Auto Delete Closing Brackets and Quotes"),
     ("Studio", "Skip Closing Brackets and Quotes"),
+    ("NetworkSettings", "IncomingReplicationLag"),
+    ("NetworkSettings", "InboundNetworkMinDelayMs"),
+    ("NetworkSettings", "OutboundNetworkMinDelayMs"),
     ("PhysicsSettings", "AllowSleep"),
     ("PhysicsSettings", "AreAnchorsShown"),
     ("RenderSettings", "EditQualityLevel"),
@@ -150,16 +204,9 @@ pub struct Def {
     pub dflt: Dflt,
 }
 
-/// The dialog's pages in order.
-pub const PAGES: &[&str] = &["Studio", "Selection", "Script Editor", "Diagnostics", "Network", "Physics", "Rendering"];
-
-/// The page after Studio's: rustudio's own options (crates/rustudio-core/src/rustudio_settings.rs).
-pub const RUSTUDIO_PAGE: usize = PAGES.len();
-const RUSTUDIO_PAGE_NAME: &str = "rustudio";
-
-fn page_name(i: usize) -> &'static str {
-    PAGES.get(i).copied().unwrap_or(RUSTUDIO_PAGE_NAME)
-}
+/// The first page is also the default for a new dialog.
+pub const RUSTUDIO_PAGE: usize = 0;
+pub const PAGES: &[&str] = &["rustudio", "Studio", "Selection", "Script Editor", "Diagnostics", "Network", "Physics", "Rendering"];
 
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,7 +256,16 @@ pub fn index(class: &str, prop: &str) -> Option<usize> {
 
 // ------------------------------------------------------------------ store
 
+const RESET_ON_SWITCH: &str = "rustudio.resetScriptColorsOnSwitch";
+
+fn script_color(d: &Def) -> bool {
+    d.page == "Script Editor" && d.cat == "Theme" && matches!(d.kind, Kind::Color) && has_effect(d)
+}
+
 struct Store {
+    // Presence matters even when the chosen RGB equals Studio's default.
+    overrides: std::collections::HashSet<usize>,
+    reset_on_switch: bool,
     vals: Vec<Val>,
     file: Option<PathBuf>,
     /// Changed since the last write, and when.
@@ -220,7 +276,13 @@ fn store() -> &'static RwLock<Store> {
     static S: OnceLock<RwLock<Store>> = OnceLock::new();
     S.get_or_init(|| {
         let file = std::env::var_os("RUSTUDIO_STUDIO_SETTINGS").map(PathBuf::from);
-        let mut s = Store { vals: DEFS.iter().map(Def::default_val).collect(), file: None, dirty: None };
+        let mut s = Store {
+            overrides: Default::default(),
+            reset_on_switch: false,
+            vals: DEFS.iter().map(Def::default_val).collect(),
+            file: None,
+            dirty: None,
+        };
         if let Some(f) = file {
             load_into(&mut s, &f);
             s.file = Some(f);
@@ -306,9 +368,11 @@ fn load_into(s: &mut Store, f: &std::path::Path) {
             return;
         }
     };
+    s.reset_on_switch = map.get(RESET_ON_SWITCH).and_then(|v| v.as_bool()).unwrap_or(false);
     for (i, d) in DEFS.iter().enumerate() {
         if let Some(v) = map.get(&d.key()).and_then(|j| from_json(d, j)) {
             s.vals[i] = v;
+            if script_color(d) { s.overrides.insert(i); }
         }
     }
 }
@@ -347,10 +411,11 @@ fn from_json(d: &Def, j: &serde_json::Value) -> Option<Val> {
 fn file_text(s: &Store) -> String {
     let mut map = serde_json::Map::new();
     for (i, d) in DEFS.iter().enumerate() {
-        if s.vals[i] != d.default_val() {
+        if s.overrides.contains(&i) || s.vals[i] != d.default_val() {
             map.insert(d.key(), to_json(d, &s.vals[i]));
         }
     }
+    if s.reset_on_switch { map.insert(RESET_ON_SWITCH.into(), true.into()); }
     serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
 }
 
@@ -404,7 +469,8 @@ pub fn set(class: &str, prop: &str, v: Val) -> bool {
     let Some(i) = index(class, prop) else { return false };
     {
         let mut s = store().write().unwrap();
-        if s.vals[i] == v {
+        let added = script_color(&DEFS[i]) && s.overrides.insert(i);
+        if !added && s.vals[i] == v {
             return false;
         }
         s.vals[i] = v;
@@ -418,12 +484,39 @@ pub fn set(class: &str, prop: &str, v: Val) -> bool {
     true
 }
 
+pub(crate) fn script_override(prop: &str) -> Option<Color32> {
+    let i = index("Studio", prop)?;
+    let s = store().read().unwrap();
+    match s.vals[i] {
+        Val::Color(rgb) if s.overrides.contains(&i) => Some(color32(rgb)),
+        _ => None,
+    }
+}
+
+impl Store {
+    fn reset_colors(&mut self, only: Option<usize>) {
+        self.overrides.retain(|&i| {
+            if only.is_some_and(|target| target != i) { return true; }
+            self.vals[i] = DEFS[i].default_val();
+            self.dirty = Some(Instant::now());
+            false
+        });
+    }
+}
+
+pub(crate) fn script_theme_changed() {
+    let mut s = store().write().unwrap();
+    if s.reset_on_switch { s.reset_colors(None); }
+}
+
 /// Every setting back to its default (Reset all settings).
 pub fn reset_all() {
     #[cfg(target_os = "android")]
     let prev_graphics_mode = graphics_mode();
     {
         let mut s = store().write().unwrap();
+        s.overrides.clear();
+        s.reset_on_switch = false;
         s.vals = DEFS.iter().map(Def::default_val).collect();
         s.dirty = Some(Instant::now());
     }
@@ -555,6 +648,16 @@ pub fn color(class: &str, prop: &str, or: Color32) -> Color32 {
     match get(class, prop) {
         Some(Val::Color(c)) => color32(c),
         _ => or,
+    }
+}
+
+/// Keep the theme's translucent overlay unless the user chose a custom RGB color.
+pub fn overlay_color(prop: &str, theme_color: Color32, opacity: f32) -> Color32 {
+    let Some(i) = index("Studio", prop) else { return theme_color };
+    let store = store().read().unwrap();
+    match store.vals[i] {
+        Val::Color(rgb) if store.overrides.contains(&i) => color32(rgb).linear_multiply(opacity),
+        _ => theme_color,
     }
 }
 
@@ -902,24 +1005,29 @@ impl Dialog {
         self.scroll_to = scroll.parse().ok();
         if let Some(i) = PAGES.iter().position(|p| p.eq_ignore_ascii_case(page)) {
             self.page = i;
-        } else if page.eq_ignore_ascii_case(RUSTUDIO_PAGE_NAME) {
-            self.page = RUSTUDIO_PAGE;
         }
     }
 
     fn matches(&self, d: &Def) -> bool {
+        if d.cat == "Code Assist" && rustudio_core::rustudio_settings::hide_ai_features() {
+            return false;
+        }
         let q = self.search.trim().to_lowercase();
         q.is_empty() || d.label.to_lowercase().contains(&q)
+            || (script_color(d) && ("reset theme colors".contains(&q)
+                || "reset colors when switching script themes".contains(&q)))
     }
 
     fn matches_opt(&self, o: &rustudio_core::rustudio_settings::Opt) -> bool {
         let q = self.search.trim().to_lowercase();
         q.is_empty()
+            || (o.key == "hide_ai_features" && ["assistant", "code assist", "ai generator"]
+                .iter().any(|name| name.contains(&q)))
             || (o.key == "resolution" && "quality preset".contains(&q))
             || (o.key == "rotation_lock" && "screen orientation".contains(&q))
             || o.cat.to_lowercase().contains(&q)
             || o.label.to_lowercase().contains(&q)
-            || RUSTUDIO_PAGE_NAME.contains(&q)
+            || PAGES[RUSTUDIO_PAGE].contains(&q)
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) {
@@ -991,12 +1099,15 @@ impl Dialog {
         }
 
         // Pages that have a matching row; the shown page stays one of them.
-        let mut visible: Vec<usize> = (0..PAGES.len())
-            .filter(|&i| DEFS.iter().any(|d| d.page == PAGES[i] && self.matches(d)))
+        let visible: Vec<usize> = (0..PAGES.len())
+            .filter(|&i| {
+                if i == RUSTUDIO_PAGE {
+                    rustudio_core::rustudio_settings::OPTS.iter().any(|o| self.matches_opt(o))
+                } else {
+                    DEFS.iter().any(|d| d.page == PAGES[i] && self.matches(d))
+                }
+            })
             .collect();
-        if rustudio_core::rustudio_settings::OPTS.iter().any(|o| self.matches_opt(o)) {
-            visible.push(RUSTUDIO_PAGE);
-        }
         if !visible.contains(&self.page) {
             if let Some(&f) = visible.first() {
                 self.page = f;
@@ -1009,10 +1120,9 @@ impl Dialog {
         let list = Rect::from_min_max(Pos2::new(full.min.x, top), Pos2::new(full.min.x + list_w, bottom));
         p.rect_filled(list, 0.0, c::list());
         for (n, &i) in visible.iter().enumerate() {
-            // (rustudio's page sits apart from Studio's, below a rule.)
-            let gap = if i == RUSTUDIO_PAGE && n > 0 { 9.0 } else { 0.0 };
+            let gap = if n > 0 && visible[0] == RUSTUDIO_PAGE { 9.0 } else { 0.0 };
             let r = Rect::from_min_size(Pos2::new(list.min.x, list.min.y + n as f32 * LIST_ROW_H + gap), Vec2::new(list_w, LIST_ROW_H));
-            if gap > 0.0 {
+            if n == 1 && gap > 0.0 {
                 p.hline(list.min.x + 4.0..=list.max.x - 4.0, r.min.y - gap / 2.0, egui::Stroke::new(1.0, c::divider()));
             }
             let resp = ui.interact(r, egui::Id::new(("studio_settings_page", i)), Sense::click());
@@ -1022,7 +1132,7 @@ impl Dialog {
             } else if resp.hovered() {
                 p.rect_filled(r, 0.0, c::list_hover());
             }
-            p.text(Pos2::new(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, page_name(i), FontId::proportional(FONT), c::text());
+            p.text(Pos2::new(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, PAGES[i], FontId::proportional(FONT), c::text());
             if resp.clicked() && i != self.page {
                 self.page = i;
                 self.editing = None;
@@ -1115,6 +1225,7 @@ impl Dialog {
             .fold(0.0f32, f32::max);
         let col = (22.0 + label_w + 8.0).min((w * 0.55).max(120.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let palette = (page == "Script Editor").then(|| crate::script_editor::effective_colors(ui));
         let mut cat = "";
         for &i in &rows {
             let d = &DEFS[i];
@@ -1130,19 +1241,34 @@ impl Dialog {
                         self.collapsed.remove(&(self.page, cat));
                     }
                 }
+                if open && page == "Script Editor" && cat == "Theme" {
+                    let (any, mut auto) = {
+                        let s = store().read().unwrap();
+                        (!s.overrides.is_empty(), s.reset_on_switch)
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add_enabled(any, egui::Button::new("Reset Theme Colors")).clicked() {
+                            self.editing = None;
+                            store().write().unwrap().reset_colors(None);
+                        }
+                        if ui.checkbox(&mut auto, "Reset colors when switching script themes").changed() {
+                            let mut s = store().write().unwrap();
+                            s.reset_on_switch = auto;
+                            s.dirty = Some(Instant::now());
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
             }
             if self.collapsed.contains(&(self.page, d.cat)) {
                 continue;
             }
-            self.row(ui, i, w, col);
+            self.row(ui, i, w, col, palette.as_ref().and_then(|p| p.get(d.prop)).copied());
         }
     }
 
-    fn row(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32) {
-        self.row_inner(ui, i, w, col);
-    }
-
-    fn row_inner(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32) {
+    fn row(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32, effective: Option<Color32>) {
         const NO_EFFECT_TIP: &str = "No effect in rustudio yet (scripts can still read it through settings())";
         let d = &DEFS[i];
         let no_effect = !has_effect(d);
@@ -1179,7 +1305,31 @@ impl Dialog {
         } else if restart {
             resp.on_hover_text("Takes effect after restarting rustudio.");
         }
-        let v = store().read().unwrap().vals[i].clone();
+        let (mut v, modified) = {
+            let s = store().read().unwrap();
+            (s.vals[i].clone(), s.overrides.contains(&i))
+        };
+        let mut inner = inner;
+        if modified {
+            let reset = Rect::from_min_size(Pos2::new(inner.right() - 23.0, inner.top()), Vec2::new(22.0, inner.height()));
+            let button = ui.interact(reset, egui::Id::new(("reset_script_color", i)), Sense::click())
+                .on_hover_text("Reset to the active theme color");
+            if button.hovered() { p.rect_filled(reset, 3.0, c::list_hover()); }
+            rustudio_engine::ti::paint(&p, reset.shrink(3.0), "rotate-2", tc);
+            inner.max.x = reset.left();
+            if inner.width() - col > 130.0 {
+                p.text(Pos2::new(inner.right() - 3.0, inner.center().y), egui::Align2::RIGHT_CENTER,
+                    "Modified", FontId::proportional(11.0), c::text_dim());
+                inner.max.x -= 54.0;
+            }
+            if button.clicked() {
+                self.editing = None;
+                store().write().unwrap().reset_colors(Some(i));
+            }
+        } else if let Some(color) = effective {
+            let [r, g, b, _] = color.to_srgba_unmultiplied();
+            v = Val::Color([r, g, b].map(|b| b as f32 / 255.0));
+        }
         let vx = r.min.x + col;
         let vr = Rect::from_min_max(Pos2::new(vx, inner.min.y), inner.max);
         let vresp = ui.interact(vr, egui::Id::new(("studio_settings_value", i)), Sense::click());
@@ -1307,7 +1457,7 @@ impl Dialog {
                         self.editing = None;
                     } else if te.lost_focus() || enter {
                         if let Some(nv) = parse(d, &text) {
-                            set(d.class, d.prop, nv);
+                            if !script_color(d) || text != shown(d, &v) { set(d.class, d.prop, nv); }
                         }
                         self.editing = None;
                     } else {
@@ -1513,11 +1663,24 @@ impl Dialog {
                     let reset_w = if !is_default && !disabled { 42.0 } else { 0.0 };
                     let slider_w = (child.available_width() - 64.0 - reset_w).clamp(60.0, 180.0);
                     child.spacing_mut().slider_width = slider_w;
+                    let is_degrees = o.key == "arrow_key_camera_snap_degrees";
                     let slider = egui::Slider::new(&mut val, slider_min..=slider_max)
                         .logarithmic(log)
                         .clamping(egui::SliderClamping::Never)
-                        .custom_formatter(|n, _| rs::format_float(n as f32))
-                        .custom_parser(|s| rs::parse_float(s, min, max).map(f64::from));
+                        .custom_formatter(move |n, _| {
+                            if is_degrees {
+                                rs::format_degrees(n as f32)
+                            } else {
+                                rs::format_float(n as f32)
+                            }
+                        })
+                        .custom_parser(move |s| {
+                            if is_degrees {
+                                rs::parse_degrees(s, min, max).map(f64::from)
+                            } else {
+                                rs::parse_float(s, min, max).map(f64::from)
+                            }
+                        });
                     let resp = child.add_enabled(!disabled, slider);
                     if resp.changed() {
                         rs::set_float(o.key, val, default, min, max);
@@ -2280,6 +2443,104 @@ fn enum_from_lua(v: &mlua::Value, en: &str, items: &[(&str, u32, &str)]) -> Opti
 #[cfg(test)]
 mod tests {
     #[test]
+    fn rustudio_opens_first_and_search_can_hide_it() {
+        let mut dialog = Dialog { open: true, fill: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let draw = |dialog: &mut Dialog| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| dialog.ui(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        draw(&mut dialog);
+        assert_eq!(PAGES[dialog.page], "rustudio");
+        let first = dialog.hit(Hit::Page(RUSTUDIO_PAGE)).unwrap();
+        let studio = PAGES.iter().position(|&p| p == "Studio").unwrap();
+        assert!(first.bottom() < dialog.hit(Hit::Page(studio)).unwrap().top());
+        dialog.search = "Scroll Towards Cursor Position".into();
+        draw(&mut dialog);
+        assert!(dialog.hit(Hit::Page(RUSTUDIO_PAGE)).is_none());
+        assert_eq!(dialog.page, studio);
+        dialog.open_at("Script Editor", false);
+        assert_eq!(PAGES[dialog.page], "Script Editor");
+    }
+
+    #[test]
+    fn editor_and_command_preferences_are_active() {
+        for prop in [
+            "Highlight Current Line", "Current Line Highlight Color",
+            "EnableIndentationRulers", "IndentationRulerColor", "Enable Signature Help",
+            "Enable Type Hover", "Enable Scrollbar Markers", "Show plus button on hover in Explorer",
+            "CommandBarHistoryLen", "CommandBarFont", "CommandBarEnterExec",
+            "Show Whitespace", "Whitespace Color", "Rulers", "Ruler Color", "Scroll Past Last Line",
+        ] {
+            assert!(has_effect(&DEFS[index("Studio", prop).unwrap()]), "{prop}");
+        }
+    }
+
+    #[test]
+    fn script_color_resets_preserve_unrelated_preferences() {
+        // Keep theme selection, persistence and the global store isolated from other editor tests.
+        let name = "studio_settings::tests::script_color_resets_preserve_unrelated_preferences";
+        if std::env::var_os("RUSTUDIO_COLOR_RESET_TEST").is_none() {
+            let path = std::env::temp_dir().join(format!("rustudio-colors-{}.json", std::process::id()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("RUSTUDIO_STUDIO_SETTINGS", &path)
+                .env("RUSTUDIO_COLOR_RESET_TEST", "1")
+                .output().unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        crate::addons::init(rustudio_addons::DiscoveryConfig::builtins_only());
+        let i = index("Studio", "Bracket Color").unwrap();
+        let red = Val::Color([1., 0., 0.]);
+        set("Studio", "Bracket Color", DEFS[i].default_val());
+        set("Studio", "Bool Color", red.clone());
+        set("Studio", "Tab Width", Val::Num(7.));
+        set("Studio", "Select Color", red.clone());
+        assert!(crate::addons::select_script_theme(rustudio_addons::STUDIO_LIGHT_THEME_ID));
+        assert!(script_override("Bracket Color").is_some());
+        assert_eq!(script_override("Bool Color"), Some(Color32::RED));
+        store().write().unwrap().reset_on_switch = true;
+        flush();
+        {
+            let mut s = store().write().unwrap();
+            let path = s.file.clone().unwrap();
+            s.overrides.clear();
+            s.reset_on_switch = false;
+            load_into(&mut s, &path);
+            assert!(s.overrides.contains(&i) && s.reset_on_switch);
+        }
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut dialog = Dialog::default();
+        dialog.open_at("Script Editor?Bracket Color", true);
+        let mut draw = |events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| dialog.ui(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        draw(Vec::new());
+        draw(Vec::new());
+        let pos = ctx.read_response(egui::Id::new(("reset_script_color", i))).unwrap().rect.center();
+        for pressed in [true, false] {
+            draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        assert_eq!(script_override("Bracket Color"), None);
+        assert_eq!(script_override("Bool Color"), Some(Color32::RED));
+        assert!(crate::addons::select_script_theme(rustudio_addons::STUDIO_LIGHT_THEME_ID));
+        assert_eq!(script_override("Bool Color"), Some(Color32::RED));
+        assert!(crate::addons::select_script_theme(rustudio_addons::STUDIO_SETTINGS_SCRIPT_THEME_ID));
+        assert_eq!(script_override("Bool Color"), None);
+        assert_eq!(get("Studio", "Select Color"), Some(red));
+        assert_eq!(studio("Tab Width", 0.), 7.);
+        assert!(!file_text(&store().read().unwrap()).contains("Bool Color"));
+    }
+
+    #[test]
     fn has_effect_names_exist() {
         for (c, p) in super::HAS_EFFECT {
             assert!(super::index(c, p).is_some(), "{c}.{p}");
@@ -2291,6 +2552,116 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hide_ai_features_persists_and_releases_shortcuts() {
+        use rustudio_core::rustudio_settings as rs;
+        // Isolate the global stores and the shortcut cache from parallel editor tests.
+        if std::env::var_os("RUSTUDIO_HIDE_AI_TEST").is_none() {
+            let path = std::env::temp_dir().join(format!("rustudio-hide-ai-{}.json", std::process::id()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "studio_settings::tests::hide_ai_features_persists_and_releases_shortcuts"])
+                .env("RUSTUDIO_SETTINGS_FILE", &path)
+                .env("RUSTUDIO_SHORTCUTS", path.with_extension("shortcuts.json"))
+                .env("RUSTUDIO_HIDE_AI_TEST", "1")
+                .env_remove("RUSTUDIO_DETERMINISTIC")
+                .env_remove("RUSTUDIO_HIDE_AI_FEATURES")
+                .env_remove("RUSTUDIO_STUDIO_SETTINGS")
+                .output().unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        rs::init(true);
+        let mut bindings = crate::shortcuts::ShortcutBindings::default();
+        let has_assistant = |bindings: &mut crate::shortcuts::ShortcutBindings| {
+            bindings.non_global_bindings().iter().any(|(_, id)| *id == "panel_assistant")
+        };
+        assert!(has_assistant(&mut bindings));
+        let key = "hide_ai_features";
+        rs::set_bool(key, true);
+        rs::flush();
+        rs::set_bool(key, false);
+        rs::init(true);
+        assert!(rs::hide_ai_features());
+        assert!(!has_assistant(&mut bindings));
+        let palette = crate::addons::palette::build_palette_items(&mut bindings, &[], &[]);
+        assert!(!palette.iter().any(|it| it.title.contains("AI Assistant") || it.title.contains("Generate Mesh")));
+        assert!(!crate::script_editor::code_assist::Cfg::from_settings().enabled);
+        assert!(flag("Studio", "Enable Autocomplete", true));
+
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        use crate::mobile_ui::MobileDrawer;
+        ed.mobile_ui.open_drawer = Some(MobileDrawer::Assistant);
+        ed.ui.panel_requests.push((crate::app::Tab::Assistant, Some(true)));
+        ed.hide_ai_tools();
+        ed.mobile_open_drawer(MobileDrawer::Assistant);
+        assert_eq!(ed.mobile_ui.active_or_closing_drawer(), None);
+        assert!(!ed.ui.panel_requests.iter().any(|(t, _)| *t == crate::app::Tab::Assistant));
+        for id in ["panel_assistant", "material_generator", "generate_mesh", "generate_texture"] {
+            assert_eq!(ed.action_state(id), (false, None));
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| ed.studio_top_row(ui));
+        out.textures_delta.clear();
+        assert!(!ed.ui_rects.contains_key("assistant.button"));
+        assert!(ed.ui_rects.contains_key("mcp.button"));
+        rs::set_bool(key, false);
+        assert!(has_assistant(&mut bindings));
+        assert!(crate::script_editor::code_assist::Cfg::from_settings().enabled);
+    }
+
+    #[test]
+    fn code_assist_settings_are_active_and_control_suggestions() {
+        use crate::script_editor::code_assist::Cfg;
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = "EnableCodeAssist";
+        let auto = "Automatically trigger AI Code Completion";
+        for prop in [enabled, auto] {
+            assert!(has_effect(&DEFS[index("Studio", prop).unwrap()]));
+        }
+        let previous = Cfg::from_settings();
+        set("Studio", enabled, Val::Bool(false));
+        set("Studio", auto, Val::Bool(true));
+        let disabled = Cfg::from_settings();
+        set("Studio", enabled, Val::Bool(true));
+        set("Studio", auto, Val::Bool(false));
+        let manual = Cfg::from_settings();
+        set("Studio", enabled, Val::Bool(previous.enabled));
+        set("Studio", auto, Val::Bool(previous.auto_trigger));
+        assert!(!disabled.enabled && disabled.auto_trigger);
+        assert!(manual.enabled && !manual.auto_trigger);
+    }
+
+    #[test]
+    fn snap_limit_and_network_delays_are_active_numeric_settings() {
+        use rustudio_engine::runtime::domains::settings_host;
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_hooks();
+        for (class, prop) in [
+            ("Studio", "DraggerMaxSoftSnaps"),
+            ("NetworkSettings", "IncomingReplicationLag"),
+            ("NetworkSettings", "InboundNetworkMinDelayMs"),
+            ("NetworkSettings", "OutboundNetworkMinDelayMs"),
+        ] {
+            assert!(has_effect(&DEFS[index(class, prop).unwrap()]), "{class}.{prop}");
+            let previous = get(class, prop).unwrap();
+            set(class, prop, Val::Num(3.0));
+            let value = if class == "Studio" {
+                studio(prop, -1.0)
+            } else {
+                settings_host::num(class, prop, -1.0)
+            };
+            set(class, prop, previous);
+            assert_eq!(value, 3.0, "{class}.{prop}");
+        }
+    }
 
     #[test]
     fn schema_is_consistent() {

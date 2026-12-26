@@ -159,8 +159,8 @@ pub fn soft_style(d: &Document) -> bool {
     }
 }
 
-/// Lighting.PrioritizeLightingQuality (true = shadow maps / sky reflections in
-/// Soft lighting; false = voxel shadows). Without a stored property it falls
+/// Lighting.PrioritizeLightingQuality (true = shadow maps in Soft lighting;
+/// false = voxel shadows). Without a stored property it falls
 /// back to `doc::lighting_style_default` (migrated → true; legacy ShadowMap /
 /// Future → true; Legacy / Voxel / Compatibility → false).
 pub fn prioritize_lighting_quality(d: &Document) -> bool {
@@ -732,14 +732,18 @@ pub fn globals(
         atmos_glare: atmos
             .map(|a| a.glare_exp.extend(0.0).to_array())
             .unwrap_or([0.0; 4]),
-        // Only ShadowMap / Future (or Soft + PrioritizeLightingQuality) part
-        // shaders reflect the sky and draw sun shadow maps (Voxel / Soft
-        // without PrioritizeLightingQuality uses the voxel sun grid).
-        env_spec: if !soft || quality {
-            [env_specular, mech::ENV_SPEC_ROUGHNESS, 1.0, 0.0]
-        } else {
-            [0.0, mech::ENV_SPEC_ROUGHNESS, 0.0, 0.0]
-        },
+        // x is how much sky reflections fade per stud. This is the longest
+        // reach, and game_view.rs puts in the quality level's. Studio
+        // reflects the sky in both LightingStyles, with or without
+        // PrioritizeLightingQuality (measured in 0.751).
+        // z is 1 for sun shadow maps and 0 for the voxel sun grid (Soft
+        // without PrioritizeLightingQuality).
+        env_spec: [
+            mech::ENV_SPEC_FADE,
+            mech::ENV_SPEC_ROUGHNESS,
+            if !soft || quality { 1.0 } else { 0.0 },
+            0.0,
+        ],
         lightocc: [0.0; 4],
         dof: fx.dof.unwrap_or([0.0; 4]),
         perf: [
@@ -2136,9 +2140,11 @@ mod tests {
         let high = make(true);
         let low = make(false);
         assert_eq!(high.globals.sun_color[3], 1.0, "LightingStyle.Soft");
-        assert_eq!(high.globals.env_spec[2], 1.0, "Soft + PrioritizeLightingQuality=true enables shadow maps & specular");
+        assert_eq!(high.globals.env_spec[2], 1.0, "Soft + PrioritizeLightingQuality=true enables shadow maps");
         assert!(high.globals.lamp1[0] > 0.1, "CPU Lamp1 stays populated; EVSM shaders gate it");
         assert_eq!(low.globals.env_spec[2], 0.0, "Soft + PrioritizeLightingQuality=false uses voxel shadows");
+        assert_eq!(low.globals.env_spec[0], high.globals.env_spec[0], "sky reflections fade the same");
+        assert_eq!(low.globals.sky_grad[1][3], high.globals.sky_grad[1][3], "sky reflections are as strong");
         assert!(low.globals.lamp1[0] > 0.1, "Soft + PrioritizeLightingQuality=false keeps Lamp1");
     }
 }

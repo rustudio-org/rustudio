@@ -43,8 +43,18 @@ const JOIN_MIN_FREE_SLOTS: usize = 64;
 /// simulation updates, character motion, remotes, and urgent min-radius parts).
 const LOCAL_STREAM_BACKPRESSURE_LIMIT: usize = 2;
 
+pub(crate) enum DeviceSlot {
+    Listening(Listener),
+    Dialed(Link),
+    Connected,
+}
+
 pub(crate) enum Network {
     Host(Listener, Vec<Peer>),
+    // Single-guest device session hosted by the editor (either listening for
+    // one paired device or dialing it directly). Stops listening once the
+    // paired device connects and ends when that peer drops.
+    DeviceHost(DeviceSlot, Vec<Peer>),
     Guest(Guest),
 }
 
@@ -303,16 +313,19 @@ impl GuestLink {
         }
     }
 
-    fn recv(&self) -> Result<Option<HostMsg>, String> {
+    fn recv(&self) -> Result<Option<(HostMsg, usize)>, String> {
         match self {
             Self::Quic(link) => match link.recv()? {
-                Some(buf) => Ok(Some(HostMsg::Update(Box::new(decode::<Update>(&buf)?)))),
+                Some(buf) => {
+                    let len = buf.len();
+                    Ok(Some((HostMsg::Update(Box::new(decode::<Update>(&buf)?)), len)))
+                }
                 None => Ok(None),
             },
             Self::Local { rx, in_flight, .. } => match rx.try_recv() {
                 Ok(msg) => {
                     in_flight.fetch_sub(1, Ordering::AcqRel);
-                    Ok(Some(msg))
+                    Ok(Some((msg, 0)))
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(HOST_GONE.into()),
@@ -592,7 +605,9 @@ impl HostClockSync {
         let max_delay = self
             .max_delay_s
             .max((self.host_step_s * 1.35).min(Self::SLOW_HOST_MAX_DELAY_S));
-        // (a step longer than that isn't covered: the bound wins)
+        // A sustained 96–120 ms host step is still below the stale-sample
+        // threshold, but its 15% headroom can exceed the playout ceiling.
+        // Saturate the floor too, or f64::clamp panics on reversed bounds.
         let step_floor = self.min_delay_s.max(self.host_step_s * 1.15).min(max_delay);
 
         // Upper-envelope tracking: fresher (lower-latency) arrivals have a
@@ -900,6 +915,200 @@ impl PoseInterpEntry {
     }
 }
 
+/// Active rigid `LinearVelocity` mover on the guest's own character root,
+/// used to keep `AssemblyLinearVelocity` current across host round-trip
+/// latency when client `PreSimulation` scripts integrate velocity back into
+/// `PlaneVelocity` / `VectorVelocity` / `LineVelocity` (e.g. Quake/BO3 pmove).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LinearVelocityDrive {
+    axes: [Vec3; 3],
+    n: u8,
+    target: Vec3,
+}
+
+impl LinearVelocityDrive {
+    const RIGID_MIN_FORCE: f32 = 1e5;
+
+    fn from_doc(doc: &Document, char_model: Ref) -> Option<Self> {
+        let ws = doc.workspace()?;
+        if !doc.is_ancestor(ws, char_model) {
+            return None;
+        }
+        let bool_prop = |r: Ref, k: &str, default: bool| match doc.prop(r, k) {
+            Some(Variant::Bool(b)) => b,
+            _ => default,
+        };
+        let f32_prop = |r: Ref, k: &str, default: f32| {
+            rustudio_render::scene::f32_of(doc.prop(r, k))
+                .filter(|v| !v.is_nan())
+                .unwrap_or(default)
+        };
+        let vec3_prop = |r: Ref, k: &str, default: Vec3| {
+            rustudio_render::scene::vec3_of(doc.prop(r, k))
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
+        };
+        let vec2_prop_non_nan = |r: Ref, k: &str, default: [f32; 2]| match doc.prop(r, k) {
+            Some(Variant::Vector2(v)) if !v.x.is_nan() && !v.y.is_nan() => [v.x, v.y],
+            _ => default,
+        };
+        let vec2_prop = |r: Ref, k: &str, default: [f32; 2]| match doc.prop(r, k) {
+            Some(Variant::Vector2(v)) if v.x.is_finite() && v.y.is_finite() => [v.x, v.y],
+            _ => default,
+        };
+        let mut best: Option<Self> = None;
+        for inst in doc.dom.descendants_of(char_model) {
+            if inst.class.as_str() != "LinearVelocity" {
+                continue;
+            }
+            let r = inst.referent();
+            if !bool_prop(r, "Enabled", true) {
+                continue;
+            }
+            let Some(Variant::Ref(a0)) = doc.prop(r, "Attachment0") else {
+                continue;
+            };
+            if a0.is_none() {
+                continue;
+            }
+            let Some(part0) = rustudio_core::body::attachment_part(doc, a0) else {
+                continue;
+            };
+            if !doc.is_ancestor(char_model, part0) {
+                continue;
+            }
+            // ActuatorRelativeTo: Attachment0 = 0, Attachment1 = 1, World = 2.
+            let rel = rustudio_render::scene::enum_u32(doc.prop(r, "RelativeTo")).unwrap_or(2);
+            if rel == 1 {
+                continue;
+            }
+            // VelocityConstraintMode: Line = 0, Plane = 1, Vector = 2.
+            let mode = rustudio_render::scene::enum_u32(doc.prop(r, "VelocityConstraintMode")).unwrap_or(2);
+            let limited = bool_prop(r, "ForceLimitsEnabled", true);
+            if limited {
+                // ForceLimitMode: Magnitude = 0, PerAxis = 1.
+                let per_axis = rustudio_render::scene::enum_u32(doc.prop(r, "ForceLimitMode")) == Some(1);
+                let rigid = if !per_axis || mode == 0 {
+                    f32_prop(r, "MaxForce", 1000.0).abs() >= Self::RIGID_MIN_FORCE
+                } else if mode == 1 {
+                    let mp = vec2_prop_non_nan(r, "MaxPlanarAxesForce", [1000.0, 1000.0]);
+                    mp[0].abs() >= Self::RIGID_MIN_FORCE && mp[1].abs() >= Self::RIGID_MIN_FORCE
+                } else {
+                    match rustudio_render::scene::vec3_of(doc.prop(r, "MaxAxesForce")) {
+                        Some(v) if !v.x.is_nan() && !v.y.is_nan() && !v.z.is_nan() => {
+                            v.abs().min_element() >= Self::RIGID_MIN_FORCE
+                        }
+                        _ => false,
+                    }
+                };
+                if !rigid {
+                    continue;
+                }
+            }
+            let att_rot = if rel == 0 {
+                let p_rot = rustudio_render::scene::xform_of(doc, part0)
+                    .map(|xf| xf.rot)
+                    .unwrap_or(Mat3::IDENTITY);
+                let a_rot = match doc.prop(a0, "CFrame") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).orthonormalized().rot,
+                    _ => Mat3::IDENTITY,
+                };
+                p_rot * a_rot
+            } else {
+                Mat3::IDENTITY
+            };
+            let drive = match mode {
+                0 => {
+                    let dir = if rel == 2 {
+                        vec3_prop(r, "LineDirection", Vec3::X)
+                    } else {
+                        att_rot.x_axis
+                    }
+                    .normalize_or_zero();
+                    if dir == Vec3::ZERO {
+                        continue;
+                    }
+                    let lv = f32_prop(r, "LineVelocity", 0.0);
+                    if !lv.is_finite() {
+                        continue;
+                    }
+                    Self {
+                        axes: [dir, Vec3::ZERO, Vec3::ZERO],
+                        n: 1,
+                        target: dir * lv,
+                    }
+                }
+                1 => {
+                    let p = if rel == 2 {
+                        vec3_prop(r, "PrimaryTangentAxis", Vec3::X)
+                    } else {
+                        att_rot.x_axis
+                    }
+                    .normalize_or_zero();
+                    let q_raw = if rel == 2 {
+                        vec3_prop(r, "SecondaryTangentAxis", Vec3::Y)
+                    } else {
+                        att_rot.y_axis
+                    };
+                    let q = (q_raw - p * q_raw.dot(p)).normalize_or_zero();
+                    if p == Vec3::ZERO || q == Vec3::ZERO {
+                        continue;
+                    }
+                    let pv = vec2_prop(r, "PlaneVelocity", [0.0, 0.0]);
+                    Self {
+                        axes: [p, q, Vec3::ZERO],
+                        n: 2,
+                        target: p * pv[0] + q * pv[1],
+                    }
+                }
+                _ => {
+                    let vv = vec3_prop(r, "VectorVelocity", Vec3::ZERO);
+                    Self {
+                        axes: [Vec3::X, Vec3::Y, Vec3::Z],
+                        n: 3,
+                        target: att_rot * vv,
+                    }
+                }
+            };
+            best = Some(drive);
+        }
+        best
+    }
+
+    fn project(&self, v: Vec3) -> Vec3 {
+        let mut out = Vec3::ZERO;
+        for i in 0..self.n as usize {
+            let a = self.axes[i];
+            out += a * v.dot(a);
+        }
+        out
+    }
+
+    /// Combines the host's last replicated velocity (`host_vel`) with this
+    /// drive's commanded velocity along its constrained axes, preserving any
+    /// obstacle block or external impulse observed against `base` (the drive
+    /// that was active when the host solved `host_vel`).
+    fn apply(&self, host_vel: Vec3, base: Option<&LinearVelocityDrive>) -> Vec3 {
+        let host_proj = self.project(host_vel);
+        let perp = host_vel - host_proj;
+        let mut pred = self.target;
+        if let Some(b) = base {
+            let base_proj = self.project(b.target);
+            let blocked = base_proj - host_proj;
+            let blocked_sq = blocked.length_squared();
+            if blocked_sq > 0.25 {
+                let dir = blocked / blocked_sq.sqrt();
+                let host_along = host_proj.dot(dir);
+                let pred_along = pred.dot(dir);
+                if pred_along > host_along {
+                    pred -= dir * (pred_along - host_along);
+                }
+            }
+        }
+        perp + pred
+    }
+}
+
 pub(crate) struct Guest {
     simulation: simulation::Guest,
     link: GuestLink,
@@ -920,6 +1129,9 @@ pub(crate) struct Guest {
     is_core_done: bool,
     /// A chunked join snapshot arriving (the joining player and the DOM so far).
     bootstrap: Option<(Ref, wire::BootstrapAcc)>,
+    join_bytes: u64,
+    join_instances: usize,
+    join_chunks: u32,
     /// The mirror's collider world was built. The guest neither simulates
     /// the server's world nor its character, so the world is only needed
     /// once a delegated body or a client-owned part needs neighbouring
@@ -969,6 +1181,14 @@ pub(crate) struct Guest {
     link_sync_accum: f32,
     /// Ensures the first post-join tick always runs `ClientLinkSync`.
     link_sync_started: bool,
+    /// Monotonic sequence number for outbound `CharacterControl` packets so
+    /// the host can report which control step produced each replicated velocity.
+    next_control_seq: u64,
+    /// Character root associated with `mover_vel_history`.
+    mover_vel_root: Option<Ref>,
+    /// Recent `(control_seq, LinearVelocityDrive)` history: at most one newest
+    /// baseline entry `<= solved_control_seq` plus any un-acked in-flight drives.
+    mover_vel_history: std::collections::VecDeque<(u64, LinearVelocityDrive)>,
     /// Highest `Update.host_time` observed from the host; advancing it clears
     /// `char_vel_overlay` so authoritative host physics takes over immediately.
     last_host_sim_time: f64,
@@ -1017,6 +1237,9 @@ impl Guest {
             early: None,
             is_core_done: false,
             bootstrap: None,
+            join_bytes: 0,
+            join_instances: 0,
+            join_chunks: 0,
             physics_ready: false,
             last_char_state: None,
             last_camera_yaw: None,
@@ -1036,6 +1259,9 @@ impl Guest {
             display_dt_ema: 0.0,
             link_sync_accum: 0.0,
             link_sync_started: false,
+            next_control_seq: 0,
+            mover_vel_root: None,
+            mover_vel_history: std::collections::VecDeque::new(),
             last_host_sim_time: 0.0,
             char_vel_overlay: None,
             last_recv_drain_ms: 0.0,
@@ -1089,6 +1315,33 @@ impl Network {
         Ok(Self::Guest(Guest::new(GuestLink::Quic(link), None)))
     }
 
+    pub(crate) fn device_guest(link: Link) -> Self {
+        Self::Guest(Guest::new(GuestLink::Quic(link), None))
+    }
+
+    pub(crate) fn rtt(&self) -> Option<std::time::Duration> {
+        match self {
+            Network::DeviceHost(_, peers) | Network::Host(_, peers) => {
+                peers.first().map(|p| p.link.rtt())
+            }
+            Network::Guest(guest) => match &guest.link {
+                GuestLink::Quic(link) => Some(link.rtt()),
+                GuestLink::Local { .. } => None,
+            },
+        }
+    }
+
+    pub(crate) fn join_progress(&self) -> Option<crate::device_play::JoinProgress> {
+        match self {
+            Network::Guest(guest) => Some(crate::device_play::JoinProgress {
+                bytes_received: guest.join_bytes,
+                instances_received: guest.join_instances,
+                chunks_received: guest.join_chunks,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn tick(
         &mut self,
         game: &mut Game,
@@ -1097,86 +1350,116 @@ impl Network {
         dt: f32,
         shift: bool,
     ) -> Result<(), String> {
-        match self {
+        let mut wrong_version = false;
+        let (incoming, peers, single_device) = match self {
             Network::Host(listener, peers) => {
-                if game.play.is_none() {
-                    game.start_play_multi(0, host, false, None);
-                    if game.play.is_none() {
-                        return Err("Unable to start Play server".into());
-                    }
-                }
-                if listener.take_wrong_version() {
-                    game.warn(
-                        "A player could not join: their Rustudio is a different version from this one. \
-                         Use the same version on both computers.",
-                    );
-                }
-                // Slot numbers shift on disconnect. Resolve by session ID,
-                // never by a user ID or player supplied by a client.
-                if let Some(link) = listener.accept() {
-                    if let Some(slot) = game.add_play_slot(host, true) {
-                        let id = game.play.as_ref().unwrap().client_ids[slot];
-                        peers.push(Peer::new(id, PeerLink::Quic(link)));
-                    }
-                }
-                for publish in [false, true] {
-                    if publish {
-                        game.play_tick(ctx, dt, host, true, shift);
-                    }
-                    if !peers.is_empty() && (publish || game.has_pending_play_physics()) {
-                        game.wait_for_play_physics();
-                    }
-                    peers.retain_mut(|peer| {
-                        let Some(slot) = game
-                            .play
-                            .as_ref()
-                            .and_then(|p| p.client_ids.iter().position(|&id| id == peer.id))
-                        else {
-                            if let Some(s) = game.play.as_mut() {
-                                peer.bodies.release(s);
-                            }
-                            return false;
-                        };
-                        game.server_front();
-                        game.swap_client(slot);
-                        let result = if publish {
-                            let schemas = input::schemas(game, &mut peer.sent_fields);
-                            let ack = peer.targets.capture(game);
-                            peer.publish(game.play.as_mut().unwrap(), schemas, ack)
-                        } else {
-                            let mut actions = Vec::new();
-                            let r = {
-                                let server_doc = &game.doc;
-                                peer.receive(game.play.as_mut().unwrap(), server_doc, &mut actions)
-                            };
-                            if r.is_ok() && !actions.is_empty() {
-                                game.apply_peer_actions(actions);
-                            }
-                            r
-                        };
-                        if let Err(e) = result {
-                            {
-                                let Game { doc, play, .. } = game;
-                                if let Some(s) = play.as_mut() {
-                                    peer.bodies.release(s);
-                                    if s.client_count <= 1 {
-                                        s.physics.clear_remote_client_link(doc);
-                                    }
-                                }
-                            }
-                            game.shown_front();
-                            game.info(format!("Play peer {} left ({e})", peer.id));
-                            game.remove_play_client(slot, host);
-                            return false;
-                        }
-                        game.shown_front();
-                        true
-                    });
-                }
-                Ok(())
+                wrong_version = listener.take_wrong_version();
+                (listener.accept(), peers, false)
             }
-            Network::Guest(guest) => guest.tick(game, host, ctx, dt, shift),
+            Network::DeviceHost(slot, peers) => {
+                let incoming = match slot {
+                    DeviceSlot::Listening(listener) => {
+                        wrong_version = listener.take_wrong_version();
+                        let accepted = listener.accept();
+                        if accepted.is_some() {
+                            // Drop the listener immediately so no second guest can join.
+                            *slot = DeviceSlot::Connected;
+                        }
+                        accepted
+                    }
+                    DeviceSlot::Dialed(_) => match std::mem::replace(slot, DeviceSlot::Connected) {
+                        DeviceSlot::Dialed(link) => Some(link),
+                        _ => None,
+                    },
+                    DeviceSlot::Connected => None,
+                };
+                (incoming, peers, true)
+            }
+            Network::Guest(guest) => return guest.tick(game, host, ctx, dt, shift),
+        };
+        if game.play.is_none() {
+            game.start_play_multi(0, host, false, None);
+            if game.play.is_none() {
+                return Err("Unable to start Play server".into());
+            }
         }
+        if wrong_version {
+            game.warn(
+                "A player could not join: their Rustudio is a different version from this one. \
+                 Use the same version on both computers.",
+            );
+        }
+        // Slot numbers shift on disconnect. Resolve by session ID,
+        // never by a user ID or player supplied by a client.
+        if let Some(link) = incoming {
+            if let Some(slot) = game.add_play_slot(host, true) {
+                let id = game.play.as_ref().unwrap().client_ids[slot];
+                peers.push(Peer::new(id, PeerLink::Quic(link)));
+            }
+        }
+        for publish in [false, true] {
+            if publish {
+                game.play_tick(ctx, dt, host, true, shift);
+            }
+            if !peers.is_empty() && (publish || game.has_pending_play_physics()) {
+                game.wait_for_play_physics();
+            }
+            peers.retain_mut(|peer| {
+                let Some(slot) = game
+                    .play
+                    .as_ref()
+                    .and_then(|p| p.client_ids.iter().position(|&id| id == peer.id))
+                else {
+                    if let Some(s) = game.play.as_mut() {
+                        peer.bodies.release(s);
+                    }
+                    return false;
+                };
+                game.server_front();
+                game.swap_client(slot);
+                let result = if publish {
+                    let schemas = input::schemas(game, &mut peer.sent_fields);
+                    let ack = peer.targets.capture(game);
+                    peer.publish(game.play.as_mut().unwrap(), schemas, ack)
+                } else {
+                    let mut actions = Vec::new();
+                    let r = {
+                        let server_doc = &game.doc;
+                        peer.receive(game.play.as_mut().unwrap(), server_doc, &mut actions)
+                    };
+                    if r.is_ok() && !actions.is_empty() {
+                        game.apply_peer_actions(actions);
+                    }
+                    r
+                };
+                if let Err(e) = result {
+                    {
+                        let Game { doc, play, .. } = game;
+                        if let Some(s) = play.as_mut() {
+                            peer.bodies.release(s);
+                            if s.client_count <= 1 {
+                                s.physics.clear_remote_client_link(doc);
+                            }
+                        }
+                    }
+                    game.shown_front();
+                    game.info(format!("Play peer {} left ({e})", peer.id));
+                    game.remove_play_client(slot, host);
+                    return false;
+                }
+                game.shown_front();
+                true
+            });
+        }
+        if single_device
+            && matches!(
+                self,
+                Network::DeviceHost(DeviceSlot::Connected, peers) if peers.is_empty()
+            )
+        {
+            return Err("Device left the game".into());
+        }
+        Ok(())
     }
 }
 
@@ -1720,6 +2003,7 @@ impl Peer {
                     if stale_character {
                         continue;
                     }
+                    peer.latest_control_seq = peer.latest_control_seq.max(ctrl.control_seq);
                     if let Some(hum) = &ctrl.state.humanoid {
                         let dir = Vec3::from_array(hum.move_direction);
                         if !dir.is_finite() {
@@ -2126,6 +2410,7 @@ impl Guest {
         }
         let saved = std::mem::replace(&mut game.doc, mirror);
         let mut session = PlaySession::new(RunMode::Play, saved, game.cam.clone(), Vec::new());
+        session.client_ids = vec![1];
         session._scripts_running = Some(scripts_running);
         session.client = Some(side);
         session.other_doc = Some(client);
@@ -2235,6 +2520,8 @@ impl Guest {
                 return Err("Invalid Play join data".into());
             }
             acc.push(std::mem::take(&mut frame.changes))?;
+            self.join_chunks = self.join_chunks.saturating_add(1);
+            self.join_instances = acc.instance_count();
             if frame.welcome_more {
                 return Ok(());
             }
@@ -2263,10 +2550,14 @@ impl Guest {
                 }
                 let mut acc = wire::BootstrapAcc::new(title);
                 acc.push(std::mem::take(&mut frame.changes))?;
+                self.join_chunks = self.join_chunks.saturating_add(1);
+                self.join_instances = acc.instance_count();
                 self.bootstrap = Some((player, acc));
                 return Ok(());
             }
             let mirror = wire::bootstrap(title, std::mem::take(&mut frame.changes))?;
+            self.join_chunks = self.join_chunks.saturating_add(1);
+            self.join_instances = mirror.dom.len();
             let local_host = self.link.is_local().then_some(host);
             let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
             Self::join(game, mirror, player, local_host, avatar)?;
@@ -2828,7 +3119,10 @@ impl Guest {
             if delivered > 0 && game.play.is_some() && start.elapsed() >= budget {
                 break;
             }
-            let Some(msg) = self.link.recv()? else { break };
+            let Some((msg, nbytes)) = self.link.recv()? else { break };
+            if game.play.is_none() {
+                self.join_bytes = self.join_bytes.saturating_add(nbytes as u64);
+            }
             live |= Self::msg_has_live_gameplay(&msg);
             {
                 let _s = rustudio_core::bench::scope("guest_deliver_msg");
@@ -2882,7 +3176,10 @@ impl Guest {
                     }
                 }
             }
-            let Some(msg) = self.link.recv()? else { break };
+            let Some((msg, nbytes)) = self.link.recv()? else { break };
+            if game.play.is_none() {
+                self.join_bytes = self.join_bytes.saturating_add(nbytes as u64);
+            }
             host_msgs_drained += 1;
             {
                 let _s = rustudio_core::bench::scope("guest_deliver_msg");
@@ -2945,6 +3242,11 @@ impl Guest {
         }
         self.ensure_physics(game);
         self.simulation.publish_pre_sim(game, self.char_vel_overlay);
+        if self.char_sim.is_client_owned() {
+            self.clear_mover_vel_history();
+        } else {
+            self.apply_pre_sim_mover_overlay(game);
+        }
         self.char_sim.publish_live_motion(game);
         let Some(s) = game.play.as_mut() else { return Ok(false) };
         self.simulation.publish_motion(game.doc.id);
@@ -3029,13 +3331,16 @@ impl Guest {
                 false
             }
         };
-        self.simulation.prepare(&mut phase);
-        let saved_char_state = self.char_sim.overlay_into_phase(game, &mut phase);
-        let saved_overlay_vel = if self.char_sim.is_active() {
+        let finish_vel_overlay = if self.char_sim.is_active() {
             None
         } else {
-            self.char_vel_overlay.map(|(sr, v)| (sr, phase.velocities.insert(sr, v)))
+            self.compute_post_sim_mover_overlay(game, sim_frames.is_none())
+                .or(self.char_vel_overlay)
         };
+        self.simulation.prepare(&mut phase);
+        let saved_char_state = self.char_sim.overlay_into_phase(game, &mut phase);
+        let saved_overlay_vel =
+            finish_vel_overlay.map(|(sr, v)| (sr, phase.velocities.insert(sr, v)));
         game.finish_one_client(
             host,
             &phase,
@@ -3400,6 +3705,13 @@ impl Guest {
                 self.char_vel_overlay = None;
             }
             if self.last_char_state.as_ref() != Some(&state) || !impulse.is_empty() {
+                self.next_control_seq = self.next_control_seq.saturating_add(1);
+                let control_seq = self.next_control_seq;
+                if client_owned_active {
+                    self.clear_mover_vel_history();
+                } else {
+                    self.record_mover_drive(game, control_seq, char_model, char_root, state.root_anchored == Some(true));
+                }
                 let wake_host = if client_owned_active {
                     impulse.sit_on.is_some()
                 } else {
@@ -3411,6 +3723,7 @@ impl Guest {
                 };
                 self.link.send_with_host_wake(
                     ToHost::CharacterControl(Box::new(wire::CharacterControl {
+                        control_seq,
                         state: state.clone(),
                         impulse,
                     })),
@@ -3424,10 +3737,13 @@ impl Guest {
             // client-local & client-modified parts inside ClientSim.
             if client_owned_active {
                 self.last_link_sync = None;
-            } else if run_link_sync && studio_path() && !rustudio_physics::physics::client_link::off() {
+            } else if (run_link_sync || char_root_pose.is_some())
+                && studio_path()
+                && !rustudio_physics::physics::client_link::off()
+            {
                 let sync = {
                     let _s = rustudio_core::bench::scope("guest_client_link_sync");
-                    self.collect_client_link_sync(game, char_root)
+                    self.collect_client_link_sync(game, char_root, char_root_pose)
                 };
                 let empty = sync.hidden.is_empty()
                     && sync.statics.is_empty()
@@ -3441,6 +3757,185 @@ impl Guest {
             }
         }
         Ok(true)
+    }
+
+    fn guest_char_parts(game: &Game) -> Option<(Ref, Ref, Ref, bool)> {
+        let s = game.play.as_ref()?;
+        if s.authority.server {
+            return None;
+        }
+        let doc = s.other_doc.as_ref()?;
+        let local = *s.map.s2c.get(&s.player)?;
+        let Variant::Ref(model) = doc.prop(local, "Character")? else {
+            return None;
+        };
+        if !model.is_some() || !doc.exists(model) {
+            return None;
+        }
+        let root = doc.find_named(model, "HumanoidRootPart").or_else(|| match doc.prop(model, "PrimaryPart") {
+            Some(Variant::Ref(r)) if r.is_some() && doc.exists(r) => Some(r),
+            _ => None,
+        })?;
+        let wire_root = *s.map.c2s.get(&root)?;
+        let anchored = matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true)))
+            || rustudio_engine::runtime::domains::world::part::with_graph(doc, |g| g.grounded(doc, root));
+        Some((model, root, wire_root, anchored))
+    }
+
+    fn prune_mover_vel_history(&mut self) {
+        let acked = self.simulation.solved_control_seq;
+        // Keep at most one baseline entry (the newest with seq <= acked),
+        // plus every still-in-flight entry with seq > acked.
+        while self.mover_vel_history.len() >= 2 && self.mover_vel_history[1].0 <= acked {
+            self.mover_vel_history.pop_front();
+        }
+    }
+
+    fn clear_mover_vel_history(&mut self) {
+        self.mover_vel_root = None;
+        self.mover_vel_history.clear();
+    }
+
+    /// Overlays the guest's un-acked rigid `LinearVelocity` drive onto
+    /// `w.velocities[char_root]` before `PreSimulation` runs so velocity-integrating
+    /// character controllers (e.g. Quake/BO3 pmove) do not re-read stale host
+    /// `AssemblyLinearVelocity` across async physics + worker/network RTT.
+    fn apply_pre_sim_mover_overlay(&mut self, game: &mut Game) {
+        let Some((model, root, wire_root, anchored)) = Self::guest_char_parts(game) else {
+            self.clear_mover_vel_history();
+            return;
+        };
+        if anchored {
+            self.clear_mover_vel_history();
+            return;
+        }
+        if self.mover_vel_root != Some(root) {
+            self.mover_vel_root = Some(root);
+            self.mover_vel_history.clear();
+            return;
+        }
+        let has_live_drive = game
+            .play
+            .as_ref()
+            .and_then(|s| s.other_doc.as_ref())
+            .and_then(|doc| LinearVelocityDrive::from_doc(doc, model))
+            .is_some();
+        if !has_live_drive {
+            self.mover_vel_history.clear();
+            return;
+        }
+        self.prune_mover_vel_history();
+        let acked = self.simulation.solved_control_seq;
+        let Some(&(latest_seq, latest)) = self.mover_vel_history.back() else {
+            return;
+        };
+        if latest_seq <= acked {
+            return;
+        }
+        let base = self
+            .mover_vel_history
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq <= acked)
+            .map(|(_, d)| d);
+        let host_vel = self.simulation.velocities().get(&wire_root).copied().unwrap_or(Vec3::ZERO);
+        let eff = latest.apply(host_vel, base);
+        if let Some(w) = game
+            .play
+            .as_mut()
+            .and_then(|s| s.client.as_mut())
+            .and_then(|c| c.world.as_mut())
+        {
+            w.velocities.insert(root, eff);
+        }
+    }
+
+    /// Computes the post-`PreSimulation` velocity overlay for `finish_one_client`
+    /// (`PostSimulation`, `Heartbeat`, `RenderStepped`) without mutating the
+    /// authoritative host velocities stored in `self.simulation`.
+    fn compute_post_sim_mover_overlay(&mut self, game: &Game, sim_ran: bool) -> Option<(Ref, Vec3)> {
+        let (model, root, wire_root, anchored) = Self::guest_char_parts(game)?;
+        if anchored {
+            return None;
+        }
+        let live_drive = game
+            .play
+            .as_ref()
+            .and_then(|s| s.other_doc.as_ref())
+            .and_then(|doc| LinearVelocityDrive::from_doc(doc, model))?;
+        self.prune_mover_vel_history();
+        let acked = self.simulation.solved_control_seq;
+        let base = self
+            .mover_vel_history
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq <= acked)
+            .map(|(_, d)| d);
+        let in_flight = self
+            .mover_vel_history
+            .back()
+            .filter(|(seq, _)| *seq > acked)
+            .map(|(_, d)| *d);
+        let active_drive = if sim_ran {
+            let changed_from_base = base.is_none_or(|b| *b != live_drive);
+            (in_flight.is_some() || changed_from_base).then_some(live_drive)
+        } else {
+            in_flight
+        }?;
+        let host_vel = self.simulation.velocities().get(&wire_root).copied().unwrap_or(Vec3::ZERO);
+        let mut eff = active_drive.apply(host_vel, base);
+        // Preserve any unconstrained-axis velocity written directly to
+        // `AssemblyLinearVelocity` during this frame's `PreSimulation` (e.g. jump vy).
+        if sim_ran {
+            if let Some(req_v) = game
+                .play
+                .as_ref()
+                .and_then(|s| s.client.as_ref())
+                .and_then(|c| c.world.as_ref())
+                .and_then(|w| w.velocity_requests.iter().rev().find(|(r, _)| *r == root).map(|(_, v)| *v))
+                .filter(|v| v.is_finite())
+            {
+                let req_perp = req_v - active_drive.project(req_v);
+                eff = req_perp + active_drive.project(eff);
+            }
+        }
+        Some((wire_root, eff))
+    }
+
+    fn record_mover_drive(
+        &mut self,
+        game: &Game,
+        control_seq: u64,
+        char_model: Option<Ref>,
+        char_root: Option<Ref>,
+        root_anchored: bool,
+    ) {
+        let (Some(model), Some(root)) = (char_model, char_root) else {
+            self.clear_mover_vel_history();
+            return;
+        };
+        if root_anchored {
+            self.clear_mover_vel_history();
+            return;
+        }
+        if self.mover_vel_root != Some(root) {
+            self.mover_vel_root = Some(root);
+            self.mover_vel_history.clear();
+        }
+        let drive = game
+            .play
+            .as_ref()
+            .and_then(|s| s.other_doc.as_ref())
+            .and_then(|doc| LinearVelocityDrive::from_doc(doc, model));
+        let Some(drive) = drive else {
+            self.mover_vel_history.clear();
+            return;
+        };
+        self.prune_mover_vel_history();
+        self.mover_vel_history.push_back((control_seq, drive));
+        while self.mover_vel_history.len() > 32 {
+            self.mover_vel_history.pop_front();
+        }
     }
 
     /// Steps `ClientSim` between `PreSimulation` and `PostSimulation` for
@@ -4071,6 +4566,7 @@ impl Guest {
         &mut self,
         game: &mut Game,
         char_root: Option<Ref>,
+        char_root_pose: Option<Xform>,
     ) -> rustudio_physics::physics::ClientLinkSync {
         let mirror = &game.doc;
         let Some(s) = game.play.as_mut() else {
@@ -4244,7 +4740,9 @@ impl Guest {
         materials.sort_unstable_by_key(|(r, _)| rbx_dom_weak::ref_order(*r));
         let (char_pos, char_speed) = char_root
             .and_then(|cr| {
-                let pos = rustudio_render::scene::xform_of(cd, cr)?.pos;
+                let pos = char_root_pose
+                    .map(|xf| xf.pos)
+                    .or_else(|| rustudio_render::scene::xform_of(cd, cr).map(|xf| xf.pos))?;
                 let speed = s
                     .client
                     .as_ref()
@@ -5578,7 +6076,7 @@ mod parallel_solo_parity_tests {
                     .with_property(
                         "CFrame",
                         rbx_dom_weak::types::CFrame::new(
-                            rbx_dom_weak::types::Vector3::new(508.0, 54.0, 0.0),
+                            rbx_dom_weak::types::Vector3::new(508.0, 60.0, 0.0),
                             rbx_dom_weak::types::CFrame::identity().orientation,
                         ),
                     ),
@@ -5631,6 +6129,8 @@ mod parallel_solo_parity_tests {
                 local root = game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 if root then
                     root.CFrame = CFrame.new(500, 46, 0)
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.AssemblyAngularVelocity = Vector3.zero
                 end
                 "#,
             ),
@@ -5641,7 +6141,18 @@ mod parallel_solo_parity_tests {
             pair.step(&kb);
         }
         // Drop KillBall straight through ClientOnlySensor (at x=488..512, y=40..52) on the Host.
-        assert_eq!(pair.host.run_luau(Side::Server, "workspace.KillBall.Anchored = false"), None);
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local ball = workspace.KillBall
+                ball.CFrame = CFrame.new(508, 54, 0)
+                ball.AssemblyLinearVelocity = Vector3.zero
+                ball.Anchored = false
+                "#,
+            ),
+            None
+        );
         for _ in 0..35 {
             pair.step(&kb);
         }
@@ -6942,6 +7453,51 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// A state turned off with SetStateEnabled (here Jumping) isn't entered by
+    /// the Humanoid itself, only by ChangeState, for a character its client
+    /// simulates and for one the server does.
+    #[test]
+    fn parallel_solo_change_state_enters_a_disabled_state() {
+        for side in [Side::Client, Side::Server] {
+            let mut pair = LocalSoloPair::new(|_| {});
+            pair.wait_character();
+            let kb = PlayKeyboard::unfocused();
+            if side == Side::Server {
+                let own = "game.Players:GetPlayers()[1].Character.HumanoidRootPart:SetNetworkOwner(nil)";
+                assert_eq!(pair.host.run_luau(Side::Server, own), None);
+            }
+            let mut run = |code: &str, steps: usize| {
+                let game = if side == Side::Server { &mut pair.host } else { &mut pair.guest_game };
+                let code = format!(
+                    "local h = game:GetService('Players'):GetPlayers()[1].Character.Humanoid
+                    local y = h.RootPart.Position.Y
+                    {code}"
+                );
+                assert_eq!(game.run_luau(side, &code), None, "{side:?}");
+                for _ in 0..steps {
+                    pair.step(&kb);
+                }
+            };
+            run("", 30);
+            run(r#"
+                _G.y, _G.top, _G.states = y, y, {}
+                h.StateChanged:Connect(function(_, new) table.insert(_G.states, new.Name) end)
+                game:GetService("RunService").Heartbeat:Connect(function() _G.top = math.max(_G.top, h.RootPart.Position.Y) end)
+                h:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+                h.Jump = true
+            "#, 30);
+            run(r#"
+                assert(_G.top - _G.y < 0.5, "Jump rose " .. _G.top - _G.y)
+                h:ChangeState(Enum.HumanoidStateType.Jumping)
+            "#, 60);
+            run(r#"
+                local states = table.concat(_G.states, " ")
+                assert(states:find("Jumping Freefall"), "states: " .. states)
+                assert(_G.top - _G.y > 4.5, "ChangeState rose " .. _G.top - _G.y)
+            "#, 0);
+        }
+    }
+
     /// Regression test: repeated guest read-modify-write property assignments
     /// (`hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, -100)`)
     /// executed faster than host updates arrive must assign modified axes idempotently
@@ -7144,6 +7700,32 @@ mod parallel_solo_parity_tests {
         }
         assert!(measured > 50);
         assert_eq!(freezes, 0, "sub-60 Hz host must not freeze between ticks");
+    }
+
+    #[test]
+    fn host_clock_saturates_on_slow_steps_and_recovers() {
+        for local in [true, false] {
+            let origin = Instant::now();
+            let mut clock = HostClockSync::new_at(origin, local);
+            let mut t = 0.0;
+            let mut last = f64::NEG_INFINITY;
+            for step in [0.100, 0.119, 1.0 / 60.0] {
+                for _ in 0..120 {
+                    t += step;
+                    let now = origin + Duration::from_secs_f64(t);
+                    clock.observe(t, step, now);
+                    let rendered = clock.render_time(now).unwrap();
+                    assert!(rendered.is_finite() && rendered >= last);
+                    assert!((clock.min_delay_s..=HostClockSync::SLOW_HOST_MAX_DELAY_S)
+                        .contains(&clock.interp_delay_s));
+                    last = rendered;
+                }
+                if step > HostClockSync::MAX_DELAY_S {
+                    assert!((clock.interp_delay_s - HostClockSync::SLOW_HOST_MAX_DELAY_S).abs() < 1e-6);
+                }
+            }
+            assert!(clock.interp_delay_s < HostClockSync::MAX_DELAY_S);
+        }
     }
 
     #[test]
@@ -7948,8 +8530,15 @@ mod parallel_solo_parity_tests {
                 local hum = char:FindFirstChildOfClass("Humanoid")
                 local root = char:FindFirstChild("HumanoidRootPart")
                 hum.WalkSpeed = 0
+                hum.AutoRotate = false
                 local att = Instance.new("Attachment")
                 att.Parent = root
+                local align = Instance.new("AlignOrientation")
+                align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+                align.Attachment0 = att
+                align.RigidityEnabled = true
+                align.CFrame = CFrame.identity
+                align.Parent = root
                 local lv = Instance.new("LinearVelocity")
                 lv.Attachment0 = att
                 lv.RelativeTo = Enum.ActuatorRelativeTo.World
@@ -8041,6 +8630,369 @@ mod parallel_solo_parity_tests {
             ),
             None
         );
+    }
+
+    /// Regression test for the real desktop `PlayWorker` + `LocalClientWorker`
+    /// pipelined async physics path (`step_play_with_pre_physics(..., true,
+    /// publish_local_peers)`): because host physics is 1-frame pipelined
+    /// (`PendingPlayFrame`) AND guest/host run asynchronously (2+ ticks RTT),
+    /// a `b7 Zombies`-style `PreSimulation` `LinearVelocity` pmove controller
+    /// must still stop and reverse at full rate (not 2-3x diluted "on ice"),
+    /// and `PostSimulation` must see that frame's `PlaneVelocity` write.
+    #[test]
+    fn parallel_solo_pipelined_host_pmove_friction_and_reversal_not_slidey() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        pair.guest_game.fixed_dt = None;
+        pair.host.fixed_dt = None;
+        let kb = PlayKeyboard::unfocused();
+        let step_pipelined = |pair: &mut LocalSoloPair, host_dt: f32| {
+            let mut peers = std::mem::take(&mut pair.peers);
+            receive_local_peers(&mut pair.host, &mut peers, &mut ());
+            let mut published = false;
+            pair.host.step_play_with_pre_physics(
+                host_dt,
+                &mut (),
+                &kb,
+                true,
+                |game, host| {
+                    publish_local_peers(game, &mut peers, host);
+                    published = true;
+                },
+            );
+            if !published {
+                publish_local_peers(&mut pair.host, &mut peers, &mut ());
+            }
+            pair.peers = peers;
+        };
+
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 0
+                hum.AutoRotate = false
+                local att = Instance.new("Attachment")
+                att.Parent = root
+                local align = Instance.new("AlignOrientation")
+                align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+                align.Attachment0 = att
+                align.RigidityEnabled = true
+                align.CFrame = CFrame.identity
+                align.Parent = root
+                local lv = Instance.new("LinearVelocity")
+                lv.Attachment0 = att
+                lv.RelativeTo = Enum.ActuatorRelativeTo.World
+                lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+                lv.PrimaryTangentAxis = Vector3.xAxis
+                lv.SecondaryTangentAxis = Vector3.zAxis
+                lv.ForceLimitsEnabled = false
+                lv.PlaneVelocity = Vector2.zero
+                lv.Parent = root
+
+                -- Exact b7 Zombies MoveConfig / Pmove tuning (U = 0.08 studs/unit).
+                local U = 0.08
+                local FRICTION = 5.5
+                local STOPSPEED = 100
+                local ACCEL = 9.0
+                local SPRINT = 190 * 1.5 -- 285 u/s = 22.8 studs/s
+                local WALK = 190         -- 15.2 studs/s
+
+                _G.mode = "sprint"
+                _G.last_wrote = 0
+                _G.echo_ok = 0
+                _G.echo_n = 0
+
+                RunService.PreSimulation:Connect(function(dt)
+                    dt = math.min(dt, 1 / 20)
+                    local v = Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z) / U
+                    local speed = v.Magnitude
+                    if speed >= 1e-3 then
+                        local control = math.max(speed, STOPSPEED)
+                        local ns = math.max(speed - control * FRICTION * dt, 0)
+                        v = v * (ns / speed)
+                    else
+                        v = Vector3.zero
+                    end
+                    local wishdir, wishspeed = Vector3.zero, 0
+                    if _G.mode == "sprint" then
+                        wishdir, wishspeed = Vector3.xAxis, SPRINT
+                    elseif _G.mode == "reverse" then
+                        wishdir, wishspeed = -Vector3.xAxis, WALK
+                    end
+                    if wishspeed > 0 then
+                        local cur = v:Dot(wishdir)
+                        local add = wishspeed - cur
+                        if add > 0 then
+                            v += wishdir * math.min(ACCEL * dt * wishspeed, add)
+                        end
+                    end
+                    _G.last_wrote = v.X * U
+                    lv.PlaneVelocity = Vector2.new(v.X * U, v.Z * U)
+                end)
+
+                RunService.PostSimulation:Connect(function()
+                    _G.echo_n += 1
+                    if math.abs(root.AssemblyLinearVelocity.X - _G.last_wrote) < 0.5 then
+                        _G.echo_ok += 1
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+
+        let dt = 1.0 / 60.0;
+        // Phase 1: Sprint up to ~22.8 studs/s under pipelined async host.
+        for _ in 0..30 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                .unwrap();
+            step_pipelined(&mut pair, dt);
+        }
+        let vx_sprint = pair
+            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+            .x;
+        assert!(vx_sprint > 20.0, "expected sprint speed near 22.8 studs/s, got {vx_sprint:.2}");
+
+        // Phase 2: Release W and coast. Analytically, from 22.8 studs/s with
+        // friction=5.5 and stopspeed=8.0 studs/s, speed drops to ~2.8 studs/s
+        // by 0.30s (18 ticks) and reaches 0 by 0.40s (24 ticks). With 2-3 tick
+        // pipelined dilution it stayed > 9 studs/s at 0.30s and > 6 studs/s at
+        // 0.40s ("super slidey").
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.mode = 'stop'"), None);
+        for _ in 0..18 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                .unwrap();
+            step_pipelined(&mut pair, dt);
+        }
+        let vx_300ms = pair
+            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+            .x;
+        assert!(
+            vx_300ms < 3.8,
+            "pipelined host pmove friction was diluted at 0.30s (slidey): vx_300ms={vx_300ms:.2}"
+        );
+        for _ in 0..6 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                .unwrap();
+            step_pipelined(&mut pair, dt);
+        }
+        let vx_400ms = pair
+            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+            .x;
+        assert!(
+            vx_400ms < 0.8,
+            "pipelined host pmove friction did not reach stop by 0.40s (slidey): vx_400ms={vx_400ms:.2}"
+        );
+
+        // Phase 3: Re-sprint to +22.8, then immediately reverse to -15.2 for 0.25s (15 ticks).
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.mode = 'sprint'"), None);
+        for _ in 0..30 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                .unwrap();
+            step_pipelined(&mut pair, dt);
+        }
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.mode = 'reverse'"), None);
+        for _ in 0..15 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                .unwrap();
+            step_pipelined(&mut pair, dt);
+        }
+        let vx_rev = pair
+            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+            .x;
+        assert!(
+            vx_rev < -10.0,
+            "pipelined host pmove direction reversal was sluggish/slidey: vx_rev={vx_rev:.2}"
+        );
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "assert(_G.echo_n >= 40 and _G.echo_ok >= _G.echo_n - 4, string.format('PostSimulation echo %d/%d', _G.echo_ok, _G.echo_n))",
+            ),
+            None
+        );
+    }
+
+    /// Against a blocking wall under pipelined async host, the guest
+    /// `LinearVelocityDrive` overlay must respect the host's wall block (not
+    /// bounce backward or hallucinate forward speed) and allow immediate reversal.
+    #[test]
+    fn parallel_solo_pipelined_host_pmove_wall_block_respected() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("BlockWall")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(4.0, 20.0, 40.0)))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(10.0, 10.0, 0.0),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        )),
+                    ),
+            );
+        });
+        pair.wait_character();
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                "workspace.BlockWall.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0, 0, 100, 100)",
+            ),
+            None
+        );
+        pair.guest_game.fixed_dt = None;
+        pair.host.fixed_dt = None;
+        let kb = PlayKeyboard::unfocused();
+        let step_pipelined = |pair: &mut LocalSoloPair, host_dt: f32| {
+            let mut peers = std::mem::take(&mut pair.peers);
+            receive_local_peers(&mut pair.host, &mut peers, &mut ());
+            let mut published = false;
+            pair.host.step_play_with_pre_physics(
+                host_dt,
+                &mut (),
+                &kb,
+                true,
+                |game, host| {
+                    publish_local_peers(game, &mut peers, host);
+                    published = true;
+                },
+            );
+            if !published {
+                publish_local_peers(&mut pair.host, &mut peers, &mut ());
+            }
+            pair.peers = peers;
+        };
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local RunService = game:GetService("RunService")
+                local char = game.Players.LocalPlayer.Character
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local root = char:FindFirstChild("HumanoidRootPart")
+                hum.WalkSpeed = 0
+                hum.AutoRotate = false
+                local att = Instance.new("Attachment")
+                att.Parent = root
+                local align = Instance.new("AlignOrientation")
+                align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+                align.Attachment0 = att
+                align.RigidityEnabled = true
+                align.CFrame = CFrame.identity
+                align.Parent = root
+                local lv = Instance.new("LinearVelocity")
+                lv.Attachment0 = att
+                lv.RelativeTo = Enum.ActuatorRelativeTo.World
+                lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+                lv.PrimaryTangentAxis = Vector3.xAxis
+                lv.SecondaryTangentAxis = Vector3.zAxis
+                lv.ForceLimitsEnabled = false
+                lv.Parent = root
+
+                _G.dir = 1
+                _G.min_read_x = 0
+                RunService.PreSimulation:Connect(function(dt)
+                    dt = math.min(dt, 1 / 20)
+                    local vx = root.AssemblyLinearVelocity.X
+                    if _G.dir > 0 and vx < _G.min_read_x then
+                        _G.min_read_x = vx
+                    end
+                    local speed = math.abs(vx)
+                    if speed > 1e-3 then
+                        local drop = math.max(speed, 8.0) * 5.5 * dt
+                        vx = vx * (math.max(speed - drop, 0) / speed)
+                    else
+                        vx = 0
+                    end
+                    local wish = _G.dir * 20.0
+                    local add = math.abs(wish) - vx * _G.dir
+                    if add > 0 then
+                        vx += _G.dir * math.min(9.0 * dt * math.abs(wish), add)
+                    end
+                    lv.PlaneVelocity = Vector2.new(vx, 0)
+                end)
+                "#,
+            ),
+            None
+        );
+
+        let dt = 1.0 / 60.0;
+        // Run into the wall at X = 10 (near face X = 8).
+        for _ in 0..45 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                .unwrap();
+            step_pipelined(&mut pair, dt);
+        }
+        let x_wall = pair.host_root_pos().x;
+        let vx_wall = pair
+            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+            .x;
+        assert!(x_wall > 5.5 && x_wall < 8.5, "character should stop at wall near X=8, got X={x_wall:.2}");
+        assert!(vx_wall.abs() < 4.0, "expected small wall-contact velocity, got vx={vx_wall:.2}");
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "assert(_G.min_read_x > -4.0, 'overlay bounced backwards into negative vx: ' .. tostring(_G.min_read_x))",
+            ),
+            None
+        );
+
+        // Reverse away from the wall (-X): must immediately accelerate away.
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.dir = -1"), None);
+        for _ in 0..15 {
+            pair.guest
+                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                .unwrap();
+            step_pipelined(&mut pair, dt);
+        }
+        let vx_away = pair
+            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+            .x;
+        assert!(vx_away < -12.0, "expected crisp reversal away from wall, got vx={vx_away:.2}");
+    }
+
+    #[test]
+    fn linear_velocity_drive_apply_handles_open_ground_wall_and_knockback() {
+        let plane = |vx: f32, vz: f32| LinearVelocityDrive {
+            axes: [Vec3::X, Vec3::Z, Vec3::ZERO],
+            n: 2,
+            target: Vec3::new(vx, 0.0, vz),
+        };
+        // Open ground: preserves vertical Y and adopts latest horizontal target.
+        let base = plane(24.0, 0.0);
+        let next = plane(18.0, 0.0);
+        let eff = next.apply(Vec3::new(24.0, -5.0, 0.0), Some(&base));
+        assert!((eff - Vec3::new(18.0, -5.0, 0.0)).length() < 1e-4, "got {eff:?}");
+
+        // Wall blocking +X while sliding along +Z: clamps +X to 0, keeps Z friction/accel.
+        let diag_base = plane(17.0, 17.0);
+        let diag_next = plane(12.0, 14.0);
+        let wall_eff = diag_next.apply(Vec3::new(0.0, 0.0, 17.0), Some(&diag_base));
+        assert!((wall_eff - Vec3::new(0.0, 0.0, 14.0)).length() < 1e-4, "got {wall_eff:?}");
+
+        // Reversing away from +X wall (-X) is NOT clamped.
+        let back = plane(-6.0, 0.0);
+        let back_eff = back.apply(Vec3::new(0.0, 0.0, 0.0), Some(&base));
+        assert!((back_eff - Vec3::new(-6.0, 0.0, 0.0)).length() < 1e-4, "got {back_eff:?}");
+
+        // External knockback (+30 X while standing at 0) is preserved.
+        let idle = plane(0.0, 0.0);
+        let kb_eff = idle.apply(Vec3::new(30.0, 4.0, 0.0), Some(&idle));
+        assert!((kb_eff - Vec3::new(30.0, 4.0, 0.0)).length() < 1e-4, "got {kb_eff:?}");
     }
 
     /// P1: Local player's own HumanoidRootPart must reflect the very first host

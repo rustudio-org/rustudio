@@ -363,6 +363,45 @@ impl Camera {
         }
     }
 
+    /// Snaps camera yaw and/or pitch onto the next `step_deg` multiple in the
+    /// requested direction (`yaw_dir`: +1 right / -1 left; `pitch_dir`: +1 down
+    /// / -1 up, respecting `prefs.invert_y`) without scaling by mouse
+    /// sensitivity or translating `pos` in Fly mode.
+    pub fn snap_rotate(&mut self, yaw_dir: i8, pitch_dir: i8, step_deg: f32, prefs: &CameraPrefs) {
+        if (yaw_dir == 0 && pitch_dir == 0) || !step_deg.is_finite() || step_deg <= 0.0 {
+            return;
+        }
+        fn next_snapped_rad(rad: f32, dir: i8, step_deg: f32) -> f32 {
+            let deg = rad.to_degrees();
+            let eps = (step_deg * 1e-3).max(1e-3);
+            let snapped_deg = if dir > 0 {
+                ((deg + eps) / step_deg).floor() * step_deg + step_deg
+            } else {
+                ((deg - eps) / step_deg).ceil() * step_deg - step_deg
+            };
+            snapped_deg.to_radians()
+        }
+        self.sync_d();
+        self.basis = None;
+        let dist = (self.focus_d - self.pos_d).length().max(1.0);
+        if yaw_dir != 0 {
+            // Turning right (+1) decreases yaw; turning left (-1) increases yaw.
+            let raw_yaw = next_snapped_rad(self.yaw, -yaw_dir, step_deg);
+            self.yaw = (raw_yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+        }
+        if pitch_dir != 0 {
+            // Tilting down (+1) decreases pitch (unless invert_y flips it).
+            let pitch_sign = if prefs.invert_y { pitch_dir } else { -pitch_dir };
+            self.pitch = next_snapped_rad(self.pitch, pitch_sign, step_deg).clamp(-1.55, 1.55);
+        }
+        let fwd = self.forward().as_dvec3();
+        match self.mode {
+            CameraMode::Fly => self.set_focus_d(self.pos_d + fwd * dist),
+            CameraMode::Orbit => self.set_pos_d(self.focus_d - fwd * dist),
+        }
+    }
+
     pub fn orbit(&mut self, dx: f32, dy: f32, prefs: &CameraPrefs) {
         let mode = self.mode;
         self.mode = CameraMode::Orbit;
@@ -768,6 +807,46 @@ mod view_selector_tests {
         cam.orbit_wheel(-1.0, false, &prefs);
         assert!((cam.focus - center).length() < 1e-4);
         assert!(cam.focus_distance() > near);
+    }
+
+    #[test]
+    fn snap_rotate_snaps_exact_degrees_and_ignores_sensitivity() {
+        let prefs = CameraPrefs {
+            look_sensitivity: 0.2,
+            invert_y: false,
+            ..CameraPrefs::default()
+        };
+        let mut cam = Camera::default();
+        cam.yaw = 0.0;
+        cam.pitch = (-25.0_f32).to_radians();
+        cam.sync_d();
+        let start_pos = cam.pos;
+
+        // Turning right snaps 0° -> -15° -> -30° regardless of mouse sensitivity.
+        cam.snap_rotate(1, 0, 15.0, &prefs);
+        assert_eq!(cam.pos, start_pos);
+        assert!((cam.yaw.to_degrees() + 15.0).abs() < 1e-3, "got {}", cam.yaw.to_degrees());
+        cam.snap_rotate(1, 0, 15.0, &prefs);
+        assert!((cam.yaw.to_degrees() + 30.0).abs() < 1e-3, "got {}", cam.yaw.to_degrees());
+
+        // Turning left snaps -30° -> -15° -> 0°.
+        cam.snap_rotate(-1, 0, 15.0, &prefs);
+        assert!((cam.yaw.to_degrees() + 15.0).abs() < 1e-3, "got {}", cam.yaw.to_degrees());
+        cam.snap_rotate(-1, 0, 15.0, &prefs);
+        assert!(cam.yaw.to_degrees().abs() < 1e-3, "got {}", cam.yaw.to_degrees());
+
+        // Pitching up from -25° snaps cleanly onto the 15° grid: -15° -> 0° -> +15°.
+        cam.snap_rotate(0, -1, 15.0, &prefs);
+        assert!((cam.pitch.to_degrees() + 15.0).abs() < 1e-3, "got {}", cam.pitch.to_degrees());
+        cam.snap_rotate(0, -1, 15.0, &prefs);
+        assert!(cam.pitch.to_degrees().abs() < 1e-3, "got {}", cam.pitch.to_degrees());
+        cam.snap_rotate(0, -1, 15.0, &prefs);
+        assert!((cam.pitch.to_degrees() - 15.0).abs() < 1e-3, "got {}", cam.pitch.to_degrees());
+
+        // invert_y flips vertical snap direction.
+        let inv = CameraPrefs { invert_y: true, ..prefs };
+        cam.snap_rotate(0, -1, 15.0, &inv);
+        assert!(cam.pitch.to_degrees().abs() < 1e-3, "got {}", cam.pitch.to_degrees());
     }
 
     #[test]

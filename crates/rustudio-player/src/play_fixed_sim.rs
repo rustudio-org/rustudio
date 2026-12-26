@@ -234,10 +234,11 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.physics.clear_client_movers();
                 }
-                for &(idx, _) in &hum_outs {
-                    self.swap_client(idx);
+                for (idx, out) in &mut hum_outs {
+                    self.swap_client(*idx);
                     if let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
-                        self.hum_client_writes(model);
+                        let seq = self.hum_client_writes(model);
+                        out.control_seq = out.control_seq.max(seq);
                     }
                 }
                 for &(idx, _) in &hum_outs {

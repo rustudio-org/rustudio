@@ -284,6 +284,26 @@ fn publish_with_cancel(
     Ok(result)
 }
 
+/// Resolve one reviewed input on the detached Auto Setup snapshot only.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn publish_setup_dependency<'a>(
+    api: &CloudApi,
+    row: &'a LocalAsset,
+    group: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<local_assets::ResolvedAsset<'a>, String> {
+    let result = publish_with_cancel(api, row, group, None, None, None, Some(cancel))?;
+    Ok(local_assets::ResolvedAsset {
+        asset: row,
+        id: result.target.ok_or_else(|| format!(
+            "Roblox created asset {} but its contents could not be verified. Check Creator Dashboard before retrying.",
+            result.asset_id
+        ))?,
+        uploaded_initial_size: result.uploaded_initial_size,
+        original_mesh_extent: result.original_mesh_extent,
+    })
+}
+
 /// First-fit decreasing bin packing of static single-LOD meshes into GLB packs
 /// that stay comfortably under Roblox's scene triangle, mesh count, extent, and
 /// single-part upload size limits.

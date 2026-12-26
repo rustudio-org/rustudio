@@ -753,6 +753,9 @@ pub fn show(ctx: &egui::Context) {
 
     let frame_nr = ctx.cumulative_frame_nr();
     let Some(snap) = active_snapshot(ctx, 0) else {
+        // Inline controls reuse the same ID and range when reopened. A Copy
+        // dismissal only belongs to the previous focus session.
+        st.dismissed_selection = None;
         st.force_open_widget = None;
         st.force_anchor = None;
         clear_menu_rect(ctx);
@@ -1231,6 +1234,21 @@ mod tests {
             ctx.memory(|m| m.has_focus(edit_id)),
             "tapping Copy must keep TextEdit focused"
         );
+
+        // Closing and reopening a property reuses its widget ID and selects
+        // exactly the same range. Copy should dismiss only the original menu.
+        ctx.memory_mut(|m| m.surrender_focus(edit_id));
+        ctx.run_ui(screen_raw(vec![], 0.3), |ui| show(ui.ctx())).textures_delta.clear();
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        let mut reopened = egui::text_edit::TextEditState::default();
+        reopened.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(text.chars().count()),
+        )));
+        reopened.store(&ctx, edit_id);
+        let _ = run_frame(&ctx, screen_raw(vec![], 0.4), &mut text, &mut ctrl, &mut ts, t0 + Duration::from_millis(300));
+        assert!(ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(TOUCH_TEXT_MENU_RECT_KEY))).is_some(),
+            "reselecting the same value after Copy should reopen the menu");
     }
 
     #[test]

@@ -176,7 +176,96 @@ pub fn to_json(lua: &Lua, v: &Value, depth: usize, seen: &mut Vec<*const std::ff
     }
 }
 
+/// Bind a yielding command to the same VM even after switching views.
+#[derive(Clone, Copy)]
+pub enum CommandTarget {
+    Server,
+    Client(u64),
+}
+
 impl crate::game::Game {
+    pub fn command_target(&self) -> Option<CommandTarget> {
+        let s = self.play.as_ref()?;
+        let client = if s.multi_window {
+            s.inspected_client.or(s.focused_client)
+        } else {
+            (s.showing == Side::Client).then_some(s.viewed_client)
+        };
+        Some(match client {
+            Some(i) => {
+                let id = if s.multi_window {
+                    s.client_windows.get(i).map(|w| w.client_id)
+                } else {
+                    None
+                }
+                .or_else(|| s.client_ids.get(i).copied())
+                .unwrap_or((i + 1) as u64);
+                CommandTarget::Client(id)
+            }
+            None => CommandTarget::Server,
+        })
+    }
+
+    /// Run or poll in the target client, never in the worker's current slot.
+    fn with_command_target<T: Send + 'static>(
+        &mut self, target: CommandTarget,
+        f: impl FnOnce(&Lua) -> T + Send + 'static,
+    ) -> Option<T> {
+        if let CommandTarget::Client(id) = target {
+            if self.local_client_in_front().is_some() {
+                return self
+                    .on_local_client(id, move |game| {
+                        game.with_side(Side::Client, |rt, _, _| {
+                            let value = f(&rt.lua);
+                            rt.dispatch();
+                            value
+                        })
+                    })
+                    .flatten();
+            }
+        }
+        if self.play_thread.is_some() {
+            return self.on_play_worker(move |game| game.with_command_target(target, f)).flatten();
+        }
+        let slot = match target {
+            CommandTarget::Server => None,
+            CommandTarget::Client(id) => {
+                let s = self.play.as_ref()?;
+                let idx = s.client_ids.iter().position(|&cid| cid == id).or_else(|| {
+                    (s.client_ids.is_empty() && id == 1 && s.client.is_some()).then_some(0)
+                })?;
+                Some(idx)
+            }
+        };
+        self.server_front();
+        let side = if let Some(idx) = slot {
+            self.swap_client(idx);
+            Side::Client
+        } else {
+            Side::Server
+        };
+        let result = self.with_side(side, |rt, _, _| {
+            let value = f(&rt.lua);
+            rt.dispatch();
+            value
+        });
+        self.shown_front();
+        result
+    }
+
+    pub fn command_start(&mut self, target: CommandTarget, code: &str, id: u64) -> Result<(), String> {
+        let code = code.to_owned();
+        self.with_command_target(target, move |lua| {
+            start(lua, &code, id, rustudio_engine::runtime::security::COMMAND)
+        }).unwrap_or_else(|| Err("Play target is no longer available".into()))
+    }
+
+    pub fn command_poll(&mut self, target: CommandTarget, id: u64) -> Option<J> {
+        self.with_command_target(target, move |lua| poll(lua, id)).unwrap_or_else(|| {
+            Some(json!({"ok": false, "error": "Play target closed before the command finished"}))
+        })
+    }
+
     /// [`start`] on a Play side (the worker's game when Play is threaded; the
     /// client in front, on its own thread, when it has one).
     pub fn mcp_eval_start(&mut self, side: Side, code: &str, id: u64) -> Result<(), String> {

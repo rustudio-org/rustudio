@@ -9,6 +9,12 @@ use rustudio_core::time::{Duration, Instant};
 use super::*;
 use rustudio_core::mech;
 
+/// Scroll offsets are relative to the aligned text origin. Centered and
+/// right/bottom-aligned text can start before the visible area.
+fn text_scroll_bounds(start: f32, end: f32, view: f32) -> std::ops::RangeInclusive<f32> {
+    start.min(0.0)..=(end - view).max(0.0)
+}
+
 fn safe_font_size(size: f32) -> f32 {
     if size.is_finite() {
         size.clamp(mech::GUI_MIN_FONT_SIZE, 2048.0)
@@ -6625,7 +6631,8 @@ impl Walk<'_, '_> {
         let wrapped = boolp(d, r, "TextWrapped", false);
         let line_height = num(d, r, "LineHeight", 1.0);
         // TextTruncate: None 0, AtEnd 1, SplitWord 2.
-        let trunc_mode = enum_u32(eff_prop(d, r, "TextTruncate")).unwrap_or(0);
+        // The caret must be able to reach past a display-only ellipsis.
+        let trunc_mode = if focused { 0 } else { enum_u32(eff_prop(d, r, "TextTruncate")).unwrap_or(0) };
         let truncate = trunc_mode != 0;
         // TextXAlignment: Left 0, Right 1, Center 2. TextYAlignment: Top 0, Center 1, Bottom 2.
         let xa = enum_u32(eff_prop(d, r, "TextXAlignment")).unwrap_or(2);
@@ -6866,7 +6873,7 @@ impl Walk<'_, '_> {
                 }
                 (Arc::new(runs), Arc::new(run_fonts))
             };
-            let build = |size: f32, wrap: bool| -> LayoutJob {
+            let build = |size: f32, wrap: bool, truncate: bool| -> LayoutJob {
                 let mut job = LayoutJob::default();
                 for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(run_fonts.iter()) {
                     let mut rs = run.size.map(|s| device_text_size(s * ui_scale * legacy_scale, 1.0, ppp)).unwrap_or(size);
@@ -6953,6 +6960,7 @@ impl Walk<'_, '_> {
             let has_newline = runs.iter().any(|run| run.text.contains('\n'));
             let mut fitted = Some(size);
             let mut fit_bracket: Option<FitBracket> = None;
+            let mut truncate = truncate;
             if scaled {
                 // Roblox TextScaled picks whole-number logical font sizes.
                 let max = match tsc_bounds {
@@ -6966,7 +6974,7 @@ impl Walk<'_, '_> {
                 } else {
                     max
                 };
-                match self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build) {
+                match self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, |size, wrap| build(size, wrap, false)) {
                     Some((f, br)) => {
                         fitted = Some(f);
                         fit_bracket = br;
@@ -6977,6 +6985,12 @@ impl Walk<'_, '_> {
                 }
                 if let Some(fitted) = fitted {
                     let least = tsc_bounds.map_or(fitted, |(lo, _)| fitted.max(lo)).floor().max(1.0);
+                    // The size is picked from the whole text, so TextTruncate
+                    // has nothing to cut unless a UITextSizeConstraint's
+                    // MinTextSize keeps the text too big for its box. Without
+                    // one, Studio 0.751 gives the same TextBounds whatever
+                    // TextTruncate is.
+                    truncate &= least > fitted;
                     size = device_text_size(least, 1.0, ppp);
                     #[cfg(target_arch = "wasm32")]
                     if rustudio_core::rustudio_settings::mobile_ui() {
@@ -7005,20 +7019,20 @@ impl Walk<'_, '_> {
             } else {
                 let _p = rustudio_core::bench::scope("gui_text_layout");
                 if scaled && simple {
-                    self.gui.text_fit.layout(ctx, build(size, false)).and_then(|single| {
+                    self.gui.text_fit.layout(ctx, build(size, false, truncate)).and_then(|single| {
                         if single.size().x + 1.0 <= rect.width().max(1.0) {
                             Some(single)
                         } else {
-                            self.gui.text_fit.layout(ctx, build(size, true))
+                            self.gui.text_fit.layout(ctx, build(size, true, truncate))
                         }
                     })
                 } else if trunc_mode == 1 && !wrapped && !scaled && !rich && !has_newline {
-                    self.at_end_galley(build(size, false), rect.width(), ppp).map(|(g, w)| {
+                    self.at_end_galley(build(size, false, truncate), rect.width(), ppp).map(|(g, w)| {
                         at_end_width = w;
                         g
                     })
                 } else {
-                    self.gui.text_fit.layout(ctx, build(size, wrapped || scaled))
+                    self.gui.text_fit.layout(ctx, build(size, wrapped || scaled, truncate))
                 }
             };
             let mut fresh_galley = galley.is_some();
@@ -7052,7 +7066,7 @@ impl Walk<'_, '_> {
                 };
                 size = fallback_size;
                 let _p = rustudio_core::bench::scope("gui_text_layout");
-                galley = Some(self.gui.text_fit.layout_now(ctx, build(fallback_size, wrapped || scaled)));
+                galley = Some(self.gui.text_fit.layout_now(ctx, build(fallback_size, wrapped || scaled, truncate)));
                 if fitted.is_some() {
                     fresh_galley = true;
                 }
@@ -7184,8 +7198,12 @@ impl Walk<'_, '_> {
                 } else if caret_rel_x - sx < 0.0 {
                     sx = caret_rel_x;
                 }
-                let max_scroll = ((x + galley.rect.right()) - rect.left() - (view_w - margin)).max(0.0);
-                sx = sx.clamp(0.0, max_scroll);
+                let bounds = text_scroll_bounds(
+                    x + galley.rect.left() - rect.left(),
+                    x + galley.rect.right() - rect.left(),
+                    view_w - margin,
+                );
+                sx = sx.clamp(*bounds.start(), *bounds.end());
                 self.gui.tb_scroll.insert(r, sx);
                 scroll_x = sx;
             } else {
@@ -7212,8 +7230,9 @@ impl Walk<'_, '_> {
                 } else if caret_top - sy < 0.0 {
                     sy = caret_top;
                 }
-                let max_sy = (content_h - view_h).max(0.0);
-                sy = sy.clamp(0.0, max_sy);
+                let top = y - rect.top();
+                let bounds = text_scroll_bounds(top, top + content_h, view_h);
+                sy = sy.clamp(*bounds.start(), *bounds.end());
                 self.gui.tb_scroll_y.insert(r, sy);
                 scroll_y = sy;
             } else {
@@ -7962,6 +7981,18 @@ pub(super) fn list_lines(sizes: &[egui::Vec2], vertical: bool, wraps: bool, room
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn textbox_scroll_reaches_both_ends_for_every_alignment() {
+        let view = 50.0;
+        let content = 130.0;
+        for start in [0.0, -40.0, -80.0] {
+            let end = start + content;
+            let bounds = super::text_scroll_bounds(start, end, view);
+            assert_eq!(start - bounds.start(), 0.0);
+            assert_eq!(end - bounds.end(), view);
+        }
+    }
+
     #[test]
     fn font_sizes_are_valid_after_scaling() {
         for size in [0.0, f32::NAN, f32::INFINITY, f32::from_bits(1)] {
@@ -11334,6 +11365,80 @@ mod layout_tests {
             );
         });
         out.textures_delta.clear();
+    }
+
+    /// As in Studio 0.751, TextScaled picks the same size whatever TextTruncate
+    /// is. The text is cut only when a UITextSizeConstraint's MinTextSize keeps
+    /// it too big for its box.
+    #[test]
+    fn text_scaled_fits_the_whole_text_before_truncating() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let rich = r#"AB <font size="8">one two three four five six seven</font>"#;
+        let cases = [
+            ("SAMPLE HEADING", (150, 30), false),
+            ("SAMPLE HEADING", (80, 30), false),
+            ("This is a longer sample sentence that has to wrap onto more than one line", (150, 60), false),
+            ("one\ntwo two two two two\nthree", (120, 60), false),
+            (rich, (60, 60), true),
+        ];
+        let mut label = |text: &str, (w, h): (i32, i32), rich: bool, truncate: u32, min: Option<i32>| {
+            let l = doc.dom.insert(
+                sg,
+                InstanceBuilder::new("TextLabel")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, w), UDim::new(0.0, h)))
+                    .with_property("TextScaled", true)
+                    .with_property("TextWrapped", true)
+                    .with_property("RichText", rich)
+                    .with_property("TextTruncate", Variant::Enum(Enum::from_u32(truncate)))
+                    .with_property("Text", text),
+            );
+            if let Some(min) = min {
+                doc.dom.insert(l, InstanceBuilder::new("UITextSizeConstraint").with_property("MinTextSize", min));
+            }
+        };
+        for (text, size, rich) in cases {
+            for truncate in 0..3 {
+                label(text, size, rich, truncate, None);
+            }
+        }
+        for truncate in 0..3 {
+            label("SAMPLE HEADING", (150, 30), false, truncate, Some(24));
+        }
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut drawn = Vec::new();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
+            walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+            drawn = walk
+                .items
+                .iter()
+                .filter_map(|it| match &it.shape {
+                    Shape::Text(ts) => {
+                        let size = ts.galley.job.sections[0].format.studio_text_size.expect("studio_text_size");
+                        let shown: String = ts.galley.rows.iter().flat_map(|r| &r.row.glyphs).map(|g| g.chr).collect();
+                        Some((size, ts.galley.rows.len(), shown))
+                    }
+                    _ => None,
+                })
+                .collect();
+        });
+        out.textures_delta.clear();
+        assert_eq!(drawn.len(), cases.len() * 3 + 3);
+        for (same, (text, size, _)) in drawn.chunks(3).zip(cases) {
+            assert_eq!(same[0], same[1], "{text:?} in {size:?}: AtEnd differs from None");
+            assert_eq!(same[0], same[2], "{text:?} in {size:?}: SplitWord differs from None");
+            assert!(!same[0].2.contains('…'), "{text:?} in {size:?} was cut: {same:?}");
+        }
+        let held = &drawn[cases.len() * 3..];
+        assert!(held.iter().all(|(size, ..)| *size == 24.0), "MinTextSize 24 sets the size: {held:?}");
+        assert!(!held[0].2.contains('…') && held[1].2.ends_with('…') && held[2].2.ends_with('…'), "only AtEnd and SplitWord add an ellipsis: {held:?}");
     }
 
     #[test]

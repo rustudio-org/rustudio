@@ -1225,6 +1225,12 @@ pub struct AnimationData {
     pub metadata: Metadata,
     pub events: Events,
     pub instances: BTreeMap<String, InstanceData>,
+    /// Preserved Pose parent hierarchy (`child_joint -> parent_joint`) captured
+    /// when loading a `KeyframeSequence` / `CurveAnimation`, used as fallback
+    /// when exporting without an attached rig so Roblox Client receives nested
+    /// `Pose`s instead of flat tracks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parent_map: BTreeMap<String, String>,
 }
 
 impl AnimationData {
@@ -1249,6 +1255,7 @@ impl AnimationData {
             metadata,
             events: Events::default(),
             instances,
+            parent_map: BTreeMap::new(),
         }
     }
 

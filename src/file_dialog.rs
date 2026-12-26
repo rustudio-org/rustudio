@@ -337,10 +337,31 @@ pub fn download_bytes(filename: &str, bytes: &[u8]) {
         if let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
             anchor.set_href(&url);
             anchor.set_download(filename);
+            let _ = anchor.style().set_property("display", "none");
+            let appended = document
+                .body()
+                .is_some_and(|body| body.append_child(&anchor).is_ok());
             anchor.click();
+            if appended {
+                anchor.remove();
+            }
         }
     }
-    let _ = web_sys::Url::revoke_object_url(&url);
+    // Defer revoking the Blob URL so mobile browsers / WebViews can begin
+    // streaming the download before the URL is invalidated.
+    let revoke_url = url.clone();
+    let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let _ = web_sys::Url::revoke_object_url(&revoke_url);
+    });
+    if window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            60_000,
+        )
+        .is_err()
+    {
+        let _ = web_sys::Url::revoke_object_url(&url);
+    }
 }
 
 #[cfg(test)]

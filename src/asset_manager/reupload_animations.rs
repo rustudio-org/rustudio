@@ -842,6 +842,7 @@ fn reupload_single_with<F>(
     api: &CloudApi,
     job: &UploadJob,
     group_id: Option<u64>,
+    universe_id: Option<u64>,
     cache_to_disk: bool,
     mut download: F,
     mut on_stage: impl FnMut(bool),
@@ -893,6 +894,10 @@ where
         Err(e) => return ItemOutcome::Failed(e.0),
     };
 
+    if let Some(uid) = universe_id.filter(|&u| u > 0) {
+        let _ = api.grant_universe_asset_permissions_report(uid, &[uploaded.asset_id], None);
+    }
+
     if cache_to_disk {
         cache_uploaded_animation_disk(uploaded.asset_id, &rbxm);
     }
@@ -909,6 +914,7 @@ fn run_reupload_batch(
     ep: Endpoints,
     jobs: Vec<UploadJob>,
     group_id: Option<u64>,
+    universe_id: Option<u64>,
     cancel: Arc<AtomicBool>,
     tx: Sender<BatchEvent>,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -940,6 +946,7 @@ fn run_reupload_batch(
                         &api,
                         &job,
                         group_id,
+                        universe_id,
                         true,
                         |id| {
                             // Prefer the authenticated session download (respects private
@@ -1592,6 +1599,14 @@ impl Editor {
             };
 
             let group_id = modal.group_id;
+            let universe_id = self
+                .game
+                .doc
+                .cloud
+                .as_ref()
+                .map(|c| c.universe_id)
+                .filter(|&u| u > 0)
+                .or_else(|| self.live_team_create_ids().map(|(u, _)| u));
             let mut jobs = Vec::new();
             let mut batch_indices = Vec::new();
             for (idx, cand) in modal.candidates.iter_mut().enumerate() {
@@ -1634,6 +1649,7 @@ impl Editor {
                                 Endpoints::default(),
                                 jobs,
                                 group_id,
+                                universe_id,
                                 cancel_c,
                                 tx,
                                 notify,
@@ -1697,6 +1713,15 @@ impl Editor {
                                                 .await
                                             {
                                                 Ok(u) => {
+                                                    if let Some(uid) = universe_id.filter(|&v| v > 0) {
+                                                        let _ = api
+                                                            .grant_universe_asset_permissions_async_report(
+                                                                uid,
+                                                                &[u.asset_id],
+                                                                None,
+                                                            )
+                                                            .await;
+                                                    }
                                                     rustudio_core::studio_vfs::insert_rbx_asset(
                                                         u.asset_id,
                                                         Arc::new(rbxm),
@@ -3415,7 +3440,7 @@ mod tests {
             prior_new_id: None,
             script_only: false,
         };
-        let out = reupload_single_with(&api, &job, Some(99), false, |_| Ok(clip_bytes.clone()), |_| {});
+        let out = reupload_single_with(&api, &job, Some(99), None, false, |_| Ok(clip_bytes.clone()), |_| {});
         assert_eq!(
             out,
             ItemOutcome::Uploaded {
@@ -3434,7 +3459,7 @@ mod tests {
             prior_new_id: None,
             script_only: true,
         };
-        let sound_out = reupload_single_with(&api, &sound_job, Some(99), false, |_| Ok(b"OggSfake".to_vec()), |_| {});
+        let sound_out = reupload_single_with(&api, &sound_job, Some(99), None, false, |_| Ok(b"OggSfake".to_vec()), |_| {});
         assert!(matches!(sound_out, ItemOutcome::Skipped(_)));
         assert_eq!(*uploaded_count.lock().unwrap(), 1);
 
@@ -3446,7 +3471,7 @@ mod tests {
             prior_new_id: Some(777001),
             script_only: false,
         };
-        let reused_out = reupload_single_with(&api, &reused_job, Some(99), false, |_| panic!("should not download"), |_| {});
+        let reused_out = reupload_single_with(&api, &reused_job, Some(99), None, false, |_| panic!("should not download"), |_| {});
         assert_eq!(
             reused_out,
             ItemOutcome::Uploaded {

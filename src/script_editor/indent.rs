@@ -555,6 +555,23 @@ pub fn handle_keys_with_pairs(
     if cfg.rule == Rule::Off && !cfg.spaces && !pairs_cfg.any_enabled() {
         return false;
     }
+    // UIKit can select the preceding character and send Backspace together.
+    // TextEdit applies native commands before key events. If we consume the
+    // key here, it deletes at the old caret and the queued range then selects
+    // the *next* character. Leave that entire batch to the widget.
+    use egui::widgets::text_edit::{RustudioNativeTextCommand, RUSTUDIO_NATIVE_TEXT_CMDS_KEY};
+    let pending_native_edit = ctx.data(|data| {
+        data.get_temp::<Vec<RustudioNativeTextCommand>>(egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY))
+            .is_some_and(|commands| commands.iter().any(|cmd| match cmd {
+                RustudioNativeTextCommand::SetSelection { widget_id_raw, .. }
+                | RustudioNativeTextCommand::ReplaceRange { widget_id_raw, .. } => {
+                    *widget_id_raw == 0 || *widget_id_raw == id.value()
+                }
+            }))
+    });
+    if pending_native_edit {
+        return false;
+    }
     let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return false };
     let Some(range) = state.cursor.char_range() else { return false };
     let mut primary = byte_of(text, range.primary.index.0);
@@ -821,6 +838,47 @@ mod tests {
         assert_eq!(press_enter("function f()\n\tx()\n\tend|", &REL), "function f()\n\tx()\n\tend\n\t|");
         assert_eq!(press_enter("foo(function()\n\tx()\nend)|", &ABS), "foo(function()\n\tx()\nend)\n|");
         assert_eq!(press_enter("repeat\n\tx()\nuntil done|", &ABS), "repeat\n\tx()\nuntil done\n|");
+    }
+
+    #[test]
+    fn ios_backspace_preserves_the_code_after_the_caret() {
+        use egui::widgets::text_edit::{RustudioNativeTextCommand, RUSTUDIO_NATIVE_TEXT_CMDS_KEY};
+
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("ios_script");
+        let mut text = "local module = {}\n-- 😀\nyo hi\nreturn module".to_owned();
+        let prefix = "local module = {}\n-- 😀\n";
+        let caret = prefix.chars().count() + 5;
+        let frame = |text: &mut String, native, events| {
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY), vec![native]));
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                handle_keys(ui.ctx(), id, text, &ABS);
+                ui.add(egui::TextEdit::multiline(text).id(id).code_editor().lock_focus(true));
+            });
+            out.textures_delta.clear();
+            egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap().as_sorted_char_range()
+        };
+        let select = |start_char, end_char| RustudioNativeTextCommand::SetSelection {
+            widget_id_raw: id.value(), start_char, end_char,
+        };
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(&mut text, select(caret, caret), vec![]);
+        // UIKit selects the preceding character and sends deleteBackward in one frame.
+        for end in (caret - 4..=caret).rev() {
+            let range = frame(&mut text, select(end - 1, end), vec![Event::Key {
+                key: Key::Backspace, physical_key: Some(Key::Backspace), pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE,
+            }]);
+            assert_eq!(range.start.0..range.end.0, end - 1..end - 1);
+            assert!(text.ends_with("\nreturn module"));
+        }
+        assert_eq!(text, format!("{prefix}\nreturn module"));
+        let start = prefix.chars().count();
+        let range = frame(&mut text, RustudioNativeTextCommand::ReplaceRange {
+            widget_id_raw: id.value(), start_char: start, end_char: start, text: "local".into(),
+        }, vec![Event::Text(" ".into())]);
+        assert_eq!(text, format!("{prefix}local \nreturn module"));
+        assert_eq!(range.start.0..range.end.0, start + 6..start + 6);
     }
 
     #[test]

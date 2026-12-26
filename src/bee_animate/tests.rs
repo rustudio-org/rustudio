@@ -119,9 +119,14 @@ fn mirror_breakdown_retime_physics_poses_and_luau_export() {
     let baked = bake_physics_to_keyframes(&mut state, &PhysicsBakeConfig::default());
     assert!(baked > 0);
 
-    // Pose library applies cleanly
-    let lib = PoseLibrary::load_with_builtins();
-    assert!(apply_pose_blended(&mut state, &lib.poses[1], 1.0) > 0);
+    // Pose library captures, applies, and resets cleanly
+    let mut lib = PoseLibrary::load_with_builtins();
+    assert_eq!(lib.capture(&state, "SavedTest".into()), 3);
+    assert!(apply_pose_blended(&mut state, &lib.poses[0], 1.0) > 0);
+    assert_eq!(
+        crate::bee_animate::ops::reset_pose_at_playhead(&mut state, false),
+        3
+    );
 
     // Luau ModuleScript export
     let src = generate_luau_modulescript(&state).unwrap();
@@ -187,15 +192,20 @@ fn prop_parenting_and_camera_fx_work() {
         intensity: 1.5,
         frequency: 20.0,
         seed: 1,
+        decay: crate::bee_animate::extras::ShakeDecay::FadeOut,
+        roll: 0.35,
     });
     fx.impacts.push(ImpactEvent {
         tick: 0,
         duration_frames: 2,
         style: ImpactStyle::WhiteFlash,
+        intensity: 0.85,
+        fade_out: true,
+        tint: [255, 214, 92],
     });
     let ec = evaluate_camera_fx(&fx, 80, 30).expect("camera eval");
     assert!(ec.shake.length() > 0.0);
-    assert_eq!(ec.impact.map(|(s, _)| s), Some(ImpactStyle::WhiteFlash));
+    assert_eq!(ec.impact.map(|(s, _, _)| s), Some(ImpactStyle::WhiteFlash));
 }
 
 #[test]
@@ -1714,4 +1724,381 @@ return string.format("%.4f,%.4f,%.4f", p.X, p.Y, p.Z)
         (coords[1] - 0.5).abs() < 1e-2,
         "Animator must drive auto-rigged Model's Motor6D.Transform.Y to 0.5, got {pos_str}"
     );
+}
+
+#[test]
+fn camera_path_uses_eased_time_and_survives_project_edits() {
+    use super::BeeAnimatePlugin;
+    use rustudio_core::doc::Document;
+    use rustudio_render::camera::Camera;
+
+    let mut doc = Document::new_place();
+    let mut bee = BeeAnimatePlugin::default();
+    let fx = &mut bee.extras.camera_fx;
+    fx.enabled = true;
+    fx.lock_viewport = true;
+    for tick in [0, 2400, 4800] {
+        fx.keys.insert(
+            tick,
+            CameraKey {
+                pos: Vec3::X * (tick as f32 / 200.),
+                yaw: 0.,
+                pitch: 0.,
+                fov_deg: 60. + tick as f32 / 120.,
+            },
+        );
+    }
+    assert_eq!(fx.segment(2400), Some((2400, 4800)));
+    assert_eq!(fx.segment(4800), Some((2400, 4800)));
+    let legacy = bee.encode(&doc).unwrap();
+    assert!(!String::from_utf8_lossy(&legacy).contains("path_offsets"));
+    bee.decode(&mut doc, &legacy).unwrap();
+    let fx = &mut bee.extras.camera_fx;
+    assert_eq!(evaluate_camera_fx(fx, 1200, 30).unwrap().pos, Vec3::X * 6.);
+    let offsets = [[0., 8., 0.], [0., 0., -8.]];
+    fx.path_offsets.insert(0, offsets);
+    for (tick, expected) in [
+        (0, Vec3::ZERO),
+        (1200, Vec3::new(6., 3., -3.)),
+        (2400, Vec3::X * 12.),
+        (3600, Vec3::X * 18.),
+    ] {
+        assert_eq!(evaluate_camera_fx(fx, tick, 30).unwrap().pos, expected);
+    }
+    fx.easing.insert(0, [0., 0.]);
+    assert!(!fx.retime(0, 2400));
+    assert!(fx.retime(0, 800));
+    assert_eq!(fx.path_offsets.get(&800), Some(&offsets));
+    assert!(!fx.path_offsets.contains_key(&0));
+    assert!(bee
+        .module_source(&doc)
+        .unwrap()
+        .contains("\"path_offsets\":{\"800\""));
+    let mut loaded = BeeAnimatePlugin::default();
+    let data = bee.encode(&doc).unwrap();
+    loaded.decode(&mut doc, &data).unwrap();
+    loaded.inner.state.playback.playhead = 1600;
+    let mut cam = Camera::default();
+    loaded.step_all(&mut doc, Some(&mut cam));
+    // Halfway in time, ease-in puts the camera one eighth along the cubic.
+    assert_eq!(cam.pos, Vec3::new(1.5, 2.296875, -0.328125));
+    assert_eq!(cam.fov_deg, 62.5);
+    let fx = &mut loaded.extras.camera_fx;
+    fx.remove_key(800);
+    assert!(fx.path_offsets.is_empty());
+    assert!(fx.easing.is_empty());
+    fx.path_offsets.insert(2400, offsets);
+    fx.remove_key(4800);
+    assert!(fx.path_offsets.is_empty());
+    assert!(fx.segment(2400).is_none());
+}
+
+#[test]
+fn camera_graph_midpoint_follows_drag_until_release() {
+    use super::{camera_path::PathEditor, ui::BeeExtrasAction};
+    use egui::{Event, PointerButton, Pos2, RawInput, Vec2};
+    use rustudio_render::camera::Camera;
+
+    let ctx = egui::Context::default();
+    let mut fx = CameraFxState::default();
+    let mut editor = PathEditor::default();
+    let mut cam = Camera::default();
+    for (tick, x) in [(0, 0.), (2400, 10.)] {
+        cam.pos = Vec3::X * x;
+        fx.keys.insert(tick, CameraKey::capture(&cam));
+    }
+    let mut frame = |events| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(290.);
+                editor.graph(
+                    ui,
+                    &mut fx,
+                    (0, 2400),
+                    2400,
+                    &mut BeeExtrasAction::default(),
+                );
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let initial = frame(vec![]);
+    let center = initial
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Circle(c) if c.fill == egui::Color32::from_rgb(76, 192, 255) => {
+                Some(c.center)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let button = |pos: Pos2, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let end = center - Vec2::Y * 25.;
+    frame(vec![Event::PointerMoved(center), button(center, true)]);
+    frame(vec![Event::PointerMoved(end)]);
+    frame(vec![button(end, false), Event::PointerMoved(Pos2::ZERO)]);
+    let pos = evaluate_camera_fx(&fx, 1200, 30).unwrap().pos;
+    assert!((pos - Vec3::new(5., 0., 1.)).length() < 0.001, "{pos:?}");
+}
+
+#[test]
+fn camera_monitor_stays_inside_the_visible_mobile_view() {
+    use egui::{pos2, vec2, Rect};
+    for (screen, view) in [
+        (vec2(375., 812.), Rect::from_min_max(pos2(8., 44.), pos2(367., 410.))),
+        (vec2(812., 375.), Rect::from_min_max(pos2(390., 8.), pos2(768., 354.))),
+    ] {
+        let monitor = super::extras::monitor_rect(Rect::from_min_size(egui::Pos2::ZERO, screen), true, Some(view)).unwrap();
+        assert!(view.contains_rect(monitor));
+        assert!(!monitor.contains(view.center()));
+        assert!((monitor.aspect_ratio() - 16. / 9.).abs() < 0.001);
+    }
+}
+
+#[test]
+fn mobile_rotation_handles_fit_in_the_exposed_scene() {
+    use crate::anim_editor::{state::ToolMode, viewport_dragger::build_gizmo_handles};
+    use egui::{pos2, vec2, Pos2, Rect};
+    use rustudio_render::camera::Camera;
+    let _mode = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(320., 640.));
+    let view = Rect::from_min_max(Pos2::ZERO, pos2(320., 260.));
+    let mut cam = Camera::default();
+    cam.ndc_offset.y = 1. - view.height() / screen.height();
+    let pivot = Xform {
+        pos: cam.pos + cam.forward() * 12.,
+        rot: Mat3::IDENTITY,
+    };
+    let handles = build_gizmo_handles(screen, &cam, &pivot, ToolMode::Rotate);
+    assert_eq!(handles.len(), 3);
+    for (_, points) in handles {
+        assert!(points.into_iter().all(|p| view.shrink(8.).contains(p)));
+    }
+}
+
+#[test]
+fn camera_retime_past_last_key_and_decode_clean_trailing_curve_data() {
+    use super::BeeAnimatePlugin;
+    use rustudio_core::doc::Document;
+
+    let mut fx = CameraFxState::default();
+    for tick in [0, 1200, 2400] {
+        fx.keys.insert(
+            tick,
+            CameraKey {
+                pos: Vec3::X * (tick as f32 / 100.),
+                yaw: 0.,
+                pitch: 0.,
+                fov_deg: 70.,
+            },
+        );
+    }
+    let offsets = [[0., 2., 0.], [0., 2., 0.]];
+    fx.path_offsets.insert(0, offsets);
+    fx.easing.insert(0, [0.2, 0.8]);
+    fx.path_offsets.insert(1200, [[1., 0., 0.], [1., 0., 0.]]);
+    fx.easing.insert(1200, [0.1, 0.9]);
+
+    // Retiming key 0 past the last key (2400 -> 3600) must drop its path_offsets and easing.
+    assert!(fx.retime(0, 3600));
+    assert!(!fx.path_offsets.contains_key(&0));
+    assert!(!fx.easing.contains_key(&0));
+    assert!(!fx.path_offsets.contains_key(&3600));
+    assert!(!fx.easing.contains_key(&3600));
+    assert!(fx.path_offsets.contains_key(&1200));
+    assert!(fx.easing.contains_key(&1200));
+
+    // Removing the last keys must also drop easing and path_offsets on the new last key.
+    fx.remove_key(3600);
+    fx.remove_key(2400);
+    assert!(fx.path_offsets.is_empty());
+    assert!(fx.easing.is_empty());
+
+    // Project decode rejects path_offsets on the last key and non-finite or orphaned easing.
+    let mut doc = Document::new_place();
+    let mut bee = BeeAnimatePlugin::default();
+    bee.extras.camera_fx.keys.insert(
+        0,
+        CameraKey {
+            pos: Vec3::ZERO,
+            yaw: 0.,
+            pitch: 0.,
+            fov_deg: 70.,
+        },
+    );
+    bee.extras.camera_fx.keys.insert(
+        2400,
+        CameraKey {
+            pos: Vec3::X * 10.,
+            yaw: 0.,
+            pitch: 0.,
+            fov_deg: 70.,
+        },
+    );
+    bee.extras.camera_fx.path_offsets.insert(2400, offsets);
+    let bad_last_offset = bee.encode(&doc).unwrap();
+    assert!(BeeAnimatePlugin::default()
+        .decode(&mut doc, &bad_last_offset)
+        .is_err());
+
+    bee.extras.camera_fx.path_offsets.clear();
+    bee.extras.camera_fx.easing.insert(1200, [0., 1.]);
+    let orphan_easing = bee.encode(&doc).unwrap();
+    assert!(BeeAnimatePlugin::default()
+        .decode(&mut doc, &orphan_easing)
+        .is_err());
+}
+
+#[test]
+fn camera_move_handle_clears_bend_near_zero_and_rejects_non_finite() {
+    use super::camera_path::move_handle;
+
+    let mut fx = CameraFxState::default();
+    for (tick, pos) in [(0, Vec3::ZERO), (2400, Vec3::X * 10.)] {
+        fx.keys.insert(
+            tick,
+            CameraKey {
+                pos,
+                yaw: 0.,
+                pitch: 0.,
+                fov_deg: 70.,
+            },
+        );
+    }
+
+    // Bending by 0.1 and then resetting by -0.1 removes the path_offsets entry cleanly.
+    move_handle(&mut fx, 0, 2, [[0.; 3]; 2], Vec3::new(0.1, 0., 0.));
+    assert!(fx.path_offsets.contains_key(&0));
+    let curved = fx.path_offsets[&0];
+    move_handle(&mut fx, 0, 2, curved, Vec3::new(-0.1, 0., 0.));
+    assert!(!fx.path_offsets.contains_key(&0));
+
+    // Non-finite deltas must be ignored without mutating existing offsets.
+    move_handle(&mut fx, 0, 0, [[0.; 3]; 2], Vec3::Y * 2.);
+    let before = fx.path_offsets[&0];
+    move_handle(&mut fx, 0, 0, before, Vec3::new(f32::NAN, 0., 0.));
+    assert_eq!(fx.path_offsets[&0], before);
+    move_handle(&mut fx, 0, 2, before, Vec3::splat(f32::INFINITY));
+    assert_eq!(fx.path_offsets[&0], before);
+}
+
+#[test]
+fn mobile_monitor_rect_rejects_tiny_viewports_without_overflowing() {
+    use egui::{vec2, Pos2, Rect};
+
+    let _mode =
+        rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+    for tiny in [
+        vec2(90., 120.),
+        vec2(100., 150.),
+        vec2(120., 90.),
+        vec2(160., 100.),
+    ] {
+        let rect = Rect::from_min_size(Pos2::ZERO, tiny);
+        assert!(
+            super::extras::monitor_rect(rect, true, None).is_none(),
+            "tiny rect {tiny:?} should not produce an overflowing monitor"
+        );
+    }
+    for valid in [vec2(375., 812.), vec2(812., 375.), vec2(260., 220.)] {
+        let rect = Rect::from_min_size(Pos2::ZERO, valid);
+        if let Some(monitor) = super::extras::monitor_rect(rect, false, None) {
+            assert!(
+                rect.contains_rect(monitor),
+                "monitor {monitor:?} overflowed {rect:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mobile_tool_pane_renders_tabs_and_scoped_poses() {
+    use super::{
+        ops::{apply_pose_blended_scoped, capture_pose_snapshot, reset_pose_at_playhead},
+        BeeAnimatePlugin,
+    };
+    use crate::plugin_host::native::NativeHostCtx;
+    use egui::RawInput;
+    use rustudio_core::doc::Document;
+    use rustudio_render::camera::Camera;
+
+    let _mode =
+        rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+    let ctx = egui::Context::default();
+    rustudio_engine::ti::install(&ctx);
+    let mut doc = Document::new_place();
+    let mut cam = Camera::default();
+    let mut requests = Vec::new();
+
+    let mut bee = BeeAnimatePlugin::default();
+    bee.inner.state = test_ace_state();
+    bee.inner.state.playback.editing_length = 2400;
+    write_joint_cframe(
+        &mut bee.inner.state,
+        "Head",
+        0,
+        Xform {
+            pos: Vec3::new(0.0, 2.0, 0.0),
+            rot: Mat3::IDENTITY,
+        },
+    );
+    write_joint_cframe(
+        &mut bee.inner.state,
+        "LeftUpperArm",
+        0,
+        Xform {
+            pos: Vec3::new(1.0, 0.0, 0.0),
+            rot: Mat3::IDENTITY,
+        },
+    );
+
+    // Selected-only capture + reset only affects selected tracks.
+    bee.inner.state.selected_tracks = vec![vec!["Head".to_string()]];
+    let snap = capture_pose_snapshot(&bee.inner.state, "HeadOnly".into(), true);
+    assert_eq!(snap.joints.len(), 1);
+    assert!(snap.joints.contains_key("Head"));
+    assert_eq!(reset_pose_at_playhead(&mut bee.inner.state, true), 1);
+    assert!((evaluate_joint_cframe(&bee.inner.state, "Head", 0).pos.y).abs() < 1e-3);
+    assert!((evaluate_joint_cframe(&bee.inner.state, "LeftUpperArm", 0).pos.x - 1.0).abs() < 1e-3);
+    assert_eq!(
+        apply_pose_blended_scoped(&mut bee.inner.state, &snap, 1.0, true),
+        1
+    );
+    assert!((evaluate_joint_cframe(&bee.inner.state, "Head", 0).pos.y - 2.0).abs() < 1e-3);
+
+    // Every contextual bottom action strip renders cleanly on mobile.
+    for strip in [
+        super::ui::MobileStrip::Root,
+        super::ui::MobileStrip::Pose,
+        super::ui::MobileStrip::Camera,
+        super::ui::MobileStrip::Motion,
+        super::ui::MobileStrip::Rig,
+    ] {
+        bee.extras.mobile_strip = strip;
+        let mut host = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: false,
+            requests: &mut requests,
+        };
+        let mut act = super::ui::BeeExtrasAction::default();
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            ui.set_width(360.0);
+            bee.mobile_action_bar(ui, &mut host, &mut act);
+        });
+        out.textures_delta.clear();
+    }
 }

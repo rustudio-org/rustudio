@@ -119,7 +119,7 @@ static EXTRA_STUBS: &[Stub] = &[
     Stub { class: "Players", member: "PreferredPlayers", kind: Kind::Property, default: "1", read_only: false },
     Stub { class: "Lighting", member: "LightingStyle", kind: Kind::Property, default: "Enum.LightingStyle.Realistic", read_only: false },
     Stub { class: "Lighting", member: "PrioritizeLightingQuality", kind: Kind::Property, default: "true", read_only: false },
-    Stub { class: "VRService", member: "ThirdPersonFollowCamEnabled", kind: Kind::Property, default: "true", read_only: false },
+    Stub { class: "VRService", member: "ThirdPersonFollowCamEnabled", kind: Kind::Property, default: "true", read_only: true },
     Stub { class: "TestService", member: "Enabled", kind: Kind::Property, default: "true", read_only: false },
     Stub { class: "Terrain", member: "ResizeableFaces", kind: Kind::Property, default: "Faces.new()", read_only: true },
     Stub { class: "TriangleMeshPart", member: "CollisionFidelity", kind: Kind::Property, default: "Enum.CollisionFidelity.Box", read_only: false },

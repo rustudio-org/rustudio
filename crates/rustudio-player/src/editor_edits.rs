@@ -72,8 +72,14 @@ pub(crate) fn apply_doc_edits(rt: &rustudio_engine::runtime::Runtime, edits: Vec
     for edit in edits {
         match edit {
             EditorEdit::Name(r, name) => rt.apply_name(r, &name),
-            EditorEdit::Property(r, key, Some(value)) => rt.apply_prop(r, &key, value),
-            EditorEdit::Property(r, key, None) => rt.reset_prop_default(r, &key),
+            EditorEdit::Property(r, key, Some(value)) => {
+                rt.apply_prop(r, &key, value);
+                rt.sync_editor_sound(r, &key);
+            }
+            EditorEdit::Property(r, key, None) => {
+                rt.reset_prop_default(r, &key);
+                rt.sync_editor_sound(r, &key);
+            }
             // (it goes for good once no script holds it: the collector's)
             EditorEdit::Remove(r) => rt.apply_parent(r, Ref::none()),
             EditorEdit::Tree(nodes) => {

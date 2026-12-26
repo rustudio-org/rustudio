@@ -16,11 +16,17 @@ pub enum AtomKind {
     Delete = 1,
 }
 
-/// One char-indexed insert or delete atom.
+/// One UTF-8 byte-indexed insert or delete atom matching Roblox Studio / RCC's
+/// `LiveScriptingService` `JupiterOperation` wire format.
+///
+/// Note: helper functions that return editor caret transforms (`cursor_atoms`,
+/// `atoms_byte_to_char`, `diff_to_char_atoms`) produce char-indexed `Atom`s
+/// suitable for `transform_char_offset`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Atom {
     pub kind: AtomKind,
-    /// Zero-based Unicode scalar (char) offset in the document.
+    /// Zero-based UTF-8 byte offset in the document (or char offset for
+    /// `cursor_atoms` passed to [`transform_char_offset`]).
     pub position: usize,
     pub contents: String,
 }
@@ -40,6 +46,11 @@ impl Atom {
             position,
             contents: contents.into(),
         }
+    }
+
+    /// Length of `contents` in UTF-8 bytes (matches Roblox `LiveScriptingService`).
+    pub fn byte_len(&self) -> usize {
+        self.contents.len()
     }
 
     pub fn char_len(&self) -> usize {
@@ -137,71 +148,128 @@ impl JupiterOp {
     }
 }
 
-/// Computes minimal char-indexed delete/insert atoms transforming `old` into `new`.
+/// Rounds `idx` down to the nearest valid UTF-8 char boundary (`<= s.len()`).
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Rounds `idx` up to the nearest valid UTF-8 char boundary (`<= s.len()`).
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Computes minimal UTF-8 byte-indexed delete/insert atoms transforming `old`
+/// into `new`. Atom boundaries are always aligned to UTF-8 scalar boundaries
+/// so multi-byte characters are never split on the wire.
 pub fn diff_to_atoms(old: &str, new: &str) -> Vec<Atom> {
     if old == new {
         return Vec::new();
     }
-    let old_chars: Vec<char> = old.chars().collect();
-    let new_chars: Vec<char> = new.chars().collect();
-
-    let mut prefix = 0;
-    while prefix < old_chars.len()
-        && prefix < new_chars.len()
-        && old_chars[prefix] == new_chars[prefix]
-    {
-        prefix += 1;
+    let mut prefix = 0usize;
+    for (oc, nc) in old.chars().zip(new.chars()) {
+        if oc != nc {
+            break;
+        }
+        prefix += oc.len_utf8();
     }
 
-    let mut old_end = old_chars.len();
-    let mut new_end = new_chars.len();
-    while old_end > prefix
-        && new_end > prefix
-        && old_chars[old_end - 1] == new_chars[new_end - 1]
-    {
-        old_end -= 1;
-        new_end -= 1;
+    let old_rem = &old[prefix..];
+    let new_rem = &new[prefix..];
+    let mut suffix = 0usize;
+    for (oc, nc) in old_rem.chars().rev().zip(new_rem.chars().rev()) {
+        if oc != nc {
+            break;
+        }
+        suffix += oc.len_utf8();
     }
+
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
 
     let mut atoms = Vec::new();
     if old_end > prefix {
-        let deleted: String = old_chars[prefix..old_end].iter().collect();
-        atoms.push(Atom::delete(prefix, deleted));
+        atoms.push(Atom::delete(prefix, &old[prefix..old_end]));
     }
     if new_end > prefix {
-        let inserted: String = new_chars[prefix..new_end].iter().collect();
-        atoms.push(Atom::insert(prefix, inserted));
+        atoms.push(Atom::insert(prefix, &new[prefix..new_end]));
     }
     atoms
 }
 
-/// Applies `atoms` sequentially to `text` using safe char-index clamping.
+/// Computes minimal char-indexed delete/insert atoms transforming `old` into
+/// `new`, suitable for [`transform_char_offset`] in char-indexed editors.
+pub fn diff_to_char_atoms(old: &str, new: &str) -> Vec<Atom> {
+    let byte_atoms = diff_to_atoms(old, new);
+    atoms_byte_to_char(old, &byte_atoms)
+}
+
+/// Converts sequential UTF-8 byte-indexed `byte_atoms` (starting from
+/// `base_text`) into equivalent char-indexed atoms for [`transform_char_offset`].
+pub fn atoms_byte_to_char(base_text: &str, byte_atoms: &[Atom]) -> Vec<Atom> {
+    if byte_atoms.is_empty() {
+        return Vec::new();
+    }
+    let mut doc = base_text.to_string();
+    let mut out = Vec::with_capacity(byte_atoms.len());
+    for atom in byte_atoms {
+        if atom.contents.is_empty() {
+            continue;
+        }
+        let byte_pos = floor_char_boundary(&doc, atom.position);
+        let char_pos = doc[..byte_pos].chars().count();
+        match atom.kind {
+            AtomKind::Insert => {
+                out.push(Atom::insert(char_pos, atom.contents.clone()));
+                doc.insert_str(byte_pos, &atom.contents);
+            }
+            AtomKind::Delete => {
+                let end = ceil_char_boundary(&doc, byte_pos.saturating_add(atom.byte_len()));
+                let deleted = doc[byte_pos..end].to_string();
+                doc.replace_range(byte_pos..end, "");
+                if !deleted.is_empty() {
+                    out.push(Atom::delete(char_pos, deleted));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Applies UTF-8 byte-indexed `atoms` sequentially to `text` using safe bounds
+/// clamping and UTF-8 char-boundary alignment.
 pub fn apply_atoms(text: &str, atoms: &[Atom]) -> String {
     if atoms.is_empty() {
         return text.to_string();
     }
-    let mut chars: Vec<char> = text.chars().collect();
+    let mut doc = text.to_string();
     for atom in atoms {
         if atom.contents.is_empty() {
             continue;
         }
-        let pos = atom.position.min(chars.len());
+        let pos = floor_char_boundary(&doc, atom.position);
         match atom.kind {
             AtomKind::Insert => {
-                let ins: Vec<char> = atom.contents.chars().collect();
-                chars.splice(pos..pos, ins);
+                doc.insert_str(pos, &atom.contents);
             }
             AtomKind::Delete => {
-                let len = atom.char_len();
-                let end = (pos + len).min(chars.len());
-                chars.drain(pos..end);
+                let end = ceil_char_boundary(&doc, pos.saturating_add(atom.byte_len()));
+                doc.replace_range(pos..end, "");
             }
         }
     }
-    chars.into_iter().collect()
+    doc
 }
 
-/// Transforms a single char cursor offset through a sequence of applied atoms.
+/// Transforms a single char cursor offset through a sequence of char-indexed
+/// atoms (such as `OpenedResult::cursor_atoms` or `diff_to_char_atoms`).
 pub fn transform_char_offset(mut offset: usize, atoms: &[Atom]) -> usize {
     for atom in atoms {
         let len = atom.char_len();
@@ -227,17 +295,19 @@ pub fn transform_char_offset(mut offset: usize, atoms: &[Atom]) -> usize {
     offset
 }
 
-fn char_slice(s: &str, start: usize, end: usize) -> String {
-    s.chars().skip(start).take(end.saturating_sub(start)).collect()
+fn byte_slice(s: &str, start: usize, end: usize) -> String {
+    let lo = floor_char_boundary(s, start);
+    let hi = ceil_char_boundary(s, end).max(lo);
+    s[lo..hi].to_string()
 }
 
-/// Operational transform of concurrent atoms `(a, b)` generated from the same
-/// document state. Returns `(a', b')` such that:
-/// `apply(apply(doc, a), b') == apply(apply(doc, b), a')`.
+/// Operational transform of concurrent UTF-8 byte-indexed atoms `(a, b)`
+/// generated from the same document state. Returns `(a', b')` such that:
+/// `apply_atoms(&apply_atoms(doc, &[a]), &b') == apply_atoms(&apply_atoms(doc, &[b]), &a')`.
 /// When both insert at the exact same position, `a_wins` places `a` before `b`.
 pub fn transform_atom_pair(a: &Atom, b: &Atom, a_wins: bool) -> (Vec<Atom>, Vec<Atom>) {
-    let al = a.char_len();
-    let bl = b.char_len();
+    let al = a.byte_len();
+    let bl = b.byte_len();
     if al == 0 {
         return (Vec::new(), vec![b.clone()]);
     }
@@ -274,8 +344,8 @@ pub fn transform_atom_pair(a: &Atom, b: &Atom, a_wins: bool) -> (Vec<Atom>, Vec<
             } else {
                 // Insert falls strictly inside Delete range: split Delete around Insert.
                 let split = a.position - b.position;
-                let left = char_slice(&b.contents, 0, split);
-                let right = char_slice(&b.contents, split, bl);
+                let left = byte_slice(&b.contents, 0, split);
+                let right = byte_slice(&b.contents, split, bl);
                 let mut b_prime = Vec::new();
                 if !left.is_empty() {
                     b_prime.push(Atom::delete(b.position, left));
@@ -316,26 +386,26 @@ pub fn transform_atom_pair(a: &Atom, b: &Atom, a_wins: bool) -> (Vec<Atom>, Vec<
                 let mut b_prime = Vec::new();
 
                 if a_start < ov_start {
-                    let pre = char_slice(&a.contents, 0, ov_start - a_start);
+                    let pre = byte_slice(&a.contents, 0, ov_start - a_start);
                     if !pre.is_empty() {
                         a_prime.push(Atom::delete(a_start, pre));
                     }
                 }
                 if a_end > ov_end {
-                    let post = char_slice(&a.contents, ov_end - a_start, al);
+                    let post = byte_slice(&a.contents, ov_end - a_start, al);
                     if !post.is_empty() {
                         a_prime.push(Atom::delete(b_start.min(a_start), post));
                     }
                 }
 
                 if b_start < ov_start {
-                    let pre = char_slice(&b.contents, 0, ov_start - b_start);
+                    let pre = byte_slice(&b.contents, 0, ov_start - b_start);
                     if !pre.is_empty() {
                         b_prime.push(Atom::delete(b_start, pre));
                     }
                 }
                 if b_end > ov_end {
-                    let post = char_slice(&b.contents, ov_end - b_start, bl);
+                    let post = byte_slice(&b.contents, ov_end - b_start, bl);
                     if !post.is_empty() {
                         b_prime.push(Atom::delete(a_start.min(b_start), post));
                     }
@@ -346,50 +416,44 @@ pub fn transform_atom_pair(a: &Atom, b: &Atom, a_wins: bool) -> (Vec<Atom>, Vec<
     }
 }
 
-/// Transforms two sequential atom lists `(a_list, b_list)` generated from the
-/// same base document state.
+/// Transforms a single atom `a` sequentially against a list `b_seq`.
+fn transform_atom_vs_list(a: &Atom, b_seq: &[Atom], a_wins: bool) -> (Vec<Atom>, Vec<Atom>) {
+    let mut a_cur = vec![a.clone()];
+    let mut b_out = Vec::with_capacity(b_seq.len());
+    for b in b_seq {
+        let mut b_cur = vec![b.clone()];
+        let mut a_next = Vec::with_capacity(a_cur.len());
+        for ai in &a_cur {
+            if b_cur.is_empty() {
+                a_next.push(ai.clone());
+            } else if b_cur.len() == 1 {
+                let (ap, bp) = transform_atom_pair(ai, &b_cur[0], a_wins);
+                a_next.extend(ap);
+                b_cur = bp;
+            } else {
+                // `b_cur` split into multiple Delete pieces; thread `ai` sequentially
+                // through each piece without reusing an untransformed `b`.
+                let (ap, bp) = transform_atom_vs_list(ai, &b_cur, a_wins);
+                a_next.extend(ap);
+                b_cur = bp;
+            }
+        }
+        a_cur = a_next;
+        b_out.extend(b_cur);
+    }
+    (a_cur, b_out)
+}
+
+/// Transforms two sequential UTF-8 byte-indexed atom lists `(a_list, b_list)`
+/// generated from the same base document state.
 pub fn transform_lists(a_list: &[Atom], b_list: &[Atom], a_wins: bool) -> (Vec<Atom>, Vec<Atom>) {
     let mut b_cur: Vec<Atom> = b_list.to_vec();
-    let mut a_out: Vec<Atom> = Vec::new();
+    let mut a_out: Vec<Atom> = Vec::with_capacity(a_list.len());
 
     for a in a_list {
-        let mut a_parts = vec![a.clone()];
-        let mut next_b = Vec::new();
-        for b in &b_cur {
-            let mut b_parts = vec![b.clone()];
-            let mut next_a_parts = Vec::new();
-            for ap in &a_parts {
-                let mut cur_ap = vec![ap.clone()];
-                let mut next_b_parts = Vec::new();
-                for bp in &b_parts {
-                    let mut step_a = Vec::new();
-                    let mut cur_bp = vec![bp.clone()];
-                    for x in &cur_ap {
-                        let mut step_b = Vec::new();
-                        let mut cur_x = vec![x.clone()];
-                        for y in &cur_bp {
-                            let mut next_x = Vec::new();
-                            for xi in &cur_x {
-                                let (xp, yp) = transform_atom_pair(xi, y, a_wins);
-                                next_x.extend(xp);
-                                step_b.extend(yp);
-                            }
-                            cur_x = next_x;
-                        }
-                        step_a.extend(cur_x);
-                        cur_bp = step_b;
-                    }
-                    cur_ap = step_a;
-                    next_b_parts.extend(cur_bp);
-                }
-                next_a_parts.extend(cur_ap);
-                b_parts = next_b_parts;
-            }
-            a_parts = next_a_parts;
-            next_b.extend(b_parts);
-        }
-        a_out.extend(a_parts);
-        b_cur = next_b;
+        let (ap, bp) = transform_atom_vs_list(a, &b_cur, a_wins);
+        a_out.extend(ap);
+        b_cur = bp;
     }
 
     (a_out, b_cur)
@@ -436,7 +500,7 @@ pub fn rebase_concurrent_edit(base: &str, local_text: &str, server_text: &str) -
         return (server_text.to_string(), Vec::new());
     }
     if local_text == base {
-        let remote_atoms = diff_to_atoms(base, server_text);
+        let remote_atoms = diff_to_char_atoms(base, server_text);
         return (server_text.to_string(), remote_atoms);
     }
     let local_atoms = diff_to_atoms(base, local_text);
@@ -446,7 +510,7 @@ pub fn rebase_concurrent_edit(base: &str, local_text: &str, server_text: &str) -
     let cursor_atoms = if merged == local_text {
         Vec::new()
     } else {
-        remote_prime
+        atoms_byte_to_char(local_text, &remote_prime)
     };
     (merged, cursor_atoms)
 }
@@ -605,7 +669,7 @@ impl JupiterClient {
         let Some(local_text) = pending else {
             let editor_text_changed = server_source != prev_displayed;
             let cursor_atoms = if editor_text_changed {
-                diff_to_atoms(&prev_displayed, &server_source)
+                diff_to_char_atoms(&prev_displayed, &server_source)
             } else {
                 Vec::new()
             };
@@ -773,9 +837,11 @@ impl JupiterClient {
             incoming = remote_prime;
         }
 
+        let before_text = self.text.clone();
         self.text = apply_atoms(&self.text, &incoming);
-        self.remote_ts += 1;
-        (self.text.clone(), incoming)
+        let cursor_atoms = atoms_byte_to_char(&before_text, &incoming);
+        self.remote_ts = self.remote_ts.max(remote_op.timestamps.local.saturating_add(1));
+        (self.text.clone(), cursor_atoms)
     }
 
     pub fn timestamps(&self) -> Timestamps {
@@ -1156,5 +1222,85 @@ mod tests {
         assert!(opened.cursor_atoms.is_empty());
         let op = opened.pending_op.expect("remaining delta after s1 sent");
         assert_eq!(apply_atoms(s1, &op.atoms), s3);
+    }
+
+    #[test]
+    fn diff_and_ot_use_utf8_byte_offsets_and_preserve_char_cursor_with_unicode() {
+        // Multi-byte emoji (4 bytes) and accented char (2 bytes) before the edit.
+        let base = "-- 🦊 café\nlocal x = 1\n";
+        let edited = "-- 🦊 café\nlocal x = 2\n";
+        let atoms = diff_to_atoms(base, edited);
+        let expected_byte_pos = base.find('1').unwrap();
+        assert_ne!(
+            expected_byte_pos,
+            base[..expected_byte_pos].chars().count(),
+            "byte offset must differ from char offset"
+        );
+        assert_eq!(
+            atoms,
+            vec![
+                Atom::delete(expected_byte_pos, "1"),
+                Atom::insert(expected_byte_pos, "2"),
+            ]
+        );
+        assert_eq!(apply_atoms(base, &atoms), edited);
+
+        // Replacing one 4-byte emoji with another must never split UTF-8 bytes.
+        let e_atoms = diff_to_atoms("a🦊b", "a🚀b");
+        assert_eq!(e_atoms, vec![Atom::delete(1, "🦊"), Atom::insert(1, "🚀")]);
+        assert_eq!(apply_atoms("a🦊b", &e_atoms), "a🚀b");
+
+        // Concurrent edits on a Unicode script converge and shift char caret cleanly.
+        let mut client = JupiterClient::new_joining(1, "guid-uni".into(), base.into());
+        client.on_opened(base.into());
+        let local_op = client.local_edit(edited).unwrap();
+        assert_eq!(local_op.atoms[0].position, expected_byte_pos);
+
+        // Peer concurrently inserts a 4-byte emoji header at byte 0.
+        let remote_op = JupiterOp {
+            atoms: vec![Atom::insert(0, "-- 🚀\n")],
+            timestamps: Timestamps { local: 0, remote: 0 },
+        };
+        let local_caret_chars = edited.chars().count();
+        let (merged, cursor_atoms) = client.receive_remote(&remote_op);
+        assert_eq!(merged, "-- 🚀\n-- 🦊 café\nlocal x = 2\n");
+        let shifted = transform_char_offset(local_caret_chars, &cursor_atoms);
+        assert_eq!(shifted, merged.chars().count());
+    }
+
+    #[test]
+    fn transform_lists_converges_when_insert_splits_concurrent_delete() {
+        // Peer A deletes a span and inserts a replacement; Peer B inserts twice inside that span.
+        let doc = "0123456789";
+        let a_list = vec![Atom::delete(2, "234567"), Atom::insert(2, "X")];
+        let b_list = vec![Atom::insert(4, "AA"), Atom::insert(8, "BB")];
+        let (a_prime, b_prime) = transform_lists(&a_list, &b_list, false);
+        let ab = apply_atoms(&apply_atoms(doc, &a_list), &b_prime);
+        let ba = apply_atoms(&apply_atoms(doc, &b_list), &a_prime);
+        assert_eq!(ab, ba, "TP1 convergence failed: ab={ab:?} vs ba={ba:?}");
+
+        // Symmetric check with a_wins = true and Unicode contents.
+        let udoc = "αβγδεζηθ";
+        let ua = vec![Atom::delete(2, "βγδε"), Atom::insert(2, "🦊")];
+        let ub = vec![Atom::insert(4, "🚀"), Atom::insert(10, "✨")];
+        let (ua_p, ub_p) = transform_lists(&ua, &ub, true);
+        let uab = apply_atoms(&apply_atoms(udoc, &ua), &ub_p);
+        let uba = apply_atoms(&apply_atoms(udoc, &ub), &ua_p);
+        assert_eq!(uab, uba, "Unicode TP1 convergence failed: uab={uab:?} vs uba={uba:?}");
+    }
+
+    #[test]
+    fn receive_remote_does_not_overshoot_remote_ts_on_duplicate_timestamp() {
+        let mut client = JupiterClient::new(1, "guid-dup".into());
+        client.on_opened("abc".into());
+        let op0 = JupiterOp {
+            atoms: Vec::new(),
+            timestamps: Timestamps { local: 0, remote: 0 },
+        };
+        client.receive_remote(&op0);
+        assert_eq!(client.remote_ts, 1);
+        // Replayed / duplicate local=0 message must not advance remote_ts to 2.
+        client.receive_remote(&op0);
+        assert_eq!(client.remote_ts, 1);
     }
 }

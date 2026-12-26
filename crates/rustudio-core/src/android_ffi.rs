@@ -521,16 +521,16 @@ pub fn set_keyboard_autocorrect(enabled: bool) {
 }
 
 /// Engages or releases Android API 26+ hardware pointer capture on `RustudioActivity`.
-pub fn set_pointer_capture(capture: bool) {
+pub fn set_pointer_capture(mouse_active: bool, capture: bool) {
     let _ = with_activity(|env, act, cls| unsafe {
         let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallVoidMethod) else {
             return;
         };
-        let mid = get_mid(env, cls, c"setPointerCapture".as_ptr(), c"(Z)V".as_ptr());
+        let mid = get_mid(env, cls, c"setPointerCapture".as_ptr(), c"(ZZ)V".as_ptr());
         if mid.is_null() || clear_exc(env) {
             return;
         }
-        call(env, act, mid, jni_sys::jint::from(capture));
+        call(env, act, mid, jni_sys::jint::from(mouse_active), jni_sys::jint::from(capture));
         clear_exc(env);
     });
 }
@@ -596,6 +596,14 @@ pub fn share_text(title: &str, text: &str) -> bool {
         v
     })
     .unwrap_or(false)
+}
+
+pub fn update_browser(frame: &str) {
+    call_void_str("updateBrowser", frame);
+}
+
+pub fn browser_status() -> Option<String> {
+    call_string("browserStatus")
 }
 
 pub fn open_url(url: &str) {
@@ -898,4 +906,31 @@ pub fn open_path(path: &std::path::Path) -> Result<(), String> {
 pub fn save_screenshot_to_gallery(path: &std::path::Path) -> Option<String> {
     let path_str = path.to_str()?;
     call_string_with_string("saveScreenshotToGallery", path_str)
+}
+
+pub fn browse_devices(on: bool) {
+    call_void_bool("browseRustudio", on);
+}
+pub fn nearby_devices() -> String {
+    call_string("nearbyRustudio").unwrap_or_default()
+}
+pub fn device_request(port: u16, target: &str, invite: &str) {
+    let sig = c"(ILjava/lang/String;Ljava/lang/String;)V";
+    let _ = with_activity(|env, act, cls| unsafe {
+        let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallVoidMethod) else {
+            return;
+        };
+        let mid = get_mid(env, cls, c"requestRustudio".as_ptr(), sig.as_ptr());
+        if mid.is_null() || clear_exc(env) {
+            return;
+        }
+        let js_target = new_jstring(env, target);
+        let js_invite = new_jstring(env, invite);
+        if !js_target.is_null() && !js_invite.is_null() {
+            call(env, act, mid, port as jint, js_target, js_invite);
+            clear_exc(env);
+        }
+        delete_local_ref(env, js_target);
+        delete_local_ref(env, js_invite);
+    });
 }

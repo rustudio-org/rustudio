@@ -168,7 +168,7 @@ fn write(st: &mut State, encoder: &mut wgpu::CommandEncoder) -> Option<u32> {
 
 /// Starts a timed run of work in `encoder` (each encoder that is timed).
 pub fn begin(device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
-    if !on() || UNSUPPORTED.get().is_some() {
+    if !on() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
         return;
     }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -185,7 +185,7 @@ pub fn begin(device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::Com
 /// clearing `last`/`encoder_start` so a later encoder cannot book inter-submit
 /// CPU idle time onto its first GPU pass.
 pub fn end_scene_encoder(encoder: &mut wgpu::CommandEncoder) {
-    if !on() || UNSUPPORTED.get().is_some() {
+    if !on() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
         return;
     }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,7 +204,7 @@ pub fn end_scene_encoder(encoder: &mut wgpu::CommandEncoder) {
 
 /// Books the GPU time since the last `begin` / `mark` in this encoder to `label`.
 pub fn mark(encoder: &mut wgpu::CommandEncoder, label: &'static str) {
-    if !on() || (!detailed() && label != "gpu: post") {
+    if !on() || (!detailed() && label != "gpu: post") || crate::gpu_health::lost().is_some() {
         return;
     }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,7 +244,7 @@ fn sum_scene_spans_ms(ts: &[u64], spans: &[(u32, u32)], period_ns: f64) -> Optio
 /// queries (OpenGL: those of the frame `RESOLVE_AFTER` back) and collect
 /// earlier frames that finished.
 pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
-    if !on() {
+    if !on() || crate::gpu_health::lost().is_some() {
         return;
     }
     let _scope = rustudio_core::bench::scope("gpu_timing_end_frame");
@@ -287,7 +287,13 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     }
     st.last = None;
     st.encoder_start = None;
+    if crate::gpu_health::lost().is_some() {
+        return;
+    }
     let _ = device.poll(wgpu::PollType::Poll);
+    if crate::gpu_health::lost().is_some() {
+        return;
+    }
     let period = st.period_ns;
     for slot in st.slots.iter_mut() {
         if slot.state.load(Ordering::Acquire) != MAPPED {
@@ -369,7 +375,7 @@ pub fn take() -> (Vec<(&'static str, f64)>, Vec<f64>) {
 /// after), None with the switch off. Doesn't disturb a `begin`/`mark` run
 /// being recorded in another encoder meanwhile.
 fn bracket(device: &wgpu::Device, queue: &wgpu::Queue, label: &'static str) -> Option<(wgpu::CommandEncoder, wgpu::CommandEncoder)> {
-    if !detailed() || UNSUPPORTED.get().is_some() {
+    if !detailed() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
         return None;
     }
     let saved = STATE.lock().unwrap_or_else(|e| e.into_inner())

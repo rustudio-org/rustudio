@@ -671,6 +671,8 @@ pub struct GlobalFindState {
     pub whole_word: bool,
     pub focus: bool,
     pub hits: Vec<GlobalFindHit>,
+    /// (hit index, path header) for the virtualized results list.
+    pub rows: Vec<(usize, bool)>,
     pub last_query_key: String,
 }
 
@@ -903,8 +905,9 @@ pub fn search_all_scripts(
     query: &str,
     match_case: bool,
     whole_word: bool,
+    limit: usize,
 ) -> Vec<GlobalFindHit> {
-    if query.is_empty() {
+    if limit == 0 || query.is_empty() {
         return Vec::new();
     }
     let find = FindState {
@@ -953,7 +956,7 @@ pub fn search_all_scripts(
             }
         }
         for m in matches {
-            if hits.len() >= 300 {
+            if hits.len() >= limit {
                 return hits;
             }
             let li = match line_starts.binary_search(&m.start) {
@@ -1015,6 +1018,17 @@ mod tests {
         assert_eq!(auto_close_block_keyword(closed, "local function foo()".len()), None);
         let rep = "repeat\n";
         assert_eq!(auto_close_block_keyword(rep, "repeat".len()), Some("until "));
+    }
+
+    #[test]
+    fn global_find_honors_limits_above_and_below_old_cap() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let script = dom.insert(dom.root_ref(), InstanceBuilder::new("Script"));
+        let texts = HashMap::from([(script, "needle\n".repeat(350))]);
+        for n in [0, 2, 320, 500] {
+            assert_eq!(search_all_scripts(&dom, &texts, "needle", false, false, n).len(), n.min(350));
+        }
     }
 
     #[test]

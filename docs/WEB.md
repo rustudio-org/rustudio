@@ -35,6 +35,22 @@ scripts/build-web-release.sh
 node scripts/serve-web.mjs
 ```
 
+## Offline editing
+
+On HTTPS or localhost, open the editor with `?offline=1` while connected. Wait for
+“Offline editor ready” and reopen the ordinary site address to edit local files.
+Repeat setup online to refresh the saved version. Use `?offline=0` online to
+remove the saved editor. Normal visits do not install the worker.
+
+The worker uses the network first for HTML and the Studio boot pack (falling
+back to the saved copy if the connection fails or returns an error) and serves
+saved content-hashed JavaScript and WebAssembly files cache-first so offline or
+mid-deploy reloads stay consistent. It requires a host
+that serves `studio-boot.pack.gz` and sufficient browser storage. The browser
+can evict that storage. Save work to a local file. The worker does not back up
+projects, cache account responses or download additional Roblox assets for
+offline use. Cloud saves, sign-in and Team Create require a connection.
+
 ## Sign-in Modes
 
 The Account popover adapts automatically based on where Rustudio Web is hosted:

@@ -318,7 +318,7 @@ impl Editor {
             .and_then(|s| s.to_str())
             .unwrap_or("asset");
         let base_dir = if in_memory.is_some() { None } else { path.parent() };
-        let dom = rustudio_core::asset_import::import_local_bytes_with_siblings(
+        let dom = crate::ugc::glb::import_bytes(
             name, bytes, base_dir, companions, target,
         )?;
         let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");

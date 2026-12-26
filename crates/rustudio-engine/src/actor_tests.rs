@@ -724,5 +724,98 @@ fn actor_destroy_preserves_sibling_actor_listener_and_prunes_when_all_gone() {
     });
 }
 
+/// TweenService:Create(...):Play() started inside an Actor VM must advance on
+/// frame steps and fire Completed, matching main-VM TweenService behavior.
+#[test]
+fn actor_tween_service_steps_and_completes() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+        let rs = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("RunService").with_name("RunService"));
+        let door = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("Door"));
+        let script = actor_script(
+            &mut d,
+            "MatchActor",
+            r#"
+                local TweenService = game:GetService("TweenService")
+                local door = workspace:WaitForChild("Door")
+                door.CFrame = CFrame.new(0, 5, 0)
+                local tw = TweenService:Create(
+                    door,
+                    TweenInfo.new(0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut),
+                    { CFrame = CFrame.new(0, 5, -7) }
+                )
+                tw.Completed:Connect(function(state)
+                    print("DONE", tostring(state), math.round(door.Position.Z))
+                end)
+                tw:Play()
+            "#,
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..12 {
+            rt.step(1.0 / 60.0);
+            rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(1.0 / 60.0)]);
+        }
+
+        let w = rt.leave();
+        let pos = match w.doc.as_ref().unwrap().prop(door, "CFrame") {
+            Some(rbx_dom_weak::types::Variant::CFrame(cf)) => cf.position,
+            other => panic!("expected CFrame on Door, got {other:?}; output={:?}", w.output),
+        };
+        assert!(
+            (pos.z - -7.0).abs() < 0.01,
+            "expected Actor tween to move Door to Z=-7, got {pos:?}; output={:?}",
+            w.output
+        );
+        assert!(
+            w.output.iter().any(|(_, s)| s.starts_with("DONE Enum.PlaybackState.Completed -7")),
+            "expected Completed callback in Actor VM, got {:?}",
+            w.output
+        );
+    });
+}
+
+/// Debris:AddItem called inside an Actor VM must destroy the part once its
+/// lifetime elapses.
+#[test]
+fn actor_debris_add_item_destroys_part() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let script = actor_script(
+            &mut d,
+            "DebrisActor",
+            r#"
+                local Debris = game:GetService("Debris")
+                local p = Instance.new("Part")
+                p.Name = "TempPiece"
+                p.Parent = workspace
+                Debris:AddItem(p, 0.05)
+            "#,
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+
+        let w = rt.leave();
+        let doc = w.doc.as_ref().unwrap();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        assert!(
+            doc.find_child(ws, "TempPiece").is_none(),
+            "expected Debris:AddItem in Actor VM to destroy TempPiece; output={:?}",
+            w.output
+        );
+    });
+}
+
+
 
 

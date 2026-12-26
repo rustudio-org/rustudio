@@ -75,7 +75,7 @@ impl Editor {
         for (err, line) in std::mem::take(&mut self.toolbox.log) {
             if err { self.error(line) } else { self.info(line) }
         }
-        if self.toolbox.thumbs.tick(ctx) || !self.toolbox.inserts.is_empty() || self.toolbox.pool.busy.load(Ordering::Relaxed) > 0 {
+        if self.toolbox.thumbs.tick(ctx) || self.toolbox.player.loading.is_some() || !self.toolbox.inserts.is_empty() || self.toolbox.pool.busy.load(Ordering::Relaxed) > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if let Some(a) = self.toolbox.player.audio.as_mut() {

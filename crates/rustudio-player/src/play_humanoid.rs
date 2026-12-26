@@ -252,6 +252,9 @@ pub(super) struct HumFrameOut {
     pub limbs_off: bool,
     /// This batch advances a local movement or jump request.
     pub active_input: bool,
+    /// Highest guest `CharacterControl.control_seq` applied before this step's
+    /// physics solve (acknowledged in `hum_post` once the solve finishes).
+    pub control_seq: u64,
     /// Intermediate swept root positions from a ClientOwned character for
     /// anti-tunneling touch queries in `hum_post`.
     pub remote_sub_positions: Vec<Vec3>,
@@ -273,6 +276,7 @@ impl Default for HumFrameOut {
             floor_notifications: Vec::new(),
             limbs_off: false,
             active_input: false,
+            control_seq: 0,
             remote_sub_positions: Vec::new(),
             remote_limb_poses: Vec::new(),
         }
@@ -298,6 +302,7 @@ impl HumFrameOut {
         }
         self.limbs_off |= earlier.limbs_off;
         self.active_input |= earlier.active_input;
+        self.control_seq = self.control_seq.max(earlier.control_seq);
     }
 }
 
@@ -394,8 +399,10 @@ impl HumDyn {
         // Dead too: Roblox queues any state for the state machine, whose
         // next step enters it, and entering Dead is where the owner resets
         // the character [verified: matches Roblox]. A game's reset button
-        // calls ChangeState(Dead).
-        let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
+        // calls ChangeState(Dead). One turned off with SetStateEnabled too:
+        // that only keeps the Humanoid from entering it by itself (measured in
+        // Studio Play 2026-12-25, every state).
+        let forced = forced_req.and_then(|n| State::from_name(&n));
         let change = match forced {
             Some(State::Dead) => Some((self.hum.state, State::Dead)),
             Some(st) => {
@@ -560,17 +567,25 @@ impl Game {
     /// planar LinearVelocity) got every value one frame late: each speed showed on two
     /// frames and friction stopped the player at half rate (T26_presim_pmove: below 20
     /// u/s 0.55 s after release where Studio takes 0.27).
-    pub(super) fn hum_client_writes(&mut self, model: Ref) {
+    /// Returns the highest peer `CharacterControl.control_seq` active on this
+    /// frame (0 for non-peer/server-authority clients).
+    pub(super) fn hum_client_writes(&mut self, model: Ref) -> u64 {
         // (Server Authority: the server is authoritative; the client's
         // velocity writes and movers on its copy are not simulated.
         // Estimate.)
         if self.server_authority() {
-            return;
+            return 0;
         }
         let s = self.play.as_mut().expect("playing");
         if s.physics.is_humanoid_remote_owned(model) {
-            return;
+            return 0;
         }
+        let applied_seq = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .and_then(|w| w.play_peer.as_deref())
+            .map_or(0, |p| p.latest_control_seq);
         let char_server_owned = s.character_server_owned(&self.doc);
         let model_c = s.map.s2c.get(&model).copied();
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
@@ -721,6 +736,7 @@ impl Game {
                 }
             }
         }
+        applied_seq
     }
 
     /// RotationType CameraRelative (shift lock, first person): the root
@@ -1318,7 +1334,7 @@ impl Game {
         }
         // What the client's PreAnimation / RenderStepped wrote (again after PreSimulation:
         // `hum_client_writes`).
-        self.hum_client_writes(model);
+        out.control_seq = out.control_seq.max(self.hum_client_writes(model));
         // The client's Humanoid values (it owns the character).
         let speed = self.owned_humanoid_f32(humanoid, "WalkSpeed", mech::WALK_SPEED);
         let use_power = matches!(self.owned_humanoid_prop(humanoid, "UseJumpPower"), Some(Variant::Bool(true)));
@@ -1528,7 +1544,7 @@ impl Game {
         // AvatarAbilities sees fresh SensedPart, HitFrame, HitNormal, SensedMaterial.
         self.update_controller_sensors(model, root, root_xf, rot, &shape, head_y, &own);
         if !eval_sm {
-            let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
+            let forced = forced_req.and_then(|n| State::from_name(&n));
             let s = self.play.as_mut().expect("playing");
             let ch = s.character.as_mut().expect("character");
             let mut hd = std::mem::take(&mut ch.dynamic);
@@ -2255,18 +2271,28 @@ impl Game {
     /// buoyancy and drag; false in Running / Freefall / Jumping / GettingUp;
     /// Studio probe T17: a limb a script made collide stays so until the next
     /// state change; the HumanoidRootPart is never reset), on both copies.
+    /// The torso collides again in every state but Jumping (measured in
+    /// Studio, where Jumping turns it off for its one step; left as it is
+    /// here). The Head keeps its own, like the HumanoidRootPart.
     fn hum_state_collide(&mut self, model: Ref, state: State) {
-        let want = state == State::Swimming;
-        let limbs: Vec<Ref> = self
+        let limbs: Vec<(Ref, bool)> = self
             .doc
             .dom
-            .descendants_of(model)
+            .get_by_ref(model)
+            .into_iter()
+            .flat_map(|m| m.children())
+            .filter_map(|&c| self.doc.dom.get_by_ref(c))
             .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter(|i| !matches!(i.name.as_str(), "HumanoidRootPart" | "Head" | "Torso" | "UpperTorso" | "LowerTorso"))
-            .filter(|i| rustudio_core::body::is_body_part_name(&i.name))
-            .map(|i| i.referent())
+            .filter_map(|i| {
+                let want = match rustudio_core::body::humanoid_can_collide(&i.name)? {
+                    true if state == State::Jumping => return None,
+                    true => true,
+                    false => state == State::Swimming,
+                };
+                Some((i.referent(), want))
+            })
             .collect();
-        for r in limbs {
+        for (r, want) in limbs {
             let cur = !matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
             if cur != want {
                 if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
@@ -2884,6 +2910,16 @@ impl Game {
         ch.body.pos = root_xf.pos - Vec3::Y * ch.root_lift;
         ch.yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
         ch.velocity = s.physics.humanoid_com_velocity(model).unwrap_or(v);
+        if out.control_seq > 0 {
+            if let Some(peer) = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+            {
+                peer.solved_control_seq = peer.solved_control_seq.max(out.control_seq);
+            }
+        }
         ch.body.grounded = ch.dynamic.had_floor;
         let state = ch.state;
         let terrain_floor = |physics: &rustudio_physics::physics::Physics, root_pos: Vec3, shape: &rustudio_physics::physics::HumShape| -> u32 {
@@ -4343,6 +4379,50 @@ mod script_moves_player_character_tests {
         );
         // The server still has it solid.
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
+    }
+
+    /// Studio: a torso a script turned CanCollide off for stays off while the
+    /// character stands, and collides again as its Humanoid changes state. The
+    /// Head stays off.
+    #[test]
+    fn a_state_change_makes_the_torso_collide_again() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 60);
+        let check = |game: &mut Game, on: bool| {
+            for side in [Side::Server, Side::Client] {
+                assert_eq!(
+                    game.run_luau(side, &format!(r#"
+                        local ch = game:GetService("Players"):GetPlayers()[1].Character
+                        local torso = ch:FindFirstChild("UpperTorso") or ch.Torso
+                        assert(torso.CanCollide == {on}, "torso " .. tostring(torso.CanCollide))
+                        assert(not ch.Head.CanCollide, "head collides")
+                    "#)),
+                    None,
+                    "{side:?}, expected {on}"
+                );
+            }
+        };
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game:GetService("Players"):GetPlayers()[1].Character
+                for _, name in { "Torso", "UpperTorso", "LowerTorso", "Head" } do
+                    local part = ch:FindFirstChild(name)
+                    if part then part.CanCollide = false end
+                end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 30);
+        check(&mut game, false);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hum = game:GetService("Players").LocalPlayer.Character.Humanoid
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 90);
+        check(&mut game, true);
     }
 
     #[test]

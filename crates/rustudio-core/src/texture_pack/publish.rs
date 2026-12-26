@@ -325,6 +325,19 @@ mod tests {
     }
 
     #[test]
+    fn cloud_snapshot_preserves_disabled_terrain_decoration() {
+        let mut doc = Document::new_place();
+        let terrain = doc.find_child(doc.workspace().unwrap(), "Terrain").unwrap();
+        for enabled in [true, false] {
+            doc.set_props("Grass", vec![(terrain, "Decoration".into(), Variant::Bool(enabled))], None);
+            let bytes = encode(doc.save_snapshot_async(), |_| panic!("no textures")).unwrap();
+            let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            let saved = dom.descendants().find(|i| i.class == "Terrain").unwrap();
+            assert_eq!(saved.properties.get(&rbx_dom_weak::ustr("Decoration")), Some(&Variant::Bool(enabled)));
+        }
+    }
+
+    #[test]
     fn packs_cloud_snapshot_only_and_round_trips_without_reupload() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();

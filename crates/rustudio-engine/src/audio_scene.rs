@@ -1,5 +1,5 @@
 //! Resolve Roblox Sound/SoundGroup properties without coupling the mixer to the DOM.
-use crate::audio_dsp::{rolloff, Effect, Settings};
+use crate::audio_dsp::{pan_amount, rolloff, Effect, Settings};
 use rustudio_core::{
     doc::{self, Document},
     math::Xform,
@@ -14,6 +14,19 @@ fn number(d: &Document, r: Ref, k: &str, default: f32) -> f32 {
         Some(Variant::Int32(x)) => x as f32,
         _ => default,
     }
+}
+fn number_any(d: &Document, r: Ref, keys: &[&str], default: f32) -> f32 {
+    if let Some(inst) = d.dom.get_by_ref(r) {
+        for &k in keys {
+            match inst.properties.get(&rbx_dom_weak::ustr(k)) {
+                Some(Variant::Float32(x)) => return *x,
+                Some(Variant::Float64(x)) => return *x as f32,
+                Some(Variant::Int32(x)) => return *x as f32,
+                _ => {}
+            }
+        }
+    }
+    keys.first().map_or(default, |&k| number(d, r, k, default))
 }
 fn effects(d: &Document, r: Ref) -> Vec<Effect> {
     let mut out = vec![];
@@ -249,11 +262,11 @@ pub fn settings(
             s.gain = rolloff(
                 scene::enum_u32(d.prop(r, "RollOffMode")).unwrap_or(0),
                 distance,
-                number(d, r, "RollOffMinDistance", 10.),
-                number(d, r, "RollOffMaxDistance", 10000.),
+                number_any(d, r, &["RollOffMinDistance", "EmitterSize", "MinDistance"], 10.),
+                number_any(d, r, &["RollOffMaxDistance", "MaxDistance"], 10000.),
                 scale,
             );
-            s.pan = Some(delta.normalize_or_zero().dot(right));
+            s.pan = Some(pan_amount(delta.dot(right), distance));
         }
     }
     (groups, s)
@@ -272,7 +285,7 @@ pub fn ambient_reverb_effect(reverb_type: u32) -> Option<Effect> {
         1 => [1.5, 1.0, 1.0, -8.0, 0.0],    // GenericReverb
         2 => [0.17, 1.0, 1.0, -7.8, 0.0],   // PaddedCell
         3 => [0.17, 1.0, 1.0, -7.8, 0.0],   // Room
-        4 => [1.5, 0.6, 1.0, 0.5, 0.0],     // Bathroom
+        4 => [1.5, 0.6, 1.0, -6.0, 0.0],    // Bathroom
         5 => [0.5, 1.0, 1.0, -19.0, 0.0],   // LivingRoom
         6 => [2.3, 1.0, 1.0, -8.5, 0.0],    // StoneRoom
         7 => [4.3, 1.0, 1.0, -11.7, 0.0],   // Auditorium
@@ -290,8 +303,8 @@ pub fn ambient_reverb_effect(reverb_type: u32) -> Option<Effect> {
         19 => [1.5, 1.0, 1.0, -5.0, 0.0],   // Quarry
         20 => [1.5, 1.0, 0.21, -28.0, 0.0], // Plain
         21 => [1.7, 1.0, 1.0, -19.5, 0.0],  // ParkingLot
-        22 => [2.8, 0.6, 0.8, 1.2, 0.0],    // SewerPipe
-        23 => [1.5, 1.0, 1.0, 7.0, 0.0],    // UnderWater
+        22 => [2.8, 0.6, 0.8, -4.0, 0.0],   // SewerPipe
+        23 => [1.5, 1.0, 1.0, -4.0, -3.0],  // UnderWater
         _ => [1.5, 1.0, 1.0, -8.0, 0.0],
     };
     Some(Effect {
@@ -560,5 +573,45 @@ mod tests {
             Some(Vec3::new(0.0, 0.0, -120.0)),
         );
         assert!(recede < 0.95, "receding explicit emitter velocity should pitch down: {recede}");
+    }
+
+    #[test]
+    fn audio_rolloff_legacy_aliases_and_near_field_pan() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let far = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                rbx_dom_weak::types::CFrame::new(
+                    rbx_dom_weak::types::Vector3::new(50.0, 0.0, 0.0),
+                    rbx_dom_weak::types::Matrix3::identity(),
+                ),
+            ),
+        );
+        // Serialized with legacy EmitterSize / MaxDistance instead of RollOff*Distance.
+        let s_far = d.dom.insert(
+            far,
+            InstanceBuilder::new("Sound")
+                .with_property("EmitterSize", 5.0f32)
+                .with_property("MaxDistance", 40.0f32),
+        );
+        let (_, cfg_far) = settings(&d, s_far, Vec3::ZERO, Vec3::X, None);
+        assert_eq!(cfg_far.gain, 0.0, "MaxDistance alias should silence beyond 40 studs");
+
+        let near = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                rbx_dom_weak::types::CFrame::new(
+                    rbx_dom_weak::types::Vector3::new(0.25, 0.0, 0.0),
+                    rbx_dom_weak::types::Matrix3::identity(),
+                ),
+            ),
+        );
+        let s_near = d.dom.insert(near, InstanceBuilder::new("Sound"));
+        let (_, cfg_near) = settings(&d, s_near, Vec3::ZERO, Vec3::X, None);
+        let pan = cfg_near.pan.expect("3D sound should pan");
+        assert!(pan > 0.0 && pan < 0.1, "near-field 3D sound should not hard-pan: {pan}");
     }
 }

@@ -892,7 +892,12 @@ pub fn busy() -> bool {
     store().inflight.load(Ordering::Acquire) > 0
 }
 
-/// Changes whenever a pack finished loading or failed.
+/// Wake draw caches waiting for a failed GPU layer allocation to become retryable.
+pub(crate) fn retry_deferred_layers() {
+    store().generation.fetch_add(1, Ordering::Release);
+}
+
+/// Changes whenever a pack finished loading, failed, or can be retried.
 pub fn generation() -> u64 {
     store().generation.load(Ordering::Acquire)
 }
@@ -1353,15 +1358,16 @@ mod material_shading_contract {
     #[test]
     fn part_specular_fade_uses_view_depth_off_axis() {
         // DefaultUnifiedTiledVS.3 and GlassTransparentVS.55 supply clip W.
-        // The fragment builtin supplies its reciprocal across the pane.
+        // view_depth gets it from the camera-relative position.
         let shader = include_str!("shader.wgsl");
-        assert!(shader.contains("let spec_depth = 1.0 / in.clip.w;"));
-        assert!(shader.contains("let fade = clamp(1.0 - spec_depth * ENV_SPEC_FADE, 0.0, 1.0);"));
+        assert!(shader.contains("let spec_depth = view_depth(pd.rel);"));
+        assert!(shader.contains("let fade = clamp(1.0 - spec_depth * select(g.env_spec.x, ENV_SPEC_FADE, is_glass), 0.0, 1.0);"));
         let projection = glam::Mat4::perspective_infinite_reverse_rh(1.5, 1.8, 0.1);
         for x in [0.0, 600.0] {
-            let clip = projection * glam::Vec4::new(x, 0.0, -600.0, 1.0);
-            let frag_w = 1.0 / clip.w;
-            let fade = 1.0 - (1.0 / frag_w) * rustudio_core::mech::ENV_SPEC_FADE;
+            let rel = glam::Vec4::new(x, 0.0, -600.0, 1.0);
+            let depth = rel.dot(projection.row(3));
+            assert_eq!(depth, (projection * rel).w);
+            let fade = 1.0 - depth * rustudio_core::mech::ENV_SPEC_FADE;
             assert!((fade - 0.5).abs() < 1e-6);
         }
     }

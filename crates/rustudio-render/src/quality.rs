@@ -59,6 +59,11 @@ impl Profile {
             _ => 2.0,
         }
     }
+    /// How far away, in studs, sky reflections fade out (0 = no reflections).
+    /// PrioritizeLightingQuality keeps them further out at the same level.
+    pub fn reflection_reach(self, prioritize_lighting: bool) -> f32 {
+        rustudio_core::mech::ENV_SPEC_REACH[usize::from(prioritize_lighting)][usize::from(self.0 - 1)]
+    }
     pub fn samples(self) -> u32 {
         match self.0 {
             1..=16 => 1,

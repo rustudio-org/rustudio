@@ -131,6 +131,8 @@ impl CharacterImpulse {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct CharacterControl {
+    #[serde(default)]
+    pub control_seq: u64,
     pub state: CharacterState,
     pub impulse: CharacterImpulse,
 }
@@ -813,6 +815,10 @@ pub(super) struct BootstrapAcc {
 impl BootstrapAcc {
     pub fn new(title: String) -> Self {
         Self { title, dom: None }
+    }
+
+    pub fn instance_count(&self) -> usize {
+        self.dom.as_ref().map_or(0, |d| d.len())
     }
 
     pub fn push(&mut self, changes: Vec<Change>) -> Result<(), String> {

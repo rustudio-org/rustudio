@@ -1164,6 +1164,13 @@ impl TextEdit<'_> {
         response.flags -= response::Flags::FAKE_PRIMARY_CLICKED;
         let text_clip_rect = inner_rect;
         let painter = ui.painter_at(text_clip_rect.expand(1.0)); // expand to avoid clipping cursor
+        // UIKit draws its own insertion point. Keep the IME rect, selection,
+        // scrolling and native text snapshot even when we skip our caret.
+        let native_caret = |ui: &Ui| {
+            ui.ctx().data(|d| {
+                d.get_temp::<Id>(Id::new(super::RUSTUDIO_NATIVE_CARET_OWNER_KEY)) == Some(id)
+            })
+        };
 
         if interactive && let Some(pointer_pos) = response.interact_pointer_pos() {
             if response.hovered() && text.is_mutable() {
@@ -1179,6 +1186,7 @@ impl TextEdit<'_> {
             if ui.visuals().text_cursor.preview
                 && response.hovered()
                 && ui.input(|i| i.pointer.is_moving())
+                && !native_caret(ui)
             {
                 // text cursor preview:
                 let cursor_rect = TSTransform::from_translation(
@@ -1306,6 +1314,7 @@ impl TextEdit<'_> {
                             &state.cursor_purpose
                         };
                         match cursor_purpose {
+                            TextEditCursorPurpose::Selection if native_caret(ui) => {}
                             TextEditCursorPurpose::Selection => {
                                 text_selection::visuals::paint_text_cursor(
                                     ui,

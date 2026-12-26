@@ -71,19 +71,29 @@ struct GraphicsStartup {
 impl GraphicsStartup {
     #[cfg(test)]
     fn begin(path: std::path::PathBuf) -> Self {
-        Self::begin_with_pref(path, AndroidGraphicsPref::Automatic)
+        // Exercise the default Vulkan-first policy independently of the
+        // test host. The 32-bit recovery path has its own test below.
+        Self::begin_for_abi(path, AndroidGraphicsPref::Automatic, 64)
     }
 
     fn begin_with_pref(path: std::path::PathBuf, pref: AndroidGraphicsPref) -> Self {
+        Self::begin_for_abi(path, pref, usize::BITS)
+    }
+
+    fn begin_for_abi(path: std::path::PathBuf, pref: AndroidGraphicsPref, pointer_bits: u32) -> Self {
         let previous = std::fs::read_to_string(&path).unwrap_or_default();
         let prev = previous.trim();
         let preferred_gles = pref.prefers_gles();
         let fell_back = if preferred_gles {
-            matches!(prev, "starting-gles" | "vulkan-ok")
+            matches!(prev, "starting-gles" | "lost-gles" | "vulkan-ok")
         } else {
-            matches!(prev, "starting-vulkan" | "gles-ok")
+            matches!(prev, "starting-vulkan" | "lost-vulkan" | "gles-ok")
         };
         let gles = if fell_back { !preferred_gles } else { preferred_gles };
+        // On 32-bit Automatic the adapter selector can redirect Vulkan to
+        // GLES. If GLES itself failed, allow Vulkan and keep it if it works.
+        let fell_back = fell_back || (pointer_bits == 32 && pref == AndroidGraphicsPref::Automatic
+            && matches!(prev, "starting-gles" | "lost-gles" | "vulkan-ok"));
         let state = if gles { "starting-gles" } else { "starting-vulkan" };
         let _ = std::fs::write(&path, state);
         log::info!(
@@ -91,6 +101,39 @@ impl GraphicsStartup {
             "Android graphics startup: {state} (pref: {pref:?}, fell_back: {fell_back}, previous: {prev})"
         );
         Self { path, gles, fell_back }
+    }
+
+    // Only redirect a fresh Automatic launch. A manual choice or a recovery
+    // attempt must still be able to use Vulkan.
+    fn check_mali_driver(&self, pref: AndroidGraphicsPref, pointer_bits: u32) -> bool {
+        pointer_bits == 32 && pref == AndroidGraphicsPref::Automatic && !self.gles && !self.fell_back
+    }
+
+    fn affected_mali_driver(name: &str, driver: &str, info: &str) -> bool {
+        name.eq_ignore_ascii_case("Mali-G57")
+            && driver.eq_ignore_ascii_case("Mali-G57")
+            && info.starts_with("v1.r49p1-")
+    }
+
+    fn selected_backend(&mut self, gles: bool) {
+        if self.gles != gles {
+            self.gles = gles;
+            self.fell_back = !self.fell_back;
+        }
+    }
+
+    // egui-wgpu may have selected the other backend during initialization,
+    // so record the actual adapter, not the initially requested API.
+    fn device_lost(path: &std::path::Path, backend: eframe::egui_wgpu::wgpu::Backend) {
+        use eframe::egui_wgpu::wgpu::Backend;
+        let state = match backend {
+            Backend::Vulkan => "lost-vulkan",
+            Backend::Gl => "lost-gles",
+            _ => return,
+        };
+        if let Err(error) = std::fs::write(path, state) {
+            log::warn!(target: "rustudio::gpu", "Could not record {state}: {error}");
+        }
     }
 
     fn resuming(&self) {
@@ -199,6 +242,30 @@ pub fn run(
             {
                 let pref = AndroidGraphicsPref::from_graphics_mode(crate::studio_settings::graphics_mode());
                 let startup = GraphicsStartup::begin_with_pref(android_graphics_startup_path(), pref);
+                if pref == AndroidGraphicsPref::Automatic {
+                    setup.android_device_probe = Some(std::sync::Arc::new(
+                        rustudio_render::gpu_caps::probe_gles_3d_render,
+                    ));
+                }
+                if startup.check_mali_driver(pref, usize::BITS) {
+                    if let Some(select) = setup.native_adapter_selector.take() {
+                        setup.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
+                            let adapter = select(adapters, surface)?;
+                            let info = adapter.get_info();
+                            if info.backend == eframe::egui_wgpu::wgpu::Backend::Vulkan
+                                && GraphicsStartup::affected_mali_driver(&info.name, &info.driver, &info.driver_info)
+                            {
+                                // egui-wgpu releases the Vulkan surface before trying GLES.
+                                let _ = std::fs::write(android_graphics_startup_path(), "starting-gles");
+                                return Err("Mali-G57 r49p1 loses Vulkan memory mappings on 32-bit Android".into());
+                            }
+                            Ok(adapter)
+                        }));
+                    }
+                }
+                rustudio_render::gpu_health::on_android_device_loss(|backend| {
+                    GraphicsStartup::device_lost(&android_graphics_startup_path(), backend);
+                });
                 setup.instance_descriptor.backends = if startup.gles { Backends::GL } else { Backends::VULKAN };
                 Some(startup)
             }
@@ -574,11 +641,16 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         }
         #[cfg(target_os = "android")]
         if root && redraw && self.awaiting_surface && !event_loop.exiting()
-            && self.app_handle.borrow().as_ref().and_then(Weak::upgrade).is_some()
+            && rustudio_render::gpu_health::lost().is_none()
         {
-            self.awaiting_surface = false;
-            if let Some(startup) = &self.graphics_startup {
-                startup.first_redraw();
+            if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+                self.awaiting_surface = false;
+                if let Some(startup) = &mut self.graphics_startup {
+                    if let Some(rs) = &app.borrow().ed.game.render_state {
+                        startup.selected_backend(rs.adapter.get_info().backend == eframe::egui_wgpu::wgpu::Backend::Gl);
+                    }
+                    startup.first_redraw();
+                }
             }
         }
         if idle_wheel && !event_loop.exiting() {
@@ -984,6 +1056,73 @@ mod tests {
     }
 
     #[test]
+    fn android_gles_probe_rejection_returns_to_vulkan_without_trapping_user() {
+        use eframe::egui_wgpu::wgpu::Backend;
+        let path = std::env::temp_dir().join(format!("rustudio-gles-probe-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = || GraphicsStartup::begin_with_pref(path.clone(), AndroidGraphicsPref::Automatic);
+
+        // Automatic mode starts on Vulkan (no device-model hardcoding).
+        let first = launch();
+        assert!(!first.gles);
+        first.first_redraw();
+        assert!(!path.exists());
+
+        // After a mid-session Vulkan device loss, next launch tries GLES.
+        GraphicsStartup::device_lost(&path, Backend::Vulkan);
+        let mut fallback = launch();
+        assert!(fallback.gles);
+        assert!(fallback.fell_back);
+
+        // If the 3D render probe rejects GLES, egui-wgpu falls back to Vulkan
+        // on the same launch and reports `gles = false`; first_redraw must clear
+        // the marker instead of persisting a broken `gles-ok`.
+        fallback.selected_backend(false);
+        assert!(!fallback.gles);
+        assert!(!fallback.fell_back);
+        fallback.first_redraw();
+        assert!(!path.exists());
+        assert!(!launch().gles);
+    }
+
+    #[test]
+    fn android_mali_mapping_failure_uses_gles_but_keeps_vulkan_recovery() {
+        use AndroidGraphicsPref::*;
+        let affected = GraphicsStartup::affected_mali_driver;
+        let driver = "v1.r49p1-04eac0.2848c17a2fd4e9340e06555168eaa3c9";
+        assert!(affected("Mali-G57", "Mali-G57", driver));
+        assert!(!affected("Mali-G57", "Mesa PanVK", driver));
+        assert!(!affected("Mali-G57", "Mali-G57", "v1.r50p0-01rel0"));
+        assert!(!affected("Mali-G52", "Mali-G52", driver));
+
+        let path = std::env::temp_dir().join(format!("rustudio-mali-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = || GraphicsStartup::begin_for_abi(path.clone(), Automatic, 32);
+        let mut startup = launch();
+        assert!(startup.check_mali_driver(Automatic, 32));
+        assert!(!startup.check_mali_driver(Automatic, 64));
+        assert!(!startup.check_mali_driver(Vulkan, 32));
+        startup.selected_backend(true);
+        startup.first_redraw();
+        assert!(launch().gles);
+        startup.resuming();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "starting-gles");
+        for _ in 0..2 {
+            let retry = launch();
+            assert!(!retry.gles);
+            assert!(!retry.check_mali_driver(Automatic, 32));
+            retry.first_redraw();
+        }
+        GraphicsStartup::device_lost(&path, eframe::egui_wgpu::wgpu::Backend::Vulkan);
+        assert!(launch().gles);
+        GraphicsStartup::device_lost(&path, eframe::egui_wgpu::wgpu::Backend::Gl);
+        let retry = launch();
+        assert!(!retry.gles);
+        assert!(!retry.check_mali_driver(Automatic, 32));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn android_recovers_from_interrupted_graphics_startup() {
         let path = std::env::temp_dir().join(format!("rustudio-graphics-{}.state", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -1006,6 +1145,28 @@ mod tests {
         assert!(retry.gles);
         retry.first_redraw();
         assert!(launch().gles); // Keep working GLES until it too is interrupted.
+        let retry = launch();
+        assert!(!retry.gles);
+        retry.first_redraw();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn android_switches_backends_after_runtime_device_loss() {
+        use eframe::egui_wgpu::wgpu::Backend;
+        let path = std::env::temp_dir().join(format!("rustudio-runtime-loss-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = || GraphicsStartup::begin(path.clone());
+        launch().first_redraw();
+        assert!(!path.exists());
+        GraphicsStartup::device_lost(&path, Backend::Vulkan);
+        let fallback = launch();
+        assert!(fallback.gles);
+        fallback.first_redraw();
+        let sticky = launch();
+        assert!(sticky.gles);
+        sticky.first_redraw();
+        GraphicsStartup::device_lost(&path, Backend::Gl);
         let retry = launch();
         assert!(!retry.gles);
         retry.first_redraw();

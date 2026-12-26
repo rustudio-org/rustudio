@@ -237,7 +237,9 @@ fn encode_rotation_curve_keys(keys: &[RotationKeyWire]) -> Vec<u8> {
         } else {
             Quat::IDENTITY
         };
-        let header = interp_to_wire(k.mode) | 12;
+        let flags = (if k.left_tangent.is_some() { 4u8 } else { 0 })
+            | (if k.right_tangent.is_some() { 8u8 } else { 0 });
+        let header = interp_to_wire(k.mode) | flags;
         out.push(header);
         out.extend_from_slice(&q.x.to_le_bytes());
         out.extend_from_slice(&q.y.to_le_bytes());
@@ -464,19 +466,20 @@ fn build_hierarchy_paths(
 
     let parent_chain = |start: &str| -> Vec<String> {
         let mut chain = Vec::new();
-        if let Some(r) = rig {
-            let mut cur = start;
-            let mut guard = 0usize;
-            while let Some(parent) = r.parent_map.get(cur) {
-                chain.push(parent.clone());
-                cur = parent;
-                guard += 1;
-                if guard > 256 {
-                    break;
-                }
+        let mut cur = start;
+        let mut guard = 0usize;
+        while let Some(parent) = rig
+            .and_then(|r| r.parent_map.get(cur))
+            .or_else(|| data.parent_map.get(cur))
+        {
+            chain.push(parent.clone());
+            cur = parent;
+            guard += 1;
+            if guard > 256 {
+                break;
             }
-            chain.reverse();
         }
+        chain.reverse();
         chain
     };
 
@@ -573,7 +576,7 @@ pub fn from_keyframe_sequence(
                         let val = read_string(doc, child, "Value");
                         data.add_event(tick, ci.name.clone(), val);
                     } else {
-                        traverse_poses(doc, child, tick, &mut data);
+                        traverse_poses(doc, child, None, tick, &mut data);
                     }
                 }
             }
@@ -608,7 +611,13 @@ pub fn from_keyframe_sequence(
     Ok(data)
 }
 
-fn traverse_poses(doc: &Document, node: Ref, tick: Tick, data: &mut AnimationData) {
+fn traverse_poses(
+    doc: &Document,
+    node: Ref,
+    parent_pose: Option<&str>,
+    tick: Tick,
+    data: &mut AnimationData,
+) {
     let Some(inst) = doc.dom.get_by_ref(node) else {
         return;
     };
@@ -616,6 +625,16 @@ fn traverse_poses(doc: &Document, node: Ref, tick: Tick, data: &mut AnimationDat
     let is_pose = class == "Pose";
     let is_number_pose = class == "NumberPose";
     let is_face_folder = class == "Folder" && inst.name == FACE_CONTROLS_FOLDER;
+
+    if is_pose {
+        if let Some(parent_name) = parent_pose {
+            if parent_name != inst.name {
+                data.parent_map
+                    .entry(inst.name.clone())
+                    .or_insert_with(|| parent_name.to_string());
+            }
+        }
+    }
 
     if is_pose || is_number_pose {
         let weight = read_f32(doc, node, "Weight", 1.0);
@@ -658,9 +677,10 @@ fn traverse_poses(doc: &Document, node: Ref, tick: Tick, data: &mut AnimationDat
     }
 
     if is_pose || is_number_pose || is_face_folder {
+        let next_parent = if is_pose { Some(inst.name.as_str()) } else { parent_pose };
         let children: Vec<Ref> = inst.children().to_vec();
         for c in children {
-            traverse_poses(doc, c, tick, data);
+            traverse_poses(doc, c, next_parent, tick, data);
         }
     }
 }

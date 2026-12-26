@@ -198,6 +198,8 @@ pub struct Inputs {
     pub sound_playing: HashSet<Ref>,
     /// Sounds paused (Pause, or Playing = false) and not stopped since.
     pub sound_paused: HashSet<Ref>,
+    /// Per-client mute for multi-client Play (silences this client's Audio* graph output).
+    pub audio_muted: bool,
     /// Where the GUI was last drawn (client): AbsolutePosition / Size / TextBounds.
     pub gui_layout: crate::gui::GuiLayoutMap,
     /// Per-root refs stored in `gui_layout` for O(changed_root) incremental delta updates.
@@ -796,7 +798,10 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     use rustudio_core::terrain::{self, Voxels};
     if name == "SetMaterialColor" || name == "GetMaterialColor" {
         let slot = terrain_material(args, 1, name)? as usize;
-        if slot < 2 {
+        // Roblox's 69-byte MaterialColors table covers slots 2..23 (Grass..Pavement);
+        // Air/Water (0..2) and newer part materials (Cardboard..Rubber, 23..) are not
+        // customizable terrain colors.
+        if !(2..23).contains(&slot) {
             return Err(rt_err(format!(
                 "Terrain:{name}: Enum.Material.{} does not support custom material colors",
                 terrain::material_name(slot as u8)
@@ -809,6 +814,13 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
             .as_ref()
             .and_then(rustudio_core::terrain_mat::material_colors_bytes)
             .unwrap_or_else(|| (0..23u8).flat_map(terrain::material_color).collect());
+        if blob.len() < 23 * 3 {
+            let have = blob.len() / 3;
+            blob.truncate(have * 3);
+            for m in have as u8..23 {
+                blob.extend_from_slice(&terrain::material_color(m));
+            }
+        }
         if name == "GetMaterialColor" {
             let c = &blob[slot * 3..slot * 3 + 3];
             drop(w);
@@ -16058,14 +16070,16 @@ local is_w, wf, wd = T:GetWaterCell(6, 0, 0)
 local not_w = T:GetWaterCell(5, 0, 0)
 print("legacy_water", is_w, wf.Name, wd.Name, not_w)
 
--- 12. SetMaterialColor / GetMaterialColor (valid + reject Air/Water)
+-- 12. SetMaterialColor / GetMaterialColor (valid + reject Air/Water/Cardboard/Rubber)
 local custom = Color3.fromRGB(12, 34, 56)
 T:SetMaterialColor(M.Grass, custom)
 local got = T:GetMaterialColor(M.Grass)
 print("mat_color", math.round(got.R * 255), math.round(got.G * 255), math.round(got.B * 255))
 local ok_air_col = pcall(function() return T:GetMaterialColor(M.Air) end)
 local ok_water_col = pcall(function() T:SetMaterialColor(M.Water, custom) end)
-print("mat_color_reject", ok_air_col, ok_water_col)
+local ok_cardboard_get = pcall(function() return T:GetMaterialColor(M.Cardboard) end)
+local ok_rubber_set = pcall(function() T:SetMaterialColor(M.Rubber, custom) end)
+print("mat_color_reject", ok_air_col, ok_water_col, ok_cardboard_get, ok_rubber_set)
 "#);
         let lines: Vec<&str> = out
             .iter()
@@ -16104,7 +16118,7 @@ print("mat_color_reject", ok_air_col, ok_water_col)
             "legacy_cell Granite Solid NegZ",
             "legacy_water true None NegX false",
             "mat_color 12 34 56",
-            "mat_color_reject false false",
+            "mat_color_reject false false false false",
         ] {
             assert!(lines.iter().any(|l| *l == want), "missing `{want}` in:\n{text}");
         }

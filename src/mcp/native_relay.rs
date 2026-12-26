@@ -22,6 +22,7 @@ use super::server::{handle_message, ClientInfo, Job, ReplySink, ToolResult};
 
 pub const DEFAULT_RELAY_WS_URL: &str = "wss://web.rustudio.org/__mcp_ws";
 pub const DEFAULT_PUBLIC_ORIGIN: &str = "https://web.rustudio.org";
+const MAX_AUTH_REQUESTS: usize = 32;
 
 /// Connection phase shown in the MCP top-bar button & panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +124,7 @@ fn is_poll_timeout(err: &tungstenite::Error) -> bool {
 }
 
 fn sid_prefix(sid: &str) -> &str {
-    &sid[..sid.len().min(6)]
+    sid.get(..6).unwrap_or("hidden")
 }
 
 #[derive(Clone, Copy)]
@@ -163,7 +164,7 @@ fn relay_worker(
             }
             st.repaint();
         }
-        log::info!(target: "rustudio::mcp", "relay connecting (sid={sid_tag}, attempt={attempt}, url={ws_url})");
+        log::info!(target: "rustudio::mcp", "relay connecting (sid={sid_tag}, attempt={attempt})");
 
         let conn = tungstenite::connect(&ws_url);
         let mut ws = match conn {
@@ -190,6 +191,7 @@ fn relay_worker(
                         reason: format!("register failed: {e}"),
                     };
                     st.repaint();
+                    drop(st);
                     if wait_backoff(&rx, attempt) {
                         return;
                     }
@@ -219,7 +221,10 @@ fn relay_worker(
         // Track unanswered pings / register handshake so half-open mobile TCP
         // sockets (NAT timeout, Wi-Fi <-> cellular switch, iOS/Android suspend)
         // don't stay stuck in `Connected` while the relay returns 503/timeout.
-        let mut ping_deadline: Option<Instant> = Some(Instant::now() + keepalive.ping_timeout);
+        // Transport keepalives do not confirm the session exists on the relay.
+        let registration_deadline = Instant::now() + keepalive.ping_timeout;
+        let mut registered = false;
+        let mut ping_deadline: Option<Instant> = None;
         let mut reconnect_now = false;
         let mut disconnect_reason = String::new();
 
@@ -297,6 +302,11 @@ fn relay_worker(
                 }
             }
 
+            if !registered && Instant::now() >= registration_deadline {
+                disconnect_reason = "relay did not confirm session registration".into();
+                let _ = ws.close(None);
+                break 'connected;
+            }
             if ping_deadline.is_some_and(|d| Instant::now() >= d) {
                 log::warn!(target: "rustudio::mcp", "relay keepalive timeout, reconnecting (sid={sid_tag})");
                 disconnect_reason = "keepalive timeout".to_string();
@@ -312,6 +322,13 @@ fn relay_worker(
                         if let Err(e) = ws.send(Message::Text(reply.into())) {
                             disconnect_reason = format!("reply send failed: {e}");
                             break 'connected;
+                        }
+                    }
+                    if !registered {
+                        match shared.lock().unwrap().state {
+                            WebState::Connected => registered = true,
+                            WebState::Error(_) => break 'connected,
+                            _ => {}
                         }
                     }
                 }
@@ -417,9 +434,8 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
             }
             log::info!(
                 target: "rustudio::mcp",
-                "relay registered (sid={}, url={})",
-                sid_prefix(&st.session_id),
-                st.mcp_url.as_deref().unwrap_or("")
+                "relay registered (sid={})",
+                sid_prefix(&st.session_id)
             );
             st.repaint();
             None
@@ -460,18 +476,23 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
             let client_id = msg.get("client_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if !auth_id.is_empty() {
                 let mut st = shared.lock().unwrap();
-                log::info!(
-                    target: "rustudio::mcp",
-                    "oauth request received (sid={}, client={client_name})",
-                    sid_prefix(&st.session_id)
-                );
-                st.auth_requests.push_back(PendingAuth {
-                    auth_id,
-                    client_name,
-                    client_id,
-                    asked: Instant::now(),
-                });
-                st.repaint();
+                if !st.auth_requests.iter().any(|a| a.auth_id == auth_id) {
+                    log::info!(
+                        target: "rustudio::mcp",
+                        "oauth request received (sid={}, client={client_name})",
+                        sid_prefix(&st.session_id)
+                    );
+                    while st.auth_requests.len() >= MAX_AUTH_REQUESTS {
+                        st.auth_requests.pop_front();
+                    }
+                    st.auth_requests.push_back(PendingAuth {
+                        auth_id,
+                        client_name,
+                        client_id,
+                        asked: Instant::now(),
+                    });
+                    st.repaint();
+                }
             }
             None
         }
@@ -969,6 +990,34 @@ mod tests {
         }
         assert_eq!(t.state(), WebState::Connected);
         assert_eq!(t.clients()[0].name, "Still Alive");
+        drop(t);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn relay_keepalive_does_not_replace_registration() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(sock).unwrap();
+            assert!(matches!(ws.read(), Ok(Message::Text(_))));
+            ws.send(Message::Text(json!({"type": "pong"}).to_string().into())).unwrap();
+            // A relay answering keepalives but losing registration must be retried.
+            assert!(matches!(ws.read(), Ok(Message::Close(_))));
+        });
+        let t = WebTransport::start_with_config(
+            url, "registrationsession".into(), "stub".into(), true, json!({}),
+            egui::Context::default(), KeepaliveConfig {
+                ping_timeout: Duration::from_millis(180), ..Default::default()
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !matches!(t.state(), WebState::Reconnecting { .. }) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(matches!(t.state(), WebState::Reconnecting { reason, .. } if reason.contains("registration")));
         drop(t);
         server.join().unwrap();
     }

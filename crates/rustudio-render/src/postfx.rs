@@ -437,6 +437,7 @@ pub struct PostFx {
     tex_layout: wgpu::BindGroupLayout,
     depth_layout_1x: wgpu::BindGroupLayout,
     depth_layout_ms: wgpu::BindGroupLayout,
+    depth_sampler: Option<wgpu::Sampler>,
     pl_depth_1x: wgpu::PipelineLayout,
     pl_depth_ms: wgpu::PipelineLayout,
     black_view: wgpu::TextureView,
@@ -575,19 +576,25 @@ impl PostFx {
             entries: &[tex_entry(0), tex_entry(1), tex_entry(2), tex_entry(3)],
         });
 
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let depth_sampler = gl.then(|| crate::gpu_caps::depth_nearest_sampler(device));
         let depth_layout = |ms: bool| {
+            let mut entries = vec![wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: ms,
+                },
+                count: None,
+            }];
+            if gl {
+                entries.push(crate::gpu_caps::depth_sampler_layout_entry(1));
+            }
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(if ms { "postfx depth ms" } else { "postfx depth 1x" }),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: ms,
-                    },
-                    count: None,
-                }],
+                entries: &entries,
             })
         };
         let depth_layout_1x = depth_layout(false);
@@ -792,6 +799,7 @@ impl PostFx {
             tex_layout,
             depth_layout_1x,
             depth_layout_ms,
+            depth_sampler,
             pl_depth_1x,
             pl_depth_ms,
             black_view,
@@ -1052,6 +1060,16 @@ impl PostFx {
         let quarter_size = [(w >> 2).max(1), (h >> 2).max(1)];
         let r16 = wgpu::TextureFormat::R16Float;
 
+        let mut depth_entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(depth_view),
+        }];
+        if let Some(ref depth_sampler) = self.depth_sampler {
+            depth_entries.push(wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(depth_sampler),
+            });
+        }
         let depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("postfx depth"),
             layout: if samples > 1 {
@@ -1059,10 +1077,7 @@ impl PostFx {
             } else {
                 &self.depth_layout_1x
             },
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(depth_view),
-            }],
+            entries: &depth_entries,
         });
 
         let mut bloom_sizes = [[1u32; 2]; 5];

@@ -31,6 +31,8 @@ mod bee;
 mod exec;
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use exec::base64;
+#[cfg(not(target_arch = "wasm32"))]
 mod monetization;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_relay;
@@ -71,6 +73,8 @@ const ACTIVITY: usize = 200;
 const OUTPUT_KEEP: usize = 20_000;
 /// How long a call waits for the person to allow it.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+const MAX_AUTH_REQUESTS: usize = 32;
 
 /// Cuts `s` to at most `max` bytes on a character boundary and marks the cut.
 /// `String::truncate` panics when the index falls inside a multi-byte character
@@ -793,6 +797,12 @@ impl crate::app::Editor {
         {
             if let Some(w) = &mut self.mcp.web {
                 for a in w.drain_auth_requests() {
+                    if self.mcp.auth_requests.iter().any(|existing| existing.auth_id == a.auth_id) {
+                        continue;
+                    }
+                    while self.mcp.auth_requests.len() >= MAX_AUTH_REQUESTS {
+                        self.mcp.auth_requests.pop_front();
+                    }
                     self.mcp.auth_requests.push_back(a);
                 }
             }

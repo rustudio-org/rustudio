@@ -2748,6 +2748,7 @@ fn bee_animate_multi_rig_project_round_trip() {
     assert_ne!(head(&bee.inner.state).rot,head(&other.state).rot);
     bee.extras.camera_fx.enabled = true;
     bee.extras.camera_fx.keys.insert(0, CameraKey::capture(ctx.cam));
+    bee.extras.camera_fx.keys.insert(2400, CameraKey::capture(ctx.cam));
     bee.extras.camera_fx.easing.insert(0,[0.1,0.7]);
     let saved = bee.encode(ctx.doc).unwrap();
     #[cfg(not(target_arch = "wasm32"))]

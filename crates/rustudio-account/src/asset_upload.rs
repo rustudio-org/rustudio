@@ -10,6 +10,16 @@ pub(crate) fn multipart(
     content_type: &str,
     bytes: &[u8],
 ) -> (String, Vec<u8>) {
+    multipart_with_params(request, &[], filename, content_type, bytes)
+}
+
+pub(crate) fn multipart_with_params(
+    request: &Value,
+    additional_parameters: &[(&str, &str)],
+    filename: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
     let mut boundary = "----rustudio-asset-upload-7c1f".to_owned();
     while bytes
         .windows(boundary.len())
@@ -18,9 +28,28 @@ pub(crate) fn multipart(
         boundary.push('x');
     }
     let mut body = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n{request}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n{request}\r\n"
     )
     .into_bytes();
+    if !additional_parameters.is_empty() {
+        let mut map = serde_json::Map::with_capacity(additional_parameters.len());
+        for &(k, v) in additional_parameters {
+            map.insert(k.to_owned(), Value::String(v.to_owned()));
+        }
+        let params_json = Value::Object(map);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"additionalParameters\"\r\n\r\n{params_json}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
     body.extend_from_slice(bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     (format!("multipart/form-data; boundary={boundary}"), body)
@@ -144,18 +173,57 @@ pub(crate) fn multipart_upload_chunks<E>(
     error: impl Fn(String) -> E,
     check_reply: impl Fn(u16, String) -> Result<String, E>,
 ) -> Result<String, E> {
+    multipart_upload_chunks_with_params(
+        session,
+        apis,
+        method,
+        start_url,
+        asset,
+        &[],
+        content_type,
+        bytes,
+        chunk_size,
+        error,
+        check_reply,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn multipart_upload_chunks_with_params<E>(
+    session: &crate::session::Session,
+    apis: &str,
+    method: &str,
+    start_url: &str,
+    asset: &Value,
+    additional_parameters: &[(&str, &str)],
+    content_type: &str,
+    bytes: &[u8],
+    chunk_size: usize,
+    error: impl Fn(String) -> E,
+    check_reply: impl Fn(u16, String) -> Result<String, E>,
+) -> Result<String, E> {
     use md5::{Digest, Md5};
     let md5: String = Md5::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
     let plan: Vec<usize> = bytes.chunks(chunk_size.max(1)).map(<[u8]>::len).collect();
-    let start = serde_json::json!({
-        "asset": asset,
-        "file": {
+    let mut start_obj = serde_json::Map::new();
+    start_obj.insert("asset".into(), asset.clone());
+    start_obj.insert(
+        "file".into(),
+        serde_json::json!({
             "contentType": content_type,
             "filesize": bytes.len(),
             "md5Checksum": md5,
             "chunkPlan": plan,
-        },
-    });
+        }),
+    );
+    if !additional_parameters.is_empty() {
+        let mut params = serde_json::Map::with_capacity(additional_parameters.len());
+        for &(k, v) in additional_parameters {
+            params.insert(k.to_owned(), Value::String(v.to_owned()));
+        }
+        start_obj.insert("additionalParameters".into(), Value::Object(params));
+    }
+    let start = Value::Object(start_obj);
     let call = |method: &str, url: &str, body: &[u8]| -> Result<String, E> {
         let (status, text) = session
             .send_csrf_with_timeout(method, url, "application/json", body, Some(Duration::from_secs(60)))

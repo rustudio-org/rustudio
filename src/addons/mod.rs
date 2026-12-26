@@ -531,11 +531,14 @@ pub fn reload() -> usize {
     s.config = config;
     s.registry = registry;
     s.enabled = enabled;
+    let previous_script = s.active_script_theme_id.clone();
     sync_active_state(&mut s, true);
+    let script_changed = s.active_script_theme_id != previous_script;
     // Always refresh fonts & keymap on explicit reload in case on-disk files changed.
     FONT_CONFIG_REV.fetch_add(1, Ordering::Relaxed);
     KEYMAP_REV.fetch_add(1, Ordering::Relaxed);
     drop(s);
+    if script_changed { crate::studio_settings::script_theme_changed(); }
     bump_host_sync_rev();
     count
 }
@@ -585,11 +588,13 @@ pub fn select_ui_theme(id: &str) -> bool {
 /// Switches the active Script Editor syntax theme live and persists `addon_script_theme`.
 pub fn select_script_theme(id: &str) -> bool {
     let mut s = state().write().unwrap();
+    let previous = s.active_script_theme_id.clone();
     if id == STUDIO_SETTINGS_SCRIPT_THEME_ID {
         s.active_script_theme_id = STUDIO_SETTINGS_SCRIPT_THEME_ID.to_string();
         sync_active_state(&mut s, false);
         drop(s);
         rs::set_addon_script_theme(STUDIO_SETTINGS_SCRIPT_THEME_ID);
+        if previous != STUDIO_SETTINGS_SCRIPT_THEME_ID { crate::studio_settings::script_theme_changed(); }
         return true;
     }
     let Some(entry) = s
@@ -604,6 +609,7 @@ pub fn select_script_theme(id: &str) -> bool {
     sync_active_state(&mut s, false);
     drop(s);
     rs::set_addon_script_theme(&active_id);
+    if previous != active_id { crate::studio_settings::script_theme_changed(); }
     true
 }
 
@@ -715,6 +721,7 @@ pub fn set_addon_enabled(addon_id: &str, enabled: bool) -> bool {
     }
     if new_script != prev_script {
         rs::set_addon_script_theme(&new_script);
+        crate::studio_settings::script_theme_changed();
     }
     if new_icon != prev_icon {
         rs::set_addon_icon_pack(&new_icon);

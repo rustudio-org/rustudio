@@ -836,6 +836,15 @@ pub fn clear_slots() {
     if let Ok(mut s) = SLOTS.lock() {
         s.clear();
     }
+    trim_bases();
+}
+
+/// Releases cached parsed skin bases that are no longer referenced by any
+/// active draw recipe, keeping mobile RSS bounded on rig-heavy places.
+pub fn trim_bases() {
+    if let Ok(mut b) = BASES.lock() {
+        b.retain(|_, v| v.as_ref().is_some_and(|arc| Arc::strong_count(arc) > 1));
+    }
 }
 
 /// FACS offsets (bone name → local frame) from the part's FaceControls.
@@ -931,8 +940,11 @@ impl Frames<'_> {
             // Skip only if avatar_face::step() already baked the exact FACS
             // offset into Bone.Transform (avoids double-application in Play).
             if let Some(l) = facs.and_then(|f| f.get(&i.name)).copied() {
-                let already_applied = (bone_tr.pos - l.pos).length_squared() < 1e-6
-                    && bone_tr.rot.abs_diff_eq(l.rot, 1e-4);
+                // Imported facial poses can move a joint only a few ten-thousandths
+                // of a stud. An identity transform has no baked offset.
+                let already_applied = (bone_tr.pos != Vec3::ZERO || bone_tr.rot != Mat3::IDENTITY)
+                    && bone_tr.pos.abs_diff_eq(l.pos, 1e-6)
+                    && bone_tr.rot.abs_diff_eq(l.rot, 1e-6);
                 if !already_applied {
                     local = mul(&local, &l);
                 }
@@ -1065,9 +1077,15 @@ pub fn matrices_with_offset(
         }
     }
     let mats: Vec<Xform> = mats.into_iter().map(|m| m.unwrap_or(ident)).collect();
+    // 1e-3 studs / 1e-4 rad absorbs float32 world-to-part round-trip noise on
+    // stationary rigs placed away from the origin so rest-pose rigs share their
+    // pooled static mesh instead of allocating per-part GPU skinning buffers.
+    // Keep fine precision when FaceControls FACS offsets are active (facial
+    // bones can intentionally move by sub-millistud increments).
+    let (pos_sq_eps, rot_eps) = if facs.is_empty() { (1e-6, 1e-4) } else { (1e-10, 1e-5) };
     let rest = mats
         .iter()
-        .all(|m| m.pos.length_squared() < 1e-10 && m.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
+        .all(|m| m.pos.length_squared() < pos_sq_eps && m.rot.abs_diff_eq(Mat3::IDENTITY, rot_eps));
     (!rest || !base.whole).then_some(mats)
 }
 
@@ -1860,7 +1878,7 @@ mod tests {
                 .with_property("CFrame", Xform { pos: Vec3::new(0.0, -0.2, 0.0), rot: Mat3::IDENTITY }.to_cframe())
                 .with_property("Transform", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
         );
-        let _fc = dom.insert(
+        let fc = dom.insert(
             head,
             InstanceBuilder::new("FaceControls")
                 .with_name("FaceControls")
@@ -1917,6 +1935,13 @@ mod tests {
         doc.revision += 1;
         let mats2 = matrices(&doc, head, &base, Vec3::ONE).expect("baked FACS must produce matrices");
         assert!((mats2[0].pos.y - (-0.25)).abs() < 1e-4, "must not double-apply baked FACS, got {:?}", mats2[0].pos);
+
+        // 3. Small offsets in an Auto Setup expression are visible even at rest.
+        doc.dom.get_by_ref_mut(jaw).unwrap().properties.remove(&rbx_dom_weak::ustr("Transform"));
+        doc.visual_facs.insert((fc, rbx_dom_weak::ustr("JawDrop")), 0.001);
+        doc.revision += 1;
+        let small = matrices(&doc, head, &base, Vec3::ONE).expect("small FACS offset");
+        assert!((small[0].pos.y + 0.00025).abs() < 1e-7);
     }
 
     #[test]

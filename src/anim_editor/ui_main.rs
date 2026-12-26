@@ -366,6 +366,8 @@ pub fn show_animation_editor_panel(
             egui::Id::new(ANIM_TIMELINE_NO_SCROLL_RECT_KEY),
             no_scroll_rect,
         );
+        d.insert_temp(egui::Id::new("ace_timeline_ruler_rect"), timeline_rect);
+        d.insert_temp(egui::Id::new("ace_timeline_body_rect"), body_rect);
     });
 
     let metrics = TimelineMetrics::from_state(timeline_rect, state);

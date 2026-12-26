@@ -228,12 +228,41 @@ plays it for 5 s and records the average and 1%-low frame times.
 | `rustudio-render` | Rendering, shaders, lighting, skinning, and world-space GUIs |
 | `rustudio-reshade-fx` | The ReShade FX compiler: `.fx` effect files to WGSL (no GPU code) |
 | `rustudio-engine` | Luau APIs, simulation, replication, GUIs, avatar, and audio |
+| `rustudio-luau-analysis` | Native Luau type checker, Roblox class bindings and editor queries |
 | `rustudio-player` | Play and Run, game input, the game menu, and the standalone window |
 | `rustudio-net` | Team Create connections and live synchronization |
 | `rustudio-account` | Sign-in, avatars, asset access, and publishing |
 
 Build the standalone player with `cargo build -p rustudio-player`.
 Use `cargo check --workspace --all-targets` and `cargo test --workspace` to check the full workspace.
+
+## Script type checking
+
+The native editor runs Luau Analysis on a worker in `src/script_editor/luau.rs`.
+The worker caches the last checked script and discards results for obsolete
+edits. It uses the API dump for class inheritance, primitive properties and
+class results. Literal class names in `Instance.new`, `GetService` and `IsA`
+participate in Luau inference. Method parameters and unmodeled datatypes
+remain permissive. Luau checks one document at a time. Rustudio still handles
+ModuleScript exports, Explorer paths, plugins and API documentation.
+WebAssembly uses the local editor analysis only.
+
+On native builds, **Studio Settings → rustudio → Script Editor → Advanced
+Luau analysis** controls the worker. It defaults to on. Set
+`RUSTUDIO_LUAU_ANALYSIS=off` to force local analysis for a run. Closing a
+script tab drops its buffer and retires the worker after its current query.
+The next request starts a new worker. Turning the option off also clears
+pending results and refreshes local diagnostics in open tabs.
+
+While typing a member name, the editor filters the existing list or reuses
+the pending request. Changes outside the prefix or to the place invalidate
+that list. Diagnostics still check the full source after typing pauses.
+Run `cargo test --release --locked -p rustudio --lib benchmark_luau_member_edits -- --ignored --nocapture`
+to measure the first request and subsequent prefix edits on a large script.
+
+Update `vendor/luau-analysis` with `vendor/luau0-src` so Luau's headers and
+linked libraries agree. Run `cargo test --locked -p rustudio-luau-analysis`
+and `cargo test --locked --lib -- script_editor::` to check both layers.
 
 ## Build profiles
 

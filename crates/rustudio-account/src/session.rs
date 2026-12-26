@@ -658,6 +658,54 @@ fn text_of(mut r: ureq::http::Response<ureq::Body>) -> Result<(u16, String)> {
     Ok((status, s))
 }
 
+fn auto_setup_url(location: &str) -> bool {
+    if asset_cdn_url(location) { return true; }
+    let Ok(uri) = location.parse::<ureq::http::Uri>() else { return false };
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    let Some(authority) = uri.authority() else { return false };
+    let authority = authority.as_str();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    if host.eq_ignore_ascii_case("avatar-autosetup-475447645827.s3.amazonaws.com") {
+        return true;
+    }
+    const PREFIX: &str = "avatar-autosetup-475447645827.s3.";
+    const SUFFIX: &str = ".amazonaws.com";
+    let Some(rest) = host
+        .get(..PREFIX.len())
+        .filter(|p| p.eq_ignore_ascii_case(PREFIX))
+        .and_then(|_| host.get(PREFIX.len()..))
+    else {
+        return false;
+    };
+    let Some(region) = rest
+        .len()
+        .checked_sub(SUFFIX.len())
+        .and_then(|n| rest[n..].eq_ignore_ascii_case(SUFFIX).then_some(&rest[..n]))
+    else {
+        return false;
+    };
+    !region.is_empty()
+        && !region.starts_with('-')
+        && !region.ends_with('-')
+        && region.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(uri) = url.trim().parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("http")
+        && uri.authority().is_some_and(|a| {
+            !a.as_str().contains('@')
+                && matches!(uri.host(), Some("127.0.0.1" | "[::1]" | "localhost"))
+        })
+}
+
 fn asset_cdn_url(location: &str) -> bool {
     let Ok(uri) = location.parse::<ureq::http::Uri>() else { return false };
     let Some(authority) = uri.authority() else { return false };
@@ -963,10 +1011,29 @@ impl Session {
     fn asset_version_with(
         id: u64,
         context: u64,
-        mut get: impl FnMut(&str, bool) -> Result<ureq::http::Response<ureq::Body>>,
+        get: impl FnMut(&str, bool) -> Result<ureq::http::Response<ureq::Body>>,
     ) -> Result<(u16, Vec<u8>)> {
         let url = format!("https://assetdelivery.roblox.com/v1/asset/?assetversionid={id}&serverplaceid={context}&scriptinsert=1&clientinsert=0");
-        let mut response = get(&url, true)?;
+        Self::download_with(&url, asset_cdn_url, get)
+    }
+
+    /// Auto Setup can return a GLB directly or a signed storage URL.
+    /// Only the original API request receives the account's credentials.
+    pub fn fetch_auto_setup_result(&self, url: &str) -> Result<(u16, Vec<u8>)> {
+        let allowed_initial =
+            is_roblox_https_url(url) || (!self.persist && is_loopback_http_url(url));
+        if !allowed_initial {
+            return Err(Error::new("invalid auto setup result url"));
+        }
+        Self::download_with(url, auto_setup_url, |url, auth| self.get_bytes_response(url, auth))
+    }
+
+    fn download_with(
+        url: &str,
+        allowed: fn(&str) -> bool,
+        mut get: impl FnMut(&str, bool) -> Result<ureq::http::Response<ureq::Body>>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let mut response = get(url, true)?;
         let mut redirects = 0;
         while matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             if redirects == 5 {
@@ -974,7 +1041,7 @@ impl Session {
             }
             let location = response.headers().get("location")
                 .and_then(|v| v.to_str().ok())
-                .filter(|url| asset_cdn_url(url))
+                .filter(|url| allowed(url))
                 .ok_or_else(|| Error::new("invalid asset redirect"))?;
             response = get(location, false)?;
             redirects += 1;
@@ -2059,6 +2126,34 @@ mod rotation {
             }).unwrap();
             assert_eq!(reply, (status, b"direct".to_vec()));
         }
+    }
+
+    #[test]
+    fn auto_setup_signed_result_drops_credentials() {
+        let signed = "https://avatar-autosetup-475447645827.s3.amazonaws.com/avatar?signature=test";
+        let regional = "https://avatar-autosetup-475447645827.s3.us-east-1.amazonaws.com/avatar?signature=test";
+        assert!(!asset_cdn_url(signed));
+        assert!(auto_setup_url(signed));
+        assert!(auto_setup_url(regional));
+        assert!(auto_setup_url("https://avatar-autosetup-475447645827.s3.us-west-2.amazonaws.com:443/avatar"));
+        assert!(!auto_setup_url("https://avatar-autosetup-475447645827.s3..amazonaws.com/file"));
+        assert!(!auto_setup_url("https://avatar-autosetup-475447645827.s3.us.east.amazonaws.com/file"));
+        assert!(!auto_setup_url("https://other.s3.amazonaws.com/file"));
+        assert!(!auto_setup_url(&signed.replace("https:", "http:")));
+        assert!(!auto_setup_url(&signed.replace(".com/", ".com@other.com/")));
+        let mut requests = vec![];
+        let (_, bytes) = Session::download_with("api", auto_setup_url, |url, auth| {
+            requests.push((url.to_owned(), auth));
+            Ok(ureq::http::Response::builder()
+                .status(if url == "api" { 302 } else { 200 })
+                .header("Location", regional)
+                .body(ureq::Body::builder().data(b"glTF".to_vec())).unwrap())
+        }).unwrap();
+        assert_eq!(bytes, b"glTF");
+        assert_eq!(requests, [("api".into(), true), (regional.into(), false)]);
+        let s = Session::unchecked(Cookie::new("test-secret-cookie").unwrap(), mock(""));
+        assert!(s.fetch_auto_setup_result("https://evil.example.com/steal").is_err());
+        assert!(s.fetch_auto_setup_result("http://apis.roblox.com/insecure").is_err());
     }
 
     #[test]

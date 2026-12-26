@@ -128,9 +128,39 @@ fn classify_delivery_error(v: &serde_json::Value) -> (bool, Failure) {
     (auth_required, failure)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_descriptor_user_context(
+    h: &dyn Http,
+    url: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Option<Result<serde_json::Value, Failure>> {
+    if cancel() {
+        return Some(Err(Failure::Cancelled));
+    }
+    let res = h.get_user_context(url)?;
+    let (st, body) = match res {
+        Ok(pair) => pair,
+        Err(e) => return Some(Err(Failure::Offline(e))),
+    };
+    if (200..300).contains(&st) {
+        Some(
+            serde_json::from_slice(&body)
+                .map_err(|e| Failure::Other(format!("Unexpected reply ({e})"))),
+        )
+    } else {
+        Some(Err(Failure::from_status(st, &String::from_utf8_lossy(&body))))
+    }
+}
+
 /// The asset file over the session (asset delivery v2 with the place's
-/// context, then the CDN location without the cookie). Retries once after
-/// refreshing a rotated `.ROBLOSECURITY` cookie if asset delivery returns 401.
+/// context, then the CDN location without the cookie).
+///
+/// Retries once after refreshing a rotated `.ROBLOSECURITY` cookie on both
+/// `401` ("Authentication required") and `403`/`409` ("User is not authorized
+/// to access Asset." — which Roblox returns for non-public library assets even
+/// when the cookie has rotated), and falls back once to a user-scoped Studio
+/// request without `Roblox-Place-Id` if the open place context rejects a
+/// user-owned library asset.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, Failure> {
     let url = format!("https://assetdelivery.roblox.com/v2/assetId/{id}");
@@ -138,14 +168,27 @@ pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<
     let loc = loop {
         let v = match api::get_json(h, &url, cancel) {
             Ok(v) => v,
-            Err(Failure::Forbidden(_)) => {
-                return Err(Failure::Forbidden(
-                    "You don't have permission to use this asset. It may be private or not shared with you.".into(),
-                ));
-            }
             Err(Failure::SignedOut) if !refreshed && h.refresh_cookie() => {
                 refreshed = true;
                 continue;
+            }
+            Err(Failure::Forbidden(_)) => {
+                if !refreshed && h.refresh_cookie() {
+                    refreshed = true;
+                    continue;
+                }
+                if let Some(Ok(v2)) = fetch_descriptor_user_context(h, &url, cancel) {
+                    if let Some(loc) = v2
+                        .pointer("/locations/0/location")
+                        .and_then(|l| l.as_str())
+                        .filter(|l| !l.is_empty())
+                    {
+                        break loc.to_string();
+                    }
+                }
+                return Err(Failure::Forbidden(
+                    "You don't have permission to use this asset. It may be private or not shared with you.".into(),
+                ));
             }
             Err(e) => return Err(e),
         };
@@ -153,9 +196,21 @@ pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<
             break loc.to_string();
         }
         let (auth_required, failure) = classify_delivery_error(&v);
-        if auth_required && !refreshed && h.refresh_cookie() {
+        let is_forbidden = matches!(failure, Failure::Forbidden(_));
+        if (auth_required || is_forbidden) && !refreshed && h.refresh_cookie() {
             refreshed = true;
             continue;
+        }
+        if is_forbidden {
+            if let Some(Ok(v2)) = fetch_descriptor_user_context(h, &url, cancel) {
+                if let Some(loc) = v2
+                    .pointer("/locations/0/location")
+                    .and_then(|l| l.as_str())
+                    .filter(|l| !l.is_empty())
+                {
+                    break loc.to_string();
+                }
+            }
         }
         return Err(failure);
     };
@@ -191,7 +246,19 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
-            let bytes = download(h, asset.id, cancel)?;
+            let bytes = match download(h, asset.id, cancel) {
+                Ok(b) => b,
+                Err(Failure::Forbidden(msg)) if h.signed_in() && asset.price.is_free() => {
+                    // Some free Creator Store assets require $0 acquisition before
+                    // assetdelivery authorizes download. Never spends Robux/money.
+                    if matches!(api::acquire_free(h, &asset), Ok(true)) {
+                        download(h, asset.id, cancel)?
+                    } else {
+                        return Err(Failure::Forbidden(msg));
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             if cancel() {
                 return Err(Failure::Cancelled);
             }
@@ -254,7 +321,17 @@ pub async fn prepare_async(
         Kind::Plugin => Prepared::Plugin,
         _ => {
             stage.store(1, Ordering::Relaxed);
-            let bytes = download_async(h, asset.id, &cancel).await?;
+            let bytes = match download_async(h, asset.id, &cancel).await {
+                Ok(b) => b,
+                Err(Failure::Forbidden(msg)) if h.signed_in() && asset.price.is_free() => {
+                    if matches!(api::acquire_free_async(h, &asset).await, Ok(true)) {
+                        download_async(h, asset.id, &cancel).await?
+                    } else {
+                        return Err(Failure::Forbidden(msg));
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             if cancel.load(Ordering::Relaxed) {
                 return Err(Failure::Cancelled);
             }
@@ -862,5 +939,145 @@ mod tests {
         let (auth_req, fail) = classify_delivery_error(&v409);
         assert!(!auth_req);
         assert!(matches!(fail, Failure::Forbidden(_)));
+    }
+
+    #[test]
+    fn download_retries_403_library_asset_after_cookie_rotation_and_user_context_fallback() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Non-public library asset returns JSON code 403 ("User is not authorized
+        // to access Asset.", customErrorCode 1) when .ROBLOSECURITY rotated; refreshing
+        // the cookie and retrying succeeds.
+        struct RotatedLibraryMock {
+            calls: AtomicUsize,
+            refreshed: AtomicBool,
+        }
+        impl api::Http for RotatedLibraryMock {
+            fn get(&self, url: &str, _cookie: bool) -> Result<(u16, Vec<u8>), String> {
+                if url.contains("cdn.rbxcdn.com") {
+                    return Ok((200, b"library-rbxm".to_vec()));
+                }
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok((
+                        200,
+                        br#"{"errors":[{"code":403,"message":"User is not authorized to access Asset.","customErrorCode":1}]}"#.to_vec(),
+                    ))
+                } else {
+                    Ok((200, br#"{"locations":[{"location":"https://cdn.rbxcdn.com/lib"}]}"#.to_vec()))
+                }
+            }
+            fn post(&self, _: &str, _: &str, _: &[u8]) -> Result<(u16, String), String> {
+                Ok((404, String::new()))
+            }
+            fn user_id(&self) -> u64 { 1 }
+            fn signed_in(&self) -> bool { true }
+            fn refresh_cookie(&self) -> bool {
+                self.refreshed.store(true, Ordering::SeqCst);
+                true
+            }
+        }
+        let m1 = RotatedLibraryMock { calls: AtomicUsize::new(0), refreshed: AtomicBool::new(false) };
+        assert_eq!(download(&m1, 116973538910537, &|| false).unwrap(), b"library-rbxm");
+        assert!(m1.refreshed.load(Ordering::SeqCst));
+        assert_eq!(m1.calls.load(Ordering::SeqCst), 2);
+
+        // 2. When the open place context rejects a user-owned library asset even with a
+        // fresh cookie, falling back to `get_user_context` (no Roblox-Place-Id + Studio UA)
+        // recovers the asset.
+        struct PlaceContextMismatchMock {
+            user_ctx_calls: AtomicUsize,
+        }
+        impl api::Http for PlaceContextMismatchMock {
+            fn get(&self, url: &str, _cookie: bool) -> Result<(u16, Vec<u8>), String> {
+                if url.contains("cdn.rbxcdn.com") {
+                    return Ok((200, b"user-ctx-rbxm".to_vec()));
+                }
+                Ok((
+                    200,
+                    br#"{"errors":[{"code":403,"message":"User is not authorized to access Asset.","customErrorCode":1}]}"#.to_vec(),
+                ))
+            }
+            fn get_user_context(&self, _url: &str) -> Option<Result<(u16, Vec<u8>), String>> {
+                self.user_ctx_calls.fetch_add(1, Ordering::SeqCst);
+                Some(Ok((
+                    200,
+                    br#"{"locations":[{"location":"https://cdn.rbxcdn.com/user-ctx"}]}"#.to_vec(),
+                )))
+            }
+            fn post(&self, _: &str, _: &str, _: &[u8]) -> Result<(u16, String), String> {
+                Ok((404, String::new()))
+            }
+            fn user_id(&self) -> u64 { 1 }
+            fn signed_in(&self) -> bool { true }
+        }
+        let m2 = PlaceContextMismatchMock { user_ctx_calls: AtomicUsize::new(0) };
+        assert_eq!(download(&m2, 99912687364624, &|| false).unwrap(), b"user-ctx-rbxm");
+        assert_eq!(m2.user_ctx_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prepare_acquires_free_asset_on_forbidden_and_never_acquires_paid() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let part = dom.insert(dom.root_ref(), InstanceBuilder::new("Part").with_name("Box"));
+        let rbxm = encode(&dom, &[part]);
+
+        struct FreeAcquireMock {
+            rbxm: Vec<u8>,
+            acquired: AtomicBool,
+            post_calls: AtomicUsize,
+        }
+        impl api::Http for FreeAcquireMock {
+            fn get(&self, url: &str, _cookie: bool) -> Result<(u16, Vec<u8>), String> {
+                if url.contains("is-owned") {
+                    return Ok((200, if self.acquired.load(Ordering::SeqCst) { b"true".to_vec() } else { b"false".to_vec() }));
+                }
+                if url.contains("cdn.rbxcdn.com") {
+                    return Ok((200, self.rbxm.clone()));
+                }
+                if self.acquired.load(Ordering::SeqCst) {
+                    Ok((200, br#"{"locations":[{"location":"https://cdn.rbxcdn.com/free"}]}"#.to_vec()))
+                } else {
+                    Ok((200, br#"{"errors":[{"code":403,"message":"User is not authorized to access Asset.","customErrorCode":1}]}"#.to_vec()))
+                }
+            }
+            fn post(&self, url: &str, _ct: &str, _body: &[u8]) -> Result<(u16, String), String> {
+                self.post_calls.fetch_add(1, Ordering::SeqCst);
+                if url.contains("product/purchase") {
+                    self.acquired.store(true, Ordering::SeqCst);
+                    return Ok((200, r#"{"purchaseTransactionStatus":"PURCHASE_TRANSACTION_STATUS_SUCCESS"}"#.into()));
+                }
+                Ok((404, String::new()))
+            }
+            fn user_id(&self) -> u64 { 1 }
+            fn signed_in(&self) -> bool { true }
+        }
+
+        let free_asset = Asset {
+            id: 555,
+            name: "FreeModel".into(),
+            type_id: 10,
+            price: super::super::model::Price::Free,
+            ..Default::default()
+        };
+        let m = FreeAcquireMock { rbxm: rbxm.clone(), acquired: AtomicBool::new(false), post_calls: AtomicUsize::new(0) };
+        let ready = prepare(&m, 1, free_asset, Target::Click, &|| false, &|_| {}).unwrap();
+        assert!(matches!(ready.prepared, Prepared::Model { .. }));
+        assert_eq!(m.post_calls.load(Ordering::SeqCst), 1);
+
+        // Paid asset must NEVER attempt purchase.
+        let paid_asset = Asset {
+            id: 556,
+            name: "PaidModel".into(),
+            type_id: 10,
+            price: super::super::model::Price::Cents(499),
+            ..Default::default()
+        };
+        let m_paid = FreeAcquireMock { rbxm, acquired: AtomicBool::new(false), post_calls: AtomicUsize::new(0) };
+        let err = prepare(&m_paid, 2, paid_asset, Target::Click, &|| false, &|_| {});
+        assert!(matches!(err, Err(Failure::Forbidden(_))));
+        assert_eq!(m_paid.post_calls.load(Ordering::SeqCst), 0);
     }
 }

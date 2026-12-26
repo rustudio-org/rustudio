@@ -157,7 +157,7 @@ pub struct ClientJoints {
     /// tree change was 3 ms a frame).
     joints: HashSet<Ref>,
     /// Root parts of animated rigs (a Humanoid's HumanoidRootPart, an
-    /// AnimationController model's PrimaryPart) the server owns, found
+    /// AnimationController model's PrimaryPart or `joints_root`) the server owns, found
     /// every 60 frames.
     rigs: Vec<Ref>,
     frame: u64,
@@ -1619,7 +1619,8 @@ fn rig_controllers(cd: &Document) -> Vec<Ref> {
 }
 
 /// Each controller's rig root (its model's HumanoidRootPart child, else the
-/// model's PrimaryPart), once each, in the controllers' order.
+/// model's PrimaryPart, else an AnimationController's `joints_root`), once
+/// each, in the controllers' order.
 fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
     let mut out = Vec::new();
     let mut seen: HashSet<Ref> = HashSet::default();
@@ -1633,6 +1634,7 @@ fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
             m.children().iter().copied().find(|r| cd.dom.get_by_ref(*r).is_some_and(|p| p.name == "HumanoidRootPart"))
         });
         let root = root.or_else(|| part_ref(cd, model, ukey!("PrimaryPart")));
+        let root = root.or_else(|| (i.class == "AnimationController").then(|| joints_root(cd, model)).flatten());
         if let Some(r) = root {
             if seen.insert(r) {
                 out.push(r);
@@ -1640,6 +1642,31 @@ fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
         }
     }
     out
+}
+
+/// The part a model without a PrimaryPart is posed from: of its own parts
+/// that a motor joins, an anchored one, else the first that no motor moves.
+/// (Studio Play 2026-12-25: without a PrimaryPart, a part on a Motor6D to an
+/// anchored one follows its animation on the server and the client.)
+fn joints_root(cd: &Document, model: Ref) -> Option<Ref> {
+    if cd.dom.get_by_ref(model).is_none_or(|m| m.class == "Workspace") {
+        return None;
+    }
+    let end = |j: Ref, part: Ustr, attachment: Ustr| {
+        part_ref(cd, j, part).or_else(|| attachment_in_part(cd, part_ref(cd, j, attachment)?).map(|(p, _)| p))
+    };
+    let (mut bases, mut moved) = (Vec::new(), HashSet::default());
+    for j in cd.dom.descendants_of(model).filter(|i| matches!(i.class.as_str(), "Motor6D" | "Motor" | "AnimationConstraint")) {
+        let ends = (
+            end(j.referent(), ukey!("Part0"), ukey!("Attachment0")),
+            end(j.referent(), ukey!("Part1"), ukey!("Attachment1")),
+        );
+        let (Some(p0), Some(p1)) = ends else { continue };
+        bases.extend([p0, p1]);
+        moved.insert(p1);
+    }
+    bases.retain(|p| cd.dom.get_by_ref(*p).is_some_and(|i| i.parent() == model));
+    bases.iter().copied().find(|p| anchored(cd, *p)).or_else(|| bases.into_iter().find(|p| !moved.contains(p)))
 }
 
 #[cfg(test)]
@@ -1651,6 +1678,46 @@ mod tests {
 
     fn at(x: f32, y: f32, z: f32) -> CFrame {
         CFrame::new(Vector3::new(x, y, z), Matrix3::identity())
+    }
+
+    /// An AnimationController prop whose model has no PrimaryPart: the part on
+    /// its joint moves on the client and the server, from the anchored part or,
+    /// with nothing anchored, from the one no motor moves.
+    #[test]
+    fn a_prop_without_a_primary_part_is_posed_from_its_joints_root() {
+        for base_anchored in [true, false] {
+            let mut d = Document::new_place();
+            let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+            let moving = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 11.0, 0.0)));
+            let base = d.dom.insert(
+                model,
+                InstanceBuilder::new("Part").with_property("Anchored", base_anchored).with_property("CFrame", at(0.0, 10.0, 0.0)),
+            );
+            let joints = d.dom.insert(model, InstanceBuilder::new("Folder"));
+            d.dom.insert(
+                joints,
+                InstanceBuilder::new("Motor6D")
+                    .with_property("Part0", base)
+                    .with_property("Part1", moving)
+                    .with_property("C0", at(0.0, 1.0, 0.0))
+                    .with_property("C1", at(0.0, 0.0, 0.0))
+                    .with_property("Transform", at(0.0, 2.0, 0.0)),
+            );
+            d.dom.insert(model, InstanceBuilder::new("AnimationController"));
+            let y = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos.y;
+            for server in [false, true] {
+                d.dom.get_by_ref_mut(moving).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(0.0, 11.0, 0.0)));
+                d.mark_all();
+                if server {
+                    ClientJoints::default().solve_server_rigs(&mut d, &Default::default());
+                } else {
+                    let c2s = replicated(&d);
+                    ClientJoints::default().solve(&mut d, &c2s);
+                }
+                assert_eq!((y(&d, base), y(&d, moving)), (10.0, 13.0), "anchored {base_anchored}, server {server}");
+            }
+        }
     }
 
     /// A Laser Tag view model: anchored Root → Motor6D (animated) → Body,

@@ -602,11 +602,19 @@ pub fn build_font_definitions(overrides: &FontPackOverrides) -> egui::FontDefini
     );
 
     // 3. Symbols and scripts the faces lack (emoji, Arabic, CJK, Thai, ...):
-    //    the same shared fallback fonts as game fonts get. Monospace needs
-    //    them too — the Script Editor draws Thai (and every other script the
-    //    code font lacks) through this chain.
+    //    the shared Roblox fallback chain, followed by OS system symbol fonts
+    //    for editor UI chrome and the Script Editor (kept out of Roblox game
+    //    GUI `rbx:*` families so non-Roblox glyphs surface before publishing).
     for (i, bytes) in crate::gui::fallback_fonts().iter().enumerate() {
         let key = format!("rbx:fallback{i}");
+        defs.font_data
+            .insert(key.clone(), Arc::new(crate::gui::fallback_font_data(bytes)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            defs.families.entry(family).or_default().push(key.clone());
+        }
+    }
+    for (i, bytes) in crate::gui::editor_extra_fallback_fonts().iter().enumerate() {
+        let key = format!("editor:fallback{i}");
         defs.font_data
             .insert(key.clone(), Arc::new(crate::gui::fallback_font_data(bytes)));
         for family in [FontFamily::Proportional, FontFamily::Monospace] {

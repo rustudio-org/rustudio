@@ -16,6 +16,7 @@ pub(super) struct Scheduler {
     fallback: HashSet<Ref>,
     parallel: BTreeSet<usize>,
     serial: BTreeSet<usize>,
+    tweens: BTreeSet<usize>,
 }
 
 pub(super) type Host = Rc<RefCell<Scheduler>>;
@@ -108,15 +109,22 @@ impl Scheduler {
         let (s, pending) = self.workers[i].1.serial(s, action);
         lua.set_app_data(World::join(s, local));
         match pending {
-            Some(pending) if pending.parallel => {
-                self.parallel.insert(i);
-            }
-            Some(_) => {
-                self.parallel.remove(&i);
+            Some(pending) => {
+                if pending.parallel {
+                    self.parallel.insert(i);
+                } else {
+                    self.parallel.remove(&i);
+                }
+                if pending.tweens {
+                    self.tweens.insert(i);
+                } else {
+                    self.tweens.remove(&i);
+                }
             }
             None => {
                 self.parallel.remove(&i);
                 self.serial.remove(&i);
+                self.tweens.remove(&i);
             }
         }
     }
@@ -229,7 +237,7 @@ impl Scheduler {
             if w.destroyed.contains(&actor) || self.workers[i].1.is_dead() {
                 let last = self.workers.len() - 1;
                 self.workers.swap_remove(i);
-                for pending in [&mut self.parallel, &mut self.serial] {
+                for pending in [&mut self.parallel, &mut self.serial, &mut self.tweens] {
                     pending.remove(&i);
                     if pending.remove(&last) {
                         pending.insert(i);
@@ -271,21 +279,53 @@ pub(super) fn timers(lua: &Lua, dt: f64) {
     }
 }
 
-/// The instances the Actors' VMs hold, and those they made (for the side
-/// VM's collector).
-pub(super) fn roots(lua: &Lua) -> (HashSet<Ref>, Vec<Ref>) {
-    let mut roots = HashSet::new();
+/// Steps active tweens in any Actor VM that has pending TweenService work.
+pub(super) fn step_tweens(lua: &Lua, dt: f64) {
+    if !lua.app_data_ref::<World>().is_some_and(|w| w.has_actors && w.actor_owner.is_none()) {
+        return;
+    }
+    if let Some(host) = host(lua) {
+        let mut s = host.borrow_mut();
+        if s.tweens.is_empty() {
+            return;
+        }
+        let active: Vec<usize> = s.tweens.iter().copied().collect();
+        for i in active {
+            if i < s.workers.len() {
+                s.run(lua, i, Serial::Tweens(dt));
+            }
+        }
+        s.retire_destroyed(lua);
+    }
+}
+
+/// New instances created in Actors' VMs since the last collect pass.
+pub(super) fn fresh(lua: &Lua) -> Vec<Ref> {
     let mut fresh = Vec::new();
     if let Some(host) = host(lua) {
-        let pending: Vec<_> = host.borrow().workers.iter().map(|(_, w)| w.roots()).collect();
+        let pending: Vec<_> = host.borrow().workers.iter().map(|(_, w)| w.fresh()).collect();
         for rx in pending {
-            if let Some((r, f)) = rx.recv() {
-                roots.extend(r);
+            if let Some(f) = rx.recv() {
                 fresh.extend(f);
             }
         }
     }
-    (roots, fresh)
+    fresh
+}
+
+/// The instances the Actors' VMs still hold (queried only when the collector
+/// actually has unheld orphan candidates to scan).
+pub(super) fn roots(lua: &Lua) -> rustc_hash::FxHashSet<Ref> {
+    let mut roots = rustc_hash::FxHashSet::default();
+    if let Some(host) = host(lua) {
+        let pending: Vec<_> = host.borrow().workers.iter().map(|(_, w)| w.roots()).collect();
+        for rx in pending {
+            if let Some(r) = rx.recv() {
+                roots.extend(r);
+            }
+        }
+    }
+    roots
 }
 
 /// A fire for another VM: its arguments packed, its target's connection

@@ -2427,6 +2427,9 @@ impl Editor {
     /// Renders Studio's floating draggable viewport popovers (`Generate mesh` and
     /// `Generate Texture`) over `self.game.viewport_rect`, 1:1 with `Gen3d.rbxm`.
     pub fn generator_floating_popovers_ui(&mut self, ctx: &egui::Context) {
+        if rustudio_core::rustudio_settings::hide_ai_features() {
+            return;
+        }
         self.generator_poll_events(ctx);
 
         // If Material Generator panel was closed while a live preview was active, clean it up!

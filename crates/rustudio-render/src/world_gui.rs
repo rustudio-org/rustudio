@@ -1596,6 +1596,7 @@ pub struct WorldGuiPass {
     pub gui_lighting: GuiLighting,
     pipeline: wgpu::RenderPipeline,
     depth_bgl: wgpu::BindGroupLayout,
+    depth_sampler: Option<wgpu::Sampler>,
     depth_binding: [Option<DepthBinding>; 2],
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -2089,6 +2090,46 @@ fn mip_dirty_rect(rect: [u32; 4], source: [u32; 2], target: [u32; 2]) -> [u32; 4
     [l, t, r, b]
 }
 
+#[cfg(test)]
+pub(crate) fn gles_shader_source_for_test(storage_buffers: bool) -> String {
+    let mut source = SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d");
+    if !storage_buffers {
+        source = source
+            .replace(
+                "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
+                "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
+                "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;",
+                "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(8) var<storage, read> places: array<Place>;",
+                "@group(0) @binding(8) var<uniform> places: array<Place, 128>;",
+            )
+            .replace(
+                "let n = u32(tone.amb.w);",
+                "let n = min(u32(tone.amb.w), 64u);",
+            )
+            .replace(
+                "let g = glass[glass_idx[list.x + i]];",
+                "let slot = list.x + i; if (slot >= 256u) { break; } let gi = glass_idx[slot >> 2u][slot & 3u]; if (gi >= 64u) { continue; } let g = glass[gi];",
+            );
+    }
+    format!(
+        "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}{source}",
+        rustudio_core::mech::EVSM_POS_EXP,
+        rustudio_core::mech::EVSM_NEG_EXP,
+        rustudio_core::mech::EVSM_SHADOW_BIAS,
+        rustudio_core::mech::EVSM_BLEED_CUT,
+        fx_constants(),
+    )
+}
+
 impl WorldGuiPass {
     pub fn new(
         device: &wgpu::Device,
@@ -2146,74 +2187,80 @@ impl WorldGuiPass {
         } else {
             wgpu::BufferBindingType::Uniform
         };
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let mut depth_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: samples > 1,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
+            },
+            // The frame's local lights (render.rs lights_buf).
+            wgpu::BindGroupLayoutEntry {
+                binding: 5, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
+            // Effects: the glass in view, and each effect's list of it.
+            wgpu::BindGroupLayoutEntry {
+                binding: 6, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
+            // SurfaceGuis' placements (SurfacePlace) by slot.
+            wgpu::BindGroupLayoutEntry {
+                binding: 8, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
+            // Studio LightMapTexture (s6): 3D voxel local light radiance.
+            wgpu::BindGroupLayoutEntry {
+                binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 10, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: samples > 1,
+                }, count: None,
+            },
+        ];
+        let depth_sampler = gl.then(|| {
+            depth_entries.push(crate::gpu_caps::depth_sampler_layout_entry(11));
+            crate::gpu_caps::depth_nearest_sampler(device)
+        });
         let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world gui depth"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
-                },
-                // The frame's local lights (render.rs lights_buf).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-                // Effects: the glass in view, and each effect's list of it.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-                // SurfaceGuis' placements (SurfacePlace) by slot.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-                // Studio LightMapTexture (s6): 3D voxel local light radiance.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    }, count: None,
-                },
-            ],
+            entries: &depth_entries,
         });
         let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world gui texture"),
@@ -2543,6 +2590,7 @@ impl WorldGuiPass {
             direct_queue: cfg!(target_arch = "wasm32"),
             pipeline,
             depth_bgl,
+            depth_sampler,
             depth_binding: [None, None],
             tex_bgl,
             sampler,
@@ -3232,25 +3280,32 @@ impl WorldGuiPass {
             if self.depth_binding[slot].as_ref().is_none_or(|cached| {
                 !cached.views.iter().eq(views) || !cached.buffers.iter().eq(buffers)
             }) {
+                let mut entries = vec![
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf[slot].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.sun_atlas) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sun_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sun_grid) },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.lights.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.local_grid) },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(surface) },
+                ];
+                if let Some(ref depth_sampler) = self.depth_sampler {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::Sampler(depth_sampler),
+                    });
+                }
                 self.depth_binding[slot] = Some(DepthBinding {
                     views: views.map(Clone::clone),
                     buffers: buffers.map(Clone::clone),
                     group: device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("world gui depth"),
                         layout: &self.depth_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
-                            wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf[slot].as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.sun_atlas) },
-                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sun_sampler) },
-                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sun_grid) },
-                            wgpu::BindGroupEntry { binding: 5, resource: self.lights.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.local_grid) },
-                            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(surface) },
-                        ],
+                        entries: &entries,
                     }),
                 });
             }

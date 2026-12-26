@@ -424,8 +424,10 @@ impl Editor {
             24.0, // share
             collab_w,
             self.mcp_top_button_width(ui, compact_extras),
-            self.assistant_top_button_width(ui, compact_extras),
         ];
+        if !rustudio_core::rustudio_settings::hide_ai_features() {
+            items.push(self.assistant_top_button_width(ui, compact_extras));
+        }
         let fs_w = self.file_sync_top_button_width(ui, compact_extras);
         if fs_w > 0.0 {
             items.push(fs_w);
@@ -766,6 +768,9 @@ impl Editor {
         let row1_resp = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
             let mut picked = None;
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            let mut start_device_play = false;
+            let mut disconnect_device_play = false;
             let resp = egui::ComboBox::from_id_salt("run_type")
                 .width(80.0)
                 .selected_text(self.ui.run_type.label())
@@ -778,11 +783,49 @@ impl Editor {
                             picked = Some(t);
                         }
                     }
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                    {
+                        ui.separator();
+                        let can_device = mode.is_none() && !self.game.is_play_starting();
+                        let label = if self.device_play.idle() {
+                            "Test on Another Device…".to_owned()
+                        } else if self.device_play.is_paired() {
+                            format!("Play on {}", self.device_play.peer_display_name())
+                        } else {
+                            "Device Play…".to_owned()
+                        };
+                        let r = ui.add_enabled(
+                            can_device,
+                            egui::Button::selectable(false, label),
+                        );
+                        self.ui_rects.insert("test.device", r.rect);
+                        if r.clicked() {
+                            start_device_play = true;
+                        }
+                        if self.device_play.is_paired() {
+                            let disc = ui.add_enabled(
+                                can_device,
+                                egui::Button::selectable(
+                                    false,
+                                    format!("Disconnect {}", self.device_play.peer_display_name()),
+                                ),
+                            );
+                            if disc.clicked() {
+                                disconnect_device_play = true;
+                            }
+                        }
+                    }
                 })
                 .response;
             self.ui_rects.insert("test.type", resp.rect);
             if let Some(t) = picked {
                 self.ui.run_type = t;
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            if disconnect_device_play {
+                self.device_play.disconnect();
+            } else if start_device_play {
+                self.device_play.advertise(&self.game);
             }
             if mode.is_none() && self.ui.run_type == RunType::ServerClients {
                 let mut count = self.ui.server_client_count.min(8);
@@ -890,7 +933,27 @@ impl Editor {
             if mode.is_some() && resp.clicked() {
                 self.stop_play();
             }
-            if let Some((showing, client_count, viewed_client, multi_client, multi_window, focused_client, client_names, client_open, client_hq, server_hq)) = self
+            #[cfg(not(target_arch = "wasm32"))]
+            let on_device = self.device_play.running();
+            #[cfg(target_arch = "wasm32")]
+            let on_device = false;
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            if mode.is_none()
+                && !self.game.is_play_starting()
+                && self.device_play.show_toolbar_controls()
+            {
+                let rect = self.device_play.session_controls(ui);
+                self.ui_rects.insert("test.phone", rect);
+            }
+            if on_device {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                self.device_play.live_session_pill(ui);
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                {
+                    ui.label(rustudio_engine::ti::text("device-mobile", 16.0).color(theme::success()));
+                    ui.label("On device");
+                }
+            } else if let Some((showing, client_count, viewed_client, multi_client, multi_window, focused_client, client_names, client_open, client_hq, server_hq)) = self
                 .game
                 .play
                 .as_ref()
@@ -1426,7 +1489,9 @@ impl Editor {
         // (and File Sync left of MCP)
         self.file_sync_top_button(ui, compact_extras);
         // (and Roblox AI Assistant left of File Sync)
-        self.assistant_top_button(ui, compact_extras);
+        if !rustudio_core::rustudio_settings::hide_ai_features() {
+            self.assistant_top_button(ui, compact_extras);
+        }
     }
 
     fn ribbon_tools(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
@@ -1678,10 +1743,12 @@ impl Editor {
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
-                    let mat_gen_on = self.ui.panels_open.contains("Material Generator");
-                    self.rb(ui, "palette", "Mat Gen", "material_generator", mat_gen_on, a);
-                    self.rb(ui, "cube", "Mesh", "generate_mesh", self.generator.mesh_popover_open, a);
-                    self.rb(ui, "sparkles", "Gen Tex", "generate_texture", self.generator.tex_popover_open, a);
+                    if !rustudio_core::rustudio_settings::hide_ai_features() {
+                        let mat_gen_on = self.ui.panels_open.contains("Material Generator");
+                        self.rb(ui, "palette", "Mat Gen", "material_generator", mat_gen_on, a);
+                        self.rb(ui, "cube", "Mesh", "generate_mesh", self.generator.mesh_popover_open, a);
+                        self.rb(ui, "sparkles", "Gen Tex", "generate_texture", self.generator.tex_popover_open, a);
+                    }
                     self.rb(ui, "photo", "Texture", "texture_tool", false, a);
                     self.group_button(ui, a);
                     self.lock_button(ui, a);
@@ -1707,9 +1774,13 @@ impl Editor {
                     self.ui_rects.insert("avatar.character", r);
                     let setup_on = self.action_state("avatar_setup").1 == Some(true);
                     self.rb(ui, "accessible", "Setup", "avatar_setup", setup_on, a);
-                    self.rb(ui, "hanger", "Accessory", "accessory_editor", false, a);
-                    self.rb(ui, "shirt", "Adaptive…", "adaptive", false, a);
-                    self.rb(ui, "checklist", "UGC Validati…", "ugc_validation", false, a);
+                    for (icon, label, action) in [
+                        ("hanger", "Accessory", "accessory_editor"),
+                        ("shirt", "Layered", "adaptive"),
+                        ("checklist", "UGC Validation", "ugc_validation"),
+                    ] {
+                        self.rb(ui, icon, label, action, self.ugc.active(action), a);
+                    }
                     divider(ui);
                     let bee_on = self.action_state("bee_animate").1 == Some(true);
                     self.rb(ui, "rs-bee-animate", "Clip Editor+", "bee_animate", bee_on, a);
@@ -1955,7 +2026,6 @@ impl Editor {
             "attachment" => self.builtin_plugin_button("ConstraintTool", Some("Attachment"), Some("Place")),
             "weld" => self.builtin_plugin_button("ConstraintTool", Some("WeldConstraint"), Some("Place")),
             "align" => self.builtin_plugin_button("AlignmentTool", Some("Alignment"), Some("AlignTool")),
-            "avatar_setup" => self.builtin_plugin_button("AvatarCompatibilityPreviewer", Some("AvatarPreviewer"), Some("previewAvatar")),
             "clip_editor" if self.builtin_tools.use_roblox(BuiltinTool::AnimationEditor) => {
                 self.builtin_plugin_button("AnimationClipEditor", Some("Animations"), Some("Animation Editor"))
             }
@@ -2173,12 +2243,8 @@ impl Editor {
                     format!("{label}: disabled in Manage Plugins")
                 }
             }
-            "avatar_setup" => {
-                if self.builtin_tools.plugins_enabled {
-                    format!("{label}: Roblox's built-in plugin is unavailable")
-                } else {
-                    format!("{label}: enable Roblox built-in plugins in Settings")
-                }
+            "avatar_setup" | "accessory_editor" | "adaptive" | "ugc_validation" => {
+                format!("{label} is available in Edit mode")
             }
             "pivot" | "pivot_reset" | "align" | "style_editor" | "nine_slice_editor" | "path_editor"
             | "texture_viewer" | "find_in_place" | "tag_editor" | "audio_discovery" | "material_manager"
@@ -3235,6 +3301,9 @@ mod tests {
             ("tool_scale", "Scale"),
             ("tool_rotate", "Rotate"),
             ("avatar_setup", "Setup"),
+            ("accessory_editor", "Accessory"),
+            ("adaptive", "Layered"),
+            ("ugc_validation", "UGC Validation"),
         ];
         for (action, label) in implemented {
             let tip = ed.disabled_ribbon_tooltip(action, label);
@@ -3247,7 +3316,6 @@ mod tests {
         // Genuinely unimplemented buttons still report "not in rustudio yet".
         for (action, label) in [
             ("texture_tool", "Texture"),
-            ("accessory_editor", "Accessory"),
             ("graph_editor", "Graph Editor"),
             ("breakpoints", "Breakpoints"),
         ] {

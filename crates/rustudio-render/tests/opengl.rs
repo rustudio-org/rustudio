@@ -216,4 +216,134 @@ fn renderer_builds_on_opengl() {
         "unexpected wgpu_hal::gles errors during OpenGL test:\n{}",
         gles_errors.join("\n")
     );
+
+    // Verify the lightweight 16x16 3D Reverse-Z render self-test probe passes on OpenGL.
+    rustudio_render::gpu_caps::probe_gles_3d_render(&adapter, &device, &queue)
+        .expect("OpenGL 3D Reverse-Z render probe should pass");
+
+    // Verify full Renderer pixel output under PowerVR tight_bindings + Quality Level 1
+    // (opaque_low + terrain_low + empty @group(2) glass_bg + Reverse-Z sky pass).
+    let mut tight_caps = caps.clone();
+    tight_caps.name = "PowerVR B-Series BXM-8-256".into();
+    assert!(tight_caps.tight_bindings());
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut tight_r = rustudio_render::render::Renderer::with_caps(&device, &queue, &tight_caps);
+    let rs = egui_wgpu::RenderState {
+        adapter: adapter.clone(),
+        available_adapters: vec![adapter.clone()],
+        instance: instance.clone(),
+        device: device.clone(),
+        queue: queue.clone(),
+        target_format: wgpu::TextureFormat::Rgba8Unorm,
+        renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Default::default(),
+        ))),
+        surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+    };
+
+    let cam = glam::Vec3::new(0.0, 6.0, 14.0);
+    let view = glam::Mat4::look_at_rh(cam, glam::Vec3::new(0.0, 2.0, 0.0), glam::Vec3::Y);
+    let view_rel = glam::Mat4::look_to_rh(glam::Vec3::ZERO, (glam::Vec3::new(0.0, 2.0, 0.0) - cam).normalize(), glam::Vec3::Y);
+    let proj_rev = glam::Mat4::perspective_infinite_reverse_rh(1.0, 16.0 / 9.0, 0.1);
+    let proj_ord = glam::Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
+
+    let mut globals: rustudio_render::render::Globals = bytemuck::Zeroable::zeroed();
+    globals.view_proj = (proj_rev * view_rel).to_cols_array_2d();
+    globals.inv_view_proj = (proj_rev * view_rel).inverse().to_cols_array_2d();
+    globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+    let sun = glam::Vec3::new(0.3, 0.8, 0.4).normalize();
+    globals.sun_dir = [sun.x, sun.y, sun.z, 1.0];
+    globals.sun_color = [1.0, 1.0, 1.0, 0.0];
+    globals.ambient = [0.4, 0.4, 0.4, 0.0];
+    globals.outdoor = [0.4, 0.4, 0.4, 1.0];
+    globals.low_ambient = [0.45, 0.45, 0.45, 16.0];
+    globals.low_outdoor = [0.4, 0.4, 0.4, 1.0];
+    globals.sky_top = [0.1, 0.35, 0.9, 1.0];
+    globals.sky_horizon = [0.55, 0.72, 0.95, 1.0];
+    globals.sky_tint = [1.0, 1.0, 1.0, 1.0];
+    globals.params = [0.0, 1.0, 0.0, 0.0];
+    globals.fog = [0.0, 1000.0, 0.0, 1.0];
+    globals.perf = [1.0, 0.0, 0.0, 0.0];
+
+    let mut doc = rustudio_core::doc::Document::new_place();
+    let mut scene = rustudio_render::scene::Scene::default();
+    scene.sync(&mut doc);
+    let red_block = rustudio_render::render::PartDraw {
+        xf: rustudio_core::math::Xform { pos: glam::Vec3::new(0.0, 2.5, 0.0), rot: glam::Mat3::IDENTITY },
+        size: glam::Vec3::new(5.0, 5.0, 5.0),
+        color: [0.95, 0.05, 0.05],
+        alpha: 1.0,
+        material: 2.0, // SmoothPlastic -> hits fs_part_opaque_low
+        mesh: rustudio_render::render::MeshKind::Block,
+        custom_mesh: None,
+        ..scene.parts[0].draw
+    };
+    tight_r.set_item(rbx_dom_weak::types::Ref::new(), vec![red_block]);
+
+    // Add a solid terrain quad across the lower foreground.
+    let tv = |pos: [f32; 3], corner: i8| rustudio_core::terrain::TerrainVertex {
+        pos,
+        normal: [0, 127, 0, corner],
+        palette: [0, 0, 0, 0],
+        axis: [8, 8, 8, 0],
+        rand: [0, 0, 0, 0],
+        wind_local: [0.0, 0.0, 0.0, 0.0],
+    };
+    let terrain_verts = vec![
+        tv([-20.0, -1.0, -20.0], 0), tv([-20.0, -1.0, 20.0], 1), tv([20.0, -1.0, 20.0], 2),
+        tv([-20.0, -1.0, -20.0], 0), tv([20.0, -1.0, 20.0], 1), tv([20.0, -1.0, -20.0], 2),
+    ];
+    tight_r.set_terrain_chunk(&device, [0, 0, 0], &terrain_verts);
+
+    let cascades = rustudio_render::sun_shadow::cascades(cam, (glam::Vec3::new(0.0, 2.0, 0.0) - cam).normalize(), [0.5, 0.9], sun, 0.2);
+    let frame = rustudio_render::render::Frame {
+        globals,
+        postfx: Default::default(),
+        quality: Some(rustudio_render::quality::Profile::at(1)),
+        cull_view_proj: proj_ord * view,
+        fov_y: 1.0,
+        lights: &[],
+        shadows: false,
+        immediate_shadows: false,
+        sun_cascades: cascades,
+        lines: &[],
+        sky: true,
+        water: Default::default(),
+        clouds: None,
+        probe: None,
+        wireframe: false,
+        adorn: &[],
+    };
+    tight_r.render(&rs, [160, 90], &frame);
+    tight_r.finish_frame(&rs);
+    let (w, h, pixels) = tight_r.read_frame(&rs).expect("tight GLES frame readback");
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let o = ((y * w + x) * 4) as usize;
+        [pixels[o], pixels[o + 1], pixels[o + 2], pixels[o + 3]]
+    };
+    let center = px(w / 2, h / 2);
+    let sky_top = px(w / 2, 4);
+    assert!(
+        center[0] > center[2].saturating_add(60),
+        "expected red SmoothPlastic part at center under tight GLES Level 1, got center={center:?} sky={sky_top:?}"
+    );
+    assert!(
+        sky_top[2] > sky_top[0].saturating_add(30),
+        "expected blue sky at top under tight GLES Level 1, got sky={sky_top:?} center={center:?}"
+    );
+    assert!(
+        rustudio_render::gpu_caps::pop_error_scope(scope).is_none(),
+        "wgpu validation error during tight GLES Level 1 render"
+    );
+    let gles_errors = GLES_ERRORS
+        .get()
+        .map(|m| m.lock().unwrap().clone())
+        .unwrap_or_default();
+    assert!(
+        gles_errors.is_empty(),
+        "unexpected wgpu_hal::gles errors during tight GLES Level 1 render:\n{}",
+        gles_errors.join("\n")
+    );
 }

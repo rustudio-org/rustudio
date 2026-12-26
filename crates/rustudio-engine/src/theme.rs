@@ -613,6 +613,9 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
     // Compact left-aligned tabs by default; single docked tool panels override
     // this per leaf to keep Studio's full-width centred title bar.
     s.tab_bar.fill_tab_bar = false;
+    s.tab_bar.show_scroll_bar_on_overflow = false;
+    s.tab_bar.show_overflow_menu = true;
+    s.tab.buttons_on_active_only = true;
     s.tab.spacing = 2.0;
     s.tab.active.bg_fill = active_tab();
     s.tab.active.text_color = text();

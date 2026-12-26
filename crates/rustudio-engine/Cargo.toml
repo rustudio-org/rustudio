@@ -14,18 +14,18 @@ rustudio-fonts = { path = "../rustudio-fonts" }
 # types; gui.rs hands the renderer egui_wgpu's RenderState.
 egui = "0.36"
 egui-wgpu = "0.36"
-egui_dock = "0.21"
+egui_dock = { version = "0.21", features = ["serde"] }
 rbx_dom_weak = "4"
 rbx_binary = "3"
 rbx_xml = "3"
 rbx_reflection = "7"
 rbx_types = "3"
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rustc-hash = "2"
 # EditableImage / EditableMesh texel and mesh reads, media_misc's image decode.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 flate2 = "1"
 sha2 = "0.10"
 sha1 = "0.11"
@@ -43,7 +43,7 @@ skrifa = { version = "0.44", default-features = false, features = ["std", "autoh
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
-ureq = "3"
+ureq = { version = "3", features = ["json"] }
 # audio / audio_capture / audio_dsp.
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 libc = "0.2"
@@ -70,7 +70,7 @@ mlua = { version = "0.12", features = ["luau"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Headers", "RequestInit", "Response", "Window"] }
+web-sys = { version = "0.3", features = ["Headers", "Location", "RequestCredentials", "RequestInit", "RequestRedirect", "Response", "Url", "Window"] }
 
 [dev-dependencies]
 rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }

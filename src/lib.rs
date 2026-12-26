@@ -37,6 +37,7 @@ pub mod ui_pointer;
 pub mod update;
 pub mod account_ui;
 pub mod char_builder;
+mod ugc;
 pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -120,6 +121,8 @@ pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
 mod asset_bundle;
+#[cfg(not(target_arch = "wasm32"))]
+mod device_play;
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_progress;
@@ -561,17 +564,7 @@ static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp
 /// Android `NativeActivity` entry point called from `crates/rustudio-android`.
 #[cfg(target_os = "android")]
 pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
-    rustudio_engine::mouse_lock::install_capture(|want| {
-        // Only engage Android OS pointer capture (`View.requestPointerCapture`)
-        // when a physical hardware mouse is active. Driving capture for the
-        // on-screen Virtual Mouse touchpad falsely trips hardware-mouse
-        // detection, auto-hides the pad, and cancels RMB look on finger move.
-        let engage = want && crate::virtual_mouse::is_physical_mouse_active();
-        winit::platform::android::set_pointer_capture_active(engage);
-        if engage || !want {
-            rustudio_core::android_ffi::set_pointer_capture(engage);
-        }
-    });
+    rustudio_engine::mouse_lock::install_capture(crate::virtual_mouse::set_android_grab);
     rustudio_engine::mouse_lock::install_cursor_visible(|visible| {
         crate::virtual_mouse::set_cursor_hidden(!visible);
     });

@@ -1635,9 +1635,10 @@ impl Streaming {
                             if idx.nodes[i].id.is_none() {
                                 continue;
                             }
+                            let p = idx.nodes[i].parent.unwrap_or(*parent_idx);
                             self.visible[i] = parent_visible;
                             self.whole[i] = parent_whole;
-                            self.priority[i] = f32::INFINITY;
+                            self.priority[i] = if parent_visible { self.priority[p] } else { f32::INFINITY };
                             if parent_visible {
                                 self.pending_arrivals.insert(i);
                                 self.incremental_changed = true;
@@ -1656,6 +1657,9 @@ impl Streaming {
                             if let Some(sq) = dist {
                                 self.selected.insert(id, sq);
                                 self.priority[i] = sq;
+                            } else {
+                                let p = idx.nodes[i].parent.unwrap_or(*parent_idx);
+                                self.priority[i] = self.priority[p];
                             }
                             self.visible[i] = true;
                             self.whole[i] = true;
@@ -1692,6 +1696,7 @@ impl Streaming {
                                 self.visible[i] = pv;
                                 self.whole[i] = self.whole[p];
                                 if pv {
+                                    self.priority[i] = self.priority[p];
                                     self.pending_arrivals.insert(i);
                                     self.incremental_changed = true;
                                 }
@@ -1822,6 +1827,15 @@ impl Streaming {
                 node.part || (spatial[i] && (atomic || (improved && node.mode.is_some())));
             included[i] = parent && (all || !gated || hit || persistent[i]);
             whole[i] = included[i] && (all || own || (atomic && (hit || persistent[i])));
+            // Non-part children of a streamed Part (SpecialMesh, SurfaceAppearance,
+            // Decal, Texture, etc.) and atomic-model descendants inherit their
+            // parent's distance priority so they are never sorted behind distant
+            // parts at `f32::INFINITY`.
+            if included[i] && !distance[i].is_finite() && (!node.part || all) {
+                if let Some(p) = node.parent {
+                    distance[i] = distance[p];
+                }
+            }
             let was_visible = self.visible.get(i).copied().unwrap_or(false);
             if !included[i] && was_visible {
                 self.departures.push(node.id);
@@ -1893,6 +1907,14 @@ impl Streaming {
                     node.part || (spatial[u] && (atomic || (improved && node.mode.is_some())));
                 let new_inc = parent && (all || !gated || hit || pers);
                 let new_whole = new_inc && (all || own || (atomic && (hit || pers)));
+                if new_inc && (!node.part || all) {
+                    if let Some(p) = node.parent {
+                        let pp = self.priority[p];
+                        if pp < self.priority[u] {
+                            self.priority[u] = pp;
+                        }
+                    }
+                }
                 let was_inc = self.visible[u];
                 let was_whole = self.whole[u];
                 if new_inc && !was_inc {
@@ -1928,6 +1950,14 @@ impl Streaming {
                     node.part || (spatial[u] && (atomic || (improved && node.mode.is_some())));
                 let new_inc = parent && (all || !gated || hit || pers);
                 let new_whole = new_inc && (all || own || (atomic && (hit || pers)));
+                if new_inc && (!node.part || all) {
+                    if let Some(p) = node.parent {
+                        let pp = self.priority[p];
+                        if pp < self.priority[u] {
+                            self.priority[u] = pp;
+                        }
+                    }
+                }
                 let was_inc = self.visible[u];
                 let was_whole = self.whole[u];
                 if (new_inc && !was_inc) || (new_whole && !was_whole) {
@@ -2375,7 +2405,9 @@ impl Streaming {
             self.whole.resize(n, false);
             self.priority.resize(n, f32::INFINITY);
         }
+        let improved = idx.model_streaming_behavior == 2;
         let mut chain = Vec::new();
+        let mut desc_stack = Vec::new();
         for (r, dist) in nearby {
             self.selected
                 .entry(r)
@@ -2383,38 +2415,38 @@ impl Streaming {
                 .or_insert(dist);
             self.outside_until.remove(&r);
             let Some(&node_idx) = idx.indices.get(&r) else { continue };
+            let mut atomic_root = None;
             if mapped.contains_key(&r) {
                 self.visible[node_idx] = true;
                 self.priority[node_idx] = self.priority[node_idx].min(dist);
-                continue;
-            }
-            chain.clear();
-            let mut cur = Some(node_idx);
-            let mut atomic_root = None;
-            while let Some(i) = cur {
-                if self.visible[i] && idx.nodes[i].mode.is_none() {
-                    break;
+            } else {
+                chain.clear();
+                let mut cur = Some(node_idx);
+                while let Some(i) = cur {
+                    if self.visible[i] && idx.nodes[i].mode.is_none() {
+                        break;
+                    }
+                    chain.push(i);
+                    if matches!(idx.nodes[i].mode, Some(1..=3)) {
+                        atomic_root = Some(i);
+                    }
+                    if self.visible[i] {
+                        break;
+                    }
+                    cur = idx.nodes[i].parent;
                 }
-                chain.push(i);
-                if matches!(idx.nodes[i].mode, Some(1..=3)) {
-                    atomic_root = Some(i);
+                for &i in chain.iter().rev() {
+                    let was = self.visible[i];
+                    self.visible[i] = true;
+                    self.priority[i] = self.priority[i].min(dist);
+                    if !was {
+                        self.pending_arrivals.insert(i);
+                        added = true;
+                    }
                 }
-                if self.visible[i] {
-                    break;
+                if idx.model_streaming_behavior == 2 {
+                    self.selection_dirty = true;
                 }
-                cur = idx.nodes[i].parent;
-            }
-            for &i in chain.iter().rev() {
-                let was = self.visible[i];
-                self.visible[i] = true;
-                self.priority[i] = self.priority[i].min(dist);
-                if !was {
-                    self.pending_arrivals.insert(i);
-                    added = true;
-                }
-            }
-            if idx.model_streaming_behavior == 2 {
-                self.selection_dirty = true;
             }
             if let Some(root) = atomic_root {
                 self.whole[root] = true;
@@ -2432,6 +2464,42 @@ impl Streaming {
                     while let Some(c) = child {
                         stack.push(c);
                         child = idx.nodes[c].next_sibling;
+                    }
+                }
+            } else {
+                // Propagate visibility and priority down into non-gated
+                // descendants of the Part (SpecialMesh, SurfaceAppearance,
+                // Decal, Texture, etc.) so `copy_subtree` replicates them
+                // atomically with the Part instead of shipping a naked Part
+                // box whose mesh/appearance arrives later.
+                desc_stack.clear();
+                let mut child = idx.nodes[node_idx].first_child;
+                while let Some(c) = child {
+                    desc_stack.push(c);
+                    child = idx.nodes[c].next_sibling;
+                }
+                while let Some(c) = desc_stack.pop() {
+                    let node = &idx.nodes[c];
+                    if node.id.is_none() {
+                        continue;
+                    }
+                    let atomic = matches!(node.mode, Some(1..=3));
+                    let gated =
+                        node.part || (idx.spatial[c] && (atomic || (improved && node.mode.is_some())));
+                    if gated {
+                        continue;
+                    }
+                    let was = self.visible[c];
+                    self.visible[c] = true;
+                    self.priority[c] = self.priority[c].min(dist);
+                    if !was {
+                        self.pending_arrivals.insert(c);
+                        added = true;
+                    }
+                    let mut grand = node.first_child;
+                    while let Some(g) = grand {
+                        desc_stack.push(g);
+                        grand = idx.nodes[g].next_sibling;
                     }
                 }
             }
@@ -3288,5 +3356,71 @@ mod tests {
         }
         assert_eq!(inc_visible, peer.visible, "incremental visible bitmap must match full select()");
         assert_eq!(inc_whole, peer.whole, "incremental whole bitmap must match full select()");
+    }
+
+    #[test]
+    fn fast_min_radius_and_select_include_part_visual_children_with_parent_priority() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let ws_props = &mut doc.dom.get_by_ref_mut(ws).unwrap().properties;
+        ws_props.insert(ustr("StreamingEnabled"), Variant::Bool(true));
+        ws_props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
+        ws_props.insert(ustr("StreamingTargetRadius"), Variant::Int32(256));
+
+        let part_at = |x: f32| {
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                Variant::CFrame(CFrame::new(
+                    Vector3::new(x, 0.0, 0.0),
+                    CFrame::identity().orientation,
+                )),
+            )
+        };
+        let near_part = doc.dom.insert(ws, part_at(0.0));
+        let near_mesh = doc.dom.insert(near_part, InstanceBuilder::new("SpecialMesh"));
+
+        // Distant cell entered faster than INTERVAL via `select_min_radius_fast`.
+        let jump_part = doc.dom.insert(ws, part_at(512.0));
+        let jump_mesh = doc.dom.insert(jump_part, InstanceBuilder::new("SpecialMesh"));
+        let jump_sa = doc.dom.insert(jump_part, InstanceBuilder::new("SurfaceAppearance"));
+
+        let shared = StreamingIndex::shared(&doc);
+        let mut peer = Streaming::with_index(Arc::clone(&shared), &doc);
+        peer.player = Ref::new();
+        peer.memory_check_at = f64::INFINITY;
+        let mapped: rustudio_core::RefMap = [(ws, ws)].into_iter().collect();
+
+        // Initial join at origin: full `select()` must give `near_mesh` the parent
+        // Part's finite priority so if `near_part` is already mapped it arrives urgently.
+        peer.spawn_focus = Some(Vec3::ZERO);
+        peer.step(&doc, 1.0, Vec::new(), &mapped, None, None);
+        assert!(peer.allowed(near_part));
+        assert!(peer.allowed(near_mesh));
+        let mapped_with_near: rustudio_core::RefMap =
+            [(ws, ws), (near_part, near_part)].into_iter().collect();
+        let (urgent, normal) = peer.take_arrivals_unseen(&doc, &mapped_with_near, &FxHashSet::default());
+        assert!(
+            urgent.contains(&near_mesh) && !normal.contains(&near_mesh),
+            "SpecialMesh child of nearby Part must be urgent, not sorted at infinity"
+        );
+
+        // Cross into x=512 before `INTERVAL` expires so `select_min_radius_fast` runs.
+        peer.spawn_focus = Some(Vec3::new(512.0, 0.0, 0.0));
+        assert!(peer.step(&doc, 1.02, Vec::new(), &mapped, None, None));
+        assert!(peer.allowed(jump_part));
+        assert!(
+            peer.allowed(jump_mesh) && peer.allowed(jump_sa),
+            "select_min_radius_fast must mark SpecialMesh and SurfaceAppearance children visible"
+        );
+
+        // Even if `jump_part` were already mapped, its visual children must be urgent.
+        let mapped_with_jump: rustudio_core::RefMap =
+            [(ws, ws), (jump_part, jump_part)].into_iter().collect();
+        let (urgent2, normal2) = peer.take_arrivals_unseen(&doc, &mapped_with_jump, &FxHashSet::default());
+        assert!(
+            urgent2.contains(&jump_mesh) && urgent2.contains(&jump_sa),
+            "SpecialMesh/SurfaceAppearance children from fast min-radius pass must be urgent"
+        );
+        assert!(!normal2.contains(&jump_mesh) && !normal2.contains(&jump_sa));
     }
 }

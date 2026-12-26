@@ -127,13 +127,100 @@ impl PickerTab {
     }
 }
 
-/// A place downloaded (or read from the cache), ready to become the document.
+/// Keep decoding on the download worker, including when opening from cache.
+/// Only hand the UI a complete document, so it can keep drawing the open
+/// dialog and responding to cancellation while a large place is parsed.
+struct Downloaded {
+    origin: CloudOrigin,
+    bytes: Vec<u8>,
+    offline: Option<String>,
+    cache_file: Option<std::path::PathBuf>,
+}
+
 pub struct Opened {
     pub origin: CloudOrigin,
-    pub bytes: Vec<u8>,
-    /// Why the cached copy was used instead of Roblox's, if it was.
+    pub doc: Document,
     pub offline: Option<String>,
     pub cache_file: Option<std::path::PathBuf>,
+}
+
+impl Downloaded {
+    fn decode(self, request: u64) -> Msg {
+        let Downloaded { origin, bytes, offline, cache_file } = self;
+        let title = if origin.local_copy {
+            format!("{} (local copy)", origin.name)
+        } else {
+            origin.name.clone()
+        };
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        rustudio_core::platform::log_memory(&format!("cloud place decode ({} bytes)", bytes.len()));
+        let result = std::panic::catch_unwind(move || Document::from_place_bytes_owned(bytes, title))
+            .unwrap_or_else(|_| Err("The place decoder stopped unexpectedly".into()));
+        match result {
+            Ok(doc) => {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                rustudio_core::platform::log_memory("cloud place decoded");
+                Msg::Opened(request, Box::new(Opened { origin, doc, offline, cache_file }))
+            }
+            Err(e) => Msg::OpenFailed(request, format!("Place {} was downloaded but could not be read: {e}", origin.place_id)),
+        }
+    }
+}
+
+fn save_error_advice(error: String) -> String {
+    let lower = error.to_ascii_lowercase();
+    if ["timeout", "timed out", "dns", "lookup address", "address lookup", "name resolution", "failed to lookup"]
+        .iter().any(|needle| lower.contains(needle))
+    {
+        format!("{error}\nUse File > Save to File As… to keep a local copy now. Check your connection and the latest Roblox version before retrying.")
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_cloud_decode_cannot_replace_a_later_open() {
+    let ctx = egui::Context::default();
+    let mut app = crate::app::RustudioApp::new_in(
+        &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+    );
+    let ed = &mut app.ed;
+    let old = ed.cloud.open_request;
+    ed.cloud.cancel_open();
+    let request = ed.cloud.open_request;
+    ed.cloud.opening = true;
+    let bytes = Document::new_place().encode_all(false).unwrap();
+    let download = |place_id, bytes| Downloaded {
+        origin: CloudOrigin { place_id, local_copy: true, name: format!("Map {place_id}"), ..Default::default() },
+        bytes,
+        offline: Some("signed out".into()),
+        cache_file: None,
+    };
+    ed.cloud.tx.send(download(2, bytes.clone()).decode(request)).unwrap();
+    ed.cloud.tx.send(download(1, bytes).decode(old)).unwrap();
+    ed.cloud.tx.send(download(1, vec![]).decode(old)).unwrap();
+    ed.cloud_poll(&ctx);
+    assert_eq!(ed.game.doc.cloud.as_ref().unwrap().place_id, 2);
+    assert_eq!(ed.game.doc.title, "Map 2 (local copy)");
+    assert!(ed.cloud.open_error.is_none());
+    assert!(!ed.place_loading());
+    let current = ed.game.doc.id;
+    ed.cloud.tx.send(download(3, vec![]).decode(request)).unwrap();
+    ed.cloud_poll(&ctx);
+    assert_eq!(ed.game.doc.id, current);
+    assert!(ed.cloud.open_error.as_ref().unwrap().contains("could not be read"));
+}
+
+#[cfg(test)]
+#[test]
+fn network_save_errors_recommend_preserving_a_local_copy() {
+    for problem in ["timeout: connect", "failed to lookup address information", "DNS error", "request timed out"] {
+        let message = save_error_advice(problem.to_owned());
+        assert!(message.starts_with(problem));
+        assert!(message.contains("local copy"));
+    }
+    assert_eq!(save_error_advice("HTTP 403".into()), "HTTP 403");
 }
 
 enum Msg {
@@ -143,11 +230,11 @@ enum Msg {
     Places(u64, Result<Vec<CloudPlace>, String>),
     Icon(u64, egui::ColorImage),
     Versions(u64, Result<Vec<VersionInfo>, String>),
-    Opened(Box<Opened>),
-    OpenFailed(String),
+    Opened(u64, Box<Opened>),
+    OpenFailed(u64, String),
     /// Team Create is on: Studio would join, not download.
-    TeamCreateOn(Box<CloudOrigin>),
-    Status(u64, TeamCreateStatus),
+    TeamCreateOn(u64, Box<CloudOrigin>),
+    Status(u64, u64, TeamCreateStatus),
     SaveFinished(SaveJob, Result<SaveOutcome, String>),
     AnnotationUserNames(Vec<(u64, String)>),
     Done,
@@ -405,14 +492,14 @@ pub struct CloudUi {
     version_input: String,
     pub url_input: String,
     pub url_error: Option<String>,
-    opened: Option<Opened>,
+    opened: Option<Box<Opened>>,
     /// The last open that failed (shown in the picker; the self-test reads it).
     pub open_error: Option<String>,
     live: Option<LiveView>,
     /// The opening / joining dialog (src/join_ui.rs).
     pub join: Option<crate::join_ui::JoinProgress>,
-    /// Opens cancelled from the dialog whose worker hasn't answered yet.
-    open_cancelled: u32,
+    /// Ignore stale replies even if a newer request finishes first.
+    open_request: u64,
     live_origin: Option<CloudOrigin>,
     /// Team Create and edit access of the open document's universe.
     pub status: Option<(u64, TeamCreateStatus)>,
@@ -430,9 +517,8 @@ pub struct CloudUi {
     /// Save to Roblox / Publish asked for a local copy: confirm first.
     pub confirm_copy_save: Option<VersionType>,
     pub picker_when_ready: Option<PickerTab>,
-    /// Opens of a Roblox place still downloading (Opened / OpenFailed /
-    /// TeamCreateOn ends one).
-    opening: u32,
+    /// The latest place is still being downloaded or decoded.
+    opening: bool,
     /// Play pressed while the opened place was still loading: it starts once
     /// the place (and so its PlaceId / GameId) is in, as Studio only lets Play
     /// run on a loaded DataModel.
@@ -854,7 +940,7 @@ impl CloudUi {
             open_error: None,
             live: None,
             join: None,
-            open_cancelled: 0,
+            open_request: 0,
             live_origin: None,
             status: None,
             conflict: None,
@@ -868,7 +954,7 @@ impl CloudUi {
             open_when_ready: None,
             confirm_copy_save: None,
             picker_when_ready: None,
-            opening: 0,
+            opening: false,
             play_when_loaded: None,
             ended_live: None,
             live_reconnect: None,
@@ -1003,7 +1089,10 @@ impl CloudUi {
 
     /// Opens still waiting on their worker are ignored when they answer.
     pub fn cancel_open(&mut self) {
-        self.open_cancelled = self.opening;
+        self.open_request = self.open_request.wrapping_add(1);
+        self.opening = false;
+        self.opened = None;
+        self.play_when_loaded = None;
     }
 
     pub fn request_experience_icons(&mut self, client: Option<rustudio_core::assets::SharedClient>, ids: Vec<u64>) {
@@ -1045,7 +1134,9 @@ impl CloudUi {
         as_copy: bool,
     ) {
         self.open_error = None;
-        self.opening += 1;
+        self.open_request = self.open_request.wrapping_add(1);
+        let request = self.open_request;
+        self.opening = true;
         // A live session has no historical revision. Never silently switch
         // to the latest place when a user is recovering an old version.
         let keep = self.join.as_ref().is_some_and(|j| j.matches_opening(place, version, as_copy));
@@ -1069,10 +1160,10 @@ impl CloudUi {
             let _ = tx.send(Msg::Log(Level::Info, format!("Opening {what} from Roblox…")));
             // A cached Team Create place opens as a copy: the live session
             // can't be what's on disk.
-            let from_cache = |why: String| -> Option<Opened> {
+            let from_cache = |why: String| -> Option<Downloaded> {
                 let (mut origin, bytes, path) = cache.load(place, version)?;
                 origin.local_copy = as_copy || origin.team_create == Some(true);
-                Some(Opened {
+                Some(Downloaded {
                     origin,
                     bytes,
                     offline: Some(why),
@@ -1081,8 +1172,8 @@ impl CloudUi {
             };
             let Some(a) = a else {
                 let msg = match from_cache("signed out".into()) {
-                    Some(o) => Msg::Opened(Box::new(o)),
-                    None => Msg::OpenFailed(format!("Could not open {what}: {}", Self::signed_out())),
+                    Some(o) => o.decode(request),
+                    None => Msg::OpenFailed(request, format!("Could not open {what}: {}", Self::signed_out())),
                 };
                 let _ = tx.send(msg);
                 return;
@@ -1107,8 +1198,8 @@ impl CloudUi {
                         }
                     } else {
                         let msg = match (!refused(&e.0)).then(|| from_cache(e.0.clone())).flatten() {
-                            Some(o) => Msg::Opened(Box::new(o)),
-                            None => Msg::OpenFailed(format!("Could not open {what}: {e}")),
+                            Some(o) => o.decode(request),
+                            None => Msg::OpenFailed(request, format!("Could not open {what}: {e}")),
                         };
                         let _ = tx.send(msg);
                         return;
@@ -1122,11 +1213,11 @@ impl CloudUi {
                 .or_else(|| hint.as_ref().and_then(|h| h.team_create))
                 .or_else(|| st.inferred_enabled());
             origin.team_create = st.enabled;
-            let _ = tx.send(Msg::Status(origin.universe_id, st.clone()));
+            let _ = tx.send(Msg::Status(request, origin.universe_id, st.clone()));
             if open_mode(st.enabled, as_copy) == OpenMode::JoinTeamCreate {
                 // Live Team Create sessions count as opened too.
                 let _ = cache.remember(&origin);
-                let _ = tx.send(Msg::TeamCreateOn(Box::new(origin)));
+                let _ = tx.send(Msg::TeamCreateOn(request, Box::new(origin)));
                 return;
             }
             origin.local_copy = as_copy;
@@ -1134,7 +1225,7 @@ impl CloudUi {
                 Ok((bytes, v)) => {
                     origin.version = v;
                     let cache_file = cache.store(&origin, &bytes).ok();
-                    Opened {
+                    Downloaded {
                         origin,
                         bytes,
                         offline: None,
@@ -1155,7 +1246,7 @@ impl CloudUi {
                         origin.team_create = Some(true);
                         origin.local_copy = false;
                         let _ = cache.remember(&origin);
-                        let _ = tx.send(Msg::TeamCreateOn(Box::new(origin)));
+                        let _ = tx.send(Msg::TeamCreateOn(request, Box::new(origin)));
                         return;
                     }
                     // Roblox refused (no access, no such place): say so. A
@@ -1163,14 +1254,14 @@ impl CloudUi {
                     match (!refused(&e.0)).then(|| from_cache(e.0.clone())).flatten() {
                         Some(o) => o,
                         None => {
-                            let _ = tx.send(Msg::OpenFailed(format!("Could not open {what}: {e}")));
+                            let _ = tx.send(Msg::OpenFailed(request, format!("Could not open {what}: {e}")));
                             return;
                         }
                     }
                 }
             };
             let _ = cache.remember(&opened.origin);
-            let _ = tx.send(Msg::Opened(Box::new(opened)));
+            let _ = tx.send(opened.decode(request));
         });
     }
 
@@ -1271,7 +1362,7 @@ impl CloudUi {
     }
 
     pub fn take_opened(&mut self) -> Option<Opened> {
-        self.opened.take()
+        self.opened.take().map(|opened| *opened)
     }
 }
 
@@ -1314,17 +1405,15 @@ impl Editor {
                 Msg::Versions(p, r) => {
                     self.cloud.versions.insert(p, r);
                 }
-                Msg::Opened(_) | Msg::TeamCreateOn(_) | Msg::OpenFailed(_) if self.cloud.open_cancelled > 0 => {
-                    self.cloud.open_cancelled -= 1;
-                    self.cloud.opening = self.cloud.opening.saturating_sub(1);
-                }
-                Msg::Opened(o) => {
-                    self.cloud.opening = self.cloud.opening.saturating_sub(1);
-                    self.cloud.opened = Some(*o);
+                Msg::Opened(id, _) | Msg::TeamCreateOn(id, _) | Msg::OpenFailed(id, _) | Msg::Status(id, _, _)
+                    if id != self.cloud.open_request => {}
+                Msg::Opened(_, o) => {
+                    self.cloud.opening = false;
+                    self.cloud.opened = Some(o);
                     self.cloud.join = None;
                 }
-                Msg::TeamCreateOn(o) => {
-                    self.cloud.opening = self.cloud.opening.saturating_sub(1);
+                Msg::TeamCreateOn(_, o) => {
+                    self.cloud.opening = false;
                     if !self.cloud.tc_risk_accepted {
                         self.cloud.join = None;
                         self.cloud.tc_confirm = Some(*o);
@@ -1332,15 +1421,16 @@ impl Editor {
                         self.begin_team_create_join(*o);
                     }
                 }
-                Msg::OpenFailed(e) => {
-                    self.cloud.opening = self.cloud.opening.saturating_sub(1);
+                Msg::OpenFailed(_, e) => {
+                    self.cloud.opening = false;
+                    self.cloud.play_when_loaded = None;
                     if let Some(j) = self.cloud.join.as_mut() {
                         j.fail(e.clone());
                     }
                     self.error(e.clone());
                     self.cloud.open_error = Some(e);
                 }
-                Msg::Status(u, st) => {
+                Msg::Status(_, u, st) => {
                     if self.game.doc.cloud.as_ref().is_some_and(|o| o.universe_id == u) {
                         let line = st.describe();
                         if st.enabled == Some(true) || st.can_edit() == Some(false) {
@@ -1388,7 +1478,7 @@ impl Editor {
         self.poll_live_team_create(ctx);
         self.collect_debug_collaborators();
         if self.cloud.jobs == 0 {
-            self.cloud.opening = 0;
+            self.cloud.opening = false;
         }
         if !self.place_loading() {
             if let Some(mode) = self.cloud.play_when_loaded.take() {
@@ -1404,61 +1494,47 @@ impl Editor {
     }
 
     fn set_cloud_document(&mut self, o: Opened) {
-        let Opened { origin, bytes, offline, cache_file } = o;
-        let title = if origin.local_copy {
-            format!("{} (local copy)", origin.name)
-        } else {
-            origin.name.clone()
-        };
-        match Document::from_place_bytes_owned(bytes, title) {
-            Ok(mut d) => {
-                let root = d.dom.root_ref();
-                if let Some(i) = d.dom.get_by_ref_mut(root) {
-                    use rbx_dom_weak::{types::{Enum, Variant}, ustr};
-                    i.properties.insert(ustr("PlaceId"), Variant::Int64(origin.place_id as i64));
-                    i.properties.insert(ustr("GameId"), Variant::Int64(origin.universe_id as i64));
-                    i.properties.insert(ustr("CreatorId"), Variant::Int64(origin.creator_id as i64));
-                    i.properties.insert(
-                        ustr("CreatorType"),
-                        Variant::Enum(Enum::from_u32(origin.creator_type.enum_value())),
-                    );
-                    i.properties.insert(ustr("PlaceVersion"), Variant::Int32(origin.version as i32));
-                }
-                d.cloud = Some(origin.clone());
-                let n = d.dom.descendants().count();
-                self.set_document(d);
-                self.cloud.open = false;
-                if self.cloud.status.as_ref().is_some_and(|(u, _)| *u != origin.universe_id) {
-                    self.cloud.status = None;
-                }
-                self.info(format!(
-                    "Opened {} from Roblox: place {} version {} of {} (universe {}, by {}), {n} instances",
-                    origin.name,
-                    origin.place_id,
-                    origin.version,
-                    origin.experience,
-                    origin.universe_id,
-                    origin.creator_label()
-                ));
-                if origin.local_copy {
-                    self.warn(format!(
-                        "Opened version {} of {} as a local copy. {} saves it to a file. File > Save to Roblox asks first.",
-                        origin.version, origin.name,
-                        crate::studio_ui::shortcut_label("Ctrl+S")
-                    ));
-                }
-                if let Some(why) = offline {
-                    self.warn(format!(
-                        "Roblox couldn't be asked ({why}): this is the copy cached at {}; saving checks Roblox's version first",
-                        cache_file.map(|p| p.display().to_string()).unwrap_or_default()
-                    ));
-                }
-            }
-            Err(e) => {
-                let msg = format!("Place {} was downloaded but could not be read: {e}", origin.place_id);
-                self.error(msg.clone());
-                self.cloud.open_error = Some(msg);
-            }
+        let Opened { origin, doc: mut d, offline, cache_file } = o;
+        let root = d.dom.root_ref();
+        if let Some(i) = d.dom.get_by_ref_mut(root) {
+            use rbx_dom_weak::{types::{Enum, Variant}, ustr};
+            i.properties.insert(ustr("PlaceId"), Variant::Int64(origin.place_id as i64));
+            i.properties.insert(ustr("GameId"), Variant::Int64(origin.universe_id as i64));
+            i.properties.insert(ustr("CreatorId"), Variant::Int64(origin.creator_id as i64));
+            i.properties.insert(
+                ustr("CreatorType"),
+                Variant::Enum(Enum::from_u32(origin.creator_type.enum_value())),
+            );
+            i.properties.insert(ustr("PlaceVersion"), Variant::Int32(origin.version as i32));
+        }
+        d.cloud = Some(origin.clone());
+        let n = d.dom.len();
+        self.set_document(d);
+        self.cloud.open = false;
+        if self.cloud.status.as_ref().is_some_and(|(u, _)| *u != origin.universe_id) {
+            self.cloud.status = None;
+        }
+        self.info(format!(
+            "Opened {} from Roblox: place {} version {} of {} (universe {}, by {}), {n} instances",
+            origin.name,
+            origin.place_id,
+            origin.version,
+            origin.experience,
+            origin.universe_id,
+            origin.creator_label()
+        ));
+        if origin.local_copy {
+            self.warn(format!(
+                "Opened version {} of {} as a local copy. {} saves it to a file. File > Save to Roblox asks first.",
+                origin.version, origin.name,
+                crate::studio_ui::shortcut_label("Ctrl+S")
+            ));
+        }
+        if let Some(why) = offline {
+            self.warn(format!(
+                "Roblox couldn't be asked ({why}): this is the copy cached at {}; saving checks Roblox's version first",
+                cache_file.map(|p| p.display().to_string()).unwrap_or_default()
+            ));
         }
     }
 
@@ -1682,8 +1758,12 @@ impl Editor {
     /// a live join before its DataModel is in. Its PlaceId / GameId (set at
     /// Play from the document's origin) aren't known until then.
     pub fn place_loading(&self)->bool {
+        #[cfg(any(target_os = "android", target_os = "ios", test))]
+        if self.mobile_place_open.is_some() {
+            return true;
+        }
         self.cloud.open_when_ready.is_some()
-            || self.cloud.opening > 0
+            || self.cloud.opening
             || self.cloud.opened.is_some()
             || self.live_join_pending()
     }
@@ -3428,7 +3508,7 @@ impl Editor {
                         .clone()
                         .or_else(|| live.terrain_shared.as_ref().map(|s| s.snapshot().0))
                         .unwrap_or_else(rustudio_core::terrain::Voxels::empty);
-                    let chunks = diff_terrain_chunks(&before, &after);
+                    let chunks = crate::live_sync::diff_terrain_chunks(&before, &after);
                     if chunks.is_empty() {
                         live.terrain_synced = Some(after);
                         continue;
@@ -4715,7 +4795,7 @@ impl Editor {
                         packets.filter(|(target, _)| *target == id).flat_map(|(_, chunks)| chunks),
                     );
                     let first_live_packet = live.terrain_lods.is_empty();
-                    let applied = write_live_terrain(inst, &mut live.terrain_lods, &mut live.terrain_shared, chunks);
+                    let applied = crate::live_sync::write_live_terrain(inst, &mut live.terrain_lods, &mut live.terrain_shared, chunks);
                     if applied != 0 {
                         if first_live_packet {
                             log::info!("Team Create terrain source is the live chunk stream (place={})", live.place);
@@ -5268,7 +5348,7 @@ impl Editor {
 
     fn fail_live_save(&mut self, live: &mut LiveView, error: impl Into<String>) {
         if let Some(save) = live.save_pending.take() {
-            let error = error.into();
+            let error = save_error_advice(error.into());
             let place_name = live.origin.as_ref().map(|o| o.name.clone())
                 .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.name.clone()))
                 .filter(|s| !s.is_empty())
@@ -5506,6 +5586,7 @@ impl Editor {
                 }
             }
             Err(error) => {
+                let error = save_error_advice(error);
                 self.cloud.toasts.clear_publishing();
                 // MESSAGE_SYSTEM purple failure line, followed by the detailed error reason.
                 self.system(format_cloud_save_failed(job.vt, &place_name));
@@ -7094,255 +7175,6 @@ fn recent_list(ui: &mut egui::Ui, c: &CloudUi, todo: &mut Vec<PickerDo>) {
     }
 }
 
-fn write_live_terrain(
-    inst: &mut rbx_dom_weak::Instance,
-    lods: &mut HashMap<[i32; 3], u8>,
-    shared: &mut Option<std::sync::Arc<rustudio_core::terrain_store::Shared>>,
-    chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
-) -> usize {
-    use rustudio_core::terrain::Voxels;
-    use rustudio_core::terrain_store::{stand_in_of, Shared};
-
-    let property = rbx_dom_weak::ustr("SmoothGrid");
-    let had_lods = !lods.is_empty();
-    let inst_matches_shared = had_lods
-        && match (inst.properties.get(&property), shared.as_ref()) {
-            (Some(rbx_types::Variant::BinaryString(bytes)), Some(current)) => {
-                stand_in_of(bytes.as_ref()).is_some_and(|(id, _)| id == current.id())
-            }
-            _ => false,
-        };
-    let mut boxes = Vec::new();
-    let applied = collect_live_terrain_boxes(lods, chunks, &mut boxes);
-    if applied == 0 {
-        return 0;
-    }
-    // Start an authoritative grid on the first update (replacing a saved
-    // fallback), or re-seed if SmoothGrid was replaced locally since the
-    // last live packet. Keeping the terrain in `terrain_store::Shared`
-    // avoids re-decoding and re-encoding the full SmoothGrid on every chunk
-    // batch and lets the renderer and physics update only touched chunks.
-    let grid = if !had_lods {
-        shared.insert(Shared::new())
-    } else if !inst_matches_shared {
-        let existing = match inst.properties.get(&property) {
-            Some(rbx_types::Variant::BinaryString(bytes)) => {
-                Voxels::decode(bytes.as_ref()).unwrap_or_else(|_| Voxels::empty())
-            }
-            _ => Voxels::empty(),
-        };
-        shared.insert(Shared::from_voxels(existing))
-    } else {
-        shared.get_or_insert_with(Shared::new)
-    };
-    let wrote = grid.write_boxes(boxes);
-    if !had_lods || !inst_matches_shared || wrote {
-        inst.properties.insert(property, rbx_types::Variant::BinaryString(grid.stand_in().into()));
-    }
-    applied
-}
-
-/// Filters incoming terrain chunks by LOD/authority and collapses each
-/// run into world-space half-open voxel boxes `(lo, hi, raw)`. Live edits
-/// (mode 2), non-streaming packets (`mode: None`), and empty clear chunks
-/// (e.g. `lod = 3, size_log2 = 1` clears sent after carving/cleanup) always
-/// overwrite the box; streamed non-empty chunks only overwrite if their LOD
-/// is at least as fine as the last applied LOD for that origin.
-fn collect_live_terrain_boxes(
-    lods: &mut HashMap<[i32; 3], u8>,
-    chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
-    out: &mut Vec<([i32; 3], [i32; 3], (u8, u8, u16))>,
-) -> usize {
-    use rustudio_core::terrain::{material_name, WATER};
-    use rustudio_net::replicator::TerrainRun;
-
-    let mut applied = 0;
-    for mut chunk in chunks {
-        let authoritative = chunk.runs.is_empty() || matches!(chunk.mode, None | Some(2));
-        let selected = (authoritative || lods.get(&chunk.origin).is_none_or(|lod| chunk.lod <= *lod))
-            && chunk.runs.iter().all(|run| material_name(run.material) != "Unknown");
-        if !selected {
-            continue;
-        }
-        lods.insert(chunk.origin, chunk.lod);
-        applied += 1;
-        if chunk.runs.is_empty() {
-            chunk.runs.push(TerrainRun {
-                length: 1 << (3 * chunk.size_log2),
-                material: 0,
-                occupancy: 0,
-                water: 0,
-            });
-        }
-        let edge = 1i32 << chunk.size_log2;
-        let scale = 1i32 << chunk.lod;
-        let cells_total = edge * edge * edge;
-        let mut index = 0i32;
-        for run in chunk.runs {
-            let water = if run.material > WATER && run.occupancy != 255 { run.water } else { 0 };
-            let raw = if run.material == 0 { (0, 0, 0) } else { (run.material, run.occupancy, water) };
-            let mut rem = i32::from(run.length).min(cells_total.saturating_sub(index));
-            let mut pos = index;
-            while rem > 0 {
-                let x = pos % edge;
-                let y = pos / (edge * edge);
-                let z = (pos / edge) % edge;
-                let (l_lo, l_hi, step) = if x == 0 && z == 0 && rem >= edge * edge {
-                    let dy = (rem / (edge * edge)).min(edge - y);
-                    (
-                        [0, y * scale, 0],
-                        [edge * scale, (y + dy) * scale, edge * scale],
-                        dy * edge * edge,
-                    )
-                } else if x == 0 && rem >= edge {
-                    let dz = (rem / edge).min(edge - z);
-                    (
-                        [0, y * scale, z * scale],
-                        [edge * scale, (y + 1) * scale, (z + dz) * scale],
-                        dz * edge,
-                    )
-                } else {
-                    let dx = rem.min(edge - x);
-                    (
-                        [x * scale, y * scale, z * scale],
-                        [(x + dx) * scale, (y + 1) * scale, (z + 1) * scale],
-                        dx,
-                    )
-                };
-                if chunk.boxes.is_empty() {
-                    out.push((
-                        [chunk.origin[0] + l_lo[0], chunk.origin[1] + l_lo[1], chunk.origin[2] + l_lo[2]],
-                        [chunk.origin[0] + l_hi[0], chunk.origin[1] + l_hi[1], chunk.origin[2] + l_hi[2]],
-                        raw,
-                    ));
-                } else {
-                    for &(min, max) in &chunk.boxes {
-                        let c_lo = [
-                            l_lo[0].max(i32::from(min[0])),
-                            l_lo[1].max(i32::from(min[1])),
-                            l_lo[2].max(i32::from(min[2])),
-                        ];
-                        let c_hi = [
-                            l_hi[0].min(i32::from(max[0])),
-                            l_hi[1].min(i32::from(max[1])),
-                            l_hi[2].min(i32::from(max[2])),
-                        ];
-                        if c_lo[0] < c_hi[0] && c_lo[1] < c_hi[1] && c_lo[2] < c_hi[2] {
-                            out.push((
-                                [chunk.origin[0] + c_lo[0], chunk.origin[1] + c_lo[1], chunk.origin[2] + c_lo[2]],
-                                [chunk.origin[0] + c_hi[0], chunk.origin[1] + c_hi[1], chunk.origin[2] + c_hi[2]],
-                                raw,
-                            ));
-                        }
-                    }
-                }
-                pos += step;
-                rem -= step;
-            }
-            index = index.saturating_add(i32::from(run.length));
-        }
-    }
-    applied
-}
-
-/// Diffs two `Voxels` grids into the minimal set of changed 16×16×16 (`size_log2 = 4`,
-/// `lod = 0`) Roblox `TerrainChunk`s for outgoing `0x8d ClusterItem` replication.
-///
-/// Chunks are emitted in sorted origin order (so coordinate deltas stay small)
-/// with SmoothGrid RLE runs in X-fastest, Z, Y order; all-Air chunks emit an
-/// empty `runs` vector (`is_empty = 1`) to clear prior voxels on the server.
-fn diff_terrain_chunks(
-    before: &rustudio_core::terrain::Voxels,
-    after: &rustudio_core::terrain::Voxels,
-) -> Vec<rustudio_net::replicator::TerrainChunk> {
-    use rustudio_net::replicator::{TerrainChunk, TerrainRun};
-    use std::collections::BTreeSet;
-
-    let mut keys: BTreeSet<[i32; 3]> = BTreeSet::new();
-    keys.extend(before.chunk_keys());
-    keys.extend(after.chunk_keys());
-
-    let mut out = Vec::new();
-    for key in keys {
-        if before.chunk_same_raw(after, key) {
-            continue;
-        }
-        let base = key.map(|c| c << 5);
-        for sy in 0..2 {
-            for sz in 0..2 {
-                for sx in 0..2 {
-                    let origin = [base[0] + sx * 16, base[1] + sy * 16, base[2] + sz * 16];
-                    let mut dirty = false;
-                    let mut all_air = true;
-                    let mut cells = [(0u8, 0u8, 0u16); 16 * 16 * 16];
-                    let mut idx = 0usize;
-                    for y in 0..16 {
-                        for z in 0..16 {
-                            for x in 0..16 {
-                                let v = [origin[0] + x, origin[1] + y, origin[2] + z];
-                                let a = after.get_raw(v);
-                                let b = before.get_raw(v);
-                                if a != b {
-                                    dirty = true;
-                                }
-                                if a.0 != 0 {
-                                    all_air = false;
-                                }
-                                cells[idx] = a;
-                                idx += 1;
-                            }
-                        }
-                    }
-                    if !dirty {
-                        continue;
-                    }
-                    let runs = if all_air {
-                        Vec::new()
-                    } else {
-                        let mut runs: Vec<TerrainRun> = Vec::new();
-                        let mut i = 0usize;
-                        while i < cells.len() {
-                            let (mat, occ, water) = cells[i];
-                            let (m, o, w) = if mat == 0 { (0, 0, 0) } else { (mat, occ, water) };
-                            if w > 0 {
-                                runs.push(TerrainRun { length: 1, material: m, occupancy: o, water: w });
-                                i += 1;
-                                continue;
-                            }
-                            let mut len = 1usize;
-                            while i + len < cells.len() && len < 256 {
-                                let (nm, no, nw) = cells[i + len];
-                                let next = if nm == 0 { (0, 0, 0) } else { (nm, no, nw) };
-                                if next != (m, o, 0) {
-                                    break;
-                                }
-                                len += 1;
-                            }
-                            runs.push(TerrainRun {
-                                length: len as u16,
-                                material: m,
-                                occupancy: o,
-                                water: 0,
-                            });
-                            i += len;
-                        }
-                        runs
-                    };
-                    out.push(TerrainChunk {
-                        mode: None,
-                        origin,
-                        size_log2: 4,
-                        lod: 0,
-                        runs,
-                        boxes: Vec::new(),
-                    });
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Workspace.Terrain when it has no voxels yet (no SmoothGrid, or an empty one).
 fn live_terrain_without_voxels(doc: &Document) -> Option<rbx_types::Ref> {
     let ws = doc.workspace()?;
@@ -7598,7 +7430,7 @@ mod saved_terrain_tests {
             };
             assert!(ops.is_empty());
             let inst = dom.get_by_ref_mut(terrain).unwrap();
-            assert_eq!(super::write_live_terrain(inst, &mut lods, &mut shared, chunks), 1);
+            assert_eq!(crate::live_sync::write_live_terrain(inst, &mut lods, &mut shared, chunks), 1);
             let grid = Voxels::from_dom(&dom).expect("Terrain has a SmoothGrid").unwrap();
             assert_eq!(grid.get_raw([11, 9, 11]).0, expected);
             if expected != 0 {
@@ -7642,7 +7474,7 @@ mod saved_terrain_tests {
             boxes: vec![([0, 0, 0], [16, 4, 16])],
         }];
         let inst = dom.get_by_ref_mut(terrain).unwrap();
-        assert_eq!(super::write_live_terrain(inst, &mut lods, &mut shared, batch1), 1);
+        assert_eq!(crate::live_sync::write_live_terrain(inst, &mut lods, &mut shared, batch1), 1);
         let grid = Voxels::from_dom(&dom).unwrap().unwrap();
         assert_eq!(grid.get_raw([0, 0, 0]), (0, 0, 0), "saved fallback is replaced on first live packet");
         assert_eq!(grid.get_raw([-1, 0, -1]), (rock, 255, 0));
@@ -7659,7 +7491,7 @@ mod saved_terrain_tests {
             boxes: Vec::new(),
         }];
         let inst = dom.get_by_ref_mut(terrain).unwrap();
-        assert_eq!(super::write_live_terrain(inst, &mut lods, &mut shared, ignored), 0);
+        assert_eq!(crate::live_sync::write_live_terrain(inst, &mut lods, &mut shared, ignored), 0);
 
         let clear = vec![TerrainChunk {
             mode: Some(0),
@@ -7670,7 +7502,7 @@ mod saved_terrain_tests {
             boxes: Vec::new(),
         }];
         let inst = dom.get_by_ref_mut(terrain).unwrap();
-        assert_eq!(super::write_live_terrain(inst, &mut lods, &mut shared, clear), 1);
+        assert_eq!(crate::live_sync::write_live_terrain(inst, &mut lods, &mut shared, clear), 1);
         assert_eq!(Voxels::from_dom(&dom).unwrap().unwrap().count(), 0);
     }
 
@@ -7829,7 +7661,7 @@ mod saved_terrain_tests {
         after.set([20, 3, -5], 8, 0.5); // Rock in (16,0,-16) chunk
         after.set([5, 2, 7], 0, 0.0); // Clear Grass in (0,0,0) chunk
 
-        let chunks = super::diff_terrain_chunks(&before, &after);
+        let chunks = crate::live_sync::diff_terrain_chunks(&before, &after);
         assert_eq!(chunks.len(), 2, "only the 2 modified 16^3 chunks should be emitted");
         let frame = rustudio_net::writer::terrain(0x2f86, true, &chunks).unwrap();
 
@@ -7851,7 +7683,7 @@ mod saved_terrain_tests {
         );
         let mut lods = std::collections::HashMap::new();
         let mut shared = None;
-        let applied = super::write_live_terrain(
+        let applied = crate::live_sync::write_live_terrain(
             dom.get_by_ref_mut(t).unwrap(),
             &mut lods,
             &mut shared,

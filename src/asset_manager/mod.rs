@@ -13,6 +13,8 @@
 pub mod api;
 mod permissions;
 mod local;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use local::publish_setup_dependency;
 pub(crate) mod reupload_animations;
 pub mod glue;
 pub mod ui;

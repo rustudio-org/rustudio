@@ -1,5 +1,29 @@
 //! Tuning constants and default limits used across the editor and engine.
 
+// Keep wgpu 30's initial MemoryUsage block sizes on 32-bit Android Vulkan.
+// Host-visible blocks are half this size and mapped in their entirety.
+pub const ANDROID32_VULKAN_BLOCK_BYTES: u64 = 8 * 1024 * 1024;
+
+// Native type checking uses the editor's existing idle interval as its budget.
+pub const SCRIPT_ANALYSIS_MS: u64 = 220;
+pub const SCRIPT_ANALYSIS_STACK: usize = 16 * 1024 * 1024;
+
+// Studio AvatarCompatibilityPreviewer encoded limit and native polling defaults.
+pub const AVATAR_SETUP_INLINE_BYTES: usize = 25_000_000;
+pub const AVATAR_SETUP_POLL_DELAY_S: u64 = 120;
+pub const AVATAR_SETUP_POLL_INTERVAL_S: u64 = 20;
+pub const AVATAR_SETUP_TIMEOUT_S: u64 = 600;
+
+// Rustudio estimates for the editable local avatar generator. Fractions
+// of mesh span, except for template-space coordinates and cage clearance.
+pub const UGC_CAGE_CLEARANCE: f32 = 0.015;
+pub const UGC_FACE_LANDMARKS: [f32; 5] = [0.18, 0.08, -0.20, 0.22, 0.10];
+pub const UGC_FACE_FALLOFF: f32 = 0.105;
+pub const UGC_EXPRESSION_TRAVEL: f32 = 0.075;
+
+// Studio 0.751 UGCValidation TriangleCountBounded, body parts only.
+pub const UGC_BODY_TRIANGLE_TOLERANCE_PERCENT: usize = 10;
+
 // Player ping refresh in the transport statistics path, Studio 0.750.
 pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
 
@@ -550,6 +574,11 @@ pub const RESHADE_MAX_GROUPS: u64 = 1 << 20; // compute groups of a pass
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
 pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn't sit again for this long (estimated; Roblox debounces re-sitting)
 
+// Collision data of MeshParts and unions (rustudio-physics/src/csgphs.rs).
+pub const CSGPHS_MAX_BYTES: usize = 64 << 20; // most it may unpack to (matches Studio)
+pub const CSGPHS_MAX_VERTS: usize = 1 << 18; // corners of all hulls of one part (estimate; the largest seen has 3704)
+pub const CSGPHS_MAX_COORD: f32 = 1_000_000.0; // studs from the part's centre (estimate; past it a float can't place a hull's corners)
+
 pub const CLIMB_REACH: f32 = 0.7; // FindLadder caller Studio, (R6; scaled by head size); measured truss face 1.0 accepted, 1.1 rejected. Query length is twice this.
 pub const CLIMB_REACH_R15: f32 = 1.2; // Studio rig branch, constant; both rigs multiply by the character Model's scale (parent).
 pub const CLIMB_QUERY_TOP: f32 = 1.0; // Studio: the broad query box ends 1 stud above the root ; measured own Studio pid 6184 (truss bottom +0.9 climbs, +1.1 does not)
@@ -1070,6 +1099,15 @@ pub const ENV_REFLECT_UP_GAIN: f32 = 1.588235; // spec env × mix(SkyGradientBot
 pub const ENV_INDOOR_FACES: &str = "rbxasset://textures/sky/indoor512_"; // + bk/dn/ft/lf/rt/up .tex: the indoor environment (PrefilteredEnvIndoorTexture; its irradiance × EnvironmentDiffuseScale is AmbientCube[6..11])
 // CB0[28].y in the captured HQ SurfaceAppearance and terrain draws.
 pub const ENV_SPEC_FADE: f32 = 1.0 / 1200.0;
+// How far away, in studs, sky reflections fade out at quality levels 1 to 21
+// (0 = no reflections). The first row is without
+// Lighting.PrioritizeLightingQuality and the second is with it. LightingStyle
+// doesn't change it. Measured in Studio 0.751, except the 1200s, which are
+// ENV_SPEC_FADE's distance (checks/parity/sky-reflections.md).
+pub const ENV_SPEC_REACH: [[f32; 21]; 2] = [
+    [0., 0., 0., 0., 0., 0., 0., 0., 15., 31., 57., 98., 158., 238., 350., 499., 688., 916., 1200., 1200., 1200.],
+    [0., 0., 0., 0., 0., 35., 72., 121., 177., 244., 319., 402., 498., 606., 708., 818., 936., 1070., 1200., 1200., 1200.],
+];
 // Screen-space ambient occlusion, as Studio's SSAO passes (
 // SSAODepthDownFS, SSAOFS, SSAOBlurX/YFS, SSAOCompositFS; LinearizeDepthFS;
 // setup). On by default in Studio's edit view (calibration: a white

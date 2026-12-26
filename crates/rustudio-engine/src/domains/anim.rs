@@ -95,7 +95,9 @@ pub fn run_hook(lua: &Lua, name: &str, args: &[Value]) {
     let r = match name {
         HOOK_TWEEN => {
             let _s = rustudio_core::bench::scope("tween_step");
-            anim_tween::step(lua, dt)
+            let res = anim_tween::step(lua, dt);
+            crate::runtime::step_actor_tweens(lua, dt);
+            res
         }
         HOOK_ANIMATE => {
             let _s = rustudio_core::bench::scope("animate_step");
@@ -114,7 +116,9 @@ pub fn run_hook(lua: &Lua, name: &str, args: &[Value]) {
 /// observe stepped values while tween signals wait until after `PreRender`).
 pub fn step_tweens_now(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let _s = rustudio_core::bench::scope("tween_step");
-    anim_tween::step(lua, dt)
+    anim_tween::step(lua, dt)?;
+    crate::runtime::step_actor_tweens(lua, dt);
+    Ok(())
 }
 
 /// The Animator's step: humanoids, tracks (anim_tracks.rs), then IKControls.
@@ -1238,7 +1242,8 @@ pub fn death_joint_order(d: &rustudio_core::doc::Document, model: Ref) -> Vec<Re
 }
 
 /// `moved` (a subtree) went from `old` to `new_parent`: the Humanoids that
-/// left the Workspace with it start again as they come back
+/// came into the Workspace set their Jump and their limbs' CanCollide; those
+/// that left the Workspace with it start again as they come back
 /// (`forget_world_state`), and a server's NPC simulation takes them up anew
 /// (`World::hums_left`).
 pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
@@ -1258,9 +1263,27 @@ pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> ml
                 .copied()
                 .filter(|&h| d.class_of(h).is_some_and(|c| c == "Humanoid") && matches!(d.prop(h, "Jump"), Some(Variant::Bool(true))))
                 .collect();
+            // (and its limbs' CanCollide: a torso that doesn't collide does
+            // from here on, an arm or leg that does stops; the Head and the
+            // HumanoidRootPart keep theirs. Measured in Studio, R6 and R15)
+            let limbs: Vec<(Ref, bool)> = moved
+                .iter()
+                .filter_map(|&h| d.dom.get_by_ref(h).filter(|i| i.class == "Humanoid"))
+                .filter_map(|h| d.dom.get_by_ref(h.parent()).filter(|m| m.class != "Workspace"))
+                .flat_map(|model| model.children())
+                .filter_map(|&c| {
+                    let part = d.dom.get_by_ref(c).filter(|i| rustudio_core::doc::is_a(&i.class, "BasePart"))?;
+                    let want = rustudio_core::body::humanoid_can_collide(&part.name)?;
+                    let cur = !matches!(d.prop(c, "CanCollide"), Some(Variant::Bool(false)));
+                    (cur != want).then_some((c, want))
+                })
+                .collect();
             drop(w);
             for h in jumping {
                 store_prop(lua, h, "Jump", Variant::Bool(false))?;
+            }
+            for (part, on) in limbs {
+                store_prop(lua, part, "CanCollide", Variant::Bool(on))?;
             }
             return Ok(());
         }
@@ -2306,6 +2329,56 @@ mod tests {
         }
         let output = rt.leave().output;
         assert!(output.iter().any(|(_, s)| s.contains("anim-pass")), "{output:?}");
+    }
+
+    /// Studio (server, R6 and R15): a character entering the Workspace gets a
+    /// torso that collides and limbs that don't, by the time the Parent write
+    /// returns; its Head and HumanoidRootPart keep their CanCollide. A move
+    /// within the Workspace, or a parent outside it, changes nothing.
+    #[test]
+    fn a_character_entering_the_workspace_sets_its_limbs_can_collide() {
+        run(
+            r#"
+            local rigs = {
+                { keep = { "HumanoidRootPart", "Head" }, on = { "Torso" }, off = { "Left Arm", "Right Leg" } },
+                { keep = { "HumanoidRootPart", "Head" }, on = { "UpperTorso", "LowerTorso" }, off = { "LeftHand", "RightUpperLeg" } },
+            }
+            for _, rig in rigs do
+                for _, was in { false, true } do
+                    local model = Instance.new("Model")
+                    Instance.new("Humanoid", model)
+                    local function all(value)
+                        for _, names in rig do
+                            for _, name in names do
+                                local part = model:FindFirstChild(name) or Instance.new("Part", model)
+                                part.Name, part.Anchored, part.CanCollide = name, true, value
+                            end
+                        end
+                    end
+                    local function check(when, keep, on, off)
+                        for kind, want in { keep = keep, on = on, off = off } do
+                            for _, name in rig[kind] do
+                                assert(model[name].CanCollide == want, `{when}: {name} is {model[name].CanCollide}`)
+                            end
+                        end
+                    end
+                    all(was)
+                    model.Parent = game:GetService("ReplicatedStorage")
+                    check("outside", was, was, was)
+                    model.Parent = workspace
+                    check("entered", was, true, false)
+                    all(was)
+                    model.Parent = Instance.new("Folder", workspace)
+                    check("moved within", was, was, was)
+                    model.Parent = nil
+                    model.Parent = workspace
+                    check("entered again", was, true, false)
+                end
+            end
+            print("anim-pass")
+            "#,
+            1,
+        );
     }
 
     /// Studio 0.750 (server Script in Play): MaxHealth = -1 and MaxHealth =

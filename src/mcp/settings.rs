@@ -179,7 +179,7 @@ impl McpSettings {
     /// web session id) made if there wasn't one.
     pub fn load(file: Option<&std::path::Path>) -> McpSettings {
         #[cfg(not(target_arch = "wasm32"))]
-        let mut s = file
+        let loaded = file
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| match serde_json::from_str::<McpSettings>(&t) {
                 Ok(s) => Some(s),
@@ -187,8 +187,11 @@ impl McpSettings {
                     eprintln!("rustudio: ignoring the MCP settings ({e})");
                     None
                 }
-            })
-            .unwrap_or_default();
+            });
+        #[cfg(not(target_arch = "wasm32"))]
+        let migrate = loaded.as_ref().is_some_and(|s| s.token.len() < 16 || s.session_id.len() < 12);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut s = loaded.unwrap_or_default();
 
         #[cfg(target_arch = "wasm32")]
         let mut s = {
@@ -206,6 +209,14 @@ impl McpSettings {
         if s.session_id.len() < 12 {
             s.session_id = new_session_id();
         }
+        // Older native settings predate the relay. Persist a generated session
+        // once so an already-configured remote client still works after restart.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(file) = file.filter(|_| migrate) {
+            if let Err(e) = s.save(file) {
+                eprintln!("rustudio: could not persist MCP settings migration ({e})");
+            }
+        }
         s
     }
 
@@ -221,18 +232,42 @@ impl McpSettings {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, file: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = file.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = file
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("mcp.json"));
+        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = file.with_file_name(tmp_name);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
+        let write_res = opts
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", tmp.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", file.display()));
+        }
+        Ok(())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -331,6 +366,10 @@ mod tests {
         std::fs::write(&file, r#"{"enabled": true, "future": 1}"#).unwrap();
         let partial = McpSettings::load(Some(&file));
         assert!(partial.enabled && partial.port == DEFAULT_PORT && partial.token.len() == 32);
+        assert_eq!(partial, McpSettings::load(Some(&file)), "migration must keep the same relay URL and token");
+        std::fs::write(&file, "{invalid").unwrap();
+        let _ = McpSettings::load(Some(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{invalid");
         let _ = std::fs::remove_dir_all(dir);
     }
 

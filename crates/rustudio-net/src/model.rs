@@ -701,6 +701,10 @@ fn clear_stale_local_twin(inst: &mut rbx_dom_weak::Instance, name: &str) {
         ("Humanoid", "Health_XML") => {
             inst.properties.remove(&ustr("Health"));
         }
+        ("DoubleConstrainedValue" | "IntConstrainedValue", "value") => {
+            inst.properties.remove(&ustr("Value"));
+            inst.properties.remove(&ustr("ConstrainedValue"));
+        }
         ("Sound", "PlaybackSpeed") => {
             inst.properties.remove(&ustr("Pitch"));
         }

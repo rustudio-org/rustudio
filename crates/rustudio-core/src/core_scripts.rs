@@ -262,6 +262,20 @@ fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, Stri
     Ok(hit)
 }
 
+/// True when the device should skip background `DataModelPatch.rbxm`
+/// prefetching (~95 MB decoded WeakDom) to stay within mobile Jetsam/OOM limits.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn skip_prefetch_for_low_ram() -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        mobile_low_ram()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        false
+    }
+}
+
 /// Decodes `path` into the process-wide cache on a thread of its own, so
 /// the first Play's [`install_cached`] finds it decoded instead of spending
 /// ~0.4 s on it (measured) while a frame waits: started while a player
@@ -270,6 +284,9 @@ fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, Stri
 /// it).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prefetch(path: PathBuf) {
+    if skip_prefetch_for_low_ram() {
+        return;
+    }
     let _ = std::thread::Builder::new().name("corescripts-decode".into()).spawn(move || {
         let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let _ = fill_cache(&mut guard, &path);

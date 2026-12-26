@@ -97,6 +97,7 @@ pub struct WaterPass {
     pub buf: wgpu::Buffer,
     normals: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    depth_sampler: Option<wgpu::Sampler>,
     layers: u32,
 }
 
@@ -117,43 +118,49 @@ impl WaterPass {
             ty,
             count: None,
         };
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let mut entries = vec![
+            frag(
+                0,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ),
+            frag(
+                1,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+            ),
+            frag(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+            frag(
+                3,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+            frag(
+                4,
+                wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: samples > 1,
+                },
+            ),
+        ];
+        let depth_sampler = gl.then(|| {
+            entries.push(crate::gpu_caps::depth_sampler_layout_entry(5));
+            crate::gpu_caps::depth_nearest_sampler(device)
+        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("water"),
-            entries: &[
-                frag(
-                    0,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                ),
-                frag(
-                    1,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                ),
-                frag(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
-                frag(
-                    3,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                frag(
-                    4,
-                    wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    },
-                ),
-            ],
+            entries: &entries,
         });
         let layout = if let Some(probe_bgl) = probe {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -174,7 +181,7 @@ impl WaterPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (normals, layers) = load_normals(device, queue);
+        let (normals, layers) = load_flat_normals(device, queue);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("water normals"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -196,6 +203,7 @@ impl WaterPass {
             buf,
             normals,
             sampler,
+            depth_sampler,
             layers,
         }
     }
@@ -292,16 +300,20 @@ impl WaterPass {
         depth: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         use wgpu::BindingResource as B;
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: self.buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: B::TextureView(&self.normals) },
+            wgpu::BindGroupEntry { binding: 2, resource: B::Sampler(&self.sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: B::TextureView(scene) },
+            wgpu::BindGroupEntry { binding: 4, resource: B::TextureView(depth) },
+        ];
+        if let Some(ref depth_sampler) = self.depth_sampler {
+            entries.push(wgpu::BindGroupEntry { binding: 5, resource: B::Sampler(depth_sampler) });
+        }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water"),
             layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: B::TextureView(&self.normals) },
-                wgpu::BindGroupEntry { binding: 2, resource: B::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: B::TextureView(scene) },
-                wgpu::BindGroupEntry { binding: 4, resource: B::TextureView(depth) },
-            ],
+            entries: &entries,
         })
     }
 
@@ -348,6 +360,38 @@ fn water_preserves_authored_roughness_and_completes_partial_mip_chains() {
     assert_eq!(&data[..64], base);
     assert_eq!(&data[64..80], authored);
     assert_eq!(&data[80..], &authored[..4]);
+}
+
+/// Minimal 1×1 flat normal array placeholder used at startup so water-free
+/// places (e.g. Baseplate) never decode 25 DDS files or allocate ~9 MiB of
+/// mipmapped water normal textures until a frame actually renders water.
+fn load_flat_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, u32) {
+    let layers = crate::gpu_caps::safe_d2_array_layers(device, 1);
+    let data = [0u8, 128, 128, 128].repeat(layers as usize);
+    let tex = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("water normals placeholder"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &data,
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    (view, layers)
 }
 
 /// The 25 normal map frames as one mipmapped array (a flat map if missing).
@@ -415,4 +459,43 @@ fn halve(src: &[u8], s: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+#[test]
+fn fs_water_uses_exact_reverse_z_occlusion_and_reciprocal_w_linear_depth() {
+    let src = include_str!("shader.wgsl");
+    let fs_start = src.find("fn fs_water(").expect("fs_water entry point");
+    let fs_body = &src[fs_start..fs_start + 3500];
+    // Preserve WGSL `@builtin(position)` reciprocal-W -> linear depth conversion
+    // so thickness at 10.0 studs over a 10.2-stud floor is 0.2 studs (not 10.1).
+    assert!(fs_body.contains("let view_d = 1.0 / in.clip.w;"));
+    // Exact reverse-Z occlusion test matching `CompareFunction::Greater` with
+    // zero stud bias (prevents buried water voxels bleeding through terrain).
+    assert!(fs_body.contains("if (scene_z0 >= in.clip.z)"));
+    assert!(!fs_body.contains("view_d - 0.05"));
+    // Screen-space UV derivatives must be evaluated before the non-uniform discard.
+    let dpdx_pos = fs_body.find("dpdx(uv0)").expect("dpdx(uv0)");
+    let discard_pos = fs_body.find("discard;").expect("discard");
+    assert!(dpdx_pos < discard_pos, "UV derivatives must precede discard");
+
+    // Verify numeric shallow-water occlusion & linear thickness math directly.
+    let near = rustudio_core::mech::NEAR;
+    let test_fragment = |water_d: f32, opaque_d: f32| -> Option<f32> {
+        let clip_z = near / water_d;
+        let clip_w = 1.0 / water_d;
+        let scene_z = near / opaque_d;
+        if scene_z >= clip_z {
+            return None;
+        }
+        let view_d = 1.0 / clip_w;
+        let scene_d0 = near / scene_z.max(1e-7);
+        Some((scene_d0.min(500.0) - view_d).max(0.0))
+    };
+    // Water in front of shallow 10.2-stud floor: visible with 0.2-stud thickness.
+    let thick = test_fragment(10.0, 10.2).expect("water at 10.0 over 10.2 floor must draw");
+    assert!((thick - 0.2).abs() < 1e-4, "expected 0.2 thickness, got {thick}");
+    // Buried water 0.02 studs behind opaque sand: must be occluded (previously bled through).
+    assert!(test_fragment(10.0, 9.98).is_none(), "buried water must be occluded");
+    // Coplanar water and opaque surface: occluded (matches CompareFunction::Greater).
+    assert!(test_fragment(10.0, 10.0).is_none(), "coplanar water must be occluded");
 }

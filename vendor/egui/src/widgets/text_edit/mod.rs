@@ -3,6 +3,9 @@ mod output;
 mod state;
 mod text_buffer;
 
+/// Temporary widget ID whose insertion caret is drawn by a native text responder.
+pub const RUSTUDIO_NATIVE_CARET_OWNER_KEY: &str = "rustudio_native_caret_owner";
+
 pub use {
     crate::text_selection::TextCursorState,
     builder::{

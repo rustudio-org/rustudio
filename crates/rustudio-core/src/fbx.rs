@@ -386,6 +386,16 @@ pub(crate) fn local_matrix(p: &HashMap<String, Vec<Prop>>) -> DMat4 {
         * DMat4::from_translation(-spiv)
 }
 
+/// A node's non-inherited FBX geometric offset (`GeometricTranslation`,
+/// `GeometricRotation`, `GeometricScaling`): applies only to the node's own
+/// mesh geometry and is never propagated to child nodes.
+pub(crate) fn geometric_matrix(p: &HashMap<String, Vec<Prop>>) -> DMat4 {
+    let gt = vec3_prop(p, "GeometricTranslation", DVec3::ZERO);
+    let gr = vec3_prop(p, "GeometricRotation", DVec3::ZERO);
+    let gs = vec3_prop(p, "GeometricScaling", DVec3::ONE);
+    DMat4::from_translation(gt) * euler(gr) * DMat4::from_scale(gs)
+}
+
 fn floats(n: Option<&Node>) -> Vec<f64> {
     match n.and_then(|n| n.props.first()) {
         Some(Prop::Floats(v)) => v.clone(),
@@ -567,6 +577,7 @@ fn geometry(g: &Node, m: DMat4, cp_skin: Option<(&[([u16; 4], [u8; 4])], Vec<Mes
     let uvs = floats(ul.and_then(|l| l.child("UV")));
     let u_index = ints(ul.and_then(|l| l.child("UVIndex")));
     let nm = m.inverse().transpose();
+    let flip_winding = m.determinant() < 0.0;
     let pos = |v: usize| -> Option<Vec3> {
         let p = DVec3::new(
             *verts.get(v * 3)?,
@@ -592,7 +603,11 @@ fn geometry(g: &Node, m: DMat4, cp_skin: Option<(&[([u16; 4], [u8; 4])], Vec<Mes
             continue;
         }
         for k in 1..face.len().saturating_sub(1) {
-            let tri = [face[0], face[k], face[k + 1]];
+            let tri = if flip_winding {
+                [face[0], face[k + 1], face[k]]
+            } else {
+                [face[0], face[k], face[k + 1]]
+            };
             let ps: Option<Vec<Vec3>> = tri.iter().map(|(v, _)| pos(*v)).collect();
             let Some(ps) = ps else { continue };
             let flat = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalize_or_zero();
@@ -739,6 +754,7 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         id: i64,
         parent: Option<usize>,
         world: DMat4,
+        geom_world: DMat4,
         geom_id: Option<i64>,
         is_bone: bool,
     }
@@ -762,6 +778,7 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         let node = by_id[&id];
         let props = node.props70();
         let world = parent_m * local_matrix(&props);
+        let geom_world = world * geometric_matrix(&props);
         let kids = children.get(&id).cloned().unwrap_or_default();
         let geom_id = kids.iter().copied().find(|&k| {
             is(k, "Geometry") && !floats(by_id[&k].child("Vertices")).is_empty()
@@ -790,6 +807,7 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
             id,
             parent: up,
             world,
+            geom_world,
             geom_id,
             is_bone,
         });
@@ -815,7 +833,7 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
             if let Some(tlink) = cl.transform_link {
                 let m_bind = match cl.transform {
                     Some(tmesh) if tmesh.determinant().abs() > 1e-12 => {
-                        rm.world * tmesh.inverse() * tlink
+                        rm.geom_world * tmesh.inverse() * tlink
                     }
                     _ => tlink,
                 };
@@ -870,7 +888,7 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
                     if let Some(tlink) = cl.transform_link {
                         let m_bind = match cl.transform {
                             Some(tmesh) if tmesh.determinant().abs() > 1e-12 => {
-                                rm.world * tmesh.inverse() * tlink
+                                rm.geom_world * tmesh.inverse() * tlink
                             }
                             _ => tlink,
                         };
@@ -922,8 +940,8 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
                 Some((cp_table, skin_bones))
             });
             match skin_arg {
-                Some((cp_table, bones)) => geometry(gnode, to_roblox * rm.world, Some((&cp_table, bones))),
-                None => geometry(gnode, to_roblox * rm.world, None),
+                Some((cp_table, bones)) => geometry(gnode, to_roblox * rm.geom_world, Some((&cp_table, bones))),
+                None => geometry(gnode, to_roblox * rm.geom_world, None),
             }
         });
         let mut color = None;
@@ -1072,17 +1090,19 @@ pub fn mesh_v4_skinned(g: &Geometry) -> Option<Vec<u8>> {
     if cur.faces_len > 0 {
         subsets.push(cur);
     }
+    let num_subsets = u16::try_from(subsets.len()).ok()?;
 
     let mut bone_names = Vec::new();
     let mut name_offsets = Vec::with_capacity(skin.bones.len());
     for b in &skin.bones {
-        name_offsets.push(bone_names.len() as u32);
+        name_offsets.push(u32::try_from(bone_names.len()).ok()?);
         bone_names.extend_from_slice(b.name.as_bytes());
         bone_names.push(0);
     }
 
-    let num_verts = out_verts.len() as u32;
-    let num_faces = out_faces.len() as u32;
+    let num_verts = u32::try_from(out_verts.len()).ok()?;
+    let num_faces = u32::try_from(out_faces.len()).ok()?;
+    let bone_names_len = u32::try_from(bone_names.len()).ok()?;
     let mut b = Vec::with_capacity(
         13 + 24
             + out_verts.len() * 48
@@ -1099,8 +1119,8 @@ pub fn mesh_v4_skinned(g: &Geometry) -> Option<Vec<u8>> {
     b.extend_from_slice(&num_faces.to_le_bytes());
     b.extend_from_slice(&2u16.to_le_bytes()); // num_lods ([0, num_faces])
     b.extend_from_slice(&(skin.bones.len() as u16).to_le_bytes());
-    b.extend_from_slice(&(bone_names.len() as u32).to_le_bytes());
-    b.extend_from_slice(&(subsets.len() as u16).to_le_bytes());
+    b.extend_from_slice(&bone_names_len.to_le_bytes());
+    b.extend_from_slice(&num_subsets.to_le_bytes());
     b.push(0); // num_hq_lods
     b.push(0); // unused
 
@@ -1165,14 +1185,26 @@ pub fn encode_mesh(g: &Geometry) -> Vec<u8> {
 
 /// A Roblox "version 2.00" mesh holding de-indexed triangles.
 pub fn mesh_v2(g: &Geometry) -> Vec<u8> {
+    write_mesh_v2(g, 0..g.positions.len() as u32)
+}
+
+/// Write indexed triangles, preserving shared vertices and UV seams.
+pub fn mesh_v2_indexed(g: &Geometry, indices: &[u32]) -> Vec<u8> {
+    write_mesh_v2(g, indices.iter().copied())
+}
+
+fn write_mesh_v2(g: &Geometry, indices: impl ExactSizeIterator<Item = u32>) -> Vec<u8> {
     let n = g.positions.len();
-    let mut b = Vec::with_capacity(32 + n * 36 + (n / 3) * 12);
+    debug_assert_eq!(indices.len() % 3, 0);
+    let face_count = indices.len() / 3;
+    let idx_count = face_count * 3;
+    let mut b = Vec::with_capacity(32 + n * 36 + idx_count * 4);
     b.extend_from_slice(b"version 2.00\n");
     b.extend_from_slice(&12u16.to_le_bytes());
     b.push(36);
     b.push(12);
     b.extend_from_slice(&(n as u32).to_le_bytes());
-    b.extend_from_slice(&((n / 3) as u32).to_le_bytes());
+    b.extend_from_slice(&(face_count as u32).to_le_bytes());
     for i in 0..n {
         let p = g.positions[i];
         let nn = g.normals.get(i).copied().unwrap_or(Vec3::Y);
@@ -1181,10 +1213,8 @@ pub fn mesh_v2(g: &Geometry) -> Vec<u8> {
             b.extend_from_slice(&f.to_le_bytes());
         }
     }
-    for t in 0..n / 3 {
-        for k in 0..3 {
-            b.extend_from_slice(&((t * 3 + k) as u32).to_le_bytes());
-        }
+    for i in indices.take(idx_count) {
+        b.extend_from_slice(&i.to_le_bytes());
     }
     b
 }
@@ -1718,6 +1748,56 @@ mod tests {
                 .max_element()
                 < 1e-4
         );
+    }
+
+    #[test]
+    fn geometric_offset_applies_only_to_owner_mesh_and_negative_scale_flips_winding() {
+        let mut parent_props = HashMap::new();
+        parent_props.insert(
+            "Lcl Translation".into(),
+            vec![Prop::Float(0.0), Prop::Float(100.0), Prop::Float(0.0)],
+        );
+        parent_props.insert(
+            "GeometricTranslation".into(),
+            vec![Prop::Float(200.0), Prop::Float(0.0), Prop::Float(0.0)],
+        );
+        parent_props.insert(
+            "GeometricScaling".into(),
+            vec![Prop::Float(2.0), Prop::Float(1.0), Prop::Float(1.0)],
+        );
+        let parent_local = local_matrix(&parent_props);
+        let parent_geom = parent_local * geometric_matrix(&parent_props);
+        // Child inherits `parent_local` only, never `GeometricTranslation`/`GeometricScaling`.
+        let child_p = parent_local.transform_point3(DVec3::ZERO);
+        let mesh_p = parent_geom.transform_point3(DVec3::new(10.0, 0.0, 0.0));
+        assert!((child_p - DVec3::new(0.0, 100.0, 0.0)).length() < 1e-9);
+        assert!((mesh_p - DVec3::new(220.0, 100.0, 0.0)).length() < 1e-9);
+
+        // Build a minimal single-triangle Geometry node mirrored by negative X scale.
+        let g = Node {
+            name: "Geometry".into(),
+            props: vec![],
+            kids: vec![
+                Node {
+                    name: "Vertices".into(),
+                    props: vec![Prop::Floats(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])],
+                    kids: vec![],
+                },
+                Node {
+                    name: "PolygonVertexIndex".into(),
+                    props: vec![Prop::Ints(vec![0, 1, -3])],
+                    kids: vec![],
+                },
+            ],
+        };
+        let mirror = DMat4::from_scale(DVec3::new(-1.0, 1.0, 1.0));
+        let out = geometry(&g, mirror, None);
+        assert_eq!(out.positions.len(), 3);
+        let face_n = (out.positions[1] - out.positions[0])
+            .cross(out.positions[2] - out.positions[0])
+            .normalize();
+        // Original triangle faced +Z; mirrored across X with winding preserved must still face +Z.
+        assert!(face_n.z > 0.99, "expected outward +Z normal after mirror, got {face_n:?}");
     }
 
     /// Every Place A gun pack on this machine: each imported piece matches

@@ -16,6 +16,7 @@ use egui::{Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::{BrickColor, Ref, Variant};
 use rbx_dom_weak::{ustr, WeakDom};
 use rustudio_core::api::{self, Api, Kind as ApiKind};
+use rustudio_core::doc::Document;
 
 use super::pairs::{self, CursorContext};
 use super::{tokenize, Tok};
@@ -193,9 +194,25 @@ impl Default for ThemeColors {
 }
 
 impl ThemeColors {
+    pub(super) fn settings_colors(&mut self) -> [(&'static str, &mut Color32); 7] {
+        [
+            ("Menu Item Background Color", &mut self.menu_bg),
+            ("Selected Menu Item Background Color", &mut self.selected_bg),
+            ("Primary Text Color", &mut self.primary_text),
+            ("Secondary Text Color", &mut self.secondary_text),
+            ("Selected Text Color", &mut self.selected_text),
+            ("Script Editor Scrollbar Background Color", &mut self.scrollbar_bg),
+            ("Script Editor Scrollbar Handle Color", &mut self.scrollbar_handle),
+        ]
+    }
+
     pub fn from_settings() -> Self {
         if let Some(st) = crate::addons::active_script_theme() {
-            return Self::from_addon(&st.autocomplete);
+            let mut colors = Self::from_addon(&st.autocomplete);
+            for (prop, target) in colors.settings_colors() {
+                if let Some(color) = crate::studio_settings::script_override(prop) { *target = color; }
+            }
+            return colors;
         }
         use crate::studio_settings::color;
         let d = Self::default();
@@ -495,6 +512,8 @@ pub struct CompletionSpan {
 
 #[derive(Debug, Default)]
 pub struct State {
+    #[cfg(not(target_arch = "wasm32"))]
+    members: Option<MemberQuery>,
     pub open: bool,
     pub items: Vec<Item>,
     pub selected: usize,
@@ -508,6 +527,14 @@ pub struct State {
 
 impl State {
     pub fn dismiss(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.members = None;
+        }
+        self.hide_popup();
+    }
+
+    fn hide_popup(&mut self) {
         self.open = false;
         self.items.clear();
         self.selected = 0;
@@ -523,9 +550,11 @@ impl State {
 
     pub fn refresh(
         &mut self,
+        #[cfg(not(target_arch = "wasm32"))] worker: &mut super::luau::Worker,
+        #[cfg(not(target_arch = "wasm32"))] ctx: Option<&egui::Context>,
         src: &str,
         cursor: usize,
-        dom: Option<&WeakDom>,
+        doc: Option<&Document>,
         script_ref: Option<Ref>,
         plugin_items: &[(String, String)],
         cfg: &Cfg,
@@ -535,13 +564,49 @@ impl State {
             self.dismiss();
             return;
         }
-        let Some((span, items)) = complete(src, cursor, dom, script_ref, plugin_items, cfg, manual)
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(query) = self.members.take() {
+            if let Some(span) = query.prefix_edit(src, cursor, doc, script_ref, cfg) {
+                let mut raw = query.candidates.clone();
+                add_plugin_items(plugin_items, &mut raw);
+                self.members = Some(MemberQuery { span: span.clone(), ..query });
+                self.show_matches(span, raw);
+                return;
+            }
+        }
+        let dom = doc.map(|doc| &doc.dom);
+        let Some((span, raw, member)) = complete_local(src, cursor, dom, script_ref, plugin_items, cfg, manual)
         else {
             self.dismiss();
             return;
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((op, op_pos)) = member {
+            if let Some(request) = worker.start(src, Some(cursor), ctx.cloned()) {
+                self.members = Some(MemberQuery {
+                    source: request.source.clone(),
+                    cursor,
+                    request: Some(request),
+                    span: span.clone(),
+                    op,
+                    op_pos,
+                    document: doc.map(|d| (d.id, d.journal_end())),
+                    show_plugin_methods: cfg.show_plugin_methods,
+                    // Plugins run on each edit. Keep all built-in candidates,
+                    // including ones outside the current prefix or list limit.
+                    candidates: raw.iter().filter(|i| i.kind != ItemKind::Plugin).cloned().collect(),
+                });
+            }
+        }
+        self.show_matches(span, raw);
+    }
+
+    fn show_matches(&mut self, span: CompletionSpan, raw: Vec<Item>) {
+        let items = filter_and_rank(raw, &span.prefix);
         if items.is_empty() {
-            self.dismiss();
+            // A generic receiver may have no local candidates while Luau
+            // is still checking it. Keep that request across prefix edits.
+            self.hide_popup();
             return;
         }
         // Try to preserve selection on the same label if still present.
@@ -550,8 +615,46 @@ impl State {
             .and_then(|l| items.iter().position(|i| i.label == l))
             .unwrap_or(0);
         self.items = items;
+        self.last_cursor = Some(span.cursor);
         self.span = Some(span);
-        self.last_cursor = Some(cursor);
+        self.open = true;
+        self.scroll_to_selected = true;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_luau(&mut self, src: &str, cursor: Option<usize>, cfg: &Cfg) {
+        let Some(query) = self.members.as_mut() else { return };
+        if !cfg.enabled || cursor != Some(query.span.cursor) {
+            self.members = None;
+            return;
+        }
+        if query.request.is_none() {
+            return;
+        }
+        if !query.same_context(src, query.span.cursor, cfg)
+            || src.get(query.span.replace_start..query.span.cursor) != Some(&query.span.prefix)
+        {
+            self.members = None;
+            return;
+        }
+        let Some(results) = super::luau::Pending::poll(&mut query.request, &query.source) else {
+            if query.request.is_none() {
+                self.members = None;
+            }
+            return;
+        };
+        let extra = member_candidates(results, query.op, query.op_pos, cfg);
+        query.candidates.extend(extra.iter().cloned());
+        let previous = self.items.get(self.selected).map(|i| i.label.clone());
+        self.items.extend(extra);
+        self.items = filter_and_rank(std::mem::take(&mut self.items), &query.span.prefix);
+        if self.items.is_empty() {
+            self.hide_popup();
+            return;
+        }
+        self.selected = previous.and_then(|l| self.items.iter().position(|i| i.label == l)).unwrap_or(0);
+        self.last_cursor = cursor;
+        self.span = Some(query.span.clone());
         self.open = true;
         self.scroll_to_selected = true;
     }
@@ -671,7 +774,9 @@ enum CompletionCtx {
     CallbackArg {
         receiver_end: usize,
     },
-    TypeAnnotation,
+    TypeAnnotation {
+        extra_colon: Option<usize>,
+    },
     ModuleTypeAnnotation {
         module_ident: String,
     },
@@ -1186,8 +1291,13 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
     }
 
     if p > 0 && b[p - 1] == b':' {
-        // Ignore `::` (Luau type cast) -> treat as type annotation!
         if p >= 2 && b[p - 2] == b':' {
+            // Recover `local name::Type` while editing. Only a binding uses
+            // a single colon, so never rewrite an expression assertion.
+            let before = scan_significant(&src[..p - 2]);
+            let binding = matches!(before.as_slice(), [.., kw, name]
+                if kw.tok == Tok::Keyword && matches!(kw.text, "local" | "const")
+                    && matches!(name.tok, Tok::Plain | Tok::Global));
             return Some((
                 CompletionSpan {
                     replace_start,
@@ -1195,7 +1305,9 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
                     word_end,
                     prefix,
                 },
-                CompletionCtx::TypeAnnotation,
+                CompletionCtx::TypeAnnotation {
+                    extra_colon: binding.then_some(p - 1),
+                },
             ));
         }
         if is_type_annotation_colon(src, p - 1) {
@@ -1206,7 +1318,7 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
                     word_end,
                     prefix,
                 },
-                CompletionCtx::TypeAnnotation,
+                CompletionCtx::TypeAnnotation { extra_colon: None },
             ));
         }
         return Some((
@@ -1331,15 +1443,14 @@ struct ScriptIndex {
     table_parents: HashMap<String, Vec<String>>,
     /// Return types for top-level / local functions (`function foo(): ReturnType`).
     fn_return_types: HashMap<String, InferredType>,
-    type_aliases: Vec<String>,
+    // Keep type names separate from runtime values, even when their names match.
+    type_aliases: HashMap<String, Option<InferredType>>,
     /// `export type Name = ...` names (used when this script is required as a ModuleScript).
     exported_types: Vec<String>,
     /// `export local` / `export const` / `export function` members for Luau export modules.
     exported_values: Vec<TableMember>,
     /// String-literal union aliases (`type Mode = "fast" | "slow"`).
     string_union_types: HashMap<String, Vec<String>>,
-    /// Object type alias fields (`type Config = { Speed: number, Enabled: boolean }`).
-    type_alias_fields: HashMap<String, Vec<(String, String)>>,
     /// Lazily populated cache of parsed `ModuleScript` exports.
     module_cache: HashMap<Ref, ModuleExports>,
 }
@@ -1844,20 +1955,20 @@ fn resolve_type_tokens(
     let first = tokens.get(start)?;
     if first.text == "{" {
         // Array type `{Player}` -> `Array(Class("Player"))`.
-        if let Some(inner_tok) = tokens.get(start + 1) {
-            if tokens.get(start + 2).is_some_and(|tk| tk.text == "}") {
-                if let Some(inner_ty) = resolve_type_name(inner_tok.text, api_db) {
-                    return Some(InferredType::Array(Box::new(inner_ty)));
-                }
-            }
+        if tokens.get(start + 2)?.text != "}" {
+            return None;
         }
-        return None;
+        let inner = resolve_type_tokens(&tokens[start + 1..start + 2], 0, idx, api_db)?;
+        return Some(InferredType::Array(Box::new(inner)));
     }
     if first.text == "Enum"
         && tokens.get(start + 1).is_some_and(|tk| tk.text == ".")
         && tokens.get(start + 2).is_some()
     {
         return Some(InferredType::EnumType(tokens[start + 2].text.to_string()));
+    }
+    if let Some(ty) = idx.type_aliases.get(first.text) {
+        return ty.clone();
     }
     if let Some(ty) = resolve_type_name(first.text, api_db) {
         return Some(ty);
@@ -2622,6 +2733,26 @@ fn step_type(
     }
 }
 
+/// Only a trailing assertion applies to the whole chain. In particular, an
+/// assertion inside a call argument does not describe the call's result.
+fn asserted_type(
+    tokens: &[ScanTok<'_>],
+    index: &ScriptIndex,
+    api_db: Option<&Api>,
+) -> Option<InferredType> {
+    let tokens = match tokens {
+        [rest @ .., last] if last.text == "?" => rest,
+        _ => tokens,
+    };
+    let ty = match tokens {
+        [_, .., sep, name] if sep.text == "::" => std::slice::from_ref(name),
+        [_, .., sep, a, b, c] if sep.text == "::"
+            && ((a.text == "{" && c.text == "}") || b.text == ".") => &tokens[tokens.len() - 3..],
+        _ => return None,
+    };
+    resolve_type_tokens(ty, 0, index, api_db)
+}
+
 /// Evaluates a postfix chain starting at `tokens[start..end]`, e.g.
 /// `game:GetService("TweenService")`, `require(replicatedStorage.modules.stateModule)`,
 /// `setmetatable({}, Enemy)`, `script.Parent.Part.Touched`, `Instance.new("Part")`.
@@ -2647,6 +2778,10 @@ fn eval_chain_inner(
 ) -> Option<InferredType> {
     if tokens.is_empty() {
         return None;
+    }
+    // An explicit assertion determines the type even for an unknown root.
+    if let Some(ty) = asserted_type(tokens, index, api_db) {
+        return Some(ty);
     }
     // Literal string.
     if tokens.len() == 1 && tokens[0].tok == Tok::Str {
@@ -2746,8 +2881,15 @@ fn eval_chain_inner(
         }
     }
 
-    // Resolve root identifier.
-    let mut cur = if let Some(t) = index.var_types.get(root) {
+    // A parenthesized assertion may itself be a receiver: (value :: Model).PrimaryPart.
+    let mut i = 1usize;
+    let mut cur = if root == "(" {
+        i = skip_balanced(tokens, 0, "(", ")");
+        if i < 3 || tokens[i - 1].text != ")" {
+            return None;
+        }
+        asserted_type(&tokens[1..i - 1], index, api_db)?
+    } else if let Some(t) = index.var_types.get(root) {
         t.clone()
     } else if index.table_members.contains_key(root) {
         InferredType::Table(root.to_string())
@@ -2762,7 +2904,6 @@ fn eval_chain_inner(
         }
     };
 
-    let mut i = 1usize;
     while i < tokens.len() {
         if tokens[i].text == "(" {
             i = skip_balanced(tokens, i, "(", ")");
@@ -2793,6 +2934,13 @@ fn eval_chain_step(
     let sep = tokens[i].text;
     // Bracket string index: `obj["Child Name"]`.
     if sep == "[" {
+        if let InferredType::Array(element) = cur {
+            let next = skip_balanced(tokens, i, "[", "]");
+            if next > i + 2 && tokens[next - 1].text == "]" && tokens[i + 1].tok != Tok::Str {
+                return Some((element.as_ref().clone(), next));
+            }
+            return None;
+        }
         if let Some(key_tok) = tokens.get(i + 1) {
             if key_tok.tok == Tok::Str && tokens.get(i + 2).is_some_and(|t| t.text == "]") {
                 let member = unquote_string(key_tok.text)?;
@@ -2880,6 +3028,10 @@ fn extract_trailing_chain<'a>(tokens: &'a [ScanTok<'a>]) -> &'a [ScanTok<'a>] {
             }
             if !matched {
                 break;
+            }
+            // Keep the receiver in getCars()[i] and (cars :: {Model})[i].
+            if idx > 0 && matches!(tokens[idx - 1].text, ")" | "]") {
+                continue;
             }
             // After matching `(...)`, expect an identifier or string before it.
             if idx > 0 && matches!(tokens[idx - 1].tok, Tok::Plain | Tok::Global) {
@@ -3025,7 +3177,7 @@ fn build_script_index_inner(
                     && tokens.get(i + 2).is_some_and(|n| n.text == "=" || n.text == "<")
                 {
                     let alias_name = name_tok.text.to_string();
-                    idx.type_aliases.push(alias_name.clone());
+                    idx.type_aliases.insert(alias_name.clone(), None);
                     if is_exported {
                         idx.exported_types.push(alias_name.clone());
                     }
@@ -3043,6 +3195,18 @@ fn build_script_index_inner(
                             &["local", "const", "function", "type", "export", "return", "if", "for", "while", "end", ";"],
                         );
                         let rhs = &tokens[rhs_start..rhs_end];
+                        // Only resolve complete, simple aliases. A union like
+                        // Model | Part must not inherit just its first member.
+                        let base = match rhs {
+                            [base @ .., last] if last.text == "?" => base,
+                            _ => rhs,
+                        };
+                        if base.len() == 1 || matches!(base, [a, b, c]
+                            if (a.text == "{" && c.text == "}") || (a.text == "Enum" && b.text == "."))
+                        {
+                            let ty = resolve_type_tokens(base, 0, &idx, api_db);
+                            idx.type_aliases.insert(alias_name.clone(), ty);
+                        }
                         // Check for string literal union: `type Mode = "fast" | "slow"`.
                         if !rhs.is_empty() {
                             let mut str_opts = Vec::new();
@@ -3072,6 +3236,11 @@ fn build_script_index_inner(
                                         "}" | ")" | "]" => {
                                             depth = depth.saturating_sub(1);
                                             if depth == 0 {
+                                                // A composite type's first record is not its
+                                                // shape. Let Luau resolve and refine the whole type.
+                                                if rhs.get(k + 1).is_some_and(|t| matches!(t.text, "|" | "&")) {
+                                                    fields.clear();
+                                                }
                                                 break;
                                             }
                                         }
@@ -3087,14 +3256,21 @@ fn build_script_index_inner(
                                                 .get(k + 2)
                                                 .map(|tk| tk.text.to_string())
                                                 .unwrap_or_else(|| "any".to_string());
-                                            fields.push((fname, ftype));
+                                            fields.push(TableMember {
+                                                detail: format!("{alias_name}.{fname} : {ftype}"),
+                                                name: fname,
+                                                kind: ItemKind::Field,
+                                                value_type: resolve_type_tokens(rhs, k + 2, &idx, api_db),
+                                            });
                                         }
                                         _ => {}
                                     }
                                     k += 1;
                                 }
                                 if !fields.is_empty() {
-                                    idx.type_alias_fields.insert(alias_name, fields);
+                                    let key = format!("type {alias_name}");
+                                    idx.table_members.insert(key.clone(), fields);
+                                    idx.type_aliases.insert(alias_name, Some(InferredType::Table(key)));
                                 }
                             }
                         }
@@ -3118,7 +3294,7 @@ fn build_script_index_inner(
             let decl_pos = t.range.start;
             if let Some(name_tok) = tokens.get(i + 2) {
                 if matches!(name_tok.tok, Tok::Plain | Tok::Global) {
-                    let (params, after_params) = parse_param_list(&tokens, i + 3, api_db);
+                    let (params, after_params) = parse_param_list(&tokens, i + 3, &idx, api_db);
                     let (ret_ty, ret_str, next_i) =
                         parse_fn_return_type(&tokens, src, after_params, &idx, api_db);
                     let sig = format!(
@@ -3191,7 +3367,7 @@ fn build_script_index_inner(
                         let sep_str = final_sep.unwrap_or(".");
                         let member_name = segs.pop().unwrap();
                         let owner_key = segs.join(".");
-                        let (params, after_params) = parse_param_list(&tokens, k, api_db);
+                        let (params, after_params) = parse_param_list(&tokens, k, &idx, api_db);
                         let (mut ret_ty, ret_str, next_i) =
                             parse_fn_return_type(&tokens, src, after_params, &idx, api_db);
                         if ret_ty.is_none() {
@@ -3250,7 +3426,7 @@ fn build_script_index_inner(
 
                     // Plain `function foo(...)` or `export function foo(...)`
                     let is_exported = i > 0 && tokens[i - 1].text == "export";
-                    let (params, after_params) = parse_param_list(&tokens, i + 2, api_db);
+                    let (params, after_params) = parse_param_list(&tokens, i + 2, &idx, api_db);
                     let (ret_ty, ret_str, next_i) =
                         parse_fn_return_type(&tokens, src, after_params, &idx, api_db);
                     let sig = format!(
@@ -3300,7 +3476,7 @@ fn build_script_index_inner(
                     continue;
                 } else if first.text == "(" {
                     // Anonymous function `function(a, b)`
-                    let (params, next_i) = parse_param_list(&tokens, i + 1, api_db);
+                    let (params, next_i) = parse_param_list(&tokens, i + 1, &idx, api_db);
                     for (pname, pty) in params {
                         let detail = match &pty {
                             Some(ty) => format!("param : {}", ty.display_name()),
@@ -3339,7 +3515,7 @@ fn build_script_index_inner(
                 let vpos = tokens[j].range.start;
                 j += 1;
                 let mut ann = None;
-                if tokens.get(j).is_some_and(|tk| tk.text == ":") {
+                if tokens.get(j).is_some_and(|tk| matches!(tk.text, ":" | "::")) {
                     j += 1;
                     ann = resolve_type_tokens(&tokens, j, &idx, api_db);
                     j = skip_scan_type(&tokens, src, j, &[",", "=", ";", "then", "do"]);
@@ -3355,16 +3531,21 @@ fn build_script_index_inner(
             if !bindings.is_empty() {
                 let mut first_rhs_ty: Option<InferredType> = None;
                 let mut first_is_fn = false;
+                let mut rhs_end = j;
                 if tokens.get(j).is_some_and(|tk| tk.text == "=") {
                     let rhs_start = j + 1;
-                    let rhs_end = find_expr_end(&tokens, rhs_start);
+                    rhs_end = find_expr_end(&tokens, rhs_start);
                     let rhs = &tokens[rhs_start..rhs_end];
-                    if let Some(first_tok) = rhs.first() {
-                        if first_tok.tok == Tok::Keyword && first_tok.text == "function" {
+                    // find_expr_end stops at a function body. Read its signature
+                    // from the original tokens even when the RHS slice is empty.
+                    if let Some(first_tok) = tokens.get(rhs_start) {
+                        if let Some(ty) = asserted_type(rhs, &idx, api_db) {
+                            first_rhs_ty = Some(ty);
+                        } else if first_tok.tok == Tok::Keyword && first_tok.text == "function" {
                             first_is_fn = true;
-                            let (_, after_params) = parse_param_list(rhs, 1, api_db);
+                            let (_, after_params) = parse_param_list(&tokens, rhs_start + 1, &idx, api_db);
                             let (ret_ty, _, _) =
-                                parse_fn_return_type(rhs, src, after_params, &idx, api_db);
+                                parse_fn_return_type(&tokens, src, after_params, &idx, api_db);
                             if let Some(rty) = ret_ty {
                                 idx.fn_return_types.insert(bindings[0].0.clone(), rty);
                             }
@@ -3442,9 +3623,17 @@ fn build_script_index_inner(
                     }
                 }
 
+                // Resolve all initializers before binding names (local a, b = b, a).
+                let mut values = vec![first_rhs_ty];
+                while values.len() < bindings.len() && tokens.get(rhs_end).is_some_and(|t| t.text == ",") {
+                    let start = rhs_end + 1;
+                    rhs_end = find_expr_end(&tokens, start);
+                    values.push(eval_chain(&tokens[start..rhs_end], &mut idx, dom, script_ref, api_db));
+                }
+                let mut values = values.into_iter();
                 let doc = leading_doc_comment(src, decl_pos);
                 for (bi, (vname, ann, vpos)) in bindings.into_iter().enumerate() {
-                    let inferred = ann.or_else(|| if bi == 0 { first_rhs_ty.clone() } else { None });
+                    let inferred = ann.or(values.next().flatten());
                     let kind = if bi == 0 && first_is_fn {
                         ItemKind::Function
                     } else {
@@ -3618,7 +3807,7 @@ fn build_script_index_inner(
                     .first()
                     .is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "function");
                 let (kind, detail, value_type) = if is_fn {
-                    let (params, after_params) = parse_param_list(rhs, 1, api_db);
+                    let (params, after_params) = parse_param_list(rhs, 1, &idx, api_db);
                     let (ret_ty, ret_str, _) =
                         parse_fn_return_type(rhs, src, after_params, &idx, api_db);
                     let sig = format!(
@@ -3738,6 +3927,7 @@ fn skip_scan_type(tokens: &[ScanTok<'_>], src: &str, mut j: usize, stop_words: &
 fn parse_param_list(
     tokens: &[ScanTok<'_>],
     mut start: usize,
+    idx: &ScriptIndex,
     api_db: Option<&Api>,
 ) -> (Vec<(String, Option<InferredType>)>, usize) {
     let mut params = Vec::new();
@@ -3780,10 +3970,8 @@ fn parse_param_list(
             name if depth == 1 && matches!(tokens[j].tok, Tok::Plain | Tok::Global) => {
                 let mut ann = None;
                 if tokens.get(j + 1).is_some_and(|tk| tk.text == ":") {
-                    if let Some(tt) = tokens.get(j + 2) {
-                        ann = resolve_type_name(tt.text, api_db);
-                    }
-                    j += 2;
+                    ann = resolve_type_tokens(tokens, j + 2, idx, api_db);
+                    j += 1;
                     // Skip complex type annotations until `,` or `)` at depth 1.
                     let mut td = 0i32;
                     while j + 1 < tokens.len() {
@@ -3821,7 +4009,7 @@ fn find_expr_end(tokens: &[ScanTok<'_>], start: usize) -> usize {
                     let prev = &tokens[j - 1];
                     let attaches = matches!(
                         prev.text,
-                        "." | ":" | "(" | "[" | "{" | "+" | "-" | "*" | "/" | ".." | ")" | "]"
+                        "." | ":" | "::" | "(" | "[" | "{" | "+" | "-" | "*" | "/" | ".." | ")" | "]"
                     ) || matches!(prev.tok, Tok::Plain | Tok::Global);
                     if !attaches {
                         break;
@@ -3854,8 +4042,8 @@ fn find_expr_end(tokens: &[ScanTok<'_>], start: usize) -> usize {
         // Stop if a new statement starts on the next line (no operator connecting).
         if depth == 0 && j > start {
             let prev = &tokens[j - 1];
-            let continues = matches!(prev.text, "." | ":" | "(" | "[" | "{" | "+" | "-" | "*" | "/" | "..")
-                || matches!(tk.text, "." | ":")
+            let continues = matches!(prev.text, "." | ":" | "::" | "(" | "[" | "{" | "+" | "-" | "*" | "/" | "..")
+                || matches!(tk.text, "." | ":" | "::" | "?")
                 || (tk.tok == Tok::Str && matches!(prev.tok, Tok::Plain | Tok::Global));
             if !continues {
                 break;
@@ -3915,7 +4103,7 @@ fn scan_table_literal_fields_rich(
                     .get(rhs_start)
                     .is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "function");
                 let (kind, detail, value_type) = if is_fn {
-                    let (params, after_params) = parse_param_list(tokens, rhs_start + 1, api_db);
+                    let (params, after_params) = parse_param_list(tokens, rhs_start + 1, idx, api_db);
                     let (ret_ty, ret_str, _) =
                         parse_fn_return_type(tokens, src, after_params, idx, api_db);
                     let sig = format!(
@@ -3985,8 +4173,125 @@ fn scan_table_literal_fields_rich(
 
 // ------------------------------------------------------------------ candidate generation
 
-/// Computes ranked completions for `(src, cursor)`.
-pub fn complete(
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct MemberQuery {
+    source: std::sync::Arc<str>,
+    cursor: usize,
+    document: Option<(u64, u64)>,
+    show_plugin_methods: bool,
+    candidates: Vec<Item>,
+    request: Option<super::luau::Pending>,
+    span: CompletionSpan,
+    op: AccessOp,
+    op_pos: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MemberQuery {
+    // Luau returns the receiver's unfiltered members. Only the typed
+    // prefix may differ, including while the first query is in flight.
+    fn same_context(&self, src: &str, cursor: usize, cfg: &Cfg) -> bool {
+        let start = self.span.replace_start;
+        self.show_plugin_methods == cfg.show_plugin_methods
+            && self.source.get(..start) == src.get(..start)
+            && self.source.get(self.cursor..) == src.get(cursor..)
+    }
+
+    fn prefix_edit(
+        &self, src: &str, cursor: usize, doc: Option<&Document>, script: Option<Ref>, cfg: &Cfg,
+    ) -> Option<CompletionSpan> {
+        let start = self.span.replace_start;
+        let prefix = src.get(start..cursor)?;
+        if !self.same_context(src, cursor, cfg)
+            || !prefix.bytes().all(is_ident_byte)
+            || prefix.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        // Rebuild local results if the place, its children or a required
+        // module changed. Typing in this script marks its own Source.
+        match (self.document, doc) {
+            (None, None) => {}
+            (Some((id, rev)), Some(d)) if id == d.id && rev <= d.journal_end() => {
+                if !d.marks_since(rev)?.iter().all(|mark| matches!(
+                    mark, rustudio_core::doc::Mark::Prop(r, name)
+                        if Some(*r) == script && name.as_str() == "Source"
+                )) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(CompletionSpan {
+            replace_start: start,
+            cursor,
+            word_end: cursor + (self.span.word_end - self.span.cursor),
+            prefix: prefix.to_owned(),
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn member_candidates(
+    results: Vec<rustudio_luau_analysis::Item>,
+    op: AccessOp, op_pos: usize, cfg: &Cfg,
+) -> Vec<Item> {
+    use rustudio_luau_analysis::Kind;
+    let mut items = Vec::new();
+    let mut classes = HashMap::<String, HashSet<String>>::new();
+    for entry in results {
+        if entry.kind == Kind::ClassMember {
+            classes.entry(entry.detail).or_default().insert(entry.name);
+            continue;
+        }
+        let kind = match entry.kind {
+            Kind::Function => ItemKind::Function,
+            Kind::Method => ItemKind::Method,
+            Kind::Property if op == AccessOp::Dot => ItemKind::Field,
+            _ => continue,
+        };
+        let mut item = Item::new(entry.name, kind, entry.detail);
+        if !is_valid_ident(&item.label) {
+            if op == AccessOp::Colon {
+                continue;
+            }
+            item.insert_text = format!("[\"{}\"]", escape_luau_string(&item.label));
+            item.replace_start = Some(op_pos);
+        } else if kind == ItemKind::Method && op == AccessOp::Dot {
+            item.insert_text = format!(":{}", item.label);
+            item.replace_start = Some(op_pos);
+        }
+        items.push(item);
+    }
+    // Use the existing security, insertion and documentation rules. Restrict
+    // each class to members Luau actually offered (important for unions).
+    for (class, names) in classes {
+        let mut candidates = Vec::new();
+        gather_class_members(&class, op, op_pos, api::get(), cfg, &mut candidates);
+        items.extend(candidates.into_iter().filter(|i| names.contains(&i.label)));
+    }
+    items
+}
+
+#[cfg(test)]
+fn complete(
+    src: &str, cursor: usize, dom: Option<&WeakDom>, script_ref: Option<Ref>,
+    plugin_items: &[(String, String)], cfg: &Cfg, manual: bool,
+) -> Option<(CompletionSpan, Vec<Item>)> {
+    let (span, mut items, member) = complete_local(src, cursor, dom, script_ref, plugin_items, cfg, manual)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((op, op_pos)) = member {
+        if let Some(result) = super::luau::Worker::default().start(src, Some(cursor), None).and_then(super::luau::Pending::wait) {
+            items.extend(member_candidates(result, op, op_pos, cfg));
+        }
+    }
+    let items = filter_and_rank(items, &span.prefix);
+    Some((span, items))
+}
+
+/// Produce immediate results while Luau checks the current edit.
+fn complete_local(
     src: &str,
     cursor: usize,
     dom: Option<&WeakDom>,
@@ -3994,8 +4299,12 @@ pub fn complete(
     plugin_items: &[(String, String)],
     cfg: &Cfg,
     manual: bool,
-) -> Option<(CompletionSpan, Vec<Item>)> {
+) -> Option<(CompletionSpan, Vec<Item>, Option<(AccessOp, usize)>)> {
     let (span, ctx) = analyze_context(src, cursor, manual)?;
+    let member = match &ctx {
+        CompletionCtx::Member { op, op_pos, .. } => Some((*op, *op_pos)),
+        _ => None,
+    };
     let api_db = api::get();
     let mut index = build_script_index(src, cursor, dom, script_ref, api_db);
     let mut raw: Vec<Item> = Vec::new();
@@ -4003,13 +4312,9 @@ pub fn complete(
     match ctx {
         CompletionCtx::Identifier { typed_table_alias } => {
             if let Some(alias) = typed_table_alias {
-                if let Some(fields) = index.type_alias_fields.get(&alias) {
-                    for (fname, ftype) in fields {
-                        let mut item = Item::new(
-                            fname.clone(),
-                            ItemKind::Field,
-                            format!("{alias}.{fname} : {ftype}"),
-                        );
+                if let Some(Some(InferredType::Table(key))) = index.type_aliases.get(&alias) {
+                    for field in collect_table_members_with_parents(&index, key) {
+                        let mut item = Item::new(field.name, field.kind, field.detail);
                         item.sort_boost = 120;
                         raw.push(item);
                     }
@@ -4118,8 +4423,14 @@ pub fn complete(
                 gather_identifier_candidates(&index, cursor, plugin_items, &mut raw);
             }
         }
-        CompletionCtx::TypeAnnotation => {
+        CompletionCtx::TypeAnnotation { extra_colon } => {
             gather_type_candidates(&index, api_db, &mut raw);
+            if let Some(pos) = extra_colon {
+                for item in &mut raw {
+                    item.replace_start = Some(pos);
+                    item.insert_text.insert(0, ' ');
+                }
+            }
         }
         CompletionCtx::ModuleTypeAnnotation { module_ident } => {
             if let Some(InferredType::Module(mref, _)) = index.var_types.get(&module_ident).cloned()
@@ -4139,8 +4450,7 @@ pub fn complete(
         }
     }
 
-    let items = filter_and_rank(raw, &span.prefix);
-    Some((span, items))
+    Some((span, raw, member))
 }
 
 fn add_plugin_items(plugin_items: &[(String, String)], out: &mut Vec<Item>) {
@@ -4854,7 +5164,7 @@ fn gather_type_candidates(index: &ScriptIndex, api_db: Option<&Api>, out: &mut V
         item.sort_boost = 25;
         out.push(item);
     }
-    for alias in &index.type_aliases {
+    for alias in index.type_aliases.keys() {
         let mut item = Item::new(alias.clone(), ItemKind::Type, "type alias");
         item.sort_boost = 30;
         out.push(item);
@@ -5257,9 +5567,16 @@ pub fn handle_keys(
                     key: Key::Escape,
                     pressed: true,
                     ..
-                } if popup_active => {
-                    action = KeyAction::Dismissed;
-                    continue;
+                } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        ac.members = None;
+                    }
+                    if popup_active {
+                        action = KeyAction::Dismissed;
+                        continue;
+                    }
+                    keep.push(ev);
                 }
                 Event::Key {
                     key: Key::Tab,
@@ -6559,6 +6876,144 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn luau_completes_generics_intersections_and_refined_unions() {
+        let cases = [
+            ("type Box<T> = {value: T}\nlocal function f(x: Box<Model>)\n x.value.Pri", "PrimaryPart"),
+            ("local function id<T>(v: T): T return v end\nlocal x = id({uniqueKey = 1})\nx.un", "uniqueKey"),
+            ("type A = {a: string} & {b: number}\nlocal function f(x: A)\n x.", "b"),
+            ("type A = {kind: 'a', alpha: string} | {kind: 'b', beta: number}\nlocal function f(x: A)\n if x.kind == 'b' then\n x.", "beta"),
+        ];
+        for (src, expected) in cases {
+            let result = complete(src, src.len(), None, None, &[], &CFG, false);
+            let names = labels(&result);
+            assert!(names.contains(&expected), "{src}: {names:?}");
+            assert!(!names.contains(&"alpha"), "{src}: {names:?}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn async_member_results_follow_the_current_edit_and_dismissal() {
+        let mut ac = State::default();
+        let src = "local function id<T>(v: T): T return v end\nlocal x = id({uniqueKey = 1})\nx.uni";
+        let cursor = Some(src.len());
+        let mut worker = super::super::luau::Worker::default();
+        ac.refresh(&mut worker, None, src, src.len(), None, None, &[], &CFG, false);
+        ac.poll_luau(&src.replace("uniqueKey", "uniqueAlt"), cursor, &CFG);
+        assert!(ac.members.is_none());
+        assert!(!ac.items.iter().any(|i| i.label == "uniqueKey"));
+        ac.refresh(&mut worker, None, src, src.len(), None, None, &[], &CFG, false);
+        ac.dismiss();
+        ac.poll_luau(src, cursor, &CFG);
+        assert!(!ac.open && ac.members.is_none());
+        ac.refresh(&mut worker, None, src, src.len(), None, None, &[], &CFG, false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ac.members.as_ref().is_some_and(|q| q.request.is_some()) && std::time::Instant::now() < deadline {
+            ac.poll_luau(src, cursor, &CFG);
+            std::thread::yield_now();
+        }
+        assert!(ac.open && ac.items.iter().any(|i| i.label == "uniqueKey"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn member_prefix_reuses_pending_and_ready_results_until_context_changes() {
+        use std::sync::Arc;
+        let mut worker = super::super::luau::Worker::default();
+        let mut ac = State::default();
+        let base = "local function id<T>(v: T): T return v end\nlocal x = id({uniqueKey = 1, other = 2})\nx.";
+        let mut doc = Document::empty();
+        let r = doc.insert(doc.dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("Script"));
+        ac.refresh(&mut worker, None, base, base.len(), Some(&doc), Some(r), &[], &CFG, false);
+        let original = ac.members.as_ref().unwrap().source.clone();
+        let typed = format!("{base}uni");
+        doc.set_props("Edit", vec![(r, ustr("Source"), Variant::String(typed.clone()))], None);
+        ac.refresh(&mut worker, None, &typed, typed.len(), Some(&doc), Some(r), &[], &CFG, false);
+        assert!(Arc::ptr_eq(&original, &ac.members.as_ref().unwrap().source));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ac.members.as_ref().unwrap().request.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            ac.poll_luau(&typed, Some(typed.len()), &CFG);
+            std::thread::yield_now();
+        }
+        assert!(ac.items.iter().any(|i| i.label == "uniqueKey"));
+        assert!(!ac.items.iter().any(|i| i.label == "other"));
+        for prefix in ["un", "", "oth"] {
+            let src = format!("{base}{prefix}");
+            ac.refresh(&mut worker, None, &src, src.len(), Some(&doc), Some(r), &[], &CFG, false);
+            assert!(Arc::ptr_eq(&original, &ac.members.as_ref().unwrap().source));
+            assert_eq!(ac.span.as_ref().unwrap().word_end, src.len());
+        }
+        assert!(ac.items.iter().any(|i| i.label == "other"));
+        assert!(!ac.items.iter().any(|i| i.label == "uniqueKey"));
+
+        doc.insert(r, rbx_dom_weak::InstanceBuilder::new("Folder"));
+        for (src, cursor) in [
+            (typed.clone(), typed.len()),
+            (typed.replace("x.uni", "y.uni"), typed.len()),
+            (format!("{typed}\nprint(1)"), typed.len()),
+            (typed.replace("x.uni", "x:uni"), typed.len()),
+        ] {
+            let previous = ac.members.as_ref().unwrap().source.clone();
+            ac.refresh(&mut worker, None, &src, cursor, Some(&doc), Some(r), &[], &CFG, false);
+            assert!(!Arc::ptr_eq(&previous, &ac.members.as_ref().unwrap().source));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disabling_luau_keeps_local_suggestions() {
+        let mut worker = super::super::luau::Worker::default();
+        worker.enabled = false;
+        let mut ac = State::default();
+        let src = "local m: Model = workspace.Model\nm.Pri";
+        ac.refresh(&mut worker, None, src, src.len(), None, None, &[], &CFG, false);
+        assert!(ac.members.is_none());
+        assert!(ac.items.iter().any(|i| i.label == "PrimaryPart"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "release benchmark for large script member completion"]
+    fn benchmark_luau_member_edits() {
+        use std::time::{Duration, Instant};
+        let mut worker = super::super::luau::Worker::default();
+        let mut ac = State::default();
+        let mut doc = Document::empty();
+        let r = doc.insert(doc.dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("Script"));
+        let mut src = String::from("--!strict\n");
+        for i in 0..1250 {
+            src.push_str(&format!("do\n    local m = Instance.new('Model')\n    print(m.PrimaryPart, {i})\nend\n"));
+        }
+        src.push_str("local v=Instance.new('Model')\nv.");
+        let base = src.len();
+        let mut times = Vec::new();
+        let start = Instant::now();
+        ac.refresh(&mut worker, None, &src, base, Some(&doc), Some(r), &[], &CFG, false);
+        while ac.members.as_ref().unwrap().request.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            ac.poll_luau(&src, Some(base), &CFG);
+            std::thread::yield_now();
+        }
+        let initial = start.elapsed();
+        let first = ac.members.as_ref().unwrap().source.clone();
+        for prefix in ["P", "Pr", "Pri", "Prim", "Prima", "Primar", "Primary", "PrimaryP", "PrimaryPa", "PrimaryPar", "PrimaryPart"].into_iter().cycle().take(55) {
+            src.truncate(base);
+            src.push_str(prefix);
+            doc.set_props("Edit", vec![(r, ustr("Source"), Variant::String(src.clone()))], None);
+            let now = Instant::now();
+            ac.refresh(&mut worker, None, &src, src.len(), Some(&doc), Some(r), &[], &CFG, false);
+            ac.poll_luau(&src, Some(src.len()), &CFG);
+            times.push(now.elapsed());
+            assert!(std::sync::Arc::ptr_eq(&first, &ac.members.as_ref().unwrap().source));
+            assert!(ac.items.iter().any(|i| i.label == "PrimaryPart"));
+        }
+        times.sort();
+        eprintln!("Initial member list {initial:?}, median prefix refresh {:?}", times[times.len() / 2]);
+    }
+
     #[test]
     fn keywords_globals_and_locals_complete() {
         let src = "local myCounter = 1\nlocal function myHelper(myParam)\n\tmy|\nend";
@@ -6720,6 +7175,77 @@ mod tests {
         if api::get().is_some() {
             let enum_item = complete_at("Enum.Material.Neo|", None, None, &CFG, false);
             assert_eq!(labels(&enum_item).first().copied(), Some("Neon"));
+        }
+    }
+
+    #[test]
+    fn model_annotations_and_assertions_drive_member_completion() {
+        for src in [
+            "local model: Model\nmodel.Pri|",
+            "local model::Model\nmodel.Pri|",
+            "local model = workspace:WaitForChild(\"Car\") :: Model\nmodel.Pri|",
+            "local model = getObject()::Model\nmodel.Pri|",
+            "local model = (value :: Model)\nmodel.Pri|",
+            "(value :: Model).Pri|",
+        ] {
+            let res = complete_at(src, None, None, &CFG, false);
+            assert!(labels(&res).contains(&"PrimaryPart"), "{src}: {:?}", labels(&res));
+        }
+        let res = complete_at("(value :: Model):GetBoun|", None, None, &CFG, false);
+        assert!(labels(&res).contains(&"GetBoundingBox"));
+        let res = complete_at("local v = value :: Vector3\nv.Mag|", None, None, &CFG, false);
+        assert!(labels(&res).contains(&"Magnitude"));
+        let res = complete_at("local v = f(value :: Model)\nv.Pri|", None, None, &CFG, false);
+        assert!(!labels(&res).contains(&"PrimaryPart"));
+    }
+
+    #[test]
+    fn accepting_a_type_corrects_only_a_declaration_double_colon() {
+        for (input, expected) in [
+            ("local model::Mod", "local model: Model"),
+            ("local model: Mod", "local model: Model"),
+            ("local model = value::Mod", "local model = value::Model"),
+            ("local model = value :: Mod", "local model = value :: Model"),
+        ] {
+            let mut text = input.to_string();
+            let (span, items) = complete(input, input.len(), None, None, &[], &CFG, false).unwrap();
+            let model = items.iter().find(|item| item.label == "Model").unwrap();
+            let pos = apply_completion(&mut text, &span, model, AcceptKey::Tab, CFG.acceptance);
+            assert_eq!(text, expected);
+            assert_eq!(pos, text.len());
+        }
+    }
+
+    #[test]
+    fn typed_model_completion_through_bindings_and_containers() {
+        let cases = [
+            "type Car = Model\nlocal car: Car\ncar.Pri|",
+            "type Car = Model\nlocal car = value :: Car\ncar.Pri|",
+            "type Garage = { car: Model }\nlocal g: Garage\ng.car.Pri|",
+            "type Car = Model\nlocal function park(car: Car)\n car.Pri|\nend",
+            "local cars: {Model}\ncars[1].Pri|",
+            "local get = function(): Model\n return Instance.new('Model')\nend\nget().Pri|",
+            "type Car = Model\nlocal car = (value :: Car)\ncar.Pri|",
+            "local function park(cars: {Model})\n cars[i].Pri|\nend",
+            "local function cars(): {Model}\n return {}\nend\ncars()[1].Pri|",
+            "local a, car = Vector3.new(1, 2, 3), value :: Model\ncar.Pri|",
+            "local car, wheel = Instance.new('Model'), Instance.new('Part')\ncar.Pri|",
+        ];
+        let missing: Vec<_> = cases.iter().filter(|src| {
+            !labels(&complete_at(src, None, None, &CFG, false)).contains(&"PrimaryPart")
+        }).collect();
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    #[test]
+    fn type_aliases_and_array_elements_do_not_leak_into_other_completions() {
+        for src in [
+            "type Car = Model\nlocal Car = {}\nCar.Pri|",
+            "local cars: {Model}\ncars.Pri|",
+            "local cars: {Model}\ncars['key'].Pri|",
+            "local car, wheel = Instance.new('Model'), Instance.new('Part')\nwheel.Pri|",
+        ] {
+            assert!(!labels(&complete_at(src, None, None, &CFG, false)).contains(&"PrimaryPart"), "{src}");
         }
     }
 
@@ -6888,7 +7414,7 @@ mod tests {
         assert_eq!(text, "loc"); // Space was NOT inserted!
 
         // Populate popup.
-        ac.refresh(&text, text.len(), None, None, &[], &CFG, true);
+        ac.refresh(#[cfg(not(target_arch = "wasm32"))] &mut super::super::luau::Worker::default(), #[cfg(not(target_arch = "wasm32"))] None, &text, text.len(), None, None, &[], &CFG, true);
         assert!(ac.open);
         assert_eq!(ac.selected_item().unwrap().label, "local");
 
@@ -6931,7 +7457,7 @@ mod tests {
         assert!(!ac.open);
 
         // Escape dismisses open popup.
-        ac.refresh(&text, text.len(), None, None, &[], &CFG, true);
+        ac.refresh(#[cfg(not(target_arch = "wasm32"))] &mut super::super::luau::Worker::default(), #[cfg(not(target_arch = "wasm32"))] None, &text, text.len(), None, None, &[], &CFG, true);
         assert!(ac.open);
         let input = egui::RawInput {
             events: vec![key(Key::Escape, egui::Modifiers::NONE)],
@@ -7077,7 +7603,7 @@ mod tests {
         st.store(&ctx, id);
         step(vec![], &mut ac, &mut text);
 
-        ac.refresh(&text, 3, None, None, &[], &CFG, false);
+        ac.refresh(#[cfg(not(target_arch = "wasm32"))] &mut super::super::luau::Worker::default(), #[cfg(not(target_arch = "wasm32"))] None, &text, 3, None, None, &[], &CFG, false);
         assert!(ac.open);
         step(vec![], &mut ac, &mut text);
         assert!(ac.popup_rect.is_some());

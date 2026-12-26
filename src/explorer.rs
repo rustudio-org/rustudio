@@ -44,8 +44,25 @@ fn folder_icon_tint(inst: &rbx_dom_weak::Instance, dark: bool) -> Option<Color32
     Some(Color32::from_rgb(r, g, b))
 }
 
+/// Extracts an instance's custom `ExplorerIconContent` URI when set (used by
+/// Studio's Next-Gen Explorer for custom Folder/Model icons like `rbxassetid://…`).
+fn explorer_icon_content(inst: &rbx_dom_weak::Instance) -> Option<String> {
+    let val = inst.properties.get(&rustudio_core::doc::key("ExplorerIconContent"))?;
+    let uri = match val {
+        rbx_types::Variant::Content(c) => match c.value() {
+            rbx_types::ContentType::Uri(u) => u.as_str(),
+            _ => return None,
+        },
+        rbx_types::Variant::ContentId(c) => c.as_str(),
+        rbx_types::Variant::String(s) => s.as_str(),
+        _ => return None,
+    };
+    let uri = uri.trim();
+    (!uri.is_empty()).then(|| uri.to_string())
+}
+
 const ROW_H: f32 = 20.0;
-const TOUCH_DESKTOP_ROW_H: f32 = 26.0;
+const TOUCH_DESKTOP_ROW_H: f32 = 23.0;
 const MOBILE_ROW_H: f32 = 34.0;
 const INDENT: f32 = 14.0;
 
@@ -162,8 +179,12 @@ pub struct ExplorerState {
     /// Last painted selection strip, for touch routing before egui dispatch.
     selection_rail: Option<(u64, egui::LayerId, Rect)>,
     drag_select: Option<DragSelect>,
-    /// Touch long-press tracking on an Explorer row: `(row, started, origin, fired)`.
-    long_press: Option<(Ref, Instant, Pos2, bool)>,
+    /// Touch long-press tracking on an Explorer row: `(row, started, origin, armed, movable)`.
+    /// When `armed` is true on a movable row, dragging starts a reparent drag;
+    /// releasing without moving opens the context menu.
+    long_press: Option<(Ref, Instant, Pos2, bool, bool)>,
+    /// Row whose context menu should open on this frame after a touch long-press release.
+    long_press_menu: Option<Ref>,
     /// Suppresses the finger-lift click on the row that just opened its context menu
     /// via touch long-press so lifting the finger doesn't immediately dismiss it.
     suppress_click: Option<Ref>,
@@ -201,6 +222,9 @@ impl ExplorerState {
     /// TouchScroll chooses on finger-down, before drag_select can be created.
     /// Ignore old bounds when Explorer is hidden or covered by another panel.
     pub fn touch_drag_owns(&self, ctx: &egui::Context, pos: Pos2) -> bool {
+        if self.long_press.is_some_and(|(_, _, _, armed, movable)| armed && movable) {
+            return true;
+        }
         let on_rail = self.selection_rail.is_some_and(|(pass, layer, rail)| {
             rail.contains(pos)
                 && pass + 1 == ctx.cumulative_pass_nr()
@@ -806,11 +830,21 @@ impl Editor {
             self.explorer.drag_select = None;
         }
         if !ptr_down || dragging || self.explorer.renaming.is_some() || self.explorer.drag_select.is_some() {
-            self.explorer.long_press = None;
+            if !ptr_down && !dragging {
+                if let Some((lp_r, _, _, armed, movable)) = self.explorer.long_press.take() {
+                    if armed && movable {
+                        self.explorer.long_press_menu = Some(lp_r);
+                        self.explorer.suppress_click = Some(lp_r);
+                    }
+                }
+            } else {
+                self.explorer.long_press = None;
+            }
         }
         if !ptr_down && !ptr_released {
             self.explorer.suppress_click = None;
         }
+        let long_press_armed = self.explorer.long_press.is_some_and(|(_, _, _, armed, movable)| armed && movable);
         let pointer_in_left_third = multi_on
             && !dragging
             && ptr_down
@@ -830,7 +864,7 @@ impl Editor {
             .auto_shrink([false, false])
             .id_salt("explorer_scroll");
         let rail_press = pointer_in_left_third || self.explorer.drag_select.is_some();
-        if rail_press || pointer_on_grip || dragging {
+        if rail_press || pointer_on_grip || long_press_armed || dragging {
             scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
                 scroll_bar: true,
                 drag: egui::scroll_area::DragScroll::Never,
@@ -1125,6 +1159,7 @@ impl Editor {
         let name = inst.name.clone();
         let class = inst.class.to_string();
         let tint = folder_icon_tint(inst, theme::is_dark());
+        let custom_icon = explorer_icon_content(inst);
         let shape = self.game.doc.prop(r, "Shape").and_then(|v| match v {
             rbx_types::Variant::Enum(e) => Some(e.to_u32()),
             rbx_types::Variant::EnumItem(e) => Some(e.value),
@@ -1139,7 +1174,13 @@ impl Editor {
         let touch_multi = !mobile
             && (cfg!(any(target_os = "ios", target_os = "android"))
                 || rustudio_core::rustudio_settings::touch_device());
-        let row_sense = if mobile {
+        // On touch devices (without a physical mouse), never trigger immediate
+        // swipe-to-drag on Explorer rows so finger swipes scroll cleanly; users
+        // hold a row to drag (or use the drag grip).
+        let touch_no_swipe_drag = (mobile || rustudio_core::rustudio_settings::touch_device())
+            && !crate::virtual_mouse::is_physical_mouse_active();
+        let movable_row = depth > 0 && !rustudio_core::doc::is_singleton(&class);
+        let row_sense = if touch_no_swipe_drag || !movable_row {
             Sense::click()
         } else {
             Sense::click_and_drag()
@@ -1249,7 +1290,12 @@ impl Editor {
             && sg_ref.is_some_and(|sg| r == sg || self.game.doc.is_ancestor(sg, r));
         let icon_x = if mobile { x0 + 30.0 } else { x0 + 22.0 };
         let icon_rect = Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(16.0));
-        icons::paint_instance_icon_tinted(&painter, icon_rect, &class, shape, tint);
+        let painted_custom = custom_icon.as_deref().is_some_and(|uri| {
+            self.paint_explorer_custom_icon(ui.ctx(), &painter, icon_rect, uri, tint.unwrap_or(Color32::WHITE))
+        });
+        if !painted_custom {
+            icons::paint_instance_icon_tinted(&painter, icon_rect, &class, shape, tint);
+        }
         let text_pos = Pos2::new(if mobile { x0 + 42.0 } else { x0 + 34.0 }, rect.center().y);
         // StarterGui eye toggle (ShowDevelopmentGui): toggles edit-mode UI
         // visibility on StarterGui (Studio's UI visibility toggle and the
@@ -1300,6 +1346,15 @@ impl Editor {
             let avail_w = (right_edge - label_min_end).max(0.0);
             let mut plan = plan_touch_row_actions(avail_w, depth, btn_sz, btn_step, grip_sz.x, grip_gap);
             if rustudio_core::doc::is_singleton(&class) {
+                plan.rename = false;
+                plan.drag = false;
+                plan.delete = false;
+            }
+            // In narrow touch-desktop Explorer panels, omit Delete and Rename
+            // inline chips (both are in ⋮) while keeping Drag grip, +, and ⋮
+            // so instance names stay readable and dragging is always obvious.
+            if !mobile && rect.width() < 245.0 {
+                plan.delete = false;
                 plan.rename = false;
             }
             if !plan.more && right_edge - btn_sz >= icon_rect.max.x + 12.0 {
@@ -1388,7 +1443,8 @@ impl Editor {
             let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - right_pad);
             let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
             let row_hot = ui.rect_contains_pointer(rect) && !egui::DragAndDrop::has_any_payload(ui.ctx());
-            let plus = row_hot.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
+            let show_plus = row_hot && crate::studio_settings::flag("Studio", "Show plus button on hover in Explorer", true);
+            let plus = show_plus.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
             if let Some(p) = &plus {
                 if p.hovered() {
                     painter.rect_filled(plus_rect.expand(1.0), 3.0, theme::active_tab());
@@ -1520,8 +1576,10 @@ impl Editor {
             }
         }
 
-        // Touch long-press on any Explorer row opens its context menu (works in
-        // both Mobile UI and Desktop UI on touch devices).
+        // Touch long-press on any Explorer row:
+        // - Hold ~0.42s on a movable row arms hold-to-drag (move finger to
+        //   reparent, or release without moving to open its context menu).
+        // - Hold ~0.42s on a Service opens its context menu immediately.
         let touch = mobile || rustudio_core::rustudio_settings::touch_device();
         let inline_btn_down = eye.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
             || plus.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
@@ -1529,7 +1587,8 @@ impl Editor {
             || mob_rename.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
             || mob_delete.as_ref().is_some_and(|b| b.is_pointer_button_down_on())
             || mob_drag.as_ref().is_some_and(|b| b.is_pointer_button_down_on());
-        let mut long_press_opened = false;
+        let mut long_press_opened = self.explorer.long_press_menu.take_if(|mr| *mr == r).is_some();
+        let mut hold_drag_started = false;
         if touch
             && !renaming
             && !inline_btn_down
@@ -1550,20 +1609,26 @@ impl Editor {
                     }));
             if row_pressed {
                 match self.explorer.long_press {
-                    Some((lp_r, started, origin, fired)) if lp_r == r => {
-                        if !fired {
+                    Some((lp_r, started, origin, armed, movable)) if lp_r == r => {
+                        if !armed {
                             if cur_pos.is_some_and(|p| p.distance(origin) > 10.0) {
                                 self.explorer.long_press = None;
                             } else {
                                 let elapsed = started.elapsed().as_secs_f32();
-                                if elapsed >= 0.42 {
-                                    self.explorer.long_press = Some((r, started, origin, true));
+                                // TouchScroll already waits HOLD_PASS_S before
+                                // forwarding a stationary hold; arm after 0.30s
+                                // here (~0.55s total hold) so hold-to-drag feels
+                                // crisp while quick swipes scroll normally.
+                                if elapsed >= 0.30 {
+                                    self.explorer.long_press = Some((r, started, origin, true, movable));
                                     self.explorer.suppress_click = Some(r);
-                                    long_press_opened = true;
+                                    if !movable {
+                                        long_press_opened = true;
+                                    }
                                     crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
                                     ui.ctx().request_repaint();
                                 } else {
-                                    let t = ((elapsed - 0.12) / 0.30).clamp(0.0, 1.0);
+                                    let t = ((elapsed - 0.06) / 0.24).clamp(0.0, 1.0);
                                     if t > 0.0 {
                                         let prog = Rect::from_min_size(
                                             rect.min,
@@ -1571,14 +1636,27 @@ impl Editor {
                                         );
                                         painter.rect_filled(prog, 0.0, theme::accent().gamma_multiply(0.18));
                                     }
-                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(24));
                                 }
+                            }
+                        } else if movable {
+                            // Armed for hold-to-drag: subtle highlight while waiting;
+                            // once the finger moves > 6 px, start the reparent drag.
+                            painter.rect_stroke(
+                                rect.shrink(1.0),
+                                2.0,
+                                Stroke::new(1.5, theme::accent()),
+                                egui::StrokeKind::Inside,
+                            );
+                            if cur_pos.is_some_and(|p| p.distance(origin) > 6.0) {
+                                self.explorer.long_press = None;
+                                hold_drag_started = true;
                             }
                         }
                     }
                     None => {
                         if let Some(origin) = press_origin.or(cur_pos).filter(|o| rect.contains(*o)) {
-                            self.explorer.long_press = Some((r, Instant::now(), origin, false));
+                            self.explorer.long_press = Some((r, Instant::now(), origin, false, movable_row));
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
                         }
                     }
@@ -1627,18 +1705,29 @@ impl Editor {
                 actions.push(RowAction::StartRename(r));
             }
         }
-        // In the touch desktop layout the whole row also responds to drags.
-        // A drag starting on the blue strip must never start a reparent.
-        let drag_source = mob_drag.as_ref().filter(|g| g.drag_started())
-            .or_else(|| resp.drag_started().then_some(&resp));
-        if let Some(source) = drag_source.filter(|_| !rail_press) {
-            // Several selected objects drag together . Keep the current
-            // selection intact when dragging an unselected row so the user can
-            // drop it onto a Properties Ref field (e.g. RopeConstraint.Attachment1)
-            // without switching Properties away; plugin widgets sync Selection on
-            // hover/drop (plugin_host/widgets_ui.rs).
-            let refs = if selected { self.game.doc.selection.clone() } else { vec![r] };
-            source.dnd_set_drag_payload(DragRefs(refs));
+        // Desktop mouse drags directly; touch devices drag via hold-to-drag or
+        // the explicit drag grip (never on immediate scroll swipes). Services
+        // (`!movable_row`) never initiate a reparent drag.
+        // Note: `Response::dnd_set_drag_payload` only fires when `resp.drag_started()`
+        // is true, so hold-to-drag (where `resp` uses `Sense::click()` so swipes
+        // scroll cleanly) must call `egui::DragAndDrop::set_payload` directly.
+        if !rail_press && movable_row {
+            let refs_for_drag = || {
+                if selected {
+                    self.game.doc.selection.clone()
+                } else {
+                    vec![r]
+                }
+            };
+            if hold_drag_started {
+                egui::DragAndDrop::set_payload(ui.ctx(), DragRefs(refs_for_drag()));
+            } else if let Some(source) = mob_drag
+                .as_ref()
+                .filter(|g| g.drag_started())
+                .or_else(|| (!touch_no_swipe_drag && resp.drag_started()).then_some(&resp))
+            {
+                source.dnd_set_drag_payload(DragRefs(refs_for_drag()));
+            }
         }
         // A Toolbox card dropped on this row: inserted into it.
         if resp.dnd_hover_payload::<crate::toolbox::ui::ToolboxDrag>().is_some() {
@@ -1834,7 +1923,7 @@ impl Editor {
                     ui.close();
                 }
                 if item(ui, "Export Model and Assets (.zip)…", true) {
-                    actions.push(RowAction::Action("export_bundle"));
+                    actions.push(RowAction::ExportBundle);
                     ui.close();
                 }
                 for asset in rustudio_core::asset_import::exportable_assets_of(&self.game.doc, r) {
@@ -1995,6 +2084,11 @@ impl Editor {
                 if refs.iter().all(|r| self.game.doc.dom.get_by_ref(*r).is_some_and(|i| i.parent() == parent)) {
                     return; // dropped beside itself: nothing moves
                 }
+                if refs.iter().any(|r| self.game.doc.class_of(*r).as_deref() == Some("SurfaceAppearance"))
+                    && self.reject_live_surface_parent(parent)
+                {
+                    return;
+                }
                 let n = self.game.doc.reparent(&refs, parent);
                 if n > 0 {
                     self.explorer.expanded.insert(parent);
@@ -2025,6 +2119,7 @@ impl Editor {
             RowAction::SaveSelection => self.save_selection(),
             RowAction::ExportObj => self.export_obj_selection(),
             RowAction::ExportGltf => self.export_gltf_selection(),
+            RowAction::ExportBundle => self.export_bundle(),
             RowAction::ExportAssetFile(asset) => self.export_asset_file(asset),
             RowAction::PublishAsPlugin => self.publish_as_plugin(),
             RowAction::GroupFolder => {
@@ -2142,6 +2237,7 @@ enum RowAction {
     SaveSelection,
     ExportObj,
     ExportGltf,
+    ExportBundle,
     ExportAssetFile(rustudio_core::asset_import::ExportableAsset),
     PublishAsPlugin,
     Action(&'static str),
@@ -2285,6 +2381,16 @@ mod tests {
         st.filter = "SearchCountTest".into();
         let (_, _, matches) = flatten(&doc, &st);
         assert_eq!(matches, HashSet::from([hit]));
+    }
+
+    #[test]
+    fn terrain_cannot_be_renamed_in_explorer_or_properties() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let terrain = doc.find_child(ws, "Terrain").unwrap_or_else(|| doc.insert(ws, InstanceBuilder::new("Terrain")));
+        assert!(!ExplorerState::default().start_rename(&doc, terrain));
+        doc.rename(terrain, "Hills");
+        assert_eq!(doc.dom.get_by_ref(terrain).unwrap().name, "Terrain");
     }
 
     #[test]
@@ -2732,5 +2838,82 @@ mod tests {
         let off_again = cached_classes(ed);
         assert!(!off_again.iter().any(|c| c == "UserInputService"));
         assert!(!off_again.iter().any(|c| c == "Debris"));
+    }
+
+    #[test]
+    fn touch_hold_to_drag_reparents_part_without_immediate_swipe_drag() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = Document::new_place();
+        let root = ed.game.doc.dom.root_ref();
+        let ws = ed.game.doc.find_child(root, "Workspace").unwrap();
+        let part = ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part").with_name("DragMe"),
+        );
+        let folder = ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Folder").with_name("DropHere"),
+        );
+        ed.explorer.expanded.insert(ws);
+        let _pc_on_touch = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(true));
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 500.0));
+        let run = |ed: &mut Editor, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.explorer_ui(ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+
+        run(ed, 0.0, vec![]);
+        let part_rect = ed.explorer.row_rects.iter().find(|(r, _)| *r == part).unwrap().1;
+        let folder_rect = ed.explorer.row_rects.iter().find(|(r, _)| *r == folder).unwrap().1;
+        let start = part_rect.center();
+        let target = folder_rect.center();
+
+        // 1. Immediate swipe on touch must NOT start DragRefs.
+        run(ed, 0.02, vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ]);
+        run(ed, 0.05, vec![egui::Event::PointerMoved(start + Vec2::new(0.0, 20.0))]);
+        assert!(!explorer_drag_active(&ctx), "immediate touch swipe must not start drag");
+        run(ed, 0.08, vec![
+            egui::Event::PointerButton { pos: start + Vec2::new(0.0, 20.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ]);
+
+        // 2. Press and hold stationary past arm threshold, then drag to folder and release -> reparents!
+        run(ed, 0.10, vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ]);
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        run(ed, 0.45, vec![egui::Event::PointerMoved(start)]);
+        assert!(ed.explorer.touch_drag_owns(&ctx, start), "armed hold should claim touch drag");
+        run(ed, 0.48, vec![egui::Event::PointerMoved(target)]);
+        assert!(explorer_drag_active(&ctx), "moving after hold arm must start DragRefs payload");
+        run(ed, 0.52, vec![
+            egui::Event::PointerMoved(target),
+            egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ]);
+        assert_eq!(
+            ed.game.doc.dom.get_by_ref(part).map(|i| i.parent()),
+            Some(folder),
+            "releasing hold-to-drag over Folder must reparent Part into Folder"
+        );
     }
 }

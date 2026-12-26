@@ -74,11 +74,12 @@ pub fn installed() -> Option<PathBuf> {
 
 static MESSAGES: Mutex<Vec<(bool, String)>> = Mutex::new(Vec::new());
 
-/// Messages for Output from the background download: (is_error, text).
+/// Messages for Output from code without a way to it (the background download,
+/// collision data): (is_error, text).
 pub fn take_messages() -> Vec<(bool, String)> {
     MESSAGES.lock().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()
 }
-fn post(err: bool, t: String) {
+pub fn post(err: bool, t: String) {
     if let Ok(mut m) = MESSAGES.lock() {
         m.push((err, t));
     }

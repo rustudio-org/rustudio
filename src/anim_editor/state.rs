@@ -694,6 +694,7 @@ pub struct PublishToRobloxState {
     pub title: String,
     pub description: String,
     pub creator_index: usize,
+    pub preferred_group_id: Option<u64>,
     pub creators: Vec<crate::anim_editor::publish::PublishCreator>,
     pub loading_creators: bool,
     pub overwrite_mode: bool,

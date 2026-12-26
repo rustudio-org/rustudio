@@ -59,7 +59,8 @@ impl Cfg {
     pub fn from_settings() -> Self {
         use crate::studio_settings::flag;
         Self {
-            enabled: flag("Studio", "EnableCodeAssist", true),
+            enabled: !rustudio_core::rustudio_settings::hide_ai_features()
+                && flag("Studio", "EnableCodeAssist", true),
             auto_trigger: flag("Studio", "Automatically trigger AI Code Completion", true),
         }
     }

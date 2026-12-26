@@ -686,6 +686,16 @@ impl Editor {
             || self.game.terrain_drawn.as_ref().is_some_and(|(_, _, v)| v.count() > 0)
             || self.dom_has_terrain();
         ui.spacing_mut().item_spacing.y = 0.0;
+        // Graphics quality can hide grass locally. Always show the place's
+        // actual property here, even on devices that never render blades.
+        let decoration = self.terrain_ref().and_then(|r| {
+            if self.game.doc.class_of(r).as_deref() != Some("Terrain") {
+                return None;
+            }
+            let enabled = matches!(self.game.doc.prop(r, "Decoration"), Some(Variant::Bool(true)));
+            Some((r, enabled))
+        });
+        let writable = !self.live_team_create_read_only();
         let te = &mut self.terrain_ed;
         if tui::tabs(ui, &["Create", "Edit"], &mut te.tab) {
             te.tool = None;
@@ -706,6 +716,18 @@ impl Editor {
                     te.tool = if te.tool == Some(t) { None } else { Some(t) };
                 }
                 ui.add_space(6.0);
+                if let Some((terrain, mut enabled)) = decoration {
+                    ui.add_enabled_ui(writable, |ui| {
+                        if tui::checkbox(ui, &mut enabled, Some("Grass decoration in this place")) {
+                            self.game.doc.set_props(
+                                "Set Terrain Decoration",
+                                vec![(terrain, ustr("Decoration"), Variant::Bool(enabled))],
+                                None,
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 if let Some(tool) = te.tool {
                     action = settings_panel(ui, te, tool, has_terrain);
                 }
@@ -2349,6 +2371,46 @@ fn convex_hull(mut pts: Vec<Pos2>) -> Vec<Pos2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_decoration_checkbox_changes_published_snapshot_and_undoes() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        let terrain = ed.terrain_ref().unwrap();
+        ed.game.doc.set_props("Seed", vec![(terrain, ustr("Decoration"), Variant::Bool(true))], None);
+        let mut frame = |events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 390.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| ed.terrain_editor_ui(ui));
+            out.textures_delta.clear();
+            out
+        };
+        frame(vec![]);
+        let pos = frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Grass decoration in this place" =>
+                Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap();
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let mut bytes = Vec::new();
+        ed.game.doc.save_snapshot_async().encode_binary_zstd(&mut bytes).unwrap();
+        let saved = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        let t = saved.descendants().find(|i| i.class == "Terrain").unwrap();
+        assert_eq!(t.properties.get(&ustr("Decoration")), Some(&Variant::Bool(false)));
+        ed.game.doc.undo().unwrap();
+        assert_eq!(ed.game.doc.prop(terrain, "Decoration"), Some(Variant::Bool(true)));
+    }
 
     #[test]
     fn terrain_preview_survives_ui_updates_but_cannot_overwrite_new_edits() {

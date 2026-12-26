@@ -315,6 +315,19 @@ pub fn interactive_mailbox() -> bool {
     rustudio_core::rustudio_settings::performance_value("present") != "fifo"
 }
 
+fn memory_hints(backend: egui_wgpu::wgpu::Backend, android32: bool) -> egui_wgpu::wgpu::MemoryHints {
+    use egui_wgpu::wgpu::{Backend, MemoryHints};
+    if android32 && backend == Backend::Vulkan {
+        // gpu-allocator maps the entire host-visible block. Growing to 32 MiB
+        // can exhaust contiguous address space even for a tiny staging write.
+        // wgpu 30 takes the two endpoints as min/max, and halves both for host.
+        let bytes = rustudio_core::mech::ANDROID32_VULKAN_BLOCK_BYTES;
+        MemoryHints::Manual { suballocated_device_memory_block_size: bytes..bytes }
+    } else {
+        MemoryHints::MemoryUsage
+    }
+}
+
 pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
     egui_wgpu::WgpuConfiguration {
         wgpu_setup: {
@@ -324,8 +337,16 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
             // every GPU call on the render thread and tore the device down
             // under it at exit (a SIGSEGV in libVkLayer_khronos_validation
             // while the render thread freed a buffer).
+            // Discard HAL labels by default as well: wgpu-hal's GLES backend
+            // forwards labels to `glPushDebugGroup`, which SIGSEGVs inside
+            // `libGLESv2_adreno.so` (`strlcpy`) on Android Adreno GLES drivers.
             // WGPU_VALIDATION=1 / WGPU_DEBUG=1 still turn them on.
-            setup.instance_descriptor.flags = egui_wgpu::wgpu::InstanceFlags::empty().with_env();
+            let base_flags = if std::env::var_os("WGPU_DEBUG").is_some() {
+                egui_wgpu::wgpu::InstanceFlags::empty()
+            } else {
+                egui_wgpu::wgpu::InstanceFlags::DISCARD_HAL_LABELS
+            };
+            setup.instance_descriptor.flags = base_flags.with_env();
             #[cfg(target_os = "android")]
             if egui_wgpu::wgpu::Backends::from_env().is_none() {
                 // Start with a Vulkan-only instance on Android so `create_surface`
@@ -421,7 +442,10 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 // Vulkan; Windows RTX 3070: 1.83-2.09 -> 1.58-1.61 GB).
                 // RUSTUDIO_GPU_MEMORY=performance: wgpu's default blocks.
                 if std::env::var("RUSTUDIO_GPU_MEMORY").ok().as_deref() != Some("performance") {
-                    d.memory_hints = egui_wgpu::wgpu::MemoryHints::MemoryUsage;
+                    d.memory_hints = memory_hints(
+                        adapter_info.backend,
+                        cfg!(all(target_os = "android", target_pointer_width = "32")),
+                    );
                 }
                 d
             });
@@ -453,6 +477,19 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_android32_vulkan_keeps_small_mapped_blocks() {
+        use egui_wgpu::wgpu::{Backend, MemoryHints};
+        let MemoryHints::Manual { suballocated_device_memory_block_size: block } =
+            super::memory_hints(Backend::Vulkan, true)
+        else {
+            panic!("32-bit Android must constrain Vulkan block growth");
+        };
+        assert_eq!((block.start, block.end), (8 << 20, 8 << 20));
+        assert!(matches!(super::memory_hints(Backend::Gl, true), MemoryHints::MemoryUsage));
+        assert!(matches!(super::memory_hints(Backend::Vulkan, false), MemoryHints::MemoryUsage));
+    }
+
     /// A debug-assertions build (the dev profile, these tests) creates its
     /// GPU instance without the validation layer and debug labels; only
     /// WGPU_VALIDATION / WGPU_DEBUG turn them on.
@@ -466,6 +503,14 @@ mod tests {
         };
         let checks = egui_wgpu::wgpu::InstanceFlags::VALIDATION | egui_wgpu::wgpu::InstanceFlags::DEBUG;
         assert!(!setup.instance_descriptor.flags.intersects(checks), "{:?}", setup.instance_descriptor.flags);
+        assert!(
+            setup
+                .instance_descriptor
+                .flags
+                .contains(egui_wgpu::wgpu::InstanceFlags::DISCARD_HAL_LABELS),
+            "HAL labels must be discarded by default to avoid Adreno GLES glPushDebugGroup crashes: {:?}",
+            setup.instance_descriptor.flags
+        );
     }
 
     #[cfg(target_os = "windows")]

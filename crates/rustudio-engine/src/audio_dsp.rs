@@ -1,10 +1,81 @@
 //! Stereo DSP graph used by both the device and the silent WAV renderer.
 //! Reverb is a Schroeder approximation, not FMOD's proprietary SFX implementation.
 use rodio::{ChannelCount, SampleRate, Source};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const RATE: u32 = 48000;
+/// Master limiter ceiling (-0.5 dBFS). Signals with peak <= CEILING pass through
+/// bit-for-bit unchanged; hotter sums are smoothly gain-reduced instead of hard-clipping.
+pub const LIMITER_CEILING: f32 = 0.9440609;
+
+/// Transparent stereo peak limiter (instant attack, ~50 ms release).
+#[derive(Clone, Debug, Default)]
+pub struct LimiterState {
+    env: f32,
+}
+
+impl LimiterState {
+    pub fn new() -> Self {
+        Self { env: 0.0 }
+    }
+
+    #[inline]
+    pub fn process_frame(&mut self, x: [f32; 2]) -> [f32; 2] {
+        // (-1.0 / (0.05 * 48000.0)).exp()
+        const RELEASE: f32 = 0.9995834;
+        let l = if x[0].is_finite() { x[0] } else { 0.0 };
+        let r = if x[1].is_finite() { x[1] } else { 0.0 };
+        let peak = l.abs().max(r.abs());
+        self.env = if peak > self.env {
+            peak
+        } else {
+            self.env * RELEASE + peak * (1.0 - RELEASE)
+        };
+        if self.env > LIMITER_CEILING {
+            let g = LIMITER_CEILING / self.env;
+            [(l * g).clamp(-1.0, 1.0), (r * g).clamp(-1.0, 1.0)]
+        } else {
+            [l, r]
+        }
+    }
+}
+
+/// Studio-fitted 3D pan amount in `[-1, 1]` for a source at local right offset `dir_x`
+/// and distance `distance` (matches `media_dsp::pan`, including near-field collapse below 8 studs).
+pub fn pan_amount(dir_x: f32, distance: f32) -> f32 {
+    if !dir_x.is_finite() || !distance.is_finite() || distance <= 1e-6 {
+        return 0.0;
+    }
+    let interp = |pts: &[(f32, f32)], x: f32| -> f32 {
+        if x <= pts[0].0 {
+            return pts[0].1;
+        }
+        for w in pts.windows(2) {
+            if x <= w[1].0 {
+                let t = (x - w[0].0) / (w[1].0 - w[0].0).max(1e-9);
+                return w[0].1 + (w[1].1 - w[0].1) * t;
+            }
+        }
+        pts[pts.len() - 1].1
+    };
+    let s = (dir_x / distance).clamp(-1.0, 1.0);
+    let f = interp(&[(0.0, 0.0), (0.5, 0.46), (0.866, 0.84), (1.0, 1.0)], s.abs()) * s.signum();
+    let g = interp(
+        &[
+            (0.0, 0.0),
+            (0.25, 0.056),
+            (0.5, 0.21),
+            (1.0, 0.596),
+            (2.0, 0.92),
+            (4.0, 0.993),
+            (8.0, 1.0),
+        ],
+        distance,
+    );
+    (f * g).clamp(-1.0, 1.0)
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Effect {
     pub id: u64,
@@ -61,7 +132,10 @@ struct State {
 impl State {
     fn new(spec: Effect) -> Self {
         let n = match spec.kind.as_str() {
-            "EchoSoundEffect" => RATE as usize * 5,
+            "EchoSoundEffect" => {
+                let delay_s = spec.p.first().copied().unwrap_or(1.0).clamp(0.001, 5.0);
+                ((delay_s * RATE as f32).ceil() as usize + 2).min(RATE as usize * 5 + 2)
+            }
             "ReverbSoundEffect" => RATE as usize / 5 * 4,
             "ChorusSoundEffect" | "FlangeSoundEffect" | "PitchShiftSoundEffect" => {
                 RATE as usize / 10
@@ -84,6 +158,10 @@ impl State {
         match self.spec.kind.as_str() {
             "EchoSoundEffect" => {
                 let n = (v(0, 1.).clamp(0.001, 5.) * RATE as f32) as usize;
+                let need = (n + 2).min(RATE as usize * 5 + 2);
+                if self.delay.len() < need {
+                    self.delay.resize(need, [0.; 2]);
+                }
                 let j = (self.cursor + self.delay.len() - n.min(self.delay.len() - 1))
                     % self.delay.len();
                 let old = self.delay[j];
@@ -94,20 +172,25 @@ impl State {
                 self.cursor = (self.cursor + 1) % self.delay.len();
             }
             "ReverbSoundEffect" => {
-                let dry = db(v(4, -6.));
-                let wet = db(v(3, -6.));
+                let decay = v(0, 1.5).clamp(0.1, 20.0);
+                let density = v(1, 1.).clamp(0., 1.);
+                let diffusion = v(2, 1.).clamp(0., 1.);
+                let dry = db(v(4, -6.).clamp(-80., 20.));
+                let wet = db(v(3, -6.).clamp(-80., 20.));
                 let mut sum = [0.; 2];
                 for (i, t) in [0.0297, 0.0371, 0.0411, 0.0437].iter().enumerate() {
-                    let n = (*t * RATE as f32 * (0.7 + 0.3 * v(1, 1.).clamp(0., 1.))) as usize;
+                    let n = ((*t * RATE as f32 * (0.7 + 0.3 * density)) as usize).max(1);
                     let j = i * (RATE as usize / 5) + self.cursor % n;
-                    let g = 10f32.powf(-3. * *t / v(0, 1.).max(0.1));
+                    let g = 10f32.powf(-3. * *t / decay).clamp(0., 0.995);
+                    // Normalize comb-filter input energy so long DecayTime / wet presets
+                    // produce a smooth tail instead of +20..30 dB resonant clipping.
+                    let in_scale = (1.0 - g * g).max(0.01).sqrt() * 0.5;
                     for c in 0..2 {
                         let y = self.delay[j][c];
                         sum[c] += y * 0.25;
-                        self.delay[j][c] =
-                            x[c] + g * (y * (1. - 0.15 * v(2, 1.)) + self.low[c] * 0.15 * v(2, 1.));
+                        self.delay[j][c] = x[c] * in_scale
+                            + g * (y * (1. - 0.15 * diffusion) + self.low[c] * 0.15 * diffusion);
                     }
-                    let _ = i;
                 }
                 for c in 0..2 {
                     self.low[c] += 0.2 * (sum[c] - self.low[c]);
@@ -301,7 +384,8 @@ impl<S: Source> Source for Resample<S> {
     }
 }
 
-/// Always stereo/48 kHz. A bus remains alive when its input mixer is empty.
+/// Always stereo/48 kHz. A bus remains alive when its input mixer is empty
+/// until retired via `stop`.
 pub struct Process<S> {
     inner: S,
     control: Control,
@@ -310,9 +394,21 @@ pub struct Process<S> {
     right: Option<f32>,
     frames: u32,
     continuous: bool,
+    stop: Option<Arc<AtomicBool>>,
     key: Option<u64>,
     energy: f64,
     peak: f32,
+    // Per-sample smoothed gain and 3D pan (avoids 375 Hz zipper clicks).
+    cur_gain: f32,
+    step_gain: f32,
+    cur_pan_mix: f32,
+    step_pan_mix: f32,
+    cur_pan_l: f32,
+    step_pan_l: f32,
+    cur_pan_r: f32,
+    step_pan_r: f32,
+    ramp_left: u32,
+    initialized: bool,
 }
 impl<S> Process<S> {
     pub fn new(inner: S, control: Control, continuous: bool) -> Self {
@@ -324,13 +420,28 @@ impl<S> Process<S> {
             right: None,
             frames: 0,
             continuous,
+            stop: None,
             key: None,
             energy: 0.,
             peak: 0.,
+            cur_gain: 1.0,
+            step_gain: 0.0,
+            cur_pan_mix: 0.0,
+            step_pan_mix: 0.0,
+            cur_pan_l: FRAC_1_SQRT_2,
+            step_pan_l: 0.0,
+            cur_pan_r: FRAC_1_SQRT_2,
+            step_pan_r: 0.0,
+            ramp_left: 0,
+            initialized: false,
         }
     }
     pub fn tagged(mut self, key: u64) -> Self {
         self.key = Some(key);
+        self
+    }
+    pub fn stoppable(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
         self
     }
 }
@@ -340,8 +451,12 @@ impl<S: Source> Iterator for Process<S> {
         if let Some(r) = self.right.take() {
             return Some(r);
         }
-        if self.frames % 128 == 0 {
-            let settings = self.control.lock().unwrap().clone();
+        if self.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return None;
+        }
+        const BLOCK: u32 = 128;
+        if self.frames % BLOCK == 0 {
+            let settings = self.control.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if settings.effects != self.settings.effects {
                 let mut old = std::mem::take(&mut self.states);
                 self.states = settings
@@ -361,6 +476,37 @@ impl<S: Source> Iterator for Process<S> {
                     })
                     .collect();
             }
+            let target_gain = if settings.gain.is_finite() {
+                settings.gain.max(0.0)
+            } else {
+                0.0
+            };
+            let (target_pan_mix, target_pan_l, target_pan_r) = match settings.pan {
+                Some(pan) => {
+                    let angle = (pan.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
+                    (1.0, angle.cos(), angle.sin())
+                }
+                None => (0.0, FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+            };
+            if !self.initialized {
+                self.initialized = true;
+                self.cur_gain = target_gain;
+                self.cur_pan_mix = target_pan_mix;
+                self.cur_pan_l = target_pan_l;
+                self.cur_pan_r = target_pan_r;
+                self.step_gain = 0.0;
+                self.step_pan_mix = 0.0;
+                self.step_pan_l = 0.0;
+                self.step_pan_r = 0.0;
+                self.ramp_left = 0;
+            } else {
+                let inv = 1.0 / BLOCK as f32;
+                self.step_gain = (target_gain - self.cur_gain) * inv;
+                self.step_pan_mix = (target_pan_mix - self.cur_pan_mix) * inv;
+                self.step_pan_l = (target_pan_l - self.cur_pan_l) * inv;
+                self.step_pan_r = (target_pan_r - self.cur_pan_r) * inv;
+                self.ramp_left = BLOCK;
+            }
             self.settings = settings;
         }
         let left = match self.inner.next() {
@@ -369,15 +515,28 @@ impl<S: Source> Iterator for Process<S> {
             None => return None,
         };
         let mut x = [left, self.inner.next().unwrap_or(0.)];
+        if self.ramp_left > 0 {
+            self.cur_gain += self.step_gain;
+            self.cur_pan_mix += self.step_pan_mix;
+            self.cur_pan_l += self.step_pan_l;
+            self.cur_pan_r += self.step_pan_r;
+            self.ramp_left -= 1;
+        }
         for s in &mut self.states {
             x = s.process(x);
         }
-        if let Some(pan) = self.settings.pan {
-            let mono = (x[0] + x[1]) * 0.5;
-            let angle = (pan.clamp(-1., 1.) + 1.) * std::f32::consts::FRAC_PI_4;
-            x = [mono * angle.cos(), mono * angle.sin()];
+        if self.cur_pan_mix > 0.0 {
+            // Studio-parity stereo→mono constant-power fold (L+R)/sqrt(2), so centered
+            // 3D panning (cos=sin=1/sqrt(2)) preserves unity gain vs 2D playback.
+            let mono = (x[0] + x[1]) * FRAC_1_SQRT_2;
+            let panned = [mono * self.cur_pan_l, mono * self.cur_pan_r];
+            let m = self.cur_pan_mix;
+            x = [
+                x[0] * (1.0 - m) + panned[0] * m,
+                x[1] * (1.0 - m) + panned[1] * m,
+            ];
         }
-        x = x.map(|s| s * self.settings.gain);
+        x = x.map(|s| s * self.cur_gain);
         self.energy += x.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
         self.peak = self.peak.max(x[0].abs()).max(x[1].abs());
         if self.frames % RATE == RATE - 1 {
@@ -409,6 +568,101 @@ impl<S: Source> Iterator for Process<S> {
     }
 }
 impl<S: Source> Source for Process<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(2).unwrap()
+    }
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(RATE).unwrap()
+    }
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        None
+    }
+}
+
+/// Master output stage (stereo/48 kHz) placed after all SoundGroup / AmbientReverb buses:
+/// applies live master volume + mute smoothly on the audio thread and runs the peak limiter.
+pub struct MasterOut<S> {
+    inner: S,
+    local_muted: Arc<AtomicBool>,
+    gain_fn: fn() -> f32,
+    limit: bool,
+    limiter: LimiterState,
+    right: Option<f32>,
+    frames: u32,
+    cur_gain: f32,
+    step_gain: f32,
+    ramp_left: u32,
+    initialized: bool,
+}
+
+impl<S> MasterOut<S> {
+    pub fn new(
+        inner: S,
+        local_muted: Arc<AtomicBool>,
+        gain_fn: fn() -> f32,
+        limit: bool,
+    ) -> Self {
+        Self {
+            inner,
+            local_muted,
+            gain_fn,
+            limit,
+            limiter: LimiterState::new(),
+            right: None,
+            frames: 0,
+            cur_gain: 1.0,
+            step_gain: 0.0,
+            ramp_left: 0,
+            initialized: false,
+        }
+    }
+}
+
+impl<S: Source> Iterator for MasterOut<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.right.take() {
+            return Some(r);
+        }
+        const BLOCK: u32 = 128;
+        if self.frames % BLOCK == 0 {
+            let target = if self.local_muted.load(Ordering::Relaxed) {
+                0.0
+            } else {
+                let g = (self.gain_fn)();
+                if g.is_finite() { g.max(0.0) } else { 0.0 }
+            };
+            if !self.initialized {
+                self.initialized = true;
+                self.cur_gain = target;
+                self.step_gain = 0.0;
+                self.ramp_left = 0;
+            } else {
+                self.step_gain = (target - self.cur_gain) / BLOCK as f32;
+                self.ramp_left = BLOCK;
+            }
+        }
+        let left = self.inner.next().unwrap_or(0.0);
+        let right = self.inner.next().unwrap_or(0.0);
+        if self.ramp_left > 0 {
+            self.cur_gain += self.step_gain;
+            self.ramp_left -= 1;
+        }
+        let mut x = [left * self.cur_gain, right * self.cur_gain];
+        if self.limit {
+            x = self.limiter.process_frame(x);
+        }
+        self.frames = self.frames.wrapping_add(1);
+        self.right = Some(x[1]);
+        Some(x[0])
+    }
+}
+
+impl<S: Source> Source for MasterOut<S> {
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -560,5 +814,45 @@ mod tests {
         let rest: Vec<f32> = r.collect();
         assert!(rest.iter().all(|s| s.is_finite()));
         assert!(rest.len() < 120, "live speedup should shorten remaining stream: {}", rest.len());
+    }
+
+    #[test]
+    fn audio_limiter_preserves_quiet_and_clamps_hot_sums() {
+        let mut lim = LimiterState::new();
+        assert_eq!(lim.process_frame([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(lim.process_frame([0.9, -0.9]), [0.9, -0.9]);
+        let hot = lim.process_frame([4.0, -2.0]);
+        assert!(hot[0] <= LIMITER_CEILING + 1e-6 && hot[0] > 0.9, "{hot:?}");
+        assert!(hot[1] >= -LIMITER_CEILING && hot[1] < 0.0, "{hot:?}");
+        let bad = lim.process_frame([f32::NAN, f32::INFINITY]);
+        assert_eq!(bad, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn audio_reverb_long_decay_does_not_blow_up() {
+        // Hangar-like 10s decay with steady sine input must stay bounded (not +30 dB).
+        let mut s = State::new(Effect {
+            id: 1,
+            kind: "ReverbSoundEffect".into(),
+            p: vec![10.0, 1.0, 1.0, -7.4, 0.0],
+        });
+        let mut peak = 0.0f32;
+        for i in 0..RATE * 2 {
+            let v = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / RATE as f32).sin();
+            let y = s.process([v, v]);
+            assert!(y[0].is_finite() && y[1].is_finite());
+            peak = peak.max(y[0].abs()).max(y[1].abs());
+        }
+        assert!(peak < 1.5, "long-decay reverb blew up: peak={peak}");
+    }
+
+    #[test]
+    fn audio_pan_amount_collapses_near_field() {
+        assert_eq!(pan_amount(0.0, 10.0), 0.0);
+        assert!((pan_amount(20.0, 20.0) - 1.0).abs() < 1e-6);
+        assert!((pan_amount(-20.0, 20.0) + 1.0).abs() < 1e-6);
+        // At 0.25 studs right of listener, pan must collapse near center rather than hard-right.
+        let near = pan_amount(0.25, 0.25);
+        assert!(near > 0.0 && near < 0.1, "near-field pan should collapse: {near}");
     }
 }

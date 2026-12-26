@@ -9,6 +9,16 @@ use std::sync::OnceLock;
 
 static ADAPTER: OnceLock<String> = OnceLock::new();
 static LOST: OnceLock<String> = OnceLock::new();
+
+/// Called directly from wgpu, since a lost device may never present another frame.
+#[cfg(target_os = "android")]
+static ANDROID_LOSS_HANDLER: OnceLock<fn(wgpu::Backend)> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn on_android_device_loss(handler: fn(wgpu::Backend)) {
+    let _ = ANDROID_LOSS_HANDLER.set(handler);
+}
+
 /// Set once any GPU allocation hits OutOfMemory (uncaptured or caught by a
 /// scoped fallback). Tells the renderer to step down heavy optional features
 /// (4× MSAA, HBAO, DoF, extra mip copies) and compact texture resolution so
@@ -57,7 +67,12 @@ fn describe(info: &wgpu::AdapterInfo) -> String {
 
 /// Log the adapter and watch the device for loss. Call once per device.
 pub fn watch(adapter: &wgpu::Adapter, device: &wgpu::Device) {
-    let gpu = describe(&adapter.get_info());
+    // Ignore allocator errors from a rejected adapter during startup.
+    let _ = rustudio_core::diagnostics::take_gpu_allocator_error();
+    let info = adapter.get_info();
+    #[cfg(target_os = "android")]
+    let backend = info.backend;
+    let gpu = describe(&info);
     log::info!(target: "rustudio::gpu", "GPU: {gpu}");
     let _ = ADAPTER.set(gpu);
     // wgpu's default for an error no error scope catches is a panic: an
@@ -97,14 +112,25 @@ pub fn watch(adapter: &wgpu::Adapter, device: &wgpu::Device) {
             }
         }
     }));
-    device.set_device_lost_callback(|reason, message| {
+    device.set_device_lost_callback(move |reason, message| {
         if matches!(reason, wgpu::DeviceLostReason::Destroyed) {
             return;
         }
         let gpu = ADAPTER.get().map(String::as_str).unwrap_or("unknown GPU");
-        let text = format!("GPU device lost on {gpu}: {message}");
-        log::error!(target: "rustudio::gpu", "{text}");
-        let _ = LOST.set(text);
+        LOST.get_or_init(|| {
+            // Freeze the cause now. Later writes and unmaps on destroyed
+            // resources can produce many unrelated validation errors.
+            let allocator = rustudio_core::diagnostics::take_gpu_allocator_error();
+            let last = LAST_ERROR.lock().ok().and_then(|g| g.clone());
+            let why = format!("GPU device lost on {gpu}: {message}");
+            let report = format_device_lost_panic(&why, allocator.as_deref().or(last.as_deref()));
+            log::error!(target: "rustudio::gpu", "{report}");
+            #[cfg(target_os = "android")]
+            if let Some(handler) = ANDROID_LOSS_HANDLER.get() {
+                handler(backend);
+            }
+            report
+        });
     });
 }
 
@@ -228,7 +254,15 @@ fn format_device_lost_panic(why: &str, last_error: Option<&str>) -> String {
     {
         format!("{why}{context}. The browser lost the WebGPU device; reload with ?webgl=1 to use WebGL2.")
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "android")]
+    {
+        format!("{why}{context}. Restart Rustudio. If this continues, switch Graphics Mode between Vulkan and OpenGL.")
+    }
+    #[cfg(target_os = "ios")]
+    {
+        format!("{why}{context}. Restart Rustudio.")
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     {
         format!("{why}{context}. Update the graphics driver; WGPU_BACKEND=dx12 or WGPU_BACKEND=vulkan picks the other graphics API.")
     }
@@ -238,9 +272,8 @@ fn format_device_lost_panic(why: &str, last_error: Option<&str>) -> String {
 /// drawn, so stop with the reason in the crash report (shown on the next
 /// start) instead of a frozen window.
 pub fn check() {
-    if let Some(why) = lost() {
-        let last = LAST_ERROR.lock().ok().and_then(|g| g.clone());
-        panic!("{}", format_device_lost_panic(why, last.as_deref()));
+    if let Some(report) = lost() {
+        panic!("{report}");
     }
 }
 

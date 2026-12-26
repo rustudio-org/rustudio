@@ -43,6 +43,10 @@ use windows_sys::Win32::UI::Input::Touch::{
     TOUCHINPUT,
 };
 use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+use windows_sys::Win32::UI::Shell::{
+    SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS,
+    ABS_AUTOHIDE, APPBARDATA,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
@@ -1427,8 +1431,13 @@ unsafe fn public_window_callback_inner(
                 // See WindowFlags::MARKER_RETAIN_STATE_ON_SIZE docs for info on why this `if` check
                 // exists.
                 if !w.window_flags().contains(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE) {
+                    let old_flags = w.window_flags();
                     let maximized = wparam == SIZE_MAXIMIZED as usize;
                     w.set_window_flags_in_place(|f| f.set(WindowFlags::MAXIMIZED, maximized));
+                    let new_flags = w.window_flags();
+                    if old_flags.contains(WindowFlags::MAXIMIZED) != maximized {
+                        new_flags.sync_undecorated_dwm_frame(window, Some(old_flags));
+                    }
                 }
             }
             userdata.send_event(event);
@@ -2209,6 +2218,67 @@ unsafe fn public_window_callback_inner(
 
             let window_state = userdata.window_state_lock();
             let window_flags = window_state.window_flags;
+
+            // rustudio: when WS_CAPTION is stripped for undecorated windows,
+            // DefWindowProcW maximizes the outer window rect to rcMonitor
+            // (covering the taskbar and leaving an orphaned non-client band
+            // below WM_NCCALCSIZE's rcWork client rect). Constrain the maximized
+            // outer window rect itself to rcWork (with a 1px auto-hide taskbar
+            // margin when rcWork == rcMonitor).
+            let is_fullscreen = window_flags.intersects(
+                WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+            );
+            if !window_flags.contains(WindowFlags::MARKER_DECORATIONS) && !is_fullscreen {
+                let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+                if let Ok(info) = monitor::get_monitor_info(monitor) {
+                    let mr = info.monitorInfo.rcMonitor;
+                    let wr = info.monitorInfo.rcWork;
+                    let monitor_rect = FrameRect {
+                        left: mr.left,
+                        top: mr.top,
+                        right: mr.right,
+                        bottom: mr.bottom,
+                    };
+                    let work_rect = FrameRect {
+                        left: wr.left,
+                        top: wr.top,
+                        right: wr.right,
+                        bottom: wr.bottom,
+                    };
+                    let auto_hide_edge = if work_rect == monitor_rect {
+                        let mut abd: APPBARDATA = unsafe { mem::zeroed() };
+                        abd.cbSize = mem::size_of::<APPBARDATA>() as u32;
+                        let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+                        if (state as u32) & ABS_AUTOHIDE != 0 {
+                            let edge = if unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) } != 0 {
+                                match abd.uEdge {
+                                    ABE_LEFT => windows_frame::TaskbarEdge::Left,
+                                    ABE_TOP => windows_frame::TaskbarEdge::Top,
+                                    ABE_RIGHT => windows_frame::TaskbarEdge::Right,
+                                    ABE_BOTTOM => windows_frame::TaskbarEdge::Bottom,
+                                    _ => windows_frame::TaskbarEdge::Bottom,
+                                }
+                            } else {
+                                windows_frame::TaskbarEdge::Bottom
+                            };
+                            Some(edge)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let max_info = windows_frame::calc_undecorated_max_info(
+                        monitor_rect,
+                        work_rect,
+                        auto_hide_edge,
+                    );
+                    unsafe {
+                        (*mmi).ptMaxPosition = POINT { x: max_info.pos_x, y: max_info.pos_y };
+                        (*mmi).ptMaxSize = POINT { x: max_info.width, y: max_info.height };
+                    }
+                }
+            }
 
             if window_state.min_size.is_some() || window_state.max_size.is_some() {
                 if let Some(min_size) = window_state.min_size {

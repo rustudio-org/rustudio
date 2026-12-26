@@ -447,6 +447,8 @@ pub struct Media {
     index: Option<rustudio_core::doc::ClassIndex>,
     players: HashMap<Ref, PlayerState>,
     fx: HashMap<Ref, dsp::Fx>,
+    /// Stateful tail effects (AudioReverb / AudioEcho) still ringing out after input stops (node -> channels).
+    fx_tail: HashMap<Ref, usize>,
     wind: HashMap<Ref, dsp::Wind>,
     analyzers: HashMap<Ref, AnalyzerState>,
     /// AudioStreamWriter -> frames written and not yet consumed by the graph.
@@ -491,6 +493,7 @@ impl Default for Media {
             index: None,
             players: HashMap::new(),
             fx: HashMap::new(),
+            fx_tail: HashMap::new(),
             wind: HashMap::new(),
             analyzers: HashMap::new(),
             writers: HashMap::new(),
@@ -2642,7 +2645,7 @@ fn render_player(d: &Document, r: Ref, p: &PlayerState, n: usize) -> Option<Buf>
     let play = region(d, r, Some(len));
     let lr = loop_region(d, r, play);
     let mut out = dsp::silence(pcm.chans.len(), n);
-    let mut t = p.pos;
+    let mut t = p.pos.max(play.0);
     let step = speed / dsp::RATE as f64;
     let rate = pcm.rate as f64;
     let frames = pcm.chans[0].len();
@@ -3370,12 +3373,15 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         misc::prepare_videos(lua)?
     };
 
-    // Render the graph for this frame. The side that plays it (a client, or
-    // a session with no peer) runs on the device's clock like Studio's mixer
+    // Render the graph for this frame. The side that plays it (an audible client,
+    // or a session with no peer) runs on the device's clock like Studio's mixer
     // thread (audio::graph_demand); otherwise by game time.
     let device = {
         let w = world(lua)?;
-        (w.side == Side::Client || !w.has_peer) && (frame_audio || lists.has_output())
+        (w.side == Side::Client || !w.has_peer)
+            && !w.input.audio_muted
+            && w.play_peer.is_none()
+            && (frame_audio || lists.has_output())
     };
     let demand = if device { crate::audio::graph_demand() } else { None };
     let (drop, n) = match demand {
@@ -3717,10 +3723,12 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         }
     };
     {
-        // Forget pans of emitters / listeners that are gone.
+        // Forget pans and effect tails of nodes that are gone.
         let w = world(lua)?;
         let d = w.d();
-        media(lua)?.pans.retain(|(e, l), _| d.exists(*e) && d.exists(*l));
+        let mut m = media(lua)?;
+        m.pans.retain(|(e, l), _| d.exists(*e) && d.exists(*l));
+        m.fx_tail.retain(|r, _| d.exists(*r));
     }
     let mut ctx = Ctx {
         lua,
@@ -3736,7 +3744,9 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
     };
     let (side_out, me) = {
         let w = world(lua)?;
-        let local = w.side == Side::Client || !w.has_peer;
+        let local = (w.side == Side::Client || !w.has_peer)
+            && !w.input.audio_muted
+            && w.play_peer.is_none();
         (local, local_player(&w))
     };
     // Every AudioDeviceOutput heard here, summed into one block.
@@ -3960,6 +3970,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
         }
         c => {
             let side = if c == "AudioCompressor" { in_mix(ctx, node, "Sidechain")? } else { None };
+            let has_tail = matches!(c, "AudioReverb" | "AudioEcho");
             match in_mix(ctx, node, "Input")? {
                 Some(mut b) => {
                     let w = world(lua)?;
@@ -3969,11 +3980,47 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
                             m.fx.insert(node, fx);
                         }
                     }
+                    let ch = b.len();
                     if let Some(fx) = m.fx.get_mut(&node) {
                         let p = NodeParams { d: w.d(), r: node, class: c };
                         fx.process(&p, &mut b, side.as_ref());
                     }
+                    if has_tail {
+                        let active = b
+                            .iter()
+                            .flat_map(|ch| ch.iter())
+                            .any(|s| s.abs() > 1e-6);
+                        if active {
+                            m.fx_tail.insert(node, ch);
+                        } else {
+                            m.fx_tail.remove(&node);
+                        }
+                    }
                     Some(b)
+                }
+                None if has_tail => {
+                    let tail_ch = media(lua)?.fx_tail.get(&node).copied();
+                    if let Some(ch) = tail_ch {
+                        let w = world(lua)?;
+                        let mut m = media(lua)?;
+                        let mut b = dsp::silence(ch, n);
+                        if let Some(fx) = m.fx.get_mut(&node) {
+                            let p = NodeParams { d: w.d(), r: node, class: c };
+                            fx.process(&p, &mut b, side.as_ref());
+                        }
+                        let active = b
+                            .iter()
+                            .flat_map(|ch| ch.iter())
+                            .any(|s| s.abs() > 1e-6);
+                        if active {
+                            Some(b)
+                        } else {
+                            m.fx_tail.remove(&node);
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
                 None => None,
             }
@@ -4681,6 +4728,66 @@ mod graph_tests {
         assert!(cache.get("d").is_some(), "newly inserted sound should stay cached");
         assert!(cache.get("c").is_none(), "least recently used sound should be evicted");
         assert!(cache.total_bytes() <= 10000);
+    }
+
+    #[test]
+    fn audio_reverb_drains_tail_and_playback_region_min_starts_cleanly() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        // 0.3 s tone cached under a synthetic asset id: first 0.15 s silent, last 0.15 s loud.
+        let rate = 48000u32;
+        let half = (rate as usize) * 15 / 100;
+        let mut ch = vec![0.0f32; half * 2];
+        for i in half..ch.len() {
+            ch[i] = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin();
+        }
+        let id = "rbxassetid://9998887771";
+        pcm_store(id, Arc::new(Pcm { rate, chans: vec![ch] }));
+
+        rt.lua
+            .load(format!(
+                r#"
+                local f = Instance.new("Folder", workspace)
+                p = Instance.new("AudioPlayer", f)
+                p.Asset = "{id}"
+                p.PlaybackRegion = NumberRange.new(0.15, 0.25)
+                rev = Instance.new("AudioReverb", f)
+                rev.DecayTime = 1.5
+                rev.WetLevel = 0
+                rev.DryLevel = 0
+                an = Instance.new("AudioAnalyzer", f)
+                local w1 = Instance.new("Wire", f)
+                w1.SourceInstance, w1.TargetInstance = p, rev
+                local w2 = Instance.new("Wire", f)
+                w2.SourceInstance, w2.TargetInstance = rev, an
+                p:Play()
+                "#
+            ))
+            .exec()
+            .unwrap();
+
+        // First block must immediately start at PlaybackRegion.Min (0.15 s, loud) instead of 0.0 s (silent).
+        rt.step(1.0 / 30.0);
+        let first_peak: f64 = rt.lua.load("return an.PeakLevel").eval().unwrap();
+        assert!(
+            first_peak > 0.1,
+            "first block should start at PlaybackRegion.Min (loud), got peak={first_peak}"
+        );
+
+        // Advance past the 0.10 s clip so p ends; AudioReverb must continue draining its tail.
+        for _ in 0..5 {
+            rt.step(1.0 / 30.0);
+        }
+        let playing: bool = rt.lua.load("return p.IsPlaying").eval().unwrap();
+        assert!(!playing, "player should have ended");
+        let tail_peak: f64 = rt.lua.load("return an.PeakLevel").eval().unwrap();
+        assert!(
+            tail_peak > 1e-4,
+            "AudioReverb tail should keep ringing after AudioPlayer ends: peak={tail_peak}"
+        );
     }
 
     #[test]

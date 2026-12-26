@@ -44,9 +44,11 @@ mod studio_diff;
 pub mod templates;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum MobileTab {
+pub(crate) enum MobileTab {
     #[default]
     Recent,
+    #[cfg(not(target_arch = "wasm32"))]
+    Devices,
     Templates,
     Mine,
     Shared,
@@ -148,7 +150,7 @@ pub struct StartPage {
     /// Custom thumbnails by file.
     local_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// Active primary section in the mobile Start Page.
-    mobile_tab: MobileTab,
+    pub(crate) mobile_tab: MobileTab,
     /// Optional selected group inside the mobile Groups tab (`None` = all).
     mobile_group: Option<u64>,
     /// Landscape mobile modal for "Open by Place ID or URL".
@@ -1015,6 +1017,10 @@ impl Editor {
         for d in todo {
             match d {
                 Do::Jump(k) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if k == "devices" {
+                        self.device_play.find_devices(&self.game);
+                    }
                     if self.start.layout.set_collapsed(&k, false) {
                         let _ = self.start.layout.save();
                     }
@@ -1022,6 +1028,10 @@ impl Editor {
                 }
                 Do::Toggle(k) => {
                     self.start.layout.toggle_collapsed(&k);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if k == "devices" && !self.start.layout.is_collapsed(&k) {
+                        self.device_play.find_devices(&self.game);
+                    }
                     let _ = self.start.layout.save();
                 }
                 Do::SectionMove(from, to, after) => {
@@ -1161,9 +1171,8 @@ impl Editor {
                     let _ = self.cloud.cache.forget(p);
                 }
                 Do::ForgetFile(p) => {
-                    self.ui.recent.retain(|r| *r != p);
+                    crate::studio_ui::forget_recent(&mut self.ui, &p);
                     self.start.forget_file_preview(&p);
-                    crate::studio_ui::save_recent(&self.ui);
                 }
                 Do::Account => self.game.account.open = !self.game.account.open,
                 Do::Settings => self.ui.studio_settings.open = !self.ui.studio_settings.open,
@@ -1377,6 +1386,8 @@ impl Editor {
     /// ones; callers filter by `self.start.layout.is_hidden(s.key())`).
     fn start_sections(&self) -> Vec<StartSection> {
         let mut sections = vec![
+            #[cfg(not(target_arch = "wasm32"))]
+            StartSection::Devices,
             StartSection::Templates,
             StartSection::Recent,
             StartSection::Files,
@@ -1514,7 +1525,22 @@ impl Editor {
         let entries: Vec<(String, String, bool)> = self
             .start_sections()
             .into_iter()
-            .filter(|s| !self.start.layout.is_hidden(s.key()))
+            .filter(|s| {
+                if self.start.layout.is_hidden(s.key()) {
+                    return false;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    touch
+                        || !matches!(s, StartSection::Devices)
+                        || self.device_play.active_for_mobile_home()
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = touch;
+                    true
+                }
+            })
             .map(|s| {
                 let is_group = s.is_group();
                 (s.key().to_string(), s.nav_label().to_string(), is_group)
@@ -1523,7 +1549,7 @@ impl Editor {
         // Keep the "Groups" subheader whenever all groups sit together at the bottom;
         // once a group is dragged above non-group sections, show a flat ordered list.
         let first_group = entries.iter().position(|(_, _, g)| *g);
-        let groups_at_bottom = first_group.is_some_and(|i| entries[i..].iter().all(|(_, _, g)| *g));
+        let groups_at_bottom = first_group.is_some_and(|i| entries[i..].iter().all(|(key, _, g)| *g || key == "devices"));
         let row_h = if touch { 36.0 } else { 28.0 };
         let scroll_src = if touch {
             egui::scroll_area::ScrollSource::ALL
@@ -1874,9 +1900,11 @@ impl Editor {
         if resp.clicked() {
             todo.push(Do::Toggle(key.to_string()));
         }
-        resp.context_menu(|ui| {
-            self.section_context_menu(ui, key, can_up, can_down, todo);
-        });
+        if !touch {
+            resp.context_menu(|ui| {
+                self.section_context_menu(ui, key, can_up, can_down, todo);
+            });
+        }
         ui.add_space(6.0);
         open
     }
@@ -1892,6 +1920,62 @@ impl Editor {
     pub(super) fn matches(&self, text: &str) -> bool {
         let q = self.start.search.trim().to_lowercase();
         q.is_empty() || text.to_lowercase().contains(&q)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn devices_section(
+        &mut self, ui: &mut egui::Ui, mobile_compact: Option<bool>, can_up: bool, can_down: bool, todo: &mut Vec<Do>,
+    ) {
+        let touch = mobile_compact.is_some();
+        let expanded = !self.start.layout.is_collapsed("devices");
+        self.device_play.resume_search(ui.ctx(), &self.game);
+        let devices = self.device_play.device_cards();
+        if !touch && devices.is_empty() {
+            return;
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), if touch { 42.0 } else { 36.0 }),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if expanded {
+                    self.device_play.device_action(ui, &self.game, touch);
+                }
+                let device_count = if expanded {
+                    devices.len()
+                } else {
+                    self.device_play.cached_device_count()
+                };
+                let count = (device_count > 0).then(|| device_count.to_string());
+                ui.vertical(|ui| {
+                    self.fold_header(ui, "devices", "Devices", count, touch, can_up, can_down, todo);
+                });
+            },
+        );
+        if !expanded {
+            return;
+        }
+        self.device_play.device_status(ui, &self.game, devices.is_empty(), touch, touch);
+        if !devices.is_empty() {
+            if let Some(compact) = mobile_compact {
+                mobile::device_grid(ui, compact, &devices, &mut self.device_play);
+            } else {
+                grid(ui, devices.len(), |ui, i, cs| {
+                    let device = &devices[i];
+                    let pointer = ui.ctx().pointer_hover_pos();
+                    let response = card(ui, cs, &device.title, &device.subtitle, |p, rect| {
+                        if device.paired() {
+                            let full = device.texture.is_some_and(|(_, size)| size.x > size.y);
+                            custom_thumb(p, rect, device.texture.map(|(id, _)| id), full, &device.subtitle);
+                            device.paint_paired_overlay(p, rect, pointer.is_some_and(|pt| rect.contains(pt)));
+                        } else {
+                            device.paint_nearby_thumb(p, rect, 6);
+                        }
+                    });
+                    device.interact(response, &mut self.device_play);
+                });
+            }
+        }
+        ui.add_space(8.0);
     }
 
     fn start_home(&mut self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
@@ -2047,6 +2131,12 @@ impl Editor {
                     {
                         self.start_files(ui, &files, todo);
                         ui.add_space(8.0);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                StartSection::Devices => {
+                    if !searching {
+                        self.devices_section(ui, None, can_up, can_down, todo);
                     }
                 }
                 StartSection::Experience { key, title, src, empty } => {
@@ -2809,6 +2899,8 @@ enum StartSection {
     Templates,
     Recent,
     Files,
+    #[cfg(not(target_arch = "wasm32"))]
+    Devices,
     Experience {
         key: String,
         title: String,
@@ -2823,6 +2915,8 @@ impl StartSection {
             StartSection::Templates => "templates",
             StartSection::Recent => "recent",
             StartSection::Files => "files",
+            #[cfg(not(target_arch = "wasm32"))]
+            StartSection::Devices => "devices",
             StartSection::Experience { key, .. } => key,
         }
     }
@@ -2832,6 +2926,8 @@ impl StartSection {
             StartSection::Templates => "Templates",
             StartSection::Recent => "Recent",
             StartSection::Files => "Recent Files",
+            #[cfg(not(target_arch = "wasm32"))]
+            StartSection::Devices => "Devices",
             StartSection::Experience { title, .. } => title,
         }
     }
@@ -2841,6 +2937,8 @@ impl StartSection {
             StartSection::Templates => "Open a Template",
             StartSection::Recent => "Recent",
             StartSection::Files => "Recent Files",
+            #[cfg(not(target_arch = "wasm32"))]
+            StartSection::Devices => "Devices",
             StartSection::Experience { title, .. } => title,
         }
     }

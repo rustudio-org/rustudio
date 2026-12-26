@@ -144,8 +144,8 @@ pub struct IconCache {
     rx: Receiver<(String, IconResult)>,
     thumbnails: Vec<(String, u64, String)>,
     thumbnail_deadline: Option<rustudio_core::time::Instant>,
-    /// Ids whose failure Output already got, and with which message.
-    kind: HashMap<String, bool>,
+    /// Ids whose failure Output already got, and with which message (`None` = silent, e.g. ExplorerIconContent).
+    kind: HashMap<String, Option<bool>>,
     repaint_ctx: Option<egui::Context>,
 }
 
@@ -167,11 +167,21 @@ impl IconCache {
     /// Starts loading `id` (once). `button`: the Output message on failure
     /// is a toolbar button's (else a PluginAction's / PluginMenu's).
     pub fn request(&mut self, id: &str, button: bool) {
+        self.request_inner(id, Some(button));
+    }
+
+    /// Starts loading `id` (once) without emitting an Output warning on failure
+    /// (used for `Instance.ExplorerIconContent` custom icons in Explorer).
+    pub fn request_silent(&mut self, id: &str) {
+        self.request_inner(id, None);
+    }
+
+    fn request_inner(&mut self, id: &str, kind: Option<bool>) {
         let id = id.trim();
         if id.is_empty() || self.map.contains_key(id) {
             return;
         }
-        self.kind.insert(id.to_string(), button);
+        self.kind.insert(id.to_string(), kind);
         self.map.insert(id.to_string(), Icon::Loading);
         let tx = self.tx.clone();
         let owned = id.to_string();
@@ -218,10 +228,10 @@ impl IconCache {
                     #[cfg(not(target_arch = "wasm32"))]
                     let skipped_mobile_svg = false;
                     if !skipped_mobile_svg {
-                        if self.kind.get(&id).copied().unwrap_or(true) {
-                            out.push(format!("Unable to load plugin icon: {id}"));
-                        } else {
-                            out.push(format!("Unable to load icon {id}. Image may have an invalid or unknown format."));
+                        match self.kind.get(&id).copied().flatten() {
+                            Some(true) => out.push(format!("Unable to load plugin icon: {id}")),
+                            Some(false) => out.push(format!("Unable to load icon {id}. Image may have an invalid or unknown format.")),
+                            None => {}
                         }
                     }
                 }
@@ -833,6 +843,21 @@ impl Editor {
             return false;
         }
         self.plugin_bar.icons.request(icon, true);
+        if let Some(Ok(tex)) = self.plugin_bar.icons.texture(ctx, icon) {
+            p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
+            return true;
+        }
+        false
+    }
+
+    /// Draws an instance's custom `ExplorerIconContent` asset into `rect` if
+    /// decoded, loading it asynchronously without emitting plugin-icon errors.
+    pub fn paint_explorer_custom_icon(&mut self, ctx: &egui::Context, p: &egui::Painter, rect: Rect, icon: &str, tint: Color32) -> bool {
+        let icon = icon.trim();
+        if icon.is_empty() {
+            return false;
+        }
+        self.plugin_bar.icons.request_silent(icon);
         if let Some(Ok(tex)) = self.plugin_bar.icons.texture(ctx, icon) {
             p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
             return true;

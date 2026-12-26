@@ -792,6 +792,17 @@ impl MeshFidelity {
     }
 }
 
+/// Whether a material variant pack can currently bind a texture/parameter slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariantBind {
+    /// Already uploaded or room is available to bind now.
+    Ready,
+    /// Temporarily deferred while waiting for OOM allocation cooldown.
+    RetryLater,
+    /// Permanently exhausted (`param_layers` full); fall back to ColorMap decals.
+    Exhausted,
+}
+
 /// How a texture combines with the part (shader `extra.w`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TexMode {
@@ -2017,6 +2028,23 @@ mod gpu_tests {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut r = Renderer::with_caps(&device, &queue, &caps);
 
+        // The initial 1x1 stub cannot actually hold a material. Fall back
+        // immediately and wake waiting variants once growth can be retried.
+        r.material_oom_cooldown = 2;
+        let generation = crate::matpack::generation();
+        for _ in 0..130 {
+            assert_eq!(r.can_bind_variant(17), VariantBind::RetryLater);
+        }
+        r.tick_material_cooldown();
+        assert_eq!(r.can_bind_variant(17), VariantBind::RetryLater);
+        r.tick_material_cooldown();
+        assert_eq!(r.can_bind_variant(17), VariantBind::Ready);
+        assert_ne!(generation, crate::matpack::generation());
+        let slots = r.materials.param_layers;
+        r.materials.param_layers = 0;
+        assert_eq!(r.can_bind_variant(17), VariantBind::Exhausted);
+        r.materials.param_layers = slots;
+
         // Start with a valid 4x4 skybox.
         let mipped_face_len: usize = (0..mip_levels(4, 4))
             .map(|l| ((4 >> l).max(1) as usize).pow(2) * 4)
@@ -2198,6 +2226,20 @@ mod sky_env_tests {
         assert!(slice_cube_mips(size, &full, mip_levels(size, size)).is_none());
         assert!(slice_cube_mips(size, &full[..full.len() - 1], 1).is_none());
         assert!(slice_cube_mips(0, &full, 0).is_none());
+    }
+
+    #[test]
+    fn ultra_low_ram_ios_material_and_mesh_slab_budgets_compact_cleanly() {
+        // 2 GB iOS devices compact 512px material arrays down to 256px (4x less VRAM)
+        // and use 4+2 MiB mesh slabs (2x less VRAM than standard mobile 8+4 MiB).
+        assert_eq!(material_target_size_for(512, true, false), 256);
+        assert_eq!(material_target_size_for(512, false, false), 512);
+        assert_eq!(material_target_size_for(512, false, true), 256);
+        assert_eq!(material_target_size_for(1024, false, false), 1024);
+        assert_eq!(material_target_size_for(1024, false, true), 512);
+        assert_eq!(mesh_slab_bytes_for(8 << 20, 4 << 20, true), (4 << 20, 2 << 20));
+        assert_eq!(mesh_slab_bytes_for(8 << 20, 4 << 20, false), (8 << 20, 4 << 20));
+        assert_eq!(mesh_slab_bytes_for(32 << 20, 16 << 20, false), (32 << 20, 16 << 20));
     }
 
     #[test]
@@ -2903,6 +2945,147 @@ mod cull_tests {
         }
     }
 
+    /// UVs past a Decal's image hold its edge at low and full quality, however
+    /// far they run per pixel, and never pick up the opposite edge.
+    #[test]
+    fn decal_past_its_image_holds_the_edge() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 128usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        // Red on the left half, blue on the right.
+        let n = 256u32;
+        let rgba: Vec<u8> = (0..n * n).flat_map(|i| if i % n < n / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+        let tex = r.add_texture(&rs.device, &rs.queue, n, n, &rgba);
+        let quad = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+        for (name, v_scale) in [("past in u", 1.0f32), ("past in u and v", 8.0)] {
+            let mesh = r.add_mesh(
+                &rs.device,
+                &quad.map(|(x, y)| Vec3::new(x, y, 0.5)),
+                &[Vec3::Z; 6],
+                &quad.map(|(x, y)| glam::Vec2::new(5.5 + 8.0 * x, (0.5 - y) * v_scale)),
+            );
+            // (a solid host, so the low profile draws the decal with shade_decal_low)
+            let host = part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), Vec3::new(8.0, 8.0, 0.2));
+            let decal = PartDraw {
+                custom_mesh: Some(mesh),
+                texture: Some(tex),
+                tex_mode: TexMode::Decal,
+                color: [1.0; 3],
+                alpha: 1.0,
+                material: 0.0,
+                material_id: 256,
+                cast_shadow: false,
+                ..host
+            };
+            let item = Ref::new();
+            r.set_item(item, vec![host, decal]);
+            for quality in [Some(crate::quality::Profile::at(1)), None] {
+                let frame = Frame {
+                    globals: fl.globals,
+                    postfx: Default::default(),
+                    quality,
+                    cull_view_proj: cam.view_proj(rect),
+                    fov_y: cam.fov_deg.to_radians(),
+                    lights: &[],
+                    shadows: false,
+                    immediate_shadows: true,
+                    sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                    lines: &[],
+                    sky: false,
+                    water: Default::default(),
+                    clouds: None,
+                    probe: None,
+                    wireframe: false,
+                    adorn: &[],
+                };
+                r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+                r.finish_frame(&rs);
+                let img = r.read_frame(&rs).unwrap().2;
+                for x in [40usize, 52, 64, 76, 88] {
+                    let i = (64 * sz + x) * 4;
+                    let (red, blue) = (img[i], img[i + 2]);
+                    assert!(blue > 100 && red < blue / 4, "{name}, quality={quality:?}, x={x}: rgb={:?}", &img[i..i + 3]);
+                }
+            }
+            r.set_item(item, vec![]);
+        }
+    }
+
+    #[test]
+    fn soft_lighting_reflects_the_sky_without_prioritized_quality() {
+        use rbx_dom_weak::{types::Enum, InstanceBuilder, WeakDom};
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 64usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let irr = [Vec3::splat(0.5); 6];
+        let item = Ref::new();
+        // The middle pixel of a block's front face, with reflections fading
+        // out at `reach` studs and shading at `detail` (perf.x).
+        let mut shot = |prioritize: bool, scale: f32, color: f32, reach: f32, detail: f32| -> [u8; 3] {
+            let doc = rustudio_core::doc::Document::from_template_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+                    InstanceBuilder::new("Lighting")
+                        .with_name("Lighting")
+                        .with_property("LightingStyle", Enum::from_u32(1))
+                        .with_property("PrioritizeLightingQuality", prioritize)
+                        .with_property("GlobalShadows", false)
+                        .with_property("EnvironmentDiffuseScale", 1.0f32)
+                        .with_property("EnvironmentSpecularScale", scale),
+                )),
+                String::new(),
+            );
+            let mut fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+            fl.globals.env_spec[0] = 1.0 / reach;
+            fl.globals.perf[0] = detail;
+            let host = part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), Vec3::new(8.0, 8.0, 0.2));
+            r.set_item(item, vec![PartDraw { color: [color; 3], ..host }]);
+            let frame = Frame {
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+            r.finish_frame(&rs);
+            let img = r.read_frame(&rs).unwrap().2;
+            let i = (sz / 2 * sz + sz / 2) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let sum = |c: [u8; 3]| c.iter().map(|v| i32::from(*v)).sum::<i32>();
+        // A black part shows only what it reflects, plus a faint sun highlight.
+        let (off, on) = (shot(false, 1.0, 0.0, 1200.0, 2.0), shot(true, 1.0, 0.0, 1200.0, 2.0));
+        assert!(sum(off) > 30, "no reflection without PrioritizeLightingQuality: {off:?}");
+        assert!((sum(off) - sum(on)).abs() <= 3, "PrioritizeLightingQuality changed the reflection: {off:?} {on:?}");
+        let (none, half) = (shot(false, 0.0, 0.0, 1200.0, 2.0), shot(false, 0.5, 0.0, 1200.0, 2.0));
+        assert!(sum(none) < 10, "reflection at EnvironmentSpecularScale 0: {none:?}");
+        assert!(sum(none) < sum(half) && sum(half) < sum(off), "EnvironmentSpecularScale 0.5 isn't in between: {half:?}");
+        let past = shot(false, 1.0, 0.0, 5.0, 2.0);
+        assert!(sum(past) < 10, "reflection past where it fades out: {past:?}");
+        // Medium detail has no reflections but still gets the sky's diffuse light.
+        let (off, on) = (shot(false, 1.0, 0.5, 1200.0, 1.0), shot(true, 1.0, 0.5, 1200.0, 1.0));
+        assert!((sum(off) - sum(on)).abs() <= 3, "sky light at medium detail: {off:?} {on:?}");
+        r.set_item(item, vec![]);
+    }
+
     #[test]
     fn depth_tested_adornments_respect_transparent_decals_and_glass() {
         use crate::adorn::{AdornDraw, AdornShading, AdornShape};
@@ -3551,6 +3734,11 @@ mod cull_tests {
             assert!(
                 shadowed_px > 200,
                 "divisor={divisor}: expected visible sun shadow on floor, got shadowed_px={shadowed_px}"
+            );
+
+            assert!(
+                shadowed_px < base.len() / 4 / 2,
+                "divisor={divisor}: the caster should leave most of the floor sunlit, got {shadowed_px} shadowed pixels"
             );
 
             let probes = [
@@ -5743,6 +5931,25 @@ const SLAB_VERTEX_BYTES: u64 = 4 << 20;
 #[cfg(target_arch = "wasm32")]
 const SLAB_INDEX_BYTES: u64 = 2 << 20;
 
+/// Per-slab `(vertex_bytes, index_bytes)` for `MeshPool`.
+/// 2 GB ultra-low-RAM iOS devices use compact 4+2 MiB slabs (matching wasm32)
+/// instead of 8+4 MiB so small places like Baseplate don't pin 12 MiB up front.
+fn mesh_slab_bytes_for(base_vertex: u64, base_index: u64, ultra_low_ram_ios: bool) -> (u64, u64) {
+    if ultra_low_ram_ios {
+        (base_vertex.min(4 << 20), base_index.min(2 << 20))
+    } else {
+        (base_vertex, base_index)
+    }
+}
+
+fn mesh_slab_bytes() -> (u64, u64) {
+    mesh_slab_bytes_for(
+        SLAB_VERTEX_BYTES,
+        SLAB_INDEX_BYTES,
+        rustudio_core::platform::ios_is_ultra_low_ram(),
+    )
+}
+
 impl Slab {
     fn take(&self, which: usize, len: u64) -> Option<u64> {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
@@ -5835,7 +6042,8 @@ impl MeshPool {
     /// Room for `vlen` vertex bytes and `ilen` index bytes in one slab (a
     /// new slab when none has it); None when they exceed a slab.
     fn place(&mut self, device: &wgpu::Device, vlen: u64, ilen: u64) -> Option<SlabRange> {
-        if !self.enabled || vlen == 0 || vlen > SLAB_VERTEX_BYTES || ilen > SLAB_INDEX_BYTES {
+        let (slab_v_bytes, slab_i_bytes) = mesh_slab_bytes();
+        if !self.enabled || vlen == 0 || vlen > slab_v_bytes || ilen > slab_i_bytes {
             return None;
         }
         for slab in &self.slabs {
@@ -5856,13 +6064,13 @@ impl MeshPool {
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh slab vertices"),
-            size: SLAB_VERTEX_BYTES,
+            size: slab_v_bytes,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
         let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh slab indices"),
-            size: SLAB_INDEX_BYTES,
+            size: slab_i_bytes,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
@@ -5883,7 +6091,7 @@ impl MeshPool {
             vbuf,
             ibuf,
             id,
-            free: std::sync::Mutex::new([vec![(0, SLAB_VERTEX_BYTES)], vec![(0, SLAB_INDEX_BYTES)]]),
+            free: std::sync::Mutex::new([vec![(0, slab_v_bytes)], vec![(0, slab_i_bytes)]]),
         });
         self.slabs.push(slab.clone());
         let v = slab.take(0, vlen)?;
@@ -6590,14 +6798,21 @@ impl Target {
             half_float("ssao b", ao_format),
         ];
         let ssao_bg = |label: &str, input: &wgpu::TextureView, scene: &wgpu::TextureView| {
+            let mut entries = vec![
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.depth) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
+            ];
+            if let Some(ref depth_sampler) = viewport.ssao_depth_sampler {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(depth_sampler),
+                });
+            }
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &viewport.ssao_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.depth) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
-                ],
+                entries: &entries,
             })
         };
         let bgs = [
@@ -6686,6 +6901,7 @@ struct ViewportPipelines {
     decal_low: Option<[std::sync::OnceLock<wgpu::RenderPipeline>; 2]>,
     lines: wgpu::RenderPipeline,
     ssao_layout: wgpu::BindGroupLayout,
+    ssao_depth_sampler: Option<wgpu::Sampler>,
     ssao_down: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_main: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_blur_x: std::sync::OnceLock<wgpu::RenderPipeline>,
@@ -6903,40 +7119,46 @@ impl ViewportPipelines {
                 immediate_size: 0,
             })
         };
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let mut ssao_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: samples > 1,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ];
+        let ssao_depth_sampler = gl.then(|| {
+            ssao_entries.push(crate::gpu_caps::depth_sampler_layout_entry(3));
+            crate::gpu_caps::depth_nearest_sampler(device)
+        });
         let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &ssao_entries,
         });
         let ssao_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ssao"),
@@ -7055,6 +7277,7 @@ impl ViewportPipelines {
             decal_low: (samples == 1).then(|| std::array::from_fn(|_| std::sync::OnceLock::new())),
             lines,
             ssao_layout,
+            ssao_depth_sampler,
             ssao_down: std::sync::OnceLock::new(),
             ssao_main: std::sync::OnceLock::new(),
             ssao_blur_x: std::sync::OnceLock::new(),
@@ -8166,8 +8389,8 @@ pub struct Renderer {
     sun_cache: SunCache,
     /// Local light shadow maps (Studio's Future path) and their pass.
     lshadow: LightShadows,
-    lshadow_pipe: wgpu::RenderPipeline,
-    lshadow_cutout_pipe: wgpu::RenderPipeline,
+    lshadow_pipe: Option<wgpu::RenderPipeline>,
+    lshadow_cutout_pipe: Option<wgpu::RenderPipeline>,
     /// The reduced binding set (gpu_caps::GpuCaps::reduced_bindings).
     reduced: bool,
     /// Ultra-tight binding set (gpu_caps::GpuCaps::tight_bindings, <= 13 fragment texture units).
@@ -8783,7 +9006,11 @@ impl Renderer {
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            shadow_side = shadow_side.min(1024);
+            shadow_side = shadow_side.min(if rustudio_core::platform::ios_is_ultra_low_ram() {
+                512
+            } else {
+                1024
+            });
         }
         let (shadow_tex, shadow_side) = loop {
             let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -9089,90 +9316,98 @@ impl Renderer {
         // Local light shadow faces: 16-bit linear depth (`lin ∈ [0, 1]`) +
         // scratch depth, blended by minimum so moving casters draw cleanly over
         // copied static linear depth with no full-atlas depth buffer (lshadow.rs).
-        let lshadow_blend = Some(wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min },
-            alpha: wgpu::BlendComponent::REPLACE,
-        });
-        let lshadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("light shadow"),
-            bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout)],
-            immediate_size: 0,
-        });
-        let lshadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("light shadow"),
-            layout: Some(&lshadow_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_light_shadow"),
-                compilation_options: Default::default(),
-                buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: T::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(C::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_light_shadow"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: LSHADOW_LIN_FORMAT,
-                    blend: lshadow_blend,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
-        let lshadow_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("light shadow cutout"),
-            bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout), Some(&tex_layout)],
-            immediate_size: 0,
-        });
-        let lshadow_cutout_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("light shadow cutout"),
-            layout: Some(&lshadow_cutout_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_light_shadow_cutout"),
-                compilation_options: Default::default(),
-                buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: T::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(C::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_light_shadow_cutout"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: LSHADOW_LIN_FORMAT,
-                    blend: lshadow_blend,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
+        // Skip compiling both pipelines when `lshadow` is disabled (reduced
+        // bindings, low-RAM mobile, mobile web) to avoid dead shader compilation
+        // and driver memory overhead on older Metal/GLES GPUs.
+        let (lshadow_pipe, lshadow_cutout_pipe) = if lshadow.disabled {
+            (None, None)
+        } else {
+            let lshadow_blend = Some(wgpu::BlendState {
+                color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min },
+                alpha: wgpu::BlendComponent::REPLACE,
+            });
+            let lshadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light shadow"),
+                bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("light shadow"),
+                layout: Some(&lshadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_light_shadow"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: T::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(C::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_light_shadow"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: LSHADOW_LIN_FORMAT,
+                        blend: lshadow_blend,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            });
+            let lshadow_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light shadow cutout"),
+                bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout), Some(&tex_layout)],
+                immediate_size: 0,
+            });
+            let cutout_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("light shadow cutout"),
+                layout: Some(&lshadow_cutout_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_light_shadow_cutout"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: T::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(C::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_light_shadow_cutout"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: LSHADOW_LIN_FORMAT,
+                        blend: lshadow_blend,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            });
+            (Some(pipe), Some(cutout_pipe))
+        };
         // A cascade of the sun's shadow: depth only, both sides (thin
         // parts). No depth bias: the EVSM test's minimum variance is the bias.
         // Use hardware per-fragment depth clamping when available so giant
@@ -10096,9 +10331,36 @@ impl Renderer {
              -> (wgpu::Texture, usize) {
                 let full_levels = mip_levels(w0, h0);
                 let level0_bytes = (w0 as usize).saturating_mul(h0 as usize).saturating_mul(4);
-                if data.len() == level0_bytes {
-                    // Single level-0 image: upload level 0 and generate mips on GPU.
-                    let (w, h, cow) = downscale_rgba_once(w0, h0, data, max_dim);
+                let full_size = mip_chain_bytes_rgba(w0, h0, full_levels);
+                if data.len() == full_size && full_levels > 1 {
+                    // Pre-authored mip chain (e.g. Studio ACR SurfaceAppearance KTX2).
+                    let (w, h, levels, slice) = downscale_mip_chain(w0, h0, full_levels, data, max_dim);
+                    let tex = device.create_texture_with_data(
+                        queue,
+                        &wgpu::TextureDescriptor {
+                            label: Some(label),
+                            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                            mip_level_count: levels,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        },
+                        wgpu::util::TextureDataOrder::LayerMajor,
+                        slice,
+                    );
+                    (tex, slice.len())
+                } else {
+                    // Single level-0 image (or partial mip chain trimmed to level 0):
+                    // upload level 0 and generate mips on GPU so partial chains never
+                    // trip a wgpu validation error and fall back to solid white.
+                    let base = if data.len() >= level0_bytes {
+                        &data[..level0_bytes]
+                    } else {
+                        data
+                    };
+                    let (w, h, cow) = downscale_rgba_once(w0, h0, base, max_dim);
                     let levels = mip_levels(w, h);
                     let usage = if levels > 1 {
                         wgpu::TextureUsages::TEXTURE_BINDING
@@ -10142,27 +10404,6 @@ impl Renderer {
                     }
                     let bytes = mip_chain_bytes_rgba(w, h, levels);
                     (tex, bytes)
-                } else {
-                    // Pre-authored mip chain (e.g. Studio ACR SurfaceAppearance KTX2) or fallback.
-                    let full_size = mip_chain_bytes_rgba(w0, h0, full_levels);
-                    let levels = if data.len() == full_size { full_levels } else { 1 };
-                    let (w, h, levels, slice) = downscale_mip_chain(w0, h0, levels, data, max_dim);
-                    let tex = device.create_texture_with_data(
-                        queue,
-                        &wgpu::TextureDescriptor {
-                            label: Some(label),
-                            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                            mip_level_count: levels,
-                            sample_count: 1,
-                            dimension: wgpu::TextureDimension::D2,
-                            format,
-                            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                            view_formats: &[],
-                        },
-                        wgpu::util::TextureDataOrder::LayerMajor,
-                        slice,
-                    );
-                    (tex, slice.len())
                 }
             };
 
@@ -11597,15 +11838,23 @@ impl Renderer {
             .sum();
         let mut standalone_bytes: u64 = 0;
         let mut remap_bytes: usize = 0;
+        let mut seen_solo = rustc_hash::FxHashSet::default();
+        let mut seen_remap = rustc_hash::FxHashSet::default();
         for m in &self.meshes {
-            if m._pool_range.is_none() {
+            if m._pool_range.is_none() && seen_solo.insert(m.bind_key) {
                 standalone_bytes += m.vbuf.size();
-                if let Some(ib) = &m.ibuf {
-                    standalone_bytes += ib.size();
+                // Skinned meshes share `ibuf` via SkinGpu::Source; only count
+                // unshared standalone index buffers here.
+                if !m.storage {
+                    if let Some(ib) = &m.ibuf {
+                        standalone_bytes += ib.size();
+                    }
                 }
             }
             if let Some(r) = &m.remap {
-                remap_bytes += r.len() * std::mem::size_of::<u32>();
+                if seen_remap.insert(std::sync::Arc::as_ptr(r) as *const u32 as usize) {
+                    remap_bytes += r.len() * std::mem::size_of::<u32>();
+                }
             }
         }
         let terrain_solid_bytes = self.terrain_solid_pool.total_bytes();
@@ -11832,6 +12081,42 @@ impl Renderer {
         queue.write_buffer(&self.terrain_params_buf, 0, bytemuck::cast_slice(&params[..n]));
     }
 
+    /// A variant needs both a texture layer and a shader parameter slot. Use
+    /// the ColorMap fallback when there is no room for another complete layer,
+    /// distinguishing temporary OOM cooldown from permanent `param_layers`
+    /// exhaustion so permanently exhausted variants aren't re-queued forever.
+    pub fn can_bind_variant(&self, pack: u64) -> VariantBind {
+        if let Some(&layer) = self.materials.layers.get(&pack) {
+            return if (layer as usize) < self.materials.param_layers {
+                VariantBind::Ready
+            } else {
+                VariantBind::Exhausted
+            };
+        }
+        let next = self.materials.cpu.len();
+        if next >= self.materials.param_layers {
+            return VariantBind::Exhausted;
+        }
+        if self.material_oom_cooldown == 0
+            || (self.materials.size > 1 && next < self.materials.capacity as usize)
+        {
+            VariantBind::Ready
+        } else {
+            VariantBind::RetryLater
+        }
+    }
+
+    /// Count rendered frames, not requests. A scene with many variants must
+    /// not burn through the cooldown in one frame, or stall while on decals.
+    fn tick_material_cooldown(&mut self) {
+        if self.material_oom_cooldown > 0 {
+            self.material_oom_cooldown -= 1;
+            if self.material_oom_cooldown == 0 {
+                crate::matpack::retry_deferred_layers();
+            }
+        }
+    }
+
     /// The texture array layer of a material pack, uploading it (and
     /// growing the arrays) the first time. -1 while its maps are not in
     /// memory (released after another renderer's upload): they are asked
@@ -11858,16 +12143,11 @@ impl Renderer {
         }
         let layer = self.materials.cpu.len() as u32;
         let low_vram = crate::gpu_caps::is_low_vram_global() || crate::gpu_health::oom_seen();
-        let mut target_size = if cfg!(any(target_os = "ios", target_os = "android")) {
-            // iOS already sets matpack::LAYER_SIZE = 512 so CPU decode and GPU arrays match 1:1.
-            crate::matpack::LAYER_SIZE
-        } else if low_vram {
-            (crate::matpack::LAYER_SIZE / 2)
-                .max(256)
-                .min(crate::matpack::LAYER_SIZE)
-        } else {
-            crate::matpack::LAYER_SIZE
-        };
+        let mut target_size = material_target_size_for(
+            crate::matpack::LAYER_SIZE,
+            rustudio_core::platform::ios_is_ultra_low_ram(),
+            low_vram,
+        );
         // Never upsample an already-populated array (GPU mip-shifted copy_layers
         // only preserves or compacts resolution), and keep compacted sizes once
         // VRAM pressure has been observed.
@@ -11877,7 +12157,6 @@ impl Renderer {
         let has_free_slot = layer < self.materials.capacity && self.materials.size > 1;
         let needs_grow = !has_free_slot || self.materials.size != target_size;
         let attempt_grow = if needs_grow && self.material_oom_cooldown > 0 {
-            self.material_oom_cooldown -= 1;
             if !has_free_slot {
                 return -1;
             }
@@ -12456,6 +12735,11 @@ impl Renderer {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
                 }
                 self.pipelines[slot] = Some(Arc::new(made));
+                // Compiling the viewport shader/pipelines on iOS (especially iOS 15 / A9)
+                // leaves large transient naga/Metal-compiler malloc pages behind; return
+                // freed pages to Darwin immediately before the user starts Play.
+                #[cfg(target_os = "ios")]
+                rustudio_core::heap::trim();
             }
         }
         self.pipelines[slot].as_deref().expect("just made")
@@ -12705,7 +12989,7 @@ impl Renderer {
             lightgrid_skylight,
             lightgrid_sun,
             env_diffuse_scale: g.sky_grad[0][3],
-            env_specular_scale: g.env_spec[0],
+            env_specular_scale: g.sky_grad[1][3],
             env_probe_blend: g.env_spec[3],
             fog_enabled: g.fog[2] > 0.5,
             atmosphere_density: g.atmos[3],
@@ -13651,6 +13935,7 @@ impl Renderer {
         self.finish_frame(rs);
         self.pool.flush();
         self.material_uploads = 0;
+        self.tick_material_cooldown();
         let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
         let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
         // (bench: the Automatic level averaged over the run, and the share of
@@ -14515,18 +14800,37 @@ impl Renderer {
             self.sun.upload(queue, &sun_cascades);
         }
 
-        // Upgrade water from flat fallback normals once background Studio assets
-        // (e.g. `studio-extra.pack.gz` on wasm32) finish loading.
-        if let (Some(vp), Some(tgt)) = (
-            self.pipelines[sample_slot(samples)].as_mut().and_then(Arc::get_mut),
-            self.target.as_mut(),
-        ) {
-            if vp.water.try_reload_normals(device, queue) {
-                tgt.water_bg = vp.water.bind(
-                    device,
-                    &tgt.scene_copy.create_view(&Default::default()),
-                    &tgt.depth,
-                );
+        // Lazily load the 25 animated water normal map frames (~8.7 MiB GPU +
+        // staging) only when the scene actually contains water, and also upgrade
+        // once background Studio assets finish loading (e.g. wasm32 packs).
+        let scene_has_water = water_seen
+            || !water_runs.is_empty()
+            || !self.terrain_water_chunks.is_empty()
+            || !self.terrain_lod_water.is_empty()
+            || !self.terrain_distant_water.is_empty();
+        if scene_has_water {
+            let slot = sample_slot(samples);
+            let mut reloaded = false;
+            if let Some(vp) = self.pipelines[slot].as_mut().and_then(Arc::get_mut) {
+                reloaded |= vp.water.try_reload_normals(device, queue);
+            }
+            if let Some(vp) = self.probe_pipelines[slot].as_mut() {
+                reloaded |= vp.water.try_reload_normals(device, queue);
+            }
+            if reloaded {
+                if let Some(tgt) = self.target.as_mut() {
+                    let water = self.pipelines[slot]
+                        .as_deref()
+                        .map(|vp| &vp.water)
+                        .or_else(|| self.probe_pipelines[slot].as_ref().map(|vp| &vp.water));
+                    if let Some(water) = water {
+                        tgt.water_bg = water.bind(
+                            device,
+                            &tgt.scene_copy.create_view(&Default::default()),
+                            &tgt.depth,
+                        );
+                    }
+                }
             }
         }
 
@@ -15455,7 +15759,11 @@ impl Renderer {
             let max_face = unit * 2;
             let chunk_cap = (LSHADOW_BLUR_GRID * LSHADOW_BLUR_GRID) as usize;
             let mut incomplete: Vec<(usize, u8)> = Vec::new();
-            if let Some(work) = self.lshadow.work.as_ref() {
+            if let (Some(work), Some(lshadow_pipe), Some(lshadow_cutout_pipe)) = (
+                self.lshadow.work.as_ref(),
+                self.lshadow_pipe.as_ref(),
+                self.lshadow_cutout_pipe.as_ref(),
+            ) {
                 // 1. Static caster cache (`R16Float` linear depth): rasterize dirty
                 // static faces into the compact 4×4 scratch grid, then copy into
                 // `statics_tex` so no full-atlas depth buffer or Rgba16F copy is needed.
@@ -15502,7 +15810,7 @@ impl Renderer {
                             let ty = (j as u32 / LSHADOW_BLUR_GRID) * max_face;
                             pass.set_viewport(tx as f32, ty as f32, face_px as f32, face_px as f32, 0.0, 1.0);
                             pass.set_scissor_rect(tx, ty, face_px, face_px);
-                            pass.set_pipeline(&self.lshadow_pipe);
+                            pass.set_pipeline(lshadow_pipe);
                             pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                             for b in near_opaque {
                                 if !box_visible(face_planes, b.lo, b.hi) {
@@ -15519,7 +15827,7 @@ impl Renderer {
                             if near_cutout.is_empty() {
                                 continue;
                             }
-                            pass.set_pipeline(&self.lshadow_cutout_pipe);
+                            pass.set_pipeline(lshadow_cutout_pipe);
                             pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                             let mut bound_t = usize::MAX;
                             for b in near_cutout {
@@ -15622,7 +15930,7 @@ impl Renderer {
                                             continue;
                                         }
                                         if !started {
-                                            pass.set_pipeline(if cutout { &self.lshadow_cutout_pipe } else { &self.lshadow_pipe });
+                                            pass.set_pipeline(if cutout { lshadow_cutout_pipe } else { lshadow_pipe });
                                             pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                                             started = true;
                                         }
@@ -15722,7 +16030,13 @@ impl Renderer {
         }
         let has_chunk_water = !scratch.visible_water_chunks.is_empty();
         let has_water = !frame.wireframe && (water_seen || !water_runs.is_empty() || has_chunk_water);
-        let refract_glass = !frame.wireframe && has_glass;
+        // On weak mobile TBDR GPUs (Mali/Adreno/Xclipse) at low quality levels
+        // (< 8), skip the scene-color/depth copy Glass refraction pass so Glass
+        // parts don't force a full-res tile flush to DRAM every frame.
+        let refract_glass = !frame.wireframe
+            && has_glass
+            && !(rustudio_core::rustudio_settings::weak_gpu()
+                && frame.quality.is_some_and(|p| p.level() < 8));
         let snapshot = has_water || (!frame.wireframe && (has_glass || has_neon));
         // GLES cannot sample a read-only depth attachment. Its existing
         // single-sample glass snapshot holds the same reversed Z as a float.
@@ -16794,8 +17108,13 @@ impl Renderer {
                 crate::gpu_timing::mark(&mut encoder, "gpu: split scene copy");
             }
             // The closest water or glass surface clips both later layers
-            // and effects. A single pane needs no depth prepass without FX.
-            if layered {
+            // and effects. Always seed `water_depth` from opaque `target.depth`
+            // whenever water draws (and the GPU supports Depth32Float copies) so
+            // hardware per-sample MSAA depth testing consistently rejects buried
+            // water behind terrain/parts regardless of whether transparent parts
+            // happen to be in the frustum.
+            let seed_water_depth = layered || (has_water && self.caps.use_depth_texture_copy());
+            if seed_water_depth {
                 if let Some(wd) = water_depth {
                     // Opaque depth stays immutable for reflection rays, SSAO,
                     // world GUI, and the next frame's static-depth reuse.
@@ -16826,7 +17145,7 @@ impl Renderer {
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: wd,
                         depth_ops: Some(wgpu::Operations {
-                            load: if layered { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) },
+                            load: if seed_water_depth { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) },
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
@@ -17491,7 +17810,10 @@ impl Renderer {
         if !storage {
             return self.add_corners_pooled(device, &verts);
         }
-        // (a skinning slot stays a list: the compute pass writes corners)
+        // (a skinning slot stays a list: the compute pass writes corners;
+        // storage meshes are always MeshParts/layered garments, never CSG, so
+        // default to back-face culling like Roblox `MeshPart.DoubleSided = false`
+        // so inverted-hull outline garments show only their rim)
         let mesh = match try_create_buffer_with_data(
             device,
             &self.pool.queue,
@@ -17499,7 +17821,7 @@ impl Renderer {
             bytemuck::cast_slice(&verts),
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
         ) {
-            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage, occluder: None },
+            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: Some(true), storage, occluder: None },
             Err(err) => {
                 egui_wgpu::prewarm::disable_after_oom();
                 crate::gpu_health::mark_oom("loaded mesh", &err);
@@ -17617,9 +17939,9 @@ impl Renderer {
 
     /// A skinned part's mesh slot deformed on the GPU (skin_gpu.rs): the
     /// slot `index` when it is one made for skinning with the same corner
-    /// count, else a new one holding the mesh at rest (uvs, colours); then
-    /// this frame's palette is queued for the compute pass. Returns the
-    /// index to draw with.
+    /// count, else a new one holding the mesh's unique rest vertices (sharing
+    /// the mesh's index buffer across all rigs); then this frame's palette is
+    /// queued for the compute pass. Returns the index to draw with.
     pub fn skin_mesh(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: Option<u32>,
         req: &crate::skin_gpu::Request,
@@ -17627,18 +17949,74 @@ impl Renderer {
         let base = req.base;
         let ok = index
             .and_then(|i| self.meshes.get(i as usize + BUILTIN_MESHES))
-            .is_some_and(|m| m.storage && m.count as usize == base.positions.len());
+            .is_some_and(|m| m.storage && m.corners() as usize == base.positions.len());
         let idx = match index {
             Some(i) if ok => i,
             _ => {
                 if let Some(i) = index {
                     self.free_skin_slot(i);
                 }
-                let i = self.add_mesh_with(device, &base.positions, &base.normals, &base.uvs, &base.colors, &[], true);
-                let b = base.positions.len() as u64 * std::mem::size_of::<Vertex>() as u64;
+                let src = self.skin.prepare_source(device, req.key, base);
+                let verts: Vec<Vertex> = src
+                    .unique_corners
+                    .iter()
+                    .map(|&ci| {
+                        let i = ci as usize;
+                        Vertex {
+                            pos: base.positions[i].to_array(),
+                            normal: base.normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
+                            projection: [0.0; 4],
+                            uv: base.uvs.get(i).copied().unwrap_or(glam::Vec2::ZERO).to_array(),
+                            color: base.colors.get(i).copied().unwrap_or(glam::Vec4::ZERO).to_array(),
+                        }
+                    })
+                    .collect();
+                let mesh = match try_create_buffer_with_data(
+                    device,
+                    &self.pool.queue,
+                    "loaded mesh",
+                    bytemuck::cast_slice(&verts),
+                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+                ) {
+                    Ok(vbuf) => Mesh {
+                        vbuf,
+                        base_vertex: 0,
+                        first_index: 0,
+                        bind_key: fresh_bind_key(),
+                        _pool_range: None,
+                        count: src.corners,
+                        lod_offsets: None,
+                        high_quality_lods: 1,
+                        fidelity: MeshFidelity::Precise,
+                        ibuf: src.ibuf.clone(),
+                        remap: src.remap.clone(),
+                        bounds: None,
+                        cull: Some(true),
+                        storage: true,
+                        occluder: None,
+                    },
+                    Err(err) => {
+                        egui_wgpu::prewarm::disable_after_oom();
+                        crate::gpu_health::mark_oom("loaded mesh", &err);
+                        self.meshes[0].clone()
+                    }
+                };
+                let b = verts.len() as u64 * std::mem::size_of::<Vertex>() as u64;
                 self.skin.bytes += b;
                 rustudio_core::bench::add("skin_upload_bytes", 0.0, b);
-                i
+                if let Some(reused) = self.free_skin_slots.pop() {
+                    let slot = reused as usize + BUILTIN_MESHES;
+                    if slot < self.meshes.len() {
+                        self.meshes[slot] = mesh;
+                        reused
+                    } else {
+                        self.meshes.push(mesh);
+                        (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
+                    }
+                } else {
+                    self.meshes.push(mesh);
+                    (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
+                }
             }
         };
         let m = &self.meshes[idx as usize + BUILTIN_MESHES];
@@ -17648,7 +18026,8 @@ impl Renderer {
 
     /// Releases a per-part skinned mesh slot when its part is destroyed or
     /// cleared: drops its `SkinGpu` compute job, explicitly destroys its
-    /// unpooled WebGPU vertex buffer on `wasm32`, and returns the slot index
+    /// unpooled vertex buffer on mobile/wasm32 (without touching the shared
+    /// index buffer owned by `SkinGpu::Source`), and returns the slot index
     /// to `free_skin_slots` for reuse.
     pub fn free_skin_slot(&mut self, slot: u32) {
         self.skin.drop_slot(slot);
@@ -17662,8 +18041,10 @@ impl Renderer {
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             {
                 old.vbuf.destroy();
-                if let Some(ib) = &old.ibuf {
-                    ib.destroy();
+                if !old.storage {
+                    if let Some(ib) = &old.ibuf {
+                        ib.destroy();
+                    }
                 }
             }
         }
@@ -18804,6 +19185,18 @@ fn effective_viewport_samples(
     }
 }
 
+/// Picks the target GPU texture-array face size for material packs.
+/// 2 GB ultra-low-RAM iOS devices (and GPUs under OOM/low-VRAM pressure)
+/// compact `layer_size` in half (min 256px — 4× less GPU RAM per layer)
+/// while 3 GB+ mobile keeps 512px and desktop keeps 1024px.
+fn material_target_size_for(layer_size: u32, ultra_low_ram_ios: bool, low_vram: bool) -> u32 {
+    if ultra_low_ram_ios || low_vram {
+        (layer_size / 2).max(256).min(layer_size)
+    } else {
+        layer_size
+    }
+}
+
 /// Ordered `(size, capacity)` attempts for growing `MaterialArrays` under
 /// memory pressure: tries the requested `(start_size, cap)` first, then
 /// tighter capacity, then halved power-of-two face sizes down to 128 px.
@@ -19643,6 +20036,64 @@ mod gles_shader_tests {
     }
 
     #[test]
+    fn gles_sun_blur_samples_depth_with_a_sampler() {
+        let src = crate::gpu_caps::gl_shader(&crate::sun_shadow::blur_shader(true));
+        for version in [300, 320] {
+            let glsl = compile_gles(&src, naga::ShaderStage::Fragment, "fs_h", version);
+            // A samplerless texelFetch leaves depth textures incomplete on GLES.
+            assert!(glsl.contains("textureLod(") && !glsl.contains("texelFetch("), "{glsl}");
+        }
+    }
+
+    #[test]
+    fn gles_all_depth_passes_sample_with_a_sampler() {
+        let postfx_src = crate::gpu_caps::gl_shader(
+            &format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"))
+                .replace("texture_depth_multisampled_2d", "texture_depth_2d"),
+        );
+        let ff_src = crate::gpu_caps::gl_shader(&crate::forcefield::shader_source(1));
+        for version in [300, 320] {
+            let ssbo = version >= 320;
+            let main_src = crate::gpu_caps::gl_shader(&single_sample_shader(
+                shader_source(true, true, ssbo, false)
+                    .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;"),
+            ));
+            let wg_src = crate::gpu_caps::gl_shader(&crate::world_gui::gles_shader_source_for_test(ssbo));
+            for (label, src, entry, allow_non_depth_fetch) in [
+                ("water", &main_src, "fs_water", true),
+                ("ssao_down", &main_src, "fs_ssao_down", false),
+                ("ssao_apply", &main_src, "fs_ssao_apply", true),
+                ("glass_depth", &main_src, "fs_glass_depth", false),
+                ("postfx_sunrays_depth", &postfx_src, "fs_sunrays_depth", false),
+                ("postfx_dof_cheap_prep", &postfx_src, "fs_dof_cheap_prep", false),
+                ("forcefield_shell", &ff_src, "fs_shell", false),
+                ("world_gui", &wg_src, "fs", false),
+                ("world_gui_particle", &wg_src, "fs_fx_particle", false),
+            ] {
+                let glsl = compile_gles(src, naga::ShaderStage::Fragment, entry, version);
+                assert!(
+                    glsl.contains("textureLod("),
+                    "{label}:{entry} (ES {version}) should sample depth via textureLod:\n{glsl}"
+                );
+                if !allow_non_depth_fetch {
+                    assert!(
+                        !glsl.contains("texelFetch("),
+                        "{label}:{entry} (ES {version}) still emitted samplerless texelFetch:\n{glsl}"
+                    );
+                } else {
+                    for line in glsl.lines() {
+                        assert!(
+                            !(line.contains("texelFetch(")
+                                && (line.contains("scene_depth") || line.contains("ssao_depth"))),
+                            "{label}:{entry} (ES {version}) still fetched depth without sampler: {line}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn free_list_coalesces_and_reuses_best_fit() {
         let mut fl = FreeList::new(100, 0);
         let a = fl.alloc_best_fit(20).unwrap();
@@ -20148,5 +20599,23 @@ mod separate_surface_maps_tests {
         assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Normal, Some("rbxtemp://rustudio/editable/img/1@2")));
         assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Roughness, Some("rbxtemp://rustudio/editable/img/2@1")));
         assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Metalness, Some("metal://1")));
+
+        // Storage meshes (skinned MeshParts / layered clothing) must default to
+        // back-face culling (DoubleSided = false) so inverted-hull outline shells
+        // render as outlines rather than covering the character's whole body.
+        let tri = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        let nrm = [Vec3::Z; 3];
+        let uv = [glam::Vec2::ZERO; 3];
+        let skin_idx = renderer.add_mesh_with(&device, &tri, &nrm, &uv, &[], &[], true);
+        assert!(renderer.culls_back(skin_idx as usize + BUILTIN_MESHES));
+        let dbl_idx = renderer.mesh_cull_slot(skin_idx, false, MeshFidelity::Precise);
+        assert_eq!(dbl_idx, skin_idx);
+        assert!(!renderer.culls_back(dbl_idx as usize + BUILTIN_MESHES));
+
+        // Partial/mismatched mip-chain length must fall back to level-0 + GPU
+        // mipgen instead of tripping a validation error and returning slot 0 (white).
+        let partial_mips = vec![40u8; 4 * 4 * 4 + 2 * 2 * 4]; // missing 1x1 tail
+        let tex_slot = renderer.add_texture_surface(&device, &queue, 4, 4, &partial_mips, None, None);
+        assert!(tex_slot > 0, "partial mip chain must still upload instead of falling back to white slot 0");
     }
 }

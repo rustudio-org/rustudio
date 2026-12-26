@@ -1003,9 +1003,7 @@ impl ClientCharSim {
                 .flatten()
                 .collect();
             p.humanoid_air_friction(model, &air_parts, false);
-            let forced = forced_req
-                .filter(|n| !states_off.contains(n))
-                .and_then(|n| State::from_name(&n));
+            let forced = forced_req.and_then(|n| State::from_name(&n));
             if health <= 0.0 && self.state != State::Dead {
                 Some((self.state, State::Dead))
             } else if let Some(st) = forced.filter(|&st| st != self.state) {

@@ -164,6 +164,9 @@ impl Editor {
 
     /// (enabled, checked) of a menu / ribbon action.
     pub fn action_state(&self, a: &str) -> (bool, Option<bool>) {
+        if crate::studio_ui::is_ai_action(a) && rustudio_core::rustudio_settings::hide_ai_features() {
+            return (false, None);
+        }
         let view = self.act_view();
         if !view.supports(a) {
             return (false, None);
@@ -171,6 +174,10 @@ impl Editor {
         let sel = !view.doc.selection.is_empty();
         let playing = self.game.play.is_some();
         let edit = !playing;
+        #[cfg(not(target_arch = "wasm32"))]
+        let device_play = self.device_play.running();
+        #[cfg(target_arch = "wasm32")]
+        let device_play = false;
         let open = |n: &str| Some(self.ui.panels_open.contains(n));
         match a {
             "new" | "open" | "open_roblox" | "open_folder" | "close_place" => (edit, None),
@@ -261,6 +268,9 @@ impl Editor {
             a if a.starts_with("addon_panel:") || a.starts_with("addon_cmd:") => (true, None),
             a if a.starts_with("ui_theme:") => (true, None),
             a if a.starts_with("studio_settings:") || a.starts_with("studio_settings_fill:") || a.starts_with("ribbon_tab:") => (true, None),
+            "undo" | "redo" if self.gui_gizmo.is_editing_text() => {
+                (self.gui_gizmo.inline_history_available(a == "redo").unwrap_or(false), None)
+            }
             "undo" => (
                 if self.has_active_edit_script() {
                     true
@@ -349,12 +359,8 @@ impl Editor {
             "material_manager" => self.capability_state("material_manager"),
             "clip_editor" => self.capability_state("clip_editor"),
             "bee_animate" => self.capability_state("bee_animate"),
-            "avatar_setup" => {
-                if self.builtin_tools.plugins_enabled {
-                    self.builtin_button_state("AvatarCompatibilityPreviewer", Some("AvatarPreviewer"), Some("previewAvatar"))
-                } else {
-                    (false, None)
-                }
+            "avatar_setup" | "accessory_editor" | "adaptive" | "ugc_validation" => {
+                (edit, Some(self.ugc.active(a)))
             }
             "style_editor" => self.capability_state("style_editor"),
             "nine_slice_editor" => self.capability_state("nine_slice_editor"),
@@ -433,34 +439,47 @@ impl Editor {
                 }
             }
             "test" | "test_here" | "run" | "server_clients" => (!playing, None),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            "test_phone" => (edit && !self.game.is_play_starting() && self.device_play.idle(), None),
             "break_never" => (false, Some(true)),
             "toggle_client_server" => (
-                self.game.play.as_ref().is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play),
+                !device_play
+                    && self
+                        .game
+                        .play
+                        .as_ref()
+                        .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play),
                 None,
             ),
             "add_clients" => (
-                self.game
-                    .play
-                    .as_ref()
-                    .is_some_and(|p| p.multi_client && p.client_count < 8),
+                !device_play
+                    && self
+                        .game
+                        .play
+                        .as_ref()
+                        .is_some_and(|p| p.multi_client && p.client_count < 8),
                 None,
             ),
             "client_viewport" => (
-                self.game
-                    .play
-                    .as_ref()
-                    .is_some_and(|p| p.multi_client && p.client_count > 0),
+                !device_play
+                    && self
+                        .game
+                        .play
+                        .as_ref()
+                        .is_some_and(|p| p.multi_client && p.client_count > 0),
                 None,
             ),
             "server_viewport" => (
-                self.game.play.as_ref().is_some_and(|p| p.multi_client),
+                !device_play && self.game.play.as_ref().is_some_and(|p| p.multi_client),
                 None,
             ),
             "exit_client" => (
-                self.game
-                    .play
-                    .as_ref()
-                    .is_some_and(|p| p.multi_client && p.client_count > 0),
+                !device_play
+                    && self
+                        .game
+                        .play
+                        .as_ref()
+                        .is_some_and(|p| p.multi_client && p.client_count > 0),
                 None,
             ),
             "stop" | "end_session" => (playing, None),
@@ -752,6 +771,7 @@ impl Editor {
             }
             "restart" => self.request(PendingAction::Restart),
             "exit" => self.request(PendingAction::Quit),
+            "undo" | "redo" if self.gui_gizmo.is_editing_text() => self.step_inline_history(ctx, a == "redo"),
             "undo" | "redo" | "cut" | "copy" | "paste" | "paste_into" | "duplicate" | "delete" | "group"
             | "ungroup" | "union" | "intersect" | "negate" | "separate" => {
                 if matches!(a, "undo" | "redo" | "cut" | "copy" | "paste") {
@@ -910,8 +930,10 @@ impl Editor {
                 }
                 self.trigger_capability("bee_animate");
             }
-            "avatar_setup" => {
-                self.trigger_builtin_plugin_button("AvatarCompatibilityPreviewer", Some("AvatarPreviewer"), Some("previewAvatar"));
+            "avatar_setup" | "accessory_editor" | "adaptive" | "ugc_validation" => {
+                if self.game.play.is_none() {
+                    self.ugc.toggle(a, &self.game.doc);
+                }
             }
             "style_editor" => {
                 self.trigger_capability("style_editor");
@@ -1113,6 +1135,8 @@ impl Editor {
             }
             "audio_preview" => self.run_action("audio_preview"),
             "test" => self.start_run(RunType::Test),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            "test_phone" => self.device_play.advertise(&self.game),
             "test_here" => self.start_run(RunType::TestHere),
             "run" => self.start_run(RunType::Run),
             "server_clients" => self.start_run(RunType::ServerClients),
@@ -1690,6 +1714,8 @@ impl Editor {
                 M::S => {
                     ui.separator();
                 }
+                M::I(_, _, a) if crate::studio_ui::is_ai_action(a)
+                    && rustudio_core::rustudio_settings::hide_ai_features() => continue,
                 M::I(_, _, "show_status_bar") if rustudio_core::rustudio_settings::touch_device() => continue,
                 M::I(label, sc, a) => {
                     let label = if *a == "group" && self.game.doc.should_group_as_frame(&self.game.doc.selection) {

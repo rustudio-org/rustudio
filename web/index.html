@@ -524,6 +524,33 @@
       window.addEventListener("keydown", retryOnGesture, { capture: true, passive: true });
     })();
 
+    // With one mouse button held, browsers report the others only as a
+    // `pointermove` with a changed `button`. eframe reads buttons from
+    // `pointerdown` and `pointerup`, so the canvas gets those. It only gets the
+    // buttons pressed on it, because the DOM Script Editor tracks its own drags.
+    (() => {
+      const BUTTON_BITS = [1, 4, 2, 8, 16]; // (in `buttons`, by `button`)
+      const opts = { capture: true, passive: true };
+      const getCanvas = () => document.getElementById("rustudio_canvas");
+      let held = 0; // the canvas's buttons, as in `buttons`
+      window.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse") held = e.target === getCanvas() ? e.buttons : 0;
+      }, opts);
+      window.addEventListener("pointerup", (e) => {
+        if (e.pointerType === "mouse") held = 0;
+      }, opts);
+      window.addEventListener("pointermove", (e) => {
+        const bit = BUTTON_BITS[e.button];
+        if (!bit || !held || e.pointerType !== "mouse") return;
+        const canvas = getCanvas();
+        const pressed = (e.buttons & bit) !== 0;
+        if (pressed ? e.target !== canvas : !(held & bit)) return;
+        const next = pressed ? held | bit : held & ~bit;
+        canvas?.dispatchEvent(new PointerEvent(pressed ? "pointerdown" : "pointerup", e));
+        held = next; // (the listeners above heard that event too)
+      }, opts);
+    })();
+
     // Web Audio API backend for Roblox Sound playback (OGG/MP3/WAV/FLAC decoded
     // natively by the browser off the main thread, with 3D spatial gain/pan,
     // looping/regions, pause/resume/seek, and SoundGroup mixing).

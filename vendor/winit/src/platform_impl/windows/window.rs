@@ -40,8 +40,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_HINSTANCE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, MENU_ITEM_STATE, MFS_DISABLED, MFS_ENABLED, MF_BYCOMMAND, NID_READY,
     PM_NOREMOVE, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDCLASSEXW,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN,
+    WM_SYSCOMMAND, WNDCLASSEXW,
 };
 
 use tracing::warn;
@@ -826,7 +827,7 @@ impl Window {
                             position.1,
                             size.0 as i32,
                             size.1 as i32,
-                            SWP_ASYNCWINDOWPOS | SWP_NOZORDER,
+                            SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_FRAMECHANGED,
                         );
                         InvalidateRgn(window, 0, false.into());
                     }
@@ -837,6 +838,19 @@ impl Window {
                         drop(window_state_lock);
                         unsafe {
                             SetWindowPlacement(window, &placement);
+                            SetWindowPos(
+                                window,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_FRAMECHANGED
+                                    | SWP_NOMOVE
+                                    | SWP_NOSIZE
+                                    | SWP_NOZORDER
+                                    | SWP_NOACTIVATE,
+                            );
                             InvalidateRgn(window, 0, false.into());
                         }
                     }

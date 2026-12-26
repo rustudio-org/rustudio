@@ -10029,7 +10029,7 @@ mod image_waiter_tests {
 
     #[test]
     fn touch_drags_draggable_slot_inside_scrolling_frame() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         gui.input_inset = Some(0.0);
         let sf = Ref::new();
@@ -10150,7 +10150,7 @@ mod image_waiter_tests {
 
     #[test]
     fn global_zindex_preserves_dom_order_for_equal_zindex_descendants() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         use rbx_dom_weak::{InstanceBuilder, types::{Enum, UDim, UDim2, Variant}};
         use rustudio_render::camera::Camera;
         let mut d = Document::new_place();
@@ -10488,7 +10488,7 @@ mod image_waiter_tests {
 
     #[test]
     fn input_touches_does_not_let_active_frame_above_button_steal_touch() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let quad = [
@@ -10553,21 +10553,9 @@ mod image_waiter_tests {
         );
     }
 
-    /// What the GUI shares, for one of these tests at a time and away from the
-    /// other tests' (one that opens the in-game menu takes the others' clicks).
-    fn own_share() -> impl Drop {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct Own(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] crate::gui::ShareChannel);
-        impl Drop for Own {
-            fn drop(&mut self) {}
-        }
-        Own(ONE.lock().unwrap_or_else(|e| e.into_inner()), crate::gui::share_channel(2))
-    }
-
-
     #[test]
     fn clear_hover_fires_mouse_leave_and_input_ended() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let row = Ref::new();
         gui.hovered.insert(row);
@@ -10612,7 +10600,7 @@ mod image_waiter_tests {
 
     #[test]
     fn input_touches_fires_mouse_enter_moved_leave_and_click_order() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 400.0));
         let btn_a = Ref::new();
@@ -10679,7 +10667,7 @@ mod image_waiter_tests {
 
     #[test]
     fn input_touches_multitouch_and_clear_pointer_hover_isolation() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 400.0));
         let btn = Ref::new();
@@ -11132,7 +11120,7 @@ mod image_waiter_tests {
 
     #[test]
     fn orphaned_touch_press_emits_input_ended_and_mouse_up() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut d = Document::new_place();
         let sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui"));
         let btn = d.insert(
@@ -11226,7 +11214,7 @@ mod image_waiter_tests {
 
     #[test]
     fn scrolling_frame_touch_drag_over_child_button_scrolls_cancels_click_and_coasts() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut d = Document::new_place();
         let sg = d.insert(
             d.dom.root_ref(),
@@ -11382,7 +11370,7 @@ mod image_waiter_tests {
 
     #[test]
     fn active_false_overlay_button_does_not_steal_scrolling_frame_touch() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut d = Document::new_place();
         let user_sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui").with_name("UserGui"));
         let sf = d.insert(user_sg, InstanceBuilder::new("ScrollingFrame").with_name("List"));
@@ -11484,7 +11472,7 @@ mod image_waiter_tests {
 
     #[test]
     fn core_menu_and_core_overlay_block_playergui_hover_clicks_and_scroll() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 480.0));
         let game_slider = Ref::new();
         let core_shield = Ref::new();
@@ -11549,7 +11537,7 @@ mod image_waiter_tests {
 
     #[test]
     fn core_menu_enter_activates_selected_core_object_without_selection_visible() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut doc = Document::empty();
         let root = doc.dom.root_ref();
         let gs = doc.insert(root, InstanceBuilder::new("GuiService"));
@@ -11576,7 +11564,7 @@ mod image_waiter_tests {
 
     #[test]
     fn enter_activates_selected_core_button_while_core_menu_open_without_selection_cursor() {
-        let _own = own_share();
+        let _own = crate::gui::own_share();
         let mut doc = Document::new_place();
         let root = doc.dom.root_ref();
         let gs = doc

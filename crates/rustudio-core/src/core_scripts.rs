@@ -744,7 +744,7 @@ mod tests {
 
     #[test]
     fn studio_patch_has_the_core_scripts() {
-        let Some(path) = patch_path() else { return }; // no Studio install on this machine
+        let Some(path) = patch_path() else { return crate::test_files::skip("a Roblox Studio install") };
         let patch = read(&path).unwrap();
         let mut d = Document::empty();
         let installed = install(&mut d, patch).unwrap();
@@ -808,7 +808,7 @@ mod tests {
 
     #[test]
     fn cached_install_reuses_decoded_patch() {
-        let Some(path) = patch_path() else { return };
+        let Some(path) = patch_path() else { return crate::test_files::skip("a Roblox Studio install") };
         let t0 = crate::time::Instant::now();
         let mut d1 = Document::empty();
         let (i1, hit1) = install_cached(&mut d1, &path).unwrap();

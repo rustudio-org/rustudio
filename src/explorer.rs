@@ -2182,7 +2182,7 @@ mod tests {
         assert_eq!(tint(&doc, blue, false), Some(Color32::from_rgb(84, 84, 231)));
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(rustudio_engine::ti::bundled_fonts());
+        ctx.set_fonts(rustudio_fonts::bundled_fonts());
         let mut output = ctx.run_ui(Default::default(), |ui| {
             for (r, x) in [(red, 20.0), (blue, 50.0)] {
                 let rect = Rect::from_min_size(egui::pos2(x, 20.0), Vec2::splat(16.0));

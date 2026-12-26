@@ -373,7 +373,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new()
         .name("layered clothing".into())
-        .spawn(move || {
+        .spawn(rustudio_core::loading::counted(move || {
             let st = match fit(&job) {
                 Ok(f) => State::Ready(Arc::new(f)),
                 Err(e) => State::Failed(e),
@@ -383,7 +383,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key, st);
             GENERATION.fetch_add(1, Ordering::Relaxed);
-        })
+        }))
         .ok();
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {

@@ -388,6 +388,14 @@ pub struct Schema {
 }
 
 impl Schema {
+    /// Whether the server replicates `class.name`. When it does, a record
+    /// without it holds the class default (see `doc::constructor_default`).
+    pub fn replicates(&self, class: &str, name: &str) -> bool {
+        self.classes.iter().any(|c| c.name == class && c.props.iter().any(|p| p.name == name))
+    }
+}
+
+impl Schema {
     /// Parse the decompressed 0x97 body.
     pub fn parse(d: &[u8]) -> Result<Schema, DecodeError> {
         let mut c = Cur::new(d);

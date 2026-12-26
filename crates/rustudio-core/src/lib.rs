@@ -28,16 +28,21 @@ pub fn deterministic() -> bool {
     rbx_dom_weak::deterministic()
 }
 
+#[cfg(test)]
+crate::isolate_tests!();
+
 pub mod beta;
 pub mod grass_stream;
 pub mod motion_trace;
 pub mod sim_clock;
 pub mod heap;
 pub mod load_trace;
+pub mod loading;
 pub mod log;
 pub mod studio_content;
 pub mod studio_vfs;
 pub mod paths;
+pub mod test_files;
 pub mod platform;
 pub mod thermal;
 #[cfg(target_os = "ios")]

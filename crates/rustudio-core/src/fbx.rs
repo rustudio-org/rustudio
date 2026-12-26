@@ -1730,6 +1730,7 @@ mod tests {
         let home = crate::paths::home();
         let root = home.join("code/active/games/roblox/T7Zombies");
         let Ok(spec) = std::fs::read_to_string(root.join("src/Shared/GunMeshes.luau")) else {
+            crate::test_files::skip("the gun packs");
             return;
         };
         let v3 = |s: &str| -> Vec3 {
@@ -1784,6 +1785,7 @@ mod tests {
         let path = crate::paths::home()
             .join("code/active/games/roblox/T7Zombies/tools/guns/out/gun_mesh/fbx/pack_argus.fbx");
         let Ok(bytes) = std::fs::read(&path) else {
+            crate::test_files::skip("the sample gun pack");
             return;
         };
         let nodes = import(&bytes).unwrap();

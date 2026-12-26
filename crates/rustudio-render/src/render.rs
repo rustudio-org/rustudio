@@ -630,8 +630,8 @@ impl LightShadows {
 
 /// Seconds since the first light shadow was planned (lshadow.rs fades).
 fn lshadow_clock() -> f64 {
-    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    T0.elapsed().as_secs_f64()
+    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(rustudio_core::sim_clock::now);
+    rustudio_core::sim_clock::since(*T0).as_secs_f64()
 }
 const SAMPLES: u32 = 4;
 const SHADOW_SIZE: u32 = rustudio_core::mech::SHADOW_MAP_TEXELS;
@@ -1016,11 +1016,44 @@ pub mod gpu_check {
 
     pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
-        // `render_thread::HELD` is process-global, so parallel tests using
-        // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
+    /// The app's pipeline prebuild, waited for (tests/pipelines.rs): panics
+    /// with wgpu's errors when a pipeline was refused, and when the thread
+    /// left some out.
+    pub fn prebuild_every_pipeline(adapter: &wgpu::Adapter) {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let info = adapter.get_info();
+        let (device, queue) = open_device(adapter, None);
+        // (error scopes are per thread, so they would miss that thread's errors)
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let caught = errors.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| caught.lock().unwrap().push(e.to_string())));
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(adapter, &device);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        if r.tight
+            || crate::gpu_caps::single_context_backend(&device)
+            || startup_samples(&caps) == 1
+            || std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_some()
+        {
+            eprintln!("SKIPPED prebuild_every_pipeline: prebuild disabled on {} ({:?})", info.name, info.backend);
+            return;
+        }
+        let thread = r
+            .prebuild_pipelines(&device, &queue)
+            .unwrap_or_else(|| panic!("{} ({:?}): no prebuild on this device", info.name, info.backend));
+        thread.join().expect("the prebuild thread panicked");
+        for samples in [startup_samples(&caps), 1] {
+            let pending = r.pipelines_pending[sample_slot(samples)].take().expect("a set for each sample count");
+            let made = pending.recv().expect("the prebuild thread sent no pipelines");
+            // (the last one warm_all makes)
+            assert!(made.linear_transparent_culled.get().is_some(), "{samples} sample(s): the prebuild stopped early");
+        }
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "{} ({:?}): {errors:#?}", info.name, info.backend);
+        eprintln!("every pipeline compiled on {} ({:?})", info.name, info.backend);
+    }
+
+    /// A device as the app opens it, or with `limits` of a lesser GPU.
+    fn open_device(adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) -> (wgpu::Device, wgpu::Queue) {
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
@@ -1029,8 +1062,18 @@ pub mod gpu_check {
                     | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
-        let (device, queue) = crate::gpu_caps::block_on(adapter.request_device(&desc))
-            .unwrap_or_else(|e| panic!("{} ({:?}) refused rustudio's limits: {e}", info.name, info.backend));
+        crate::gpu_caps::block_on(adapter.request_device(&desc)).unwrap_or_else(|e| {
+            let info = adapter.get_info();
+            panic!("{} ({:?}) refused rustudio's limits: {e}", info.name, info.backend)
+        })
+    }
+
+    pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
+        // `render_thread::HELD` is process-global, so parallel tests using
+        // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let info = adapter.get_info();
+        let (device, queue) = open_device(adapter, limits);
         let caps = crate::gpu_caps::GpuCaps::of_adapter(adapter, &device);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut r = Renderer::with_caps(&device, &queue, &caps);
@@ -2433,7 +2476,7 @@ mod cull_tests {
         .iter()
         .any(|id| !rustudio_core::assets::resolve(id, None).is_some_and(|p| p.is_file()))
         {
-            eprintln!("no Studio cloud textures, skipped");
+            rustudio_core::test_files::skip("Roblox Studio's cloud textures");
             return;
         }
         let Some((mut r, rs, block)) = setup() else { return };
@@ -9370,7 +9413,7 @@ impl Renderer {
             last_cam_pos: Vec3::ZERO,
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
-            material_epoch: Instant::now(),
+            material_epoch: rustudio_core::sim_clock::now(),
             post_due: false,
             post_encoder: None,
             shadow,
@@ -9542,96 +9585,106 @@ impl Renderer {
             reshade_view: None,
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
+        r
+    }
+
+    /// Compiles the viewport's pipelines on a thread of their own, so that
+    /// neither the first frames nor a scene's first glass or water wait for
+    /// them. The app calls this as soon as it has its renderer. Tests don't:
+    /// each would compile every pipeline and draw with a few
+    /// (tests/pipelines.rs compiles them all, once). None where the device
+    /// compiles only what it draws.
+    pub fn prebuild_pipelines(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<std::thread::JoinHandle<()>> {
         // On a backend that already starts at one sample (OpenGL) the prebuilt
         // set is the viewport's own: compiling it on a second thread holds the
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
         // ("Could not lock adapter context").
-        let start = startup_samples(&r.caps);
-        if !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-            && !crate::gpu_caps::single_context_backend(device)
-            && !r.tight
-            && !crate::gpu_health::oom_seen()
-            && start != 1
-            && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
+        let start = startup_samples(&self.caps);
+        if cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+            || crate::gpu_caps::single_context_backend(device)
+            || self.tight
+            || crate::gpu_health::oom_seen()
+            || start == 1
+            || std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_some()
         {
-            // Hand the base `Arc<ViewportPipelines>` sets to Main immediately
-            // after `ViewportPipelines::new` (fast shader-module + layout init)
-            // so frame 1 never blocks on 40+ lazy pipeline compiles, then
-            // asynchronously warm the lazy `OnceLock` pipelines after a brief
-            // grace period so egui's font atlas and initial viewport targets
-            // allocate cleanly without driver-lock or VRAM contention.
-            // Only prebuild WebGPU-guaranteed sample counts (`start` and `1`):
-            // `Rgb10a2Unorm` is only guaranteed to support 1x and 4x MSAA.
-            let mut plan: Vec<(u32, std::sync::mpsc::Sender<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
-            let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
-            for samples in [start, 1] {
-                let (tx, rx) = std::sync::mpsc::channel();
-                plan.push((samples, tx));
-                receivers.push((sample_slot(samples), rx));
-            }
-            let (device, queue) = (device.clone(), queue.clone());
-            let (g, t, gl, tr, reduced, tight, clamp, storage_lights, full_mat) = (
-                r.globals_layout.clone(),
-                r.tex_layout.clone(),
-                r.glass_layout.clone(),
-                r.terrain_layout.clone(),
-                r.reduced,
-                r.tight,
-                r.caps.depth_bias_clamp(),
-                r.caps.storage_buffers(),
-                full_mat_params(&r.caps),
-            );
-            let spawned = std::thread::Builder::new()
-                .name("rustudio-pipelines".into())
-                .stack_size(crate::SHADER_STACK_SIZE)
-                .spawn(move || {
-                    let mut to_warm: Vec<Arc<ViewportPipelines>> = Vec::with_capacity(plan.len());
-                    // (once the process is exiting nothing may be freed either)
-                    let leave = |to_warm, device, queue, layouts| std::mem::forget((to_warm, device, queue, layouts));
-                    for (idx, (samples, tx)) in plan.into_iter().enumerate() {
-                        if idx > 0 && crate::gpu_health::oom_seen() {
-                            break;
-                        }
-                        let Some(_gpu) = crate::render_thread::gpu_work() else {
-                            return leave(to_warm, device, queue, (g, t, gl, tr));
-                        };
-                        let made = Arc::new(ViewportPipelines::new(
-                            &device,
-                            &queue,
-                            &g,
-                            &t,
-                            &gl,
-                            &tr,
-                            samples,
-                            reduced,
-                            tight,
-                            clamp,
-                            storage_lights,
-                            full_mat,
-                            None,
-                        ));
-                        let _ = tx.send(Arc::clone(&made));
-                        to_warm.push(made);
+            return None;
+        }
+        // Hand the base `Arc<ViewportPipelines>` sets to Main immediately
+        // after `ViewportPipelines::new` (fast shader-module + layout init)
+        // so frame 1 never blocks on 40+ lazy pipeline compiles, then
+        // asynchronously warm the lazy `OnceLock` pipelines after a brief
+        // grace period so egui's font atlas and initial viewport targets
+        // allocate cleanly without driver-lock or VRAM contention.
+        // Only prebuild WebGPU-guaranteed sample counts (`start` and `1`):
+        // `Rgb10a2Unorm` is only guaranteed to support 1x and 4x MSAA.
+        let mut plan: Vec<(u32, std::sync::mpsc::Sender<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
+        let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
+        for samples in [start, 1] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            plan.push((samples, tx));
+            receivers.push((sample_slot(samples), rx));
+        }
+        let (device, queue) = (device.clone(), queue.clone());
+        let (g, t, gl, tr, reduced, tight, clamp, storage_lights, full_mat) = (
+            self.globals_layout.clone(),
+            self.tex_layout.clone(),
+            self.glass_layout.clone(),
+            self.terrain_layout.clone(),
+            self.reduced,
+            self.tight,
+            self.caps.depth_bias_clamp(),
+            self.caps.storage_buffers(),
+            full_mat_params(&self.caps),
+        );
+        let thread = std::thread::Builder::new()
+            .name("rustudio-pipelines".into())
+            .stack_size(crate::SHADER_STACK_SIZE)
+            .spawn(move || {
+                let mut to_warm: Vec<Arc<ViewportPipelines>> = Vec::with_capacity(plan.len());
+                // (once the process is exiting nothing may be freed either)
+                let leave = |to_warm, device, queue, layouts| std::mem::forget((to_warm, device, queue, layouts));
+                for (idx, (samples, tx)) in plan.into_iter().enumerate() {
+                    if idx > 0 && crate::gpu_health::oom_seen() {
+                        break;
                     }
-                    // Let Main finish frame 1 (egui font atlas + viewport targets)
-                    // before warming unused lazy variants in the background.
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    // (GPU objects drop before the hold: render_thread::quiesce)
                     let Some(_gpu) = crate::render_thread::gpu_work() else {
                         return leave(to_warm, device, queue, (g, t, gl, tr));
                     };
-                    let (to_warm, device, _others) = (to_warm, device, (queue, g, t, gl, tr));
-                    for made in &to_warm {
-                        made.warm_all(&device);
-                    }
-                });
-            if spawned.is_ok() {
-                for (slot, rx) in receivers {
-                    r.pipelines_pending[slot] = Some(rx);
+                    let made = Arc::new(ViewportPipelines::new(
+                        &device,
+                        &queue,
+                        &g,
+                        &t,
+                        &gl,
+                        &tr,
+                        samples,
+                        reduced,
+                        tight,
+                        clamp,
+                        storage_lights,
+                        full_mat,
+                        None,
+                    ));
+                    let _ = tx.send(Arc::clone(&made));
+                    to_warm.push(made);
                 }
-            }
+                // Let Main finish frame 1 (egui font atlas + viewport targets)
+                // before warming unused lazy variants in the background.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                // (GPU objects drop before the hold: render_thread::quiesce)
+                let Some(_gpu) = crate::render_thread::gpu_work() else {
+                    return leave(to_warm, device, queue, (g, t, gl, tr));
+                };
+                let (to_warm, device, _others) = (to_warm, device, (queue, g, t, gl, tr));
+                for made in &to_warm {
+                    made.warm_all(&device);
+                }
+            })
+            .ok()?;
+        for (slot, rx) in receivers {
+            self.pipelines_pending[slot] = Some(rx);
         }
-        r
+        Some(thread)
     }
 
     /// The last frame as shown (RGBA8, top row first): width, height,
@@ -12094,10 +12147,10 @@ impl Renderer {
                     let job_raw = base_raw.clone();
                     let spawned = std::thread::Builder::new()
                         .name("rustudio-sky-env".into())
-                        .spawn(move || {
+                        .spawn(rustudio_core::loading::counted(move || {
                             let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
                             let _ = tx.send((sky_gen, base, desired_key, mips));
-                        });
+                        }));
                     if spawned.is_ok() {
                         self.sky_env_job = Some((desired_key, rx));
                     } else {
@@ -13669,7 +13722,7 @@ impl Renderer {
             && !frame.wireframe
             && !low_detail
             && frame.quality.is_none_or(|p| p.level() >= 4 || !rustudio_core::rustudio_settings::weak_gpu());
-        globals.cam_pos[3] = self.material_epoch.elapsed().as_secs_f32();
+        globals.cam_pos[3] = rustudio_core::sim_clock::since(self.material_epoch).as_secs_f32();
         // Deterministic isolated render probes (no effect in ordinary runs).
         if let Some(t) = env_material_time() {
             globals.cam_pos[3] = t;

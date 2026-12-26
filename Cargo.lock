@@ -4603,7 +4603,6 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster 1.0.1",
- "proc-macro2",
  "rbx_binary",
  "rbx_dom_weak",
  "rbx_reflection",
@@ -4617,6 +4616,7 @@ dependencies = [
  "rustudio-addons",
  "rustudio-core",
  "rustudio-engine",
+ "rustudio-fonts",
  "rustudio-net",
  "rustudio-physics",
  "rustudio-player",
@@ -4626,8 +4626,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "skrifa",
- "syn 2.0.119",
  "toml",
  "tungstenite",
  "ureq",
@@ -4752,6 +4750,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "rustudio-account",
  "rustudio-core",
+ "rustudio-fonts",
  "rustudio-physics",
  "rustudio-render",
  "serde",
@@ -4765,6 +4764,16 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "zstd",
+]
+
+[[package]]
+name = "rustudio-fonts"
+version = "0.11.4"
+dependencies = [
+ "epaint",
+ "proc-macro2",
+ "skrifa",
+ "syn 2.0.119",
 ]
 
 [[package]]

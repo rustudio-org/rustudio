@@ -10,7 +10,9 @@ log = "0.4"
 rustudio-core = { path = "../rustudio-core" }
 # wgpu comes through egui-wgpu (`use egui_wgpu::wgpu`), the same wgpu the
 # editor's eframe surface uses: one wgpu in the graph, not a second copy.
-egui-wgpu = "0.36"
+# Its renderer needs `capture` (which brings egui) to compile. The app's eframe
+# turns it on; asked for here, `cargo test -p rustudio-render` builds too.
+egui-wgpu = { version = "0.36", features = ["capture"] }
 # egui's TextureId / Rect / Pos2 / Context, which the renderer's API already
 # takes (render.rs, world_gui.rs, vf_render.rs, effects.rs, lighting.rs,
 # camera.rs, grass_temporal.rs).

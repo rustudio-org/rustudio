@@ -470,6 +470,19 @@ pub fn share_channel(ch: u8) -> ShareChannel {
     ShareChannel(SHARE_CHANNEL.with(|c| c.replace(ch)))
 }
 
+/// What the GUI shares, for one of the tests that need it at a time and away
+/// from the other tests' (one that opens the in-game menu takes the others'
+/// clicks).
+#[cfg(test)]
+pub(crate) fn own_share() -> impl Drop {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Own(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dead_code)] ShareChannel);
+    impl Drop for Own {
+        fn drop(&mut self) {}
+    }
+    Own(ONE.lock().unwrap_or_else(|e| e.into_inner()), share_channel(2))
+}
+
 pub struct ShareChannel(u8);
 
 impl Drop for ShareChannel {
@@ -1334,7 +1347,7 @@ fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
         Mutex::new(tx)
     });
     if let Ok(tx) = pool.lock() {
-        let _ = tx.send(job);
+        let _ = tx.send(Box::new(rustudio_core::loading::counted(job)));
     }
 }
 
@@ -4494,7 +4507,7 @@ fn fallback_fonts_ready(ctx: &egui::Context) -> Option<&'static [&'static [u8]]>
             let repaint = ctx.clone();
             let spawned = std::thread::Builder::new()
                 .name("rustudio-fonts".into())
-                .spawn(move || {
+                .spawn(rustudio_core::loading::counted(move || {
                     let g = rustudio_core::studio_vfs::generation();
                     let cg = rustudio_core::studio_content::generation();
                     let sr = rustudio_core::default_scripts::studio_dir().is_some();
@@ -4504,7 +4517,7 @@ fn fallback_fonts_ready(ctx: &egui::Context) -> Option<&'static [&'static [u8]]>
                     }
                     LOADING.store(false, std::sync::atomic::Ordering::Release);
                     repaint.request_repaint();
-                });
+                }));
             if spawned.is_err() {
                 LOADING.store(false, std::sync::atomic::Ordering::Release);
             }
@@ -4536,7 +4549,7 @@ impl Gui {
                     FaceLookup::Pending => 0.15,
                     FaceLookup::Missing => 1.0,
                 };
-                at.elapsed().as_secs_f32() >= delay && store.allows(&k.0)
+                rustudio_core::sim_clock::since(*at).as_secs_f32() >= delay && store.allows(&k.0)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -4544,7 +4557,7 @@ impl Gui {
         for key in due {
             let lookup = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
             found |= matches!(lookup, FaceLookup::Ready(_));
-            self.faces.insert(key, (lookup, rustudio_core::time::Instant::now()));
+            self.faces.insert(key, (lookup, rustudio_core::sim_clock::now()));
         }
         found
     }
@@ -4611,11 +4624,11 @@ impl Gui {
         let key = font.clone();
         let lookup = match self.faces.get(&key) {
             Some((l @ FaceLookup::Ready(_), _)) => l.clone(),
-            Some((FaceLookup::Pending, at)) if at.elapsed().as_secs_f32() < 0.15 => FaceLookup::Pending,
-            Some((FaceLookup::Missing, at)) if at.elapsed().as_secs_f32() < 1.0 => FaceLookup::Missing,
+            Some((FaceLookup::Pending, at)) if rustudio_core::sim_clock::since(*at).as_secs_f32() < 0.15 => FaceLookup::Pending,
+            Some((FaceLookup::Missing, at)) if rustudio_core::sim_clock::since(*at).as_secs_f32() < 1.0 => FaceLookup::Missing,
             _ => {
                 let l = face_file(store, &font.0, font.1, font.2, &self.fonts_failed);
-                self.faces.insert(key, (l.clone(), rustudio_core::time::Instant::now()));
+                self.faces.insert(key, (l.clone(), rustudio_core::sim_clock::now()));
                 l
             }
         };
@@ -4720,11 +4733,11 @@ impl Gui {
                     let repaint = ctx.clone();
                     let spawned = std::thread::Builder::new()
                         .name("rustudio-font-prep".into())
-                        .spawn(move || {
+                        .spawn(rustudio_core::loading::counted(move || {
                             let ligs = parse_ttf_ligatures(&spawn_bytes);
                             let _ = tx.send((spawn_bytes, ligs));
                             repaint.request_repaint();
-                        });
+                        }));
                     if spawned.is_ok() {
                         self.fonts_preparing.insert(path, rx);
                         self.no_cache = Some("font parsing");
@@ -7025,6 +7038,7 @@ mod calibrate {
     fn oswald_width() {
         let path = rustudio_core::assets::content_dir().join("fonts/Oswald-Regular.ttf");
         let Ok(bytes) = std::fs::read(&path) else {
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -7057,6 +7071,7 @@ mod calibrate {
     fn fallback_color_emoji_and_bidi_metrics() {
         let ss_path = rustudio_core::assets::content_dir().join("fonts/SourceSansPro-Regular.ttf");
         let Ok(ss_bytes) = std::fs::read(&ss_path) else {
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -8311,7 +8326,7 @@ mod ui_fix_tests {
             && rustudio_core::assets::resolve("rbxasset://fonts/FredokaOne-Regular.ttf", None)
                 .is_some_and(|p| p.is_file());
         if !has_fredoka {
-            eprintln!("no Studio FredokaOne font installed: test skipped");
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         }
         let ctx = egui::Context::default();

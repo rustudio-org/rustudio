@@ -921,8 +921,7 @@ mod tests {
             ("rbxasset://sky/bn.dds", (128, 128, 1)),
         ] {
             let Some(b) = rustudio_core::assets::resolve(id, None).and_then(|p| std::fs::read(p).ok()) else {
-                eprintln!("{id}: no Studio content here, skipped");
-                continue;
+                return rustudio_core::test_files::skip("Roblox Studio's cloud textures");
             };
             let (d, _) = read_dds(&b).expect(id);
             let (w, h, z, _) = &d.mips[0];

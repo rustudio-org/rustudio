@@ -142,7 +142,9 @@ impl PlaceViewer {
                 caps.reduced_bindings(),
                 caps.compute()
             );
-            let renderer = Renderer::with_caps(&rs.device, &rs.queue, &caps);
+            let mut renderer = Renderer::with_caps(&rs.device, &rs.queue, &caps);
+            // (only as a desktop window: a browser compiles what it draws)
+            renderer.prebuild_pipelines(&rs.device, &rs.queue);
             (Some(caps), Some(renderer))
         } else {
             (None, None)

@@ -17,6 +17,9 @@
 //!
 //! `src/main.rs` is the GUI entry point and calls [`run`].
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;
@@ -211,7 +214,8 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --headless           no window, no compositor, no display server (no gamescope
                        or Xvfb needed): frames are drawn offscreen at --window
                        WxH and read back for shots; 60 frames a second (unpaced
-                       with --bench). Silent unless --audio. Hides Play Core UI
+                       with --bench and --fixed-dt, and for --screenshot in Edit
+                       state while nothing is loading). Silent unless --audio. Hides Play Core UI
                        (topbar, leaderboard, chat) by default unless --show-core-ui
                        or RUSTUDIO_SHOW_CORE_UI=1. With --no-ui or --play-only only
   --device-scale S     with --headless: draw at device pixel scale S (1.5, 2, ...)
@@ -1573,6 +1577,7 @@ pub fn run() -> eframe::Result<()> {
             },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
             app::RustudioApp::frame,
+            app::RustudioApp::skips_wait,
         );
         rustudio_core::telemetry::flush();
         drain_render_thread();

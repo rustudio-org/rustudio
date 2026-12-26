@@ -967,7 +967,7 @@ impl RustudioApp {
             selector_cache: Default::default(),
             selection_info: Default::default(),
             harness,
-            last_frame: Instant::now(),
+            last_frame: rustudio_core::sim_clock::wall(),
             fps: 0.0,
             fps_counter: FpsCounter::default(),
             sim_rate: 0.0,
@@ -6295,7 +6295,7 @@ impl RustudioApp {
         let now = Instant::now();
         self.ed.app_suspended = false;
         let suspended_for = self.ed.app_suspended_at.take().map(|t| t.elapsed());
-        self.ed.last_frame = now;
+        self.ed.last_frame = rustudio_core::sim_clock::wall();
         self.last_hidden_tick = now;
         self.last_mcp_bg_tick = now;
         self.ed.fps_counter.reset();
@@ -6405,8 +6405,9 @@ impl RustudioApp {
             self.watchdog.hidden();
             let ed = &mut self.ed;
             ed.game.frame_no += 1;
-            let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
-            ed.last_frame = now;
+            let wall = rustudio_core::sim_clock::wall();
+            let dt = wall.saturating_duration_since(ed.last_frame).as_secs_f32();
+            ed.last_frame = wall;
             ed.game.poll_assets();
             ed.poll_pending_decal_replaces();
             ed.flush_output_changes();
@@ -6476,6 +6477,14 @@ impl RustudioApp {
             // without keeping the renderer at its normal refresh rate.
             ctx.request_repaint_after(PLUGIN_IDLE_INTERVAL);
         }
+    }
+
+    /// Whether a headless run may start the next frame without waiting for its
+    /// time (offscreen.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn skips_wait(&mut self) -> bool {
+        let opening = self.ed.place_loading();
+        self.ed.harness.run.skips_waits(&mut self.ed.game, opening)
     }
 
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).
@@ -6722,8 +6731,8 @@ impl RustudioApp {
         }
         ed.game.frame_no += 1;
         let frame_start = Instant::now();
-        let now = Instant::now();
-        let dt = now.duration_since(ed.last_frame).as_secs_f32();
+        let now = rustudio_core::sim_clock::wall();
+        let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
         ed.last_frame = now;
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
         if ctx.current_pass_index() == 0 {

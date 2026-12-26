@@ -419,6 +419,37 @@ impl RunHarness {
         None
     }
 
+    /// Whether a headless run may leave out the wait between its frames now
+    /// (offscreen.rs): it takes one picture of the edit view, and nothing in
+    /// that view is loading. Asked once a frame.
+    pub fn skips_waits(&self, game: &mut Game, opening: bool) -> bool {
+        if self.screenshot.is_none()
+            || self.shot_after.is_some()
+            || !self.shots.is_empty()
+            || self.start_play
+            || self.end_after.is_some()
+            || game.is_playing()
+            || game.is_play_starting()
+        {
+            return false;
+        }
+        let loading = opening || game.loading();
+        if loading {
+            game.loading_at = game.frame_no;
+        }
+        !loading
+    }
+
+    /// A picture taken after `SCREENSHOT_FRAMES` frames whose waits were left
+    /// out waits for what is still loading, at most for as long as those
+    /// waits would have taken.
+    fn frames_left_for_loading(game: &Game) -> u64 {
+        if game.frame_no >= game.loading_at + mech::SCREENSHOT_QUIET_FRAMES {
+            return 0;
+        }
+        (rustudio_core::sim_clock::skipped().as_secs_f64() * 60.0).ceil() as u64
+    }
+
     pub fn tick_shots(
         &mut self,
         game: &Game,
@@ -438,7 +469,7 @@ impl RunHarness {
         } else {
             match self.shot_after {
                 Some(s) => now.is_some_and(|t| t >= s),
-                None => game.frame_no >= mech::SCREENSHOT_FRAMES,
+                None => game.frame_no >= mech::SCREENSHOT_FRAMES + Self::frames_left_for_loading(game),
             }
         };
         let path = if multi {
@@ -1238,9 +1269,8 @@ mod tests {
         assert!(matches!(hold[2].1, HarnessAction::RightButton(None, false)));
     }
 
-    #[test]
-    fn play_game_time_accumulates_without_f32_drift() {
-        let mut h = super::RunHarness {
+    fn harness() -> super::RunHarness {
+        super::RunHarness {
             input: super::HarnessInput::default(),
             shot_after: None,
             log_out: None,
@@ -1274,7 +1304,33 @@ mod tests {
             run_playing: true,
             finished: false,
             held: 0.0,
-        };
+        }
+    }
+
+    /// Only a run that takes one picture of the edit view leaves its waits
+    /// out, and not while a place is opening.
+    #[test]
+    fn only_an_edit_screenshot_leaves_the_waits_out() {
+        let mut game = crate::game::Game::new(None);
+        game.frame_no = 7;
+        let shot = || super::RunHarness { screenshot: Some("shot.png".into()), ..harness() };
+        assert!(!shot().skips_waits(&mut game, true));
+        assert_eq!(game.loading_at, 7);
+        for run in [
+            harness(),
+            super::RunHarness { shots: vec![2.0], ..shot() },
+            super::RunHarness { shot_after: Some(2.0), ..shot() },
+            super::RunHarness { start_play: true, ..shot() },
+        ] {
+            game.loading_at = 0;
+            assert!(!run.skips_waits(&mut game, true));
+            assert_eq!(game.loading_at, 0, "not asked about loading");
+        }
+    }
+
+    #[test]
+    fn play_game_time_accumulates_without_f32_drift() {
+        let mut h = harness();
         let step = 1.0f32 / 120.0;
         for _ in 0..4800 {
             h.advance_play_game_time(step, Some(step));

@@ -144,10 +144,16 @@ pub fn plan(
             // over live replication; sending them resets the Team Create
             // session (receive packet error / 0x104).
             if !rustudio_core::doc::is_creatable_class(inst.class.as_str()) {
+                // Nothing under it can be created either: say how much.
+                let held = match doc.subtree(r).len().saturating_sub(1) {
+                    0 => String::new(),
+                    1 => " (nor the instance inside it)".into(),
+                    n => format!(" (nor the {n} instances inside it)"),
+                };
                 out.unsynced.push((
                     r,
                     format!(
-                        "{}: class {} is not creatable in Team Create",
+                        "{}: class {} is not creatable in Team Create{held}",
                         path(doc, r),
                         inst.class
                     ),
@@ -1483,6 +1489,47 @@ mod tests {
             "valid sibling Folder should still be created: {:?}",
             plan.ops
         );
+    }
+
+    /// Paste Into with a class newer than the reflection database in the
+    /// model: all of it is created on the server, not only what is outside
+    /// that instance.
+    #[test]
+    fn a_pasted_model_keeps_what_is_under_a_class_newer_than_the_database() {
+        let (mut live, [server, ..]) = Live::new();
+        let mut from = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel")), "Clipboard".into());
+        let model = InstanceBuilder::new("Model").with_name("Door").with_child(
+            InstanceBuilder::new("NavigationModifier")
+                .with_name("Blocker")
+                .with_child(InstanceBuilder::new("Folder").with_name("Parts").with_child(InstanceBuilder::new("Part").with_name("Frame"))),
+        );
+        assert!(!rustudio_core::doc::db().classes.contains_key("NavigationModifier"), "pick a class the database lacks");
+        let root = from.dom.root_ref();
+        let model = from.dom.insert(root, model);
+        let bytes = from.copy(&[model]).unwrap();
+        live.start();
+        let pasted = live.doc.try_paste(&bytes, server, "Paste").unwrap();
+        assert_eq!(live.doc.subtree(pasted[0]).len(), 4);
+
+        let plan = live.plan();
+        assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+        assert_eq!(
+            kinds(&plan),
+            ["Door", "Blocker", "Parts", "Frame"].map(|n| format!("create String({n:?})"))
+        );
+    }
+
+    /// What a refused class takes with it is said, not left out.
+    #[test]
+    fn a_refused_class_reports_how_much_it_held() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let link = live.new_inst(InstanceBuilder::new("Packages").with_name("Packages"));
+        let folder = live.doc.dom.insert(link, InstanceBuilder::new("Folder"));
+        live.doc.dom.insert(folder, InstanceBuilder::new("Part"));
+        live.set_parent(link, server);
+        let plan = live.plan();
+        assert!(plan.unsynced.iter().any(|(r, m)| *r == link && m.contains("2 instances inside")), "{:?}", plan.unsynced);
     }
 }
 

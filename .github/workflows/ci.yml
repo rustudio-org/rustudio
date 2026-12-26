@@ -39,19 +39,29 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
       - name: Install system dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-      # Linux checks all targets + runs display-independent glyph check fast (~3 min).
+      # Linux checks all targets, examples too, and runs the glyph test, which
+      # builds only one small crate.
       - if: runner.os == 'Linux'
         run: |
           cargo check --workspace --all-targets --locked
-          cargo test --test ui_glyphs --locked
+          cargo test -p rustudio-fonts --locked
       # Windows runs the full workspace test suite directly (avoids double metadata pass).
+      # --tests is every library, program and integration test. It leaves out
+      # the examples, checked on Linux, and doc tests, which the workspace has none of.
       - if: runner.os != 'Linux'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --tests --locked --no-run
+      # Everything is built, so main keeps the cache even if a test fails or the
+      # job runs out of time (rust-cache reads this when it saves). Setting its
+      # cache-on-failure input instead would also keep half-built caches.
+      - if: runner.os != 'Linux'
+        shell: bash
+        run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
+      - if: runner.os != 'Linux'
+        run: cargo test --workspace --tests --locked
 
   # macOS Apple Silicon (fast): runs on every PR and push to main.
   macos:
@@ -60,9 +70,11 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - uses: ./.github/actions/rust
+      - run: cargo test --workspace --tests --locked --no-run
+      # As on Windows: a failing test doesn't cost main its cache.
+      - run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
+      - run: cargo test --workspace --tests --locked
 
   # macOS Intel (slow 3-core VM): runs on main pushes only so PRs aren't blocked ~50 min.
   macos-intel:
@@ -71,9 +83,8 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - uses: ./.github/actions/rust
+      - run: cargo test --workspace --tests --locked
 
   # rustudio.app for Apple Silicon and Intel in one (ad-hoc signed, not
   # notarized), built once on main pushes and reused by the v* tag release job.
@@ -85,10 +96,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
       - run: tools/macos/bundle.sh --universal
       - name: Check the bundle
         run: |
@@ -110,8 +120,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
       - run: cargo build --workspace --release --locked
       - name: Package
@@ -130,8 +139,7 @@ jobs:
     runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
       - run: cargo build --workspace --release --locked
       - name: Package
@@ -152,10 +160,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build iOS .ipa
@@ -199,11 +206,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: ${{ matrix.rust_target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
           key: android-${{ matrix.abi }}
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -252,8 +257,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
       - run: cargo build --workspace --release --locked
       - name: Package
         shell: pwsh
@@ -281,10 +285,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
       - name: Cache wasi-sdk 34.0 (for Luau wasm32 build)
         id: wasi-sdk
         uses: actions/cache@v4

@@ -2493,6 +2493,25 @@ mod tests {
         }
     }
 
+    /// A class newer than the reflection database is written when the server
+    /// lists it, and refused when it does not.
+    #[test]
+    fn create_writes_a_class_newer_than_the_database_the_server_lists() {
+        let schema = |class: &str| Schema {
+            classes: vec![SchemaClass {
+                name: class.into(),
+                props: vec![SchemaProp { name: "Name".into(), ty: 0x31 }],
+                events: vec![],
+            }],
+            ..Default::default()
+        };
+        assert!(!rustudio_core::doc::db().classes.contains_key("NavigationModifier"));
+        let props = [("Name".to_string(), PropValue::String("Blocker".into()))];
+        assert!(create(&schema("NavigationModifier"), 7, "NavigationModifier", 1, &props).is_ok());
+        let err = create(&schema("Folder"), 7, "NavigationModifier", 1, &props).unwrap_err();
+        assert!(err.contains("not replicated by this server"), "{err}");
+    }
+
     #[test]
     fn new_object_round_trips_group2_content_id_and_group1_content_together() {
         let schema = Schema {

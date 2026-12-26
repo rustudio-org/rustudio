@@ -944,7 +944,7 @@ mod tests {
     fn video_frame_opus_fixture_without_wires() {
         // Same optional local VP9/Opus test clip as media_video.rs.
         let path = rustudio_core::paths::data().join("rustudio/assets/8000000000099010.webm");
-        let Ok(bytes) = std::fs::read(path) else { return };
+        let Ok(bytes) = std::fs::read(path) else { return rustudio_core::test_files::skip("the local test clips") };
         if vid::demux(Arc::new(bytes.clone())).is_none_or(|t| t.audio.is_none()) {
             return;
         }

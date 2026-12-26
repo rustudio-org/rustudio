@@ -4055,7 +4055,8 @@ impl Game {
             || self.vf_draw_cache.material_deferred
             || !self.draw_cache.deferred_set.is_empty()
             || !self.vf_draw_cache.deferred_set.is_empty();
-        if terrain_more || terrain_mat_more || grass_more || draw_more {
+        self.scene_more = terrain_more || terrain_mat_more || grass_more || draw_more;
+        if self.scene_more {
             ctx.request_repaint();
         }
         // Decoration sways in Edit mode too, even when input is idle.
@@ -4182,7 +4183,7 @@ impl Game {
         rustudio_render::gpu_timing::set_automatic(observe_auto);
         let draw_start = (!bg_server).then(rustudio_core::time::Instant::now);
         let quality_start = draw_start.filter(|_| observe_auto);
-        if let Some(now) = quality_start {
+        if let Some(now) = quality_start.map(|t| t + rustudio_core::sim_clock::skipped()) {
             let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
             if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
                 if playing == was_playing {

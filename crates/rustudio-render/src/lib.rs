@@ -10,6 +10,9 @@
 //! `cargo build -p rustudio-render --example dof_regression` build without
 //! the editor.
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod quality;
 pub mod ui_blur;
 pub mod postfx;

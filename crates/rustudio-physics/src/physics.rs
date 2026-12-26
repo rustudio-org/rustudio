@@ -12669,9 +12669,9 @@ mod tests {
 
     #[test]
     fn pirate_island_ship_floats() {
-        let Some(home) = std::env::var_os("HOME") else { return };
-        let path = std::path::PathBuf::from(home).join(".cache/rustudio/templates/264719325/v53.rbxl");
+        let path = rustudio_core::paths::home().join(".cache/rustudio/templates/264719325/v53.rbxl");
         if !path.exists() {
+            rustudio_core::test_files::skip("the downloaded Pirate Island template");
             return;
         }
         let mut doc = Document::open(&path).expect("open Pirate Island template");

@@ -954,7 +954,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
     #[cfg(not(target_arch = "wasm32"))]
     {
     use std::sync::{mpsc, Mutex, OnceLock};
-    type Job = (std::sync::Arc<Vec<u8>>, mpsc::Sender<(String, Decoded)>, String);
+    type Job = Box<dyn FnOnce() + Send>;
     static POOL: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
@@ -970,7 +970,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("tex-decode-{i}")).spawn(move || loop {
                 let job = rx.lock().ok().and_then(|r| r.recv().ok());
-                let Some((bytes, done, id)) = job else { return };
+                let Some(job) = job else { return };
                 // (at most 15 s: images nothing asks for again, their parts
                 // gone, must not stop the loading for good)
                 let t0 = crate::time::Instant::now();
@@ -978,17 +978,20 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                     std::thread::sleep(std::time::Duration::from_millis(4));
                 }
                 let _p = crate::profiler::scope("tex_decode", crate::profiler::Cat::Assets);
-                let r = decode(&bytes).map(|img| {
-                    let waiting = Waiting::new(img.pixels.len());
-                    (img, None, Some(waiting))
-                });
-                let _ = done.send((id, r));
+                job();
             });
         }
         Mutex::new(tx)
     });
+    let job = crate::loading::counted(move || {
+        let r = decode(&bytes).map(|img| {
+            let waiting = Waiting::new(img.pixels.len());
+            (img, None, Some(waiting))
+        });
+        let _ = done.send((id, r));
+    });
     if let Ok(tx) = pool.lock() {
-        let _ = tx.send((bytes, done, id));
+        let _ = tx.send(Box::new(job));
     }
     }
 }

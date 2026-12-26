@@ -26,6 +26,7 @@ WASM_DIRS = [
     "src",
     "crates/rustudio-web/src",
     "crates/rustudio-core/src",
+    "crates/rustudio-fonts/src",
     "crates/rustudio-render/src",
     "crates/rustudio-engine/src",
     "crates/rustudio-physics/src",

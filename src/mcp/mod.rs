@@ -43,6 +43,8 @@ pub mod settings;
 pub mod tools;
 pub mod tree;
 pub mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod upload_source;
 #[cfg(target_arch = "wasm32")]
 pub mod web_transport;
 #[cfg(any(target_os = "ios", target_os = "android"))]

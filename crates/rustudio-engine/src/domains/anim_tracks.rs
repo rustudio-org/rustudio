@@ -30,7 +30,7 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use rustc_hash::FxHashSet;
 use rustudio_core::doc::{Mark, Marks, Reader};
 
@@ -169,12 +169,12 @@ pub struct Seq {
     /// Immutable AnimationGraphDefinition snapshot, shared by its tracks.
     graph: Option<Table>,
     /// Native keyframes can be sampled without the Lua VM.
-    keys: KeyframeJoints,
+    keys: Arc<KeyframeJoints>,
     /// CurveAnimation channels are Lua tables and stay on the VM thread.
     curves: rustc_hash::FxHashMap<JointName, Table>,
     /// CurveAnimation FaceControls FACS channels (control name -> FloatCurve keys).
-    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
-    frames: Vec<Frame>,
+    facs: Arc<rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>>,
+    frames: Arc<Vec<Frame>>,
     packed: bool,
     length: f64,
     looped: bool,
@@ -182,7 +182,7 @@ pub struct Seq {
     /// A CurveAnimation (GetTimeOfKeyframe refuses it, as Studio does).
     curve: bool,
     /// The clip's authoring rig (its AnimationRigData), for retargeting.
-    rig: Option<Rc<super::anim_retarget::Rig>>,
+    rig: Option<Arc<super::anim_retarget::Rig>>,
     /// True when the clip has a root-level `HumanoidRootPart` track (Weight > 0),
     /// enabling `Animator.RootMotion` / `Animator.RootMotionWeight`.
     has_root_motion: bool,
@@ -340,15 +340,16 @@ fn tracks(lua: &Lua) -> mlua::AppDataRefMut<'_, Tracks> {
 /// KeyframeSequence parsed directly on an asset worker thread (`Send`), so
 /// loading an animation clip never transfers thousands of Pose instances into
 /// the main WeakDom or allocates Lua tables for `__rs_kfs_parts` + `convert`.
+#[derive(Clone)]
 struct ParsedKfs {
-    keys: KeyframeJoints,
-    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
-    frames: Vec<Frame>,
+    keys: Arc<KeyframeJoints>,
+    facs: Arc<rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>>,
+    frames: Arc<Vec<Frame>>,
     packed: bool,
     length: f64,
     looped: bool,
     priority: Option<u32>,
-    rig: Option<super::anim_retarget::Rig>,
+    rig: Option<Arc<super::anim_retarget::Rig>>,
 }
 
 enum DecodedClip {
@@ -360,6 +361,65 @@ enum DecodedClip {
 thread_local! {
     static PARSED_CLIPS: std::cell::RefCell<rustudio_core::asset_work::Jobs<Option<DecodedClip>>> =
         std::cell::RefCell::new(Default::default());
+}
+
+/// The clips used last, by asset id, for every DataModel of the process: a
+/// Play's server and clients ask for the same default animations, and the next
+/// Play for them again. It holds only what no VM changes (`Seq` has the rest).
+#[derive(Default)]
+struct ClipCache {
+    /// (most recently used last)
+    clips: Vec<(u64, ParsedKfs)>,
+    keys: usize,
+}
+
+static CLIP_CACHE: std::sync::Mutex<ClipCache> = std::sync::Mutex::new(ClipCache { clips: Vec::new(), keys: 0 });
+
+impl ParsedKfs {
+    /// How many keys it holds: what its memory goes by.
+    fn key_count(&self) -> usize {
+        self.keys.values().map(Vec::len).sum::<usize>() + self.facs.values().map(Vec::len).sum::<usize>() + self.frames.len()
+    }
+}
+
+impl ClipCache {
+    fn get(&mut self, id: u64) -> Option<ParsedKfs> {
+        let at = self.clips.iter().position(|(n, _)| *n == id)?;
+        let clip = self.clips.remove(at);
+        self.clips.push(clip);
+        self.clips.last().map(|(_, p)| p.clone())
+    }
+
+    fn put(&mut self, id: u64, clip: ParsedKfs) {
+        let count = clip.key_count();
+        if count > rustudio_core::mech::ANIM_CLIP_CACHE_KEYS {
+            return;
+        }
+        self.keys += count;
+        if let Some(at) = self.clips.iter().position(|(n, _)| *n == id) {
+            self.keys -= self.clips.remove(at).1.key_count();
+        }
+        self.clips.push((id, clip));
+        while self.keys > rustudio_core::mech::ANIM_CLIP_CACHE_KEYS {
+            self.keys -= self.clips.remove(0).1.key_count();
+        }
+    }
+}
+
+fn clip_cache() -> std::sync::MutexGuard<'static, ClipCache> {
+    CLIP_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `decode_and_parse_clip`, unless a DataModel has parsed the asset already.
+fn clip_of(id: u64, bytes: &[u8]) -> Option<DecodedClip> {
+    if let Some(clip) = clip_cache().get(id) {
+        return Some(DecodedClip::Kfs(clip));
+    }
+    let parsed = decode_and_parse_clip(bytes);
+    if let Some(DecodedClip::Kfs(clip)) = &parsed {
+        clip_cache().put(id, clip.clone());
+    }
+    parsed
 }
 
 fn numeric_asset_id(id: &str) -> Option<u64> {
@@ -616,7 +676,16 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         _ => None,
     };
     let rig = rig_ref.and_then(|r| super::anim_retarget::clip_rig(d, r));
-    ParsedKfs { keys, facs, frames, packed, length, looped, priority, rig }
+    ParsedKfs {
+        keys: Arc::new(keys),
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
+        packed,
+        length,
+        looped,
+        priority,
+        rig: rig.map(Arc::new),
+    }
 }
 
 fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
@@ -653,7 +722,7 @@ fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
         looped: p.looped,
         priority,
         curve: false,
-        rig: p.rig.map(Rc::new),
+        rig: p.rig,
         has_root_motion,
     })
 }
@@ -751,7 +820,7 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
     let rig = match opt_inst(&t.get::<Value>("rig")?) {
         Some(r) => {
             let w = world(lua)?;
-            super::anim_retarget::clip_rig(w.d(), r).map(Rc::new)
+            super::anim_retarget::clip_rig(w.d(), r).map(Arc::new)
         }
         None => None,
     };
@@ -760,10 +829,10 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
     Ok(Seq {
         graph: t.get("graph")?,
         rig,
-        keys: keyframes,
+        keys: Arc::new(keyframes),
         curves,
-        facs,
-        frames,
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
         packed,
         length,
         looped: t.get::<Option<bool>>("loop")?.unwrap_or(false),
@@ -956,15 +1025,15 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
                 .copied()
                 .find(|c| tmp.class_of(*c).is_some_and(|cl| rustudio_core::doc::is_a(&cl, "AnimationRigData")))
         })
-        .and_then(|r| super::anim_retarget::clip_rig(&tmp, r).map(Rc::new));
+        .and_then(|r| super::anim_retarget::clip_rig(&tmp, r).map(Arc::new));
 
     let has_root_motion = keys.contains_key(&root_motion_key());
     let s = Rc::new(Seq {
         graph: None,
-        keys,
+        keys: Arc::new(keys),
         curves: rustc_hash::FxHashMap::default(),
-        facs,
-        frames,
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
         packed,
         length,
         looped,
@@ -1025,50 +1094,46 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
     // thousands of Pose instances into WeakDom or constructing Lua tables.
     if let Some(n) = asset {
         if !registered {
-            match rustudio_core::assets::public_prefetch(n) {
-                rustudio_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
-                rustudio_core::assets::Fetch::Pending => {}
-                rustudio_core::assets::Fetch::Ready(bytes) => {
-                    let parsed = if !budgeted {
-                        decode_and_parse_clip(&bytes)
-                    } else {
-                        let key = n.to_string();
-                        let taken = PARSED_CLIPS.with(|j| {
-                            let mut j = j.borrow_mut();
-                            j.poll();
-                            j.take(&key)
-                        });
-                        match taken {
-                            Some(res) => res,
-                            None => {
-                                if !PARSED_CLIPS.with(|j| j.borrow().running(&key)) {
-                                    PARSED_CLIPS.with(|j| {
-                                        j.borrow_mut().start(&key, move || decode_and_parse_clip(&bytes));
-                                    });
-                                }
-                                return Ok((None, true));
-                            }
-                        }
-                    };
-                    match parsed {
-                        Some(DecodedClip::Kfs(p)) => {
-                            let s = Rc::new(seq_from_parsed(lua, p)?);
-                            let mut t = tracks(lua);
-                            if t.load_step != t.steps {
-                                t.load_step = t.steps;
-                                t.load_ms = 0.0;
-                            }
-                            t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
-                            t.seqs.insert(id.to_string(), s.clone());
-                            return Ok((Some(s), false));
-                        }
-                        Some(DecodedClip::Other(dom)) => {
-                            super::stash_decoded_dom(n, dom);
-                        }
-                        None => {}
+            let key = n.to_string();
+            let mut parsed = clip_cache().get(n).map(|clip| Some(DecodedClip::Kfs(clip)));
+            if parsed.is_some() {
+                PARSED_CLIPS.with(|j| j.borrow_mut().forget(&key));
+            } else {
+                let (done, running) = PARSED_CLIPS.with(|j| {
+                    let mut j = j.borrow_mut();
+                    j.poll();
+                    (j.take(&key), j.running(&key))
+                });
+                if running {
+                    return Ok((None, true));
+                }
+                parsed = done;
+            }
+            if parsed.is_none() {
+                match rustudio_core::assets::public_prefetch(n) {
+                    rustudio_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
+                    rustudio_core::assets::Fetch::Pending | rustudio_core::assets::Fetch::Unavailable(_) => {}
+                    rustudio_core::assets::Fetch::Ready(bytes) if !budgeted => parsed = Some(clip_of(n, &bytes)),
+                    rustudio_core::assets::Fetch::Ready(bytes) => {
+                        PARSED_CLIPS.with(|j| j.borrow_mut().start(&key, move || clip_of(n, &bytes)));
+                        return Ok((None, true));
                     }
                 }
-                rustudio_core::assets::Fetch::Unavailable(_) => {}
+            }
+            match parsed.flatten() {
+                Some(DecodedClip::Kfs(p)) => {
+                    let s = Rc::new(seq_from_parsed(lua, p)?);
+                    let mut t = tracks(lua);
+                    if t.load_step != t.steps {
+                        t.load_step = t.steps;
+                        t.load_ms = 0.0;
+                    }
+                    t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
+                    t.seqs.insert(id.to_string(), s.clone());
+                    return Ok((Some(s), false));
+                }
+                Some(DecodedClip::Other(dom)) => super::stash_decoded_dom(n, dom),
+                None => {}
             }
         }
     }
@@ -3623,6 +3688,40 @@ mod tests {
             );
             assert_eq!(reps.len(), tracks(&lua).order.len());
         }
+    }
+
+    /// The cache hands every DataModel the same clip, and lets go of the one
+    /// not used for longest when its keys are over the limit.
+    #[test]
+    fn the_clip_cache_shares_clips_and_stays_bounded() {
+        let limit = rustudio_core::mech::ANIM_CLIP_CACHE_KEYS;
+        let clip = |keys: usize| {
+            let frame = |_| Frame { t: 0.0, lookup_t: 0.0, fire: true, name: String::new(), markers: Vec::new() };
+            ParsedKfs {
+                keys: Default::default(),
+                facs: Default::default(),
+                frames: Arc::new((0..keys).map(frame).collect()),
+                packed: false,
+                length: 0.0,
+                looped: false,
+                priority: None,
+                rig: None,
+            }
+        };
+        let mut cache = ClipCache::default();
+        cache.put(1, clip(limit / 2));
+        cache.put(2, clip(limit / 4));
+        assert!(Arc::ptr_eq(&cache.get(1).unwrap().frames, &cache.get(1).unwrap().frames));
+        cache.put(3, clip(limit / 2));
+        assert!(cache.get(2).is_none(), "2 was used longest ago");
+        assert!(cache.get(1).is_some() && cache.get(3).is_some());
+        // (the same asset again takes no more room; one over the limit is not kept
+        // and does not evict existing cached clips)
+        cache.put(3, clip(limit / 2));
+        assert_eq!((cache.clips.len(), cache.keys), (2, limit / 2 * 2));
+        cache.put(4, clip(limit + 1));
+        assert!(cache.get(4).is_none());
+        assert_eq!((cache.clips.len(), cache.keys), (2, limit / 2 * 2));
     }
 
     #[test]

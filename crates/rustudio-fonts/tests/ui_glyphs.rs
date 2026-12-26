@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use epaint::FontFamily;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use skrifa::MetadataProvider;
 
@@ -83,7 +84,7 @@ fn rust_files(dir: &Path, paths: &mut Vec<PathBuf>) {
 
 #[test]
 fn ui_literals_use_bundled_glyphs() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let mut paths = Vec::new();
     rust_files(&root.join("src"), &mut paths);
     if let Ok(crates) = root.join("crates").read_dir() {
@@ -104,8 +105,8 @@ fn ui_literals_use_bundled_glyphs() {
         collect(tokens, path.strip_prefix(root).unwrap(), &mut glyphs);
     }
 
-    let defs = rustudio_engine::ti::bundled_fonts();
-    let covered = |family: &egui::FontFamily, ch| {
+    let defs = rustudio_fonts::bundled_fonts();
+    let covered = |family: &FontFamily, ch| {
         defs.families[family].iter().any(|name| {
             let font = &defs.font_data[name];
             skrifa::FontRef::from_index(&font.font, font.index)
@@ -116,15 +117,14 @@ fn ui_literals_use_bundled_glyphs() {
         })
     };
     for name in ["check", "chevron-down", "pencil", "x"] {
-        let (ch, family) = rustudio_engine::ti::glyph(name).unwrap();
+        let (ch, family) = rustudio_fonts::glyph(name).unwrap();
         assert!(covered(&family, ch), "Missing bundled icon {name}");
     }
     let missing: Vec<_> = glyphs
         .iter()
         .filter_map(|(&ch, paths)| {
-            (!covered(&egui::FontFamily::Proportional, ch)
-                || !covered(&egui::FontFamily::Monospace, ch))
-            .then(|| format!("{ch} (U+{:04X}) {paths:?}", ch as u32))
+            (!covered(&FontFamily::Proportional, ch) || !covered(&FontFamily::Monospace, ch))
+                .then(|| format!("{ch} (U+{:04X}) {paths:?}", ch as u32))
         })
         .collect();
     println!(

@@ -11,6 +11,9 @@
 //! `cargo test -p rustudio-engine` builds without egui-wgpu's surface or the
 //! editor.
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod lua_bridge;
 pub mod bytecode_cache;
 pub mod bytecode_dump;

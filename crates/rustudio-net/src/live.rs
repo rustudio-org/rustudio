@@ -177,6 +177,10 @@ pub enum LiveEvent {
     Batch(Vec<RepOp>),
     Ready,
     Identity(u64),
+    /// The server's replication schema: which properties it sends at all, so
+    /// one left out of a record can be told from one it never sends.
+    #[cfg(not(target_arch = "wasm32"))]
+    Schema(Arc<Schema>),
     Notice(String),
     /// A persistent document edit was not transmitted; saving must stay blocked.
     EditRejected(String),
@@ -1563,6 +1567,11 @@ async fn receive_lane(
         }
         if frame[0] == packet_id::NEW_SCHEMA {
             *shared_schema.lock().unwrap() = decoder.schema.clone();
+            if let Some(schema) = decoder.schema.clone() {
+                if !emit(&tx, &cancel, LiveEvent::Schema(Arc::new(schema))).await {
+                    return;
+                }
+            }
         }
         for op in &ops {
             if let RepOp::Ping(ping) = op {

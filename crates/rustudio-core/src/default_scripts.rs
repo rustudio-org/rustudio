@@ -84,18 +84,16 @@ pub fn studio_dirs() -> Vec<PathBuf> {
         }
     };
     // Vinegar's Studio (kept current by Vinegar): newest version folders first.
-    if let Some(home) = std::env::var_os("HOME") {
-        let versions = PathBuf::from(home).join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
-        if let Ok(rd) = std::fs::read_dir(&versions) {
-            let mut dirs: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| has(p))
-                .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
-                .collect();
-            dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            for (_, p) in dirs {
-                push(p);
-            }
+    let versions = crate::paths::home().join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
+    if let Ok(rd) = std::fs::read_dir(&versions) {
+        let mut dirs: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| has(p))
+            .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
+            .collect();
+        dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, p) in dirs {
+            push(p);
         }
     }
     // The person's content link usually points 's own content/.
@@ -2050,7 +2048,9 @@ mod tests {
 
     #[test]
     fn default_scripts_from_studio_folder() {
-        let Some(_) = studio_dir() else { return }; // no Studio install on this machine
+        if !crate::test_files::has_studio() {
+            return;
+        }
         fn len(d: &Document, r: Ref) -> usize {
             match d.prop(r, "Source") {
                 Some(Variant::String(s)) => s.len(),
@@ -2143,7 +2143,9 @@ mod tests {
     /// Automatic place keeps them off, as the project file has them.
     #[test]
     fn server_authority_enables_the_player_module_scripts() {
-        let Some(_) = studio_dir() else { return }; // no Studio install on this machine
+        if !crate::test_files::has_studio() {
+            return;
+        }
         let enabled = |server: bool| {
             let mut d = place_with_flag(2);
             if server {
@@ -2174,7 +2176,9 @@ mod tests {
     /// server-authority Animate.
     #[test]
     fn server_authority_characters_get_the_server_authority_animate() {
-        let Some(_) = studio_dir() else { return };
+        if !crate::test_files::has_studio() {
+            return;
+        }
         let animate = |server: bool| {
             let mut d = Document::new_place();
             if server {

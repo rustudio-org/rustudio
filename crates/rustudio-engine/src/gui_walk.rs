@@ -483,10 +483,10 @@ impl TextFitCache {
                 let (options, definitions) = ctx.fonts(|f| (f.options().clone(), f.definitions().clone()));
                 let (tx, rx) = std::sync::mpsc::channel();
                 let repaint = ctx.clone();
-                let spawned = std::thread::Builder::new().name("gui-probe-fonts".into()).spawn(move || {
+                let spawned = std::thread::Builder::new().name("gui-probe-fonts".into()).spawn(rustudio_core::loading::counted(move || {
                     let _ = tx.send(make(options, definitions));
                     repaint.request_repaint();
-                });
+                }));
                 if spawned.is_ok() {
                     self.probe_building = Some((pkey, rx));
                     self.deferred += 1;

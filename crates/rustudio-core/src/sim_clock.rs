@@ -78,13 +78,32 @@ fn wall_epoch() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-/// `Instant::now()`, or the start plus simulated time.
+/// Waits left out so far, in ns (`skip`).
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Lets `wait` go by on the run's clock without waiting: a headless
+/// screenshot's frames, while nothing is loading (offscreen.rs).
+pub fn skip(wait: Duration) {
+    SKIPPED.fetch_add(wait.as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// All the waits left out so far (zero but for such a run).
+pub fn skipped() -> Duration {
+    Duration::from_nanos(SKIPPED.load(Ordering::Relaxed))
+}
+
+/// The wall clock, ahead by the waits left out.
+pub fn wall() -> Instant {
+    Instant::now() + skipped()
+}
+
+/// The run's clock: `wall()`, or the start plus simulated time.
 pub fn now() -> Instant {
     if on() {
         let f = FIXED.get().unwrap();
         f.base + Duration::from_secs_f64(sim_secs(f))
     } else {
-        Instant::now()
+        wall()
     }
 }
 

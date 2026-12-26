@@ -159,7 +159,7 @@ fn spawn(job: impl FnOnce() + Send + 'static) {
             std::sync::Mutex::new(tx)
         });
         if let Ok(tx) = TX.lock() {
-            let _ = tx.send(Box::new(job));
+            let _ = tx.send(Box::new(rustudio_core::loading::counted(job)));
         }
     }
 }

@@ -1748,7 +1748,8 @@ fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
-fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+/// The content of a base64 `data:` URI.
+pub fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     let rest = uri.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
     if !meta.ends_with(";base64") {

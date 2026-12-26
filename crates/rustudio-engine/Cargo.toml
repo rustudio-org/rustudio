@@ -9,6 +9,7 @@ license.workspace = true
 rustudio-core = { path = "../rustudio-core" }
 rustudio-physics = { path = "../rustudio-physics" }
 rustudio-render = { path = "../rustudio-render" }
+rustudio-fonts = { path = "../rustudio-fonts" }
 # theme.rs's dock_style and gui.rs's paint callback take egui's (and the dock's)
 # types; gui.rs hands the renderer egui_wgpu's RenderState.
 egui = "0.36"

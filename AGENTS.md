@@ -6,9 +6,23 @@ what the project is; this is how to find your way around and check your work.
 ## Build and test
 
 ```sh
-cargo build --release
+# focused tests while you work
+cargo test --profile quick -p rustudio-engine --lib name_of_test
+# a binary to try out: target/agent/rustudio
+cargo build --profile agent
+# every test; slow, and CI runs it on every pull request
 cargo test --workspace
 ```
+
+Run focused tests while you work, and the full suite when a change reaches
+across crates. Use `cargo build --release` only for benchmarks and for what
+gets installed. To keep rebuilds short:
+
+- Don't set `CARGO_INCREMENTAL=0` on your own machine.
+- Keep one target directory and one build folder for each line of work.
+- Copy sources to a build machine by content, not by file time: new file
+  times rebuild every crate in the workspace and `vendor/`
+  ([docs/DEVELOPING.md](docs/DEVELOPING.md#build-profiles) has the command).
 
 The workspace is the app (`src/`) plus `crates/rustudio-account` (Roblox
 session, downloads, publishing) and `crates/rustudio-net` (Team Create /

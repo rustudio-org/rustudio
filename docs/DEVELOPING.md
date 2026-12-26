@@ -18,7 +18,7 @@ Validation on a real desktop (not the offscreen runner):
 
 ```sh
 cargo check -p rustudio -j 4
-cargo test -p rustudio --lib viewport_fullscreen -j 4
+cargo test --profile quick -p rustudio --lib viewport_fullscreen -j 4
 # Replace the path with a local test place. Capture before, during and after.
 rustudio /path/to/place.rbxl --play --key F11@2 --key F11@6 \
   --shots 1,4,8 --screenshot fullscreen.png
@@ -46,6 +46,9 @@ Mostly for automated testing and benchmarking.
 
 ```sh
 rustudio --screenshot out.png # draw ~120 frames, save the window, exit
+# The same without a window or editor, and without waiting between the frames
+# while nothing is loading (about 1.2 s instead of 2.9 s):
+rustudio place.rbxl --headless --no-ui --screenshot out.png
 rustudio --self-test out.json # drive the editor with scripted input, exit
 rustudio place.rbxl --bench out.json [--play] [--seconds 10] # frame times (avg, 1% low, slowest frames)
 rustudio --stats place.rbxl # what's in a place (counts by class)
@@ -57,6 +60,11 @@ rustudio place.rbxl --play --window 1148x1072 --click 110,143@40 \
 # Several shots timed from the start of Play: shot-2s.png, shot-10s.png, ...
 # (each with .view.png, the viewport alone) and shot.frames.json (frame times)
 rustudio place.rbxl --play --from-play --shots 2,5,10,20,40 --screenshot shot.png
+# The same shots on simulated time, as fast as the machine allows (a 10 s shot
+# of the demo place: 7 s instead of 11 s; most of the rest is Play starting).
+# See "Play on simulated time" below for what differs:
+rustudio place.rbxl --headless --play-only --from-play --shots 2,5,10 --screenshot shot.png \
+  --fixed-dt 1/60
 # A fractional time keeps its decimals (--shots 2.5 -> shot-2.5s.png, 6 or 6.0
 # -> shot-6s.png); every file written is printed as "[shot] /abs/path.png" on
 # stdout and at the end of the --log file.
@@ -94,6 +102,34 @@ rustudio --playtest-only place.rbxl
 rustudio --write-corpus tools/fidelity/corpus # regenerate the demo / control places
 cargo test --workspace # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```
+The tests don't look at your files: each test binary starts with an empty home
+folder of its own (`isolate_tests!` at the crate root,
+crates/rustudio-core/src/test_files.rs), so your settings, asset cache and
+Roblox Studio install change neither their result nor their speed. Tests that
+need Studio's files say `SKIPPED ...` and pass. `RUSTUDIO_TEST_REAL_FILES=1`
+runs them with your files:
+`RUSTUDIO_TEST_REAL_FILES=1 cargo test -p rustudio-player`. Do that after a
+change to the default scripts, the PlayerModule's input or Studio's fonts. A new
+crate whose tests use rustudio-core needs the `isolate_tests!` line too.
+
+### Play on simulated time
+
+Play runs in real time unless `--fixed-dt 1/60` is given. With it every frame
+advances the game by 1/60 s, however long the frame took, and three runs of the
+demo place gave the same pictures to the pixel. What differs from real time:
+
+- `os.clock`, `tick`, `os.time`, `task.wait`, physics, tweens, animations and
+  sound positions follow simulated time. The date starts at 2026-01-01.
+- Downloads cost no simulated time: a frame waits for those in flight (up to
+  60 s), so assets are never seen loading. HTTP requests of scripts are not
+  waited for: in simulated time their answers come late.
+- The server and the client run in turn on one thread, with no lag between them
+  (`--rtt` adds some). Bugs of the threaded Play don't show.
+- The automatic graphics quality still follows real frame times, so a glow or a
+  shadow can differ from a real-time shot. `RUSTUDIO_PERF_QUALITY=manual` keeps
+  both at full quality.
+- Heavy frames don't slow the game down. Use real time or `--bench` for
+  performance and stutter.
 `RUSTUDIO_DETERMINISTIC=1` makes a run reproducible, for comparing with REE:
 the Play VM's random seed is fixed, objects get ids in creation order, and
 neither the settings file nor the game-settings file is read or written.
@@ -187,6 +223,7 @@ plays it for 5 s and records the average and 1%-low frame times.
 |---|---|
 | `rustudio` (root) | Studio UI, editing tools, plugins, and project workflows |
 | `rustudio-core` | Documents, undo, file I/O, math, assets, meshes, and terrain data |
+| `rustudio-fonts` | The built-in fonts and icons, and the test that they cover every character in the UI |
 | `rustudio-physics` | Rigid bodies, collisions, queries, and humanoid physics |
 | `rustudio-render` | Rendering, shaders, lighting, skinning, and world-space GUIs |
 | `rustudio-reshade-fx` | The ReShade FX compiler: `.fx` effect files to WGSL (no GPU code) |
@@ -197,6 +234,31 @@ plays it for 5 s and records the average and 1%-low frame times.
 
 Build the standalone player with `cargo build -p rustudio-player`.
 Use `cargo check --workspace --all-targets` and `cargo test --workspace` to check the full workspace.
+
+## Build profiles
+
+| For | Command |
+|---|---|
+| Focused tests while you work | `cargo test --profile quick -p CRATE --lib NAME` |
+| A binary to try out | `cargo build --profile agent` (`target/agent/rustudio`) |
+| Benchmarks and installs | `cargo build --release` |
+
+`quick` compiles the workspace's crates without optimisation or debug info.
+Tests run slower than in the default profile, and a backtrace names functions
+but not lines. The panic message itself still has the file and line. A few
+Play tests depend on real time and can fail in `quick`, mostly when the whole
+`rustudio-player` suite runs at once: run whole suites, and any test that only
+fails in `quick`, without `--profile quick`.
+
+Both `quick` and `agent` reuse what the last build compiled. That only works
+while `CARGO_INCREMENTAL=0` is not set, and while each line of work keeps its
+own target directory and build folder. Cargo goes by file times, so a new
+checkout, or a copy that brings its file times along, rebuilds every crate in
+the workspace and `vendor/`. Update a build folder by content instead:
+
+```sh
+rsync -rlp --checksum --delete --exclude=/target --exclude=/.git ./ HOST:BUILD_FOLDER/
+```
 
 ## Source paths
 

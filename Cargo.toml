@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-reshade-fx", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
+members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-fonts", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-reshade-fx", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
 resolver = "2"
 
 [workspace.package]
@@ -151,9 +151,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [dev-dependencies]
-proc-macro2 = { version = "1", features = ["span-locations"] }
-skrifa = "0.44"
-syn = "2"
+rustudio-fonts = { path = "crates/rustudio-fonts" }
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "encoder"] }
 
 [patch.crates-io]
@@ -258,6 +256,16 @@ winit = { path = "vendor/winit" }
 inherits = "release"
 incremental = true
 codegen-units = 256
+
+# Fast rebuilds for focused tests while working: the dev profile (dependencies
+# optimised, debug assertions on), but the workspace's own crates unoptimised
+# and without debug info. A panic still names its file and line.
+# Use: cargo test --profile quick -p rustudio-engine --lib NAME
+[profile.quick]
+inherits = "dev"
+opt-level = 0
+debug = false
+incremental = true
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }

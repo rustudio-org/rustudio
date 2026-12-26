@@ -1,5 +1,8 @@
 //! Play sessions, the game viewport and the standalone player.
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod account;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod asset_report;

@@ -15,8 +15,12 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-/// The user's home folder ("." when it can't be found).
+/// The user's home folder ("." when it can't be found). Tests have an empty
+/// one of their own (test_files.rs), and the other folders here lie in it.
 pub fn home() -> PathBuf {
+    if let Some(own) = crate::test_files::home() {
+        return own.to_path_buf();
+    }
     #[cfg(target_arch = "wasm32")]
     return PathBuf::from("/rustudio");
     #[cfg(target_os = "android")]
@@ -39,9 +43,18 @@ pub fn home() -> PathBuf {
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     std::env::var_os(var)
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty() && crate::test_files::home().is_none())
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(fallback))
+}
+
+/// A folder of the system's (`dirs`), or where it would be in the tests' own home.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+fn system(folder: fn() -> Option<PathBuf>, apple: &str, windows: &str) -> Option<PathBuf> {
+    match crate::test_files::home() {
+        Some(own) => Some(own.join(if cfg!(target_vendor = "apple") { apple } else { windows })),
+        None => folder(),
+    }
 }
 
 /// Shared data: `~/.local/share` on Linux. Not `$XDG_DATA_HOME`, so files
@@ -55,7 +68,7 @@ pub fn data() -> PathBuf {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return home().join(".local/share");
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-    return dirs::data_local_dir().unwrap_or_else(home);
+    return system(dirs::data_local_dir, "Library/Application Support", "AppData/Local").unwrap_or_else(home);
 }
 
 /// Settings: `$XDG_CONFIG_HOME` or `~/.config` on Linux.
@@ -67,7 +80,7 @@ pub fn config() -> PathBuf {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_CONFIG_HOME", ".config");
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-    return dirs::config_dir().unwrap_or_else(home);
+    return system(dirs::config_dir, "Library/Application Support", "AppData/Roaming").unwrap_or_else(home);
 }
 
 /// State that outlives a run: `$XDG_STATE_HOME` or `~/.local/state` on Linux.
@@ -79,7 +92,7 @@ pub fn state() -> PathBuf {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_STATE_HOME", ".local/state");
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-    return dirs::data_local_dir().unwrap_or_else(home);
+    return system(dirs::data_local_dir, "Library/Application Support", "AppData/Local").unwrap_or_else(home);
 }
 
 /// Caches: `$XDG_CACHE_HOME` or `~/.cache` on Linux.
@@ -91,7 +104,7 @@ pub fn cache() -> PathBuf {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return xdg("XDG_CACHE_HOME", ".cache");
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-    return dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    return system(dirs::cache_dir, "Library/Caches", "AppData/Local").unwrap_or_else(std::env::temp_dir);
 }
 
 /// Where screenshots go: `~/Pictures` on Linux, the Pictures folder elsewhere.
@@ -105,7 +118,7 @@ pub fn pictures() -> PathBuf {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return home().join("Pictures");
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
-    return dirs::picture_dir().unwrap_or_else(|| home().join("Pictures"));
+    return system(dirs::picture_dir, "Pictures", "Pictures").unwrap_or_else(|| home().join("Pictures"));
 }
 
 /// User addons directory (`Documents/Addons` on iOS so it is visible in Files,
@@ -222,7 +235,7 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// `PlatformContent/`, laid out like the Windows install and the CDN
 /// packages. None on other systems.
 pub fn installed_studio() -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(target_os = "macos") || crate::test_files::home().is_some() {
         return None;
     }
     [PathBuf::from("/Applications"), home().join("Applications")]

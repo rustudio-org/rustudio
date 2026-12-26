@@ -2570,7 +2570,7 @@ mod tests {
         };
 
         let ctx = egui::Context::default();
-        ctx.set_fonts(rustudio_engine::ti::bundled_fonts());
+        ctx.set_fonts(rustudio_fonts::bundled_fonts());
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 420.0))),
             ..Default::default()

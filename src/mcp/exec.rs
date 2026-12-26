@@ -1180,10 +1180,33 @@ impl Editor {
         starting || held
     }
 
+    /// Whose view the person has in front in Play. The desktop's docked client
+    /// is in front while `datamodel` (what get_tree reads) stays the server's.
+    fn mcp_view(&self) -> Option<&'static str> {
+        self.game.play.as_ref()?;
+        Some(if self.game.focused_play_client().is_some() { "client" } else { "server" })
+    }
+
+    /// Whether Play shows what it settles on. It runs before the local player
+    /// joins, and only then does its client come in front as Studio's; a
+    /// session where none does (all kicked) is answered as it is.
+    fn mcp_client_in_view(&self) -> bool {
+        /// Session seconds; an estimate, the join itself takes under 0.2.
+        const JOIN_LIMIT_S: f64 = 10.0;
+        self.game.play.as_ref().is_some_and(|p| {
+            p.mode != rustudio_engine::runtime::RunMode::Play
+                || p.multi_client
+                || !self.game.play_shows_client
+                || self.game.focused_play_client().is_some()
+                || p.time > JOIN_LIMIT_S
+        })
+    }
+
     fn mcp_play_state(&self) -> J {
         json!({
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
+            "view": self.mcp_view(),
             "sides": self.game.play_sides().iter().map(|s| format!("{s:?}").to_lowercase()).collect::<Vec<_>>(),
         })
     }
@@ -1532,16 +1555,7 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_upload_asset(&mut self, a: &J) -> R<Step> {
-        let file = path_arg(a, "file")?;
-        if !file.is_file() {
-            return Err(format!("{} doesn't exist or isn't a file", file.display()));
-        }
-        let mut item = crate::asset_manager::api::classify_import_file(&file).ok_or_else(|| {
-            format!(
-                "Unsupported file format for {} (supported: png, jpg, jpeg, bmp, tga, mp3, ogg, wav, flac, rbxm, rbxmx, fbx, obj, gltf, glb)",
-                file.display()
-            )
-        })?;
+        let mut item = super::upload_source::item(req(a, "file")?)?;
         if let Some(name) = s(a, "display_name").map(str::trim).filter(|n| !n.is_empty()) {
             item.display_name = name.to_string();
         }
@@ -1594,7 +1608,7 @@ impl Editor {
         std::thread::Builder::new()
             .name("rustudio-mcp-upload".into())
             .spawn(move || {
-                let res = crate::asset_manager::api::upload_import_item_ex(
+                let res = super::upload_source::upload(
                     &session,
                     &item,
                     group_id,
@@ -1658,7 +1672,7 @@ impl Editor {
                 let run_one = |sess: &rustudio_account::session::Session, idx: usize| -> BatchUploadEntry {
                     let (item, asset_id) = &jobs[idx];
                     let t0 = Instant::now();
-                    let result = crate::asset_manager::api::upload_import_item_ex(
+                    let result = super::upload_source::upload(
                         sess,
                         item,
                         group_id,
@@ -1705,7 +1719,7 @@ impl Editor {
                         }
                         let (item, asset_id) = &jobs[idx];
                         let t0 = Instant::now();
-                        let result = crate::asset_manager::api::upload_import_item_ex(
+                        let result = super::upload_source::upload(
                             &sess,
                             item,
                             group_id,
@@ -1950,7 +1964,7 @@ impl Editor {
             }
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
-                if playing == *want && (!*want || !self.place_loading()) {
+                if playing == *want && (!*want || (!self.place_loading() && self.mcp_client_in_view())) {
                     let mut st = self.mcp_play_state();
                     st["output_errors"] = json!(self.mcp.output.lines.iter().rev().take(200).filter(|l| l.kind == "error").map(|l| l.text.clone()).take(10).collect::<Vec<_>>());
                     return Some(ToolResult::json(&st));
@@ -2506,9 +2520,7 @@ fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem
     let mut skipped = Vec::new();
     if has_dir {
         let dir = path_arg(a, "dir")?;
-        if !dir.is_dir() {
-            return Err(format!("{} doesn't exist or isn't a directory", dir.display()));
-        }
+        super::upload_source::check_dir(&dir)?;
         let recursive = flag(a, "recursive", false);
         let mut found = Vec::new();
         collect_dir_files(&dir, recursive, &mut found)?;
@@ -2526,15 +2538,9 @@ fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem
             .ok_or("\"files\" must be an array of file paths or objects")?;
         for entry in arr {
             let (file, display_name, description, asset_type, asset_id) = match entry {
-                J::String(p) => {
-                    let pb = PathBuf::from(p);
-                    if !pb.is_absolute() {
-                        return Err(format!("{p:?} must be an absolute path"));
-                    }
-                    (pb, None, None, None, None)
-                }
+                J::String(p) => (p.as_str(), None, None, None, None),
                 J::Object(_) => {
-                    let pb = path_arg(entry, "file")?;
+                    let file = req(entry, "file")?;
                     let dn = s(entry, "display_name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
                     let desc = s(entry, "description").map(str::to_string);
                     let at = s(entry, "asset_type").map(str::to_string);
@@ -2542,19 +2548,11 @@ fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem
                         None | Some(J::Null) => None,
                         Some(v) => Some(v.as_u64().filter(|&id| id > 0).ok_or("asset_id must be a positive integer")?),
                     };
-                    (pb, dn, desc, at, aid)
+                    (file, dn, desc, at, aid)
                 }
                 _ => return Err("Each entry in \"files\" must be a string path or an object with \"file\"".into()),
             };
-            if !file.is_file() {
-                return Err(format!("{} doesn't exist or isn't a file", file.display()));
-            }
-            let mut item = crate::asset_manager::api::classify_import_file(&file).ok_or_else(|| {
-                format!(
-                    "Unsupported file format for {} (supported: png, jpg, jpeg, bmp, tga, mp3, ogg, wav, flac, rbxm, rbxmx, fbx, obj, gltf, glb)",
-                    file.display()
-                )
-            })?;
+            let mut item = super::upload_source::item(file)?;
             if let Some(name) = display_name {
                 item.display_name = name;
             }
@@ -2779,6 +2777,57 @@ mod tests {
 
         assert!(super::collect_batch_upload_items(&json!({})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uploads_take_data_uris_beside_paths() {
+        let (jobs, _) = super::collect_batch_upload_items(&json!({ "files": [
+            "data:image/png;base64,iVBORw0KGgo=",
+            { "file": "data:audio/ogg;base64,T2dnUw==", "display_name": "Bell" },
+            { "file": "https://example.com/gem.png", "display_name": "Gem" },
+        ] }))
+        .unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].0.bytes.as_deref().map(<[u8]>::len), Some(8));
+        assert_eq!((jobs[1].0.display_name.as_str(), jobs[1].0.asset_type), ("Bell", "Audio"));
+        assert_eq!((jobs[2].0.display_name.as_str(), &jobs[2].0.bytes), ("Gem", &None));
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let mut error = |file: &str| match app.ed.mcp_call(&ctx, "upload_asset", &json!({ "file": file })) {
+            super::Step::Done(r) if r.is_error => r.summary(),
+            _ => panic!("{file}: expected a refusal"),
+        };
+        let missing = std::env::temp_dir().join("rustudio-nowhere-missing-gem.png");
+        let e = error(&missing.to_string_lossy());
+        assert!(e.contains("on the device rustudio runs on"), "{e}");
+        // Read, and stopped only by the missing account.
+        let e = error("data:image/png;base64,iVBORw0KGgo=");
+        assert!(e.contains("Not signed in"), "{e}");
+    }
+
+    /// `play` answers with the client in front, not with the server Play
+    /// shows for the moment before the player joins.
+    #[test]
+    fn play_answers_once_the_client_is_in_view() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        for (mode, view) in [("play", "client"), ("run", "server")] {
+            let super::Step::Wait(mut op, _) = app.ed.mcp_call(&ctx, "play", &json!({ "mode": mode })) else { panic!("expected a wait") };
+            let r = (0..120)
+                .find_map(|_| {
+                    let r = app.ed.mcp_poll(&mut op, &ctx);
+                    if r.is_none() {
+                        app.ed.play_tick(&ctx, 1.0 / 60.0);
+                    }
+                    r
+                })
+                .expect("play answered");
+            let st: serde_json::Value = serde_json::from_str(r.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(st["view"], view, "{st}");
+            assert_eq!(st["datamodel"], format!("{mode} ({view} shown)"));
+            app.ed.stop_play();
+        }
     }
 
     #[test]

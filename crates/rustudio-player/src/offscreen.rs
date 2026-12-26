@@ -12,7 +12,9 @@
 //!
 //! Frames are paced at 60 Hz (a display's vsync, which a windowed test run
 //! gets from gamescope), or at `RUSTUDIO_HEADLESS_HZ`, except under --bench
-//! without it, which measures unpaced.
+//! without it, which measures unpaced. A run that only takes a picture of the
+//! edit view leaves the waits out while nothing is loading; the run's clock
+//! goes on as if it had waited (sim_clock::skip).
 //!
 //! `--device-scale S` draws at a device pixel scale, as a Roblox client on a
 //! HiDPI display: the GUI lays out in the `--window WxH` logical points and
@@ -124,6 +126,7 @@ pub fn run<A: eframe::App>(
     opts: Options,
     make: impl FnOnce(&egui::Context, Option<egui_wgpu::RenderState>) -> A,
     mut draw: impl FnMut(&mut A, &mut egui::Ui),
+    mut skips_wait: impl FnMut(&mut A) -> bool,
 ) -> i32 {
     let ctx = egui::Context::default();
     let rs = if opts.render {
@@ -148,8 +151,7 @@ pub fn run<A: eframe::App>(
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
-    let start = Instant::now();
-    let sim_start = rustudio_core::sim_clock::now();
+    let start = rustudio_core::sim_clock::now();
     // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
     let hz = std::env::var("RUSTUDIO_HEADLESS_HZ")
         .ok()
@@ -160,11 +162,7 @@ pub fn run<A: eframe::App>(
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
-        let egui_time = if rustudio_core::sim_clock::on() {
-            rustudio_core::sim_clock::since(sim_start).as_secs_f64()
-        } else {
-            start.elapsed().as_secs_f64()
-        };
+        let egui_time = rustudio_core::sim_clock::since(start).as_secs_f64();
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
             time: Some(egui_time),
@@ -294,9 +292,15 @@ pub fn run<A: eframe::App>(
                 period
             };
             next += step;
+            let skips = skips_wait(&mut app);
             let now = Instant::now();
             if next > now {
-                std::thread::sleep(next - now);
+                if skips {
+                    rustudio_core::sim_clock::skip(next - now);
+                    next = now;
+                } else {
+                    std::thread::sleep(next - now);
+                }
             } else if now - next > step * 4 {
                 // (fell behind: don't run a burst of catch-up frames)
                 next = now;

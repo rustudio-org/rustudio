@@ -364,6 +364,8 @@ struct LiveView {
     /// The place's saved terrain voxels (SmoothGrid), fetched when the join
     /// brought a Terrain without any (`saved_terrain`).
     saved_terrain: Option<std::sync::mpsc::Receiver<SavedPlaceTerrain>>,
+    /// The session's replication schema (see `terrain_style_unknown`).
+    schema: Option<std::sync::Arc<rustudio_net::replicator::Schema>>,
     terrain_lods: HashMap<[i32; 3], u8>,
     terrain_shared: Option<std::sync::Arc<rustudio_core::terrain_store::Shared>>,
     /// Last server-synced snapshot of `Terrain.SmoothGrid` voxels so local
@@ -1538,7 +1540,7 @@ impl Editor {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, read_only, document_id: None, requested_document_id: requested_doc_id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, wake_attached: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, annotations_service: None, live_scripting: crate::live_scripting::LiveScriptingState::new(), remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
-                    last_presence: None, last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: SentEdits::default(), unsynced: Vec::new(), unsynced_keys: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None, terrain_synced: None, last_terrain_flush: None,
+                    last_presence: None, last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: SentEdits::default(), unsynced: Vec::new(), unsynced_keys: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, schema: None, terrain_lods: HashMap::new(), terrain_shared: None, terrain_synced: None, last_terrain_flush: None,
                 });
                 if !auto_reconnect {
                     if read_only {
@@ -3639,7 +3641,7 @@ impl Editor {
         let was_dirty = self.game.doc.dirty();
         // The saved terrain arrived (see `saved_terrain`): it goes in as the
         // server's own data, never sent back.
-        if let Some(saved) = live.saved_terrain.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(mut saved) = live.saved_terrain.as_ref().and_then(|rx| rx.try_recv().ok()) {
             live.saved_terrain = None;
             if live.document_id == Some(self.game.doc.id) {
                 let mut loaded_voxels = false;
@@ -3649,7 +3651,7 @@ impl Editor {
                         let need_voxels = live_terrain_without_voxels(&self.game.doc) == Some(terrain);
                         if let Some(inst) = self.game.doc.dom.get_by_ref_mut(terrain) {
                             if need_voxels {
-                                if let Some(grid) = saved.smooth_grid {
+                                if let Some(grid) = saved.smooth_grid.take() {
                                     if let Ok(voxels) = rustudio_core::terrain::Voxels::decode(&grid) {
                                         live.terrain_synced = Some(voxels);
                                     }
@@ -3658,26 +3660,9 @@ impl Editor {
                                     loaded_voxels = true;
                                 }
                             }
-                            if !inst.properties.contains_key(&rbx_dom_weak::ustr("MaterialColors")) {
-                                if let Some(colors) = saved.material_colors {
-                                    inst.properties.insert("MaterialColors".into(), rbx_types::Variant::BinaryString(colors.into()));
-                                    live_marks.push(rustudio_core::doc::Mark::Prop(terrain, "MaterialColors".into()));
-                                    loaded_style = true;
-                                }
-                            }
-                            if !inst.properties.contains_key(&rbx_dom_weak::ustr("GrassLength")) {
-                                if let Some(gl) = saved.grass_length {
-                                    inst.properties.insert("GrassLength".into(), rbx_types::Variant::Float32(gl));
-                                    live_marks.push(rustudio_core::doc::Mark::Prop(terrain, "GrassLength".into()));
-                                    loaded_style = true;
-                                }
-                            }
-                            if !inst.properties.contains_key(&rbx_dom_weak::ustr("Decoration")) {
-                                if let Some(dec) = saved.decoration {
-                                    inst.properties.insert("Decoration".into(), rbx_types::Variant::Bool(dec));
-                                    live_marks.push(rustudio_core::doc::Mark::Prop(terrain, "Decoration".into()));
-                                    loaded_style = true;
-                                }
+                            for name in fill_saved_terrain_style(inst, &saved, live.schema.as_deref()) {
+                                live_marks.push(rustudio_core::doc::Mark::Prop(terrain, name));
+                                loaded_style = true;
                             }
                         }
                     }
@@ -4580,7 +4565,7 @@ impl Editor {
                         rustudio_core::platform::log_memory("after Team Create join");
                         if (live.terrain_lods.is_empty() && terrain_packets.is_empty()
                             && live_terrain_without_voxels(&self.game.doc).is_some())
-                            || live_missing_terrain_style(&self.game.doc)
+                            || live_missing_terrain_style(&self.game.doc, live.schema.as_deref())
                         {
                             live.saved_terrain = self.game.account.shared_client().and_then(|client| saved_terrain(client, live.place));
                         }
@@ -4622,6 +4607,7 @@ impl Editor {
                         self.warn(format!("Team Create: {what} was created without {name}: {reason}"));
                     }
                 }
+                LiveEvent::Schema(schema) => live.schema = Some(schema),
                 LiveEvent::Notice(message) => self.warn(format!("Team Create: {message}")),
                 LiveEvent::Error(e) => {
                     if live.document_id.is_none()
@@ -7372,18 +7358,58 @@ fn live_terrain_without_voxels(doc: &Document) -> Option<rbx_types::Ref> {
     empty.then_some(terrain)
 }
 
+/// Whether the live `terrain` leaves the value of its grass property `name`
+/// open. A Team Create server leaves a property out of a record when it
+/// equals the class default (`doc::constructor_default`), so with `name` in
+/// the session's schema a missing one is that default: grass someone turned
+/// off (`Decoration` false) or set back to 0.7. Only a server that does not
+/// replicate it leaves it unknown.
+fn terrain_style_unknown(terrain: &rbx_dom_weak::Instance, name: &str, schema: Option<&rustudio_net::replicator::Schema>) -> bool {
+    !terrain.properties.contains_key(&rbx_dom_weak::ustr(name)) && !schema.is_some_and(|s| s.replicates("Terrain", name))
+}
+
+/// Puts the styling the live `terrain` is missing in from the place's saved
+/// version, which can be older than the session; names what it set.
+fn fill_saved_terrain_style(
+    terrain: &mut rbx_dom_weak::Instance,
+    saved: &SavedPlaceTerrain,
+    schema: Option<&rustudio_net::replicator::Schema>,
+) -> Vec<rbx_dom_weak::Ustr> {
+    use rbx_types::Variant;
+    let colors = saved
+        .material_colors
+        .as_ref()
+        .filter(|_| !terrain.properties.contains_key(&rbx_dom_weak::ustr("MaterialColors")))
+        .map(|c| ("MaterialColors", Variant::BinaryString(c.clone().into())));
+    let length = saved
+        .grass_length
+        .filter(|_| terrain_style_unknown(terrain, "GrassLength", schema))
+        .map(|l| ("GrassLength", Variant::Float32(l)));
+    let decoration = saved
+        .decoration
+        .filter(|_| terrain_style_unknown(terrain, "Decoration", schema))
+        .map(|d| ("Decoration", Variant::Bool(d)));
+    let mut set = Vec::new();
+    for (name, value) in [colors, length, decoration].into_iter().flatten() {
+        let name = rbx_dom_weak::ustr(name);
+        terrain.properties.insert(name, value);
+        set.push(name);
+    }
+    set
+}
+
 /// True when the live Team Create DOM is missing Terrain/MaterialService
 /// styling properties that are stored in the place file (MaterialColors,
 /// GrassLength, Decoration, or MaterialService.Use2022Materials*).
-fn live_missing_terrain_style(doc: &rustudio_core::doc::Document) -> bool {
+fn live_missing_terrain_style(doc: &rustudio_core::doc::Document, schema: Option<&rustudio_net::replicator::Schema>) -> bool {
     let missing_terrain = doc
         .workspace()
         .and_then(|ws| doc.find_child(ws, "Terrain"))
         .and_then(|t| doc.dom.get_by_ref(t))
         .is_some_and(|i| {
             !i.properties.contains_key(&rbx_dom_weak::ustr("MaterialColors"))
-                || !i.properties.contains_key(&rbx_dom_weak::ustr("GrassLength"))
-                || !i.properties.contains_key(&rbx_dom_weak::ustr("Decoration"))
+                || terrain_style_unknown(i, "GrassLength", schema)
+                || terrain_style_unknown(i, "Decoration", schema)
         });
     let missing_2022 = doc
         .find_child(doc.dom.root_ref(), "MaterialService")
@@ -7684,6 +7710,59 @@ mod saved_terrain_tests {
         assert_eq!(saved.grass_length, Some(0.3));
         assert_eq!(saved.decoration, Some(true));
         assert_eq!(saved.use_2022_materials, Some(true));
+    }
+
+    /// Grass turned off in a live session (`Decoration` false and
+    /// `GrassLength` 0.7 are the defaults, which the server leaves out) stays
+    /// off when the place's older saved version still has it on.
+    #[test]
+    fn older_saved_grass_never_replaces_the_live_default() {
+        use rustudio_net::replicator::{Schema, SchemaClass, SchemaProp};
+        let schema = |props: &[(&str, u8)]| Schema {
+            classes: vec![SchemaClass {
+                name: "Terrain".into(),
+                props: props.iter().map(|&(name, ty)| SchemaProp { name: name.into(), ty }).collect(),
+                events: vec![],
+            }],
+            ..Default::default()
+        };
+        let saved = super::SavedPlaceTerrain {
+            material_colors: Some(vec![7; 69]),
+            grass_length: Some(0.3),
+            decoration: Some(true),
+            ..Default::default()
+        };
+        let fill = |schema: Option<&Schema>| {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let terrain = dom.insert(dom.root_ref(), InstanceBuilder::new("Terrain"));
+            let terrain = dom.get_by_ref_mut(terrain).unwrap();
+            let names: Vec<String> = super::fill_saved_terrain_style(terrain, &saved, schema).iter().map(|n| n.to_string()).collect();
+            (names, terrain.properties.get(&rbx_dom_weak::ustr("Decoration")).cloned())
+        };
+        let replicated = schema(&[("Decoration", 0x05), ("GrassLength", 0x07)]);
+        assert_eq!(fill(Some(&replicated)), (vec!["MaterialColors".to_string()], None));
+        // A server that never sends them says nothing about their value.
+        let all = ["MaterialColors", "GrassLength", "Decoration"].map(String::from).to_vec();
+        let on = Some(rbx_types::Variant::Bool(true));
+        assert_eq!(fill(Some(&schema(&[]))), (all.clone(), on.clone()));
+        assert_eq!(fill(None), (all, on));
+    }
+
+    /// What Save to Roblox uploads names grass turned off as Studio's own
+    /// files do: Bool `Decoration`, Float32 `GrassLength`, 0 kept (0.7 is the
+    /// default, so a dropped 0 would grow the grass back).
+    #[test]
+    fn saved_place_carries_grass_turned_off() {
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let terrain = doc.workspace().and_then(|ws| doc.find_child(ws, "Terrain")).expect("Terrain");
+        doc.set_props("Decoration", vec![(terrain, rbx_dom_weak::ustr("Decoration"), rbx_types::Variant::Bool(false))], None);
+        doc.set_props("GrassLength", vec![(terrain, rbx_dom_weak::ustr("GrassLength"), rbx_types::Variant::Float32(0.0))], None);
+        let mut bytes = Vec::new();
+        doc.save_snapshot_async().encode_binary_zstd(&mut bytes).unwrap();
+        let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        let saved = dom.descendants().find(|i| i.class.as_str() == "Terrain").expect("Terrain in the file");
+        assert_eq!(saved.properties.get(&rbx_dom_weak::ustr("Decoration")), Some(&rbx_types::Variant::Bool(false)));
+        assert_eq!(saved.properties.get(&rbx_dom_weak::ustr("GrassLength")), Some(&rbx_types::Variant::Float32(0.0)));
     }
 
     #[test]

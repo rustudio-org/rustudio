@@ -1306,7 +1306,7 @@ impl Scheduler {
 /// Queues a download job for the asset workers.
 pub fn schedule(priority: Priority, job: impl FnOnce() + Send + 'static) {
     LazyLock::force(&ASSET_WORKERS);
-    SCHEDULER.push(priority, Box::new(job));
+    SCHEDULER.push(priority, Box::new(crate::loading::counted(job)));
 }
 
 static SCHEDULER: LazyLock<Scheduler> = LazyLock::new(|| Scheduler {
@@ -3385,10 +3385,10 @@ fn web_image(key: String, disk: PathBuf, job: impl FnOnce() -> Result<Vec<u8>, S
         return known;
     }
     if web_image_begin(&key) {
-        std::thread::spawn(move || {
+        std::thread::spawn(crate::loading::counted(move || {
             let r = job();
             web_image_done(key, &disk, r);
-        });
+        }));
     }
     Fetch::Pending
 }
@@ -3940,7 +3940,7 @@ pub fn product_info(id: u64, kind: &str) -> Fetch {
     #[cfg(not(target_arch = "wasm32"))]
     {
         map.insert(key.clone(), None);
-        std::thread::spawn(move || {
+        std::thread::spawn(crate::loading::counted(move || {
             let r = (|| {
                 let mut r = rustudio_account::api::agent()
                     .get(&url)
@@ -3960,7 +3960,7 @@ pub fn product_info(id: u64, kind: &str) -> Fetch {
             if let Ok(mut g) = STATES.lock() {
                 g.get_or_insert_with(HashMap::new).insert(key, Some(r));
             }
-        });
+        }));
         Fetch::Pending
     }
 }

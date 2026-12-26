@@ -22826,6 +22826,9 @@ mod tests {
 
     #[test]
     fn draw_time_restyle_catchup_applies_tag_changes_without_one_frame_flicker() {
+        // (a restyle also follows the hovered and pressed GUI, which other
+        // tests change)
+        let _own = crate::gui::own_share();
         let mut d = Document::new_place();
         d.ensure_services();
         let rt = Runtime::new().unwrap();
@@ -23260,9 +23263,26 @@ mod tests {
         assert!(out.iter().any(|(_, s)| s.starts_with("5 hi 7")), "{out:?}");
     }
 
+    /// An endless loop is cut at the script timeout. The loop runs under a
+    /// short limit; the one scripts get by default stays Studio's 10 s.
     #[test]
     fn timeout() {
-        let out = run("while true do end");
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property("Source", "while true do end".to_string()),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        assert_eq!(timeout_limit(&rt.lua), 10.0);
+        rt.world_mut().unwrap().script_timeout = Some(0.3);
+        let start = Instant::now();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        assert!(start.elapsed().as_secs_f64() >= 0.3, "cut before the limit");
+        let out = rt.leave().output;
         assert!(
             out.iter().any(|(_, s)| s.contains("Script timeout")),
             "{out:?}"

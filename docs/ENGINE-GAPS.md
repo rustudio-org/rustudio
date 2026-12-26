@@ -105,7 +105,7 @@ measured in Studio's Play for each of its 43 presets:
 | UserInputService TouchStarted / TouchMoved / TouchEnded, TouchTap, TouchTapInWorld, TouchLongPress, TouchPan, TouchSwipe, TouchPinch, TouchRotate; InputBegan / Changed / Ended with UserInputType Touch (UserInputService, bound actions and GuiObjects) | **done** (mouse-as-touch on a simulated phone or tablet): one InputObject per finger; Roblox's PlayerModule thumbstick and jump button work from it |
 | Input action system KeyCode TouchPosition (with a UIModifier), TouchDelta, TouchPinch | **done**: Roblox's Input Action System player scripts (Workspace.PlayerScriptsUseInputActionSystem) get their DynamicThumbstick, touch camera and pinch zoom from fingers; which fingers count and the pinch's units are estimates |
 | Virtual controller (Controller Emulator): gamepad InputBegan / Changed / Ended from keys, GamepadConnected / Disconnected, GamepadEnabled, PreferredInput Gamepad | **done**: Studio's key map and events; Roblox's PlayerModule walks and jumps from it |
-| GuiObject.TouchTap | open: not fired yet (GuiObjects get the Touch InputBegan / InputEnded and their buttons' MouseButton1Click / Activated) |
+| GuiObject.TouchTap | **done**: fired on touch release over the pressed GuiObject with the touch positions (arrays of Vector2); GuiObjects also get Touch InputBegan / InputEnded and their buttons' MouseButton1Click / Activated |
 
 ## Animation and editable assets
 
@@ -458,10 +458,14 @@ not implemented.
    work on persistent one-stud navigation tiles. Remaining Studio differences
    include corner placement, slope boundaries and rebuild timing. See
    [geometry parity](../checks/parity/geometry.md#pathfinding).
-3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
+3. ~~**TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.~~ (done: `domains/services_core.rs`, measured against Studio's edit/server rules; this list lagged the code)
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
 5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).
 6. The rest of `missing_game_members_by_class` in the coverage report.
+   Since: `Workspace:CalculateJumpHeight` / `CalculateJumpPower` /
+   `CalculateJumpDistance` (RobloxScriptSecurity; the Studio-measured
+   7.1585116386414 at gravity 196.2, JumpPower 50 — take-off at
+   `mech::JUMP_TAKEOFF_FACTOR` × JumpPower).
 
 ### UIBlur (Studio 0.750)
 

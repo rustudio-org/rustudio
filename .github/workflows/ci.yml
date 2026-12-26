@@ -10,8 +10,6 @@ on:
     paths-ignore: ['**.md', 'docs/**']
   pull_request:
     paths-ignore: ['**.md', 'docs/**']
-  # Manual runs (e.g. on forks): the Linux jobs below also run on dispatch.
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -117,7 +115,7 @@ jobs:
   # Windows x64: the binary, api-dump.json beside it, and the licences.
   # Built once on main pushes and reused by the v* tag release job.
   linux-release:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 25
     runs-on: ubuntu-22.04
     steps:
@@ -138,7 +136,7 @@ jobs:
           path: dist/*.tar.gz
 
   linux-arm64-release:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 35
     runs-on: ubuntu-22.04-arm
     steps:

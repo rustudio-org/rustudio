@@ -233,6 +233,7 @@ pub const ATMOS_FOG_DENSITY_POW: f32 = 4.0;
 pub const ATMOS_FOG_MIP: f32 = 5.0; // fog colour = the sky cube along the view ray at mip max(Offset, visibility) × this (DefaultUnified*FS)
 pub const ATMOS_ENV_CUBE_LEVELS: f32 = 8.0; // mips of Studio's prefiltered sky cube the fog reads (estimated: 128 px); rustudio's skybox has more, so the fog lod is offset by the difference
 pub const ENV_PREFILTER_SIZE: u32 = 128; // the face size of that cube (2^(ATMOS_ENV_CUBE_LEVELS − 1)): render::cube_mips GGX-filters the sky's levels below it (Studio's FastConvolutionPS)
+pub const SKY_ENV_WEB_STEP_S: f32 = 0.002; // about how long the web build works on that filter each time it draws a view, because it runs on the page's main thread (rustudio's own number: an eighth of a frame at 60 fps)
 pub const ATMOS_HAZE_K: f32 = 2.65; // haze = skybox irradiance(dir) × Color² × mean irradiance × this (structure from AdvSkyFS +; this factor is Lighting's members, not yet read: measured on two Colors, day and night alike: 2.93-3.12 from the faces in Python, 2.65 once rustudio draws it (its haze read 6 % over Studio at 2.95))
 pub const TONE_CURVE: [f32; 5] = [6.0402, 0.0064675, 2.41386, 0.656391, 1.157207]; // Default tone curve a..e: y = x(ax+b)/(x(ax+c)+d)·e, fitted to 16 Studio screenshots, RMS 0.38 levels
 pub const LIGHT_INTENSITY: f32 = 1.06; // local light = Color² × Brightness × 1.06 × falloff × N·L (fit over 5 configurations)

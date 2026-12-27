@@ -4517,6 +4517,12 @@ impl Game {
             }
             _ => None,
         };
+        // Reflections are only prepared while frames are drawn. Play already
+        // asks for its own, at the rate it wants.
+        #[cfg(target_arch = "wasm32")]
+        if self.play.is_none() && self.renderer.as_ref().is_some_and(|r| r.sky_env_pending()) {
+            ctx.request_repaint();
+        }
         drop(vp_render);
         if let Some(start) = draw_start {
             self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
@@ -5478,9 +5484,11 @@ impl Game {
     fn sync_sky(&mut self) {
         // A prepared sky from the worker (decode, resize, flips and the
         // irradiance took ~145 ms on the main thread when Place A swapped skies).
+        let mut just_applied = false;
         if let Some((key, rx)) = &self.lighting.sky_job {
             match rustudio_core::sim_clock::job_recv(rx) {
                 Ok(done) => {
+                    just_applied = true;
                     let key = key.clone();
                     self.lighting.sky_job = None;
                     if key == self.lighting.sky_key {
@@ -5502,10 +5510,14 @@ impl Game {
         // isn't place content in Play (assets::place_content_allowed).
         let key = format!("{}|{}", faces.join("|"), rustudio_core::assets::scripts_running());
         if key == self.lighting.sky_key && !self.lighting.sky_failed {
-            // The same faces turned: turn the prepared ones again.
+            // The same faces turned: turn the prepared ones again, once the
+            // last turn has its reflections (a new turn starts those over).
+            let turning = just_applied
+                || self.lighting.sky_job.is_some()
+                || self.renderer.as_ref().is_some_and(|r| r.sky_env_awaited());
             let st = &mut self.lighting;
             if let Some(base) = st.sky_base.clone().filter(|_| {
-                sky_turn_due(st.sky_orient, orient, st.sky_job.is_some(), st.sky_turned_at.map(rustudio_core::sim_clock::since))
+                sky_turn_due(st.sky_orient, orient, turning, st.sky_turned_at.map(rustudio_core::sim_clock::since))
             }) {
                 st.sky_turned_at = Some(rustudio_core::sim_clock::now());
                 let (tx, rx) = std::sync::mpsc::channel();

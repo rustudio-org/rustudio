@@ -2326,6 +2326,113 @@ mod sky_env_tests {
         let mips = prefilter_env_mips(&right, pre as u32, None);
         assert_eq!(mips[0].1.len(), 6 * pre * pre * 4);
     }
+
+    /// A renderer with a plain 256px sky, and Globals with an Atmosphere.
+    fn renderer_with_sky() -> Option<(Renderer, wgpu::Queue, Globals)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        let faces = std::array::from_fn(|f| vec![40 * f as u8; 256 * 256 * 4]);
+        r.set_sky(&device, &queue, 256, Some(&cube_mips(256, &faces)));
+        let mut g: Globals = bytemuck::Zeroable::zeroed();
+        g.atmos[3] = 1.0;
+        g.params[3] = 1.0;
+        g.sun_dir = [0.0, 1.0, 0.0, 1.0];
+        Some((r, queue, g))
+    }
+
+    /// Draws frames until no filter is running.
+    fn finish_sky_env(r: &mut Renderer, queue: &wgpu::Queue, g: &Globals) {
+        for _ in 0..2000 {
+            r.update_sky_env(queue, &mut g.clone());
+            if r.sky_env_job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the filter never finished");
+    }
+
+    #[test]
+    fn reflections_are_read_as_atmosphere_until_plain_ones_replace_them() {
+        let Some((mut r, queue, mut g)) = renderer_with_sky() else {
+            eprintln!("no GPU adapter: reflections_are_read_as_atmosphere_until_plain_ones_replace_them skipped");
+            return;
+        };
+        finish_sky_env(&mut r, &queue, &g);
+        r.update_sky_env(&queue, &mut g);
+        assert_eq!(g.atmos_glare[3], 1.0);
+        // The Atmosphere is gone, but the texture still holds its mips.
+        g.atmos[3] = 0.0;
+        r.update_sky_env(&queue, &mut g);
+        assert!(r.sky_env_job.is_some());
+        assert_eq!(g.atmos_glare[3], 1.0, "the shader would read them as a plain sky's");
+        finish_sky_env(&mut r, &queue, &g);
+        r.update_sky_env(&queue, &mut g);
+        assert_eq!(g.atmos_glare[3], 0.0);
+    }
+
+    #[test]
+    fn reflections_stay_when_lighting_changes_back_during_a_filter() {
+        let Some((mut r, queue, g)) = renderer_with_sky() else {
+            eprintln!("no GPU adapter: reflections_stay_when_lighting_changes_back_during_a_filter skipped");
+            return;
+        };
+        finish_sky_env(&mut r, &queue, &g);
+        let before = r.sky_env_key;
+        let mut other = g;
+        other.sun_dir = [1.0, 0.0, 0.0, 1.0];
+        r.update_sky_env(&queue, &mut other);
+        for _ in 0..2000 {
+            assert!(r.sky_env_key == before, "the finished filter replaced reflections that were right");
+            if r.sky_env_job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            r.update_sky_env(&queue, &mut g.clone());
+        }
+        panic!("the filter never finished");
+    }
+
+    #[test]
+    fn prefilter_in_steps_pauses_and_gives_the_same_mips() {
+        use std::future::Future;
+        let size = 64u32;
+        let raw: Vec<u8> = (0..6 * size * size)
+            .flat_map(|i| [(i * 7 % 251) as u8, (i / 64 * 11 % 241) as u8, (i % 64 * 4) as u8, 255])
+            .collect();
+        let mut g: Globals = bytemuck::Zeroable::zeroed();
+        g.sun_dir = [0.48, 0.6, 0.64, 1.5];
+        g.sun_color = [1.0, 0.9, 0.7, 0.0];
+        g.sky_grad = [[0.9, 0.95, 1.0, 1.0], [0.5, 0.6, 0.8, 1.0]];
+        g.atmos_cube = std::array::from_fn(|i| [0.1 + 0.05 * i as f32, 0.2, 0.3, 1.0]);
+        g.atmos_sky = [-0.4, 0.8, 1.0, 0.25];
+        g.atmos_glare = [6.0, 9.0, 14.0, 0.0];
+        // 64, 32, 16, 8, 4, 2 and 1 texels: every kind of level.
+        let rows = |sizes: &[usize]| 6 * sizes.iter().sum::<usize>();
+        let (downsampled, filtered) = (rows(&[32, 16, 8, 4, 2]), rows(&[32, 16, 8, 4, 2, 1]));
+        // The base is computed, then rounded to what the texture can store.
+        let base = 2 * rows(&[64]);
+        let packed = |base: usize| 6 * base + filtered;
+        for (atmos, pauses) in [
+            (Some(&g), base + downsampled + filtered + packed(64)),
+            (None, base + downsampled + filtered + packed(0)),
+        ] {
+            let mut steps = std::pin::pin!(prefilter_env_mips_async(&raw, size, atmos, true));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for pause in 0..pauses {
+                assert!(steps.as_mut().poll(&mut cx).is_pending(), "done after {pause} of {pauses} pauses");
+            }
+            let std::task::Poll::Ready(mips) = steps.as_mut().poll(&mut cx) else {
+                panic!("paused more than {pauses} times");
+            };
+            assert!(mips == prefilter_env_mips(&raw, size, atmos), "the mips differ");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8505,10 +8612,7 @@ pub struct Renderer {
     /// In-flight background GGX prefilter of `sky_base_raw`:
     /// `(desired_key, receiver of (sky_gen, base_mip, key, mips))`.
     /// Keeps the main thread from stalling ~40 ms whenever sky/atmosphere changes.
-    sky_env_job: Option<(
-        Option<SkyEnvKey>,
-        std::sync::mpsc::Receiver<(u64, u32, Option<SkyEnvKey>, Vec<(u32, Vec<u8>)>)>,
-    )>,
+    sky_env_job: Option<(Option<SkyEnvKey>, SkyEnvReceiver)>,
     /// Studio's indoor environment (textures/sky/indoor512); white 1×1 until
     /// loaded. The scene probe's slots start as it (env_probe_gpu).
     indoor_view: wgpu::TextureView,
@@ -12382,22 +12486,6 @@ impl Renderer {
     }
 
     fn update_sky_env(&mut self, queue: &wgpu::Queue, globals: &mut Globals) {
-        // Collect any finished background prefilter first.
-        if let Some((_, rx)) = &self.sky_env_job {
-            match rx.try_recv() {
-                Ok((gen, base, key, mips)) => {
-                    self.sky_env_job = None;
-                    if gen == self.sky_gen {
-                        self.upload_sky_env_mips(queue, base, mips);
-                        self.sky_env_key = key;
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.sky_env_job = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
         let pre = rustudio_core::mech::ENV_PREFILTER_SIZE;
         let active = globals.atmos[3] > 0.5 && globals.params[3] > 0.5 && self.sky_size >= pre * 2;
         let desired_key = if active {
@@ -12409,38 +12497,83 @@ impl Renderer {
         } else {
             None
         };
+        // Collect any finished background prefilter first.
+        if let Some((_, rx)) = &mut self.sky_env_job {
+            match rx.try_recv() {
+                Ok((gen, base, key, mips)) => {
+                    self.sky_env_job = None;
+                    // Lighting that changed back still has its reflections.
+                    if gen == self.sky_gen && self.sky_env_key != desired_key {
+                        self.upload_sky_env_mips(queue, base, mips);
+                        self.sky_env_key = key;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sky_env_job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if self.sky_env_key != desired_key {
             if let Some(base_raw) = self.sky_base_raw.clone() {
                 let base = reflection_base_mip(self.sky_size);
-                let sync = cfg!(target_arch = "wasm32") || rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic();
+                let sync = rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic();
                 if sync {
                     let mips = prefilter_env_mips(&base_raw, pre, active.then_some(globals));
                     self.upload_sky_env_mips(queue, base, mips);
                     self.sky_env_key = desired_key;
                 } else if self.sky_env_job.is_none() {
-                    // Run GGX cubemap prefiltering off the main thread (one job
-                    // at a time so continuous clock changes coalesce cleanly).
+                    // Run GGX cubemap prefiltering off the main thread, or a
+                    // little at a time in the browser (one job at a time so
+                    // continuous clock changes coalesce cleanly).
                     let sky_gen = self.sky_gen;
                     let atmos = active.then_some(*globals);
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let job_raw = base_raw.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("rustudio-sky-env".into())
-                        .spawn(rustudio_core::loading::counted(move || {
-                            let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
-                            let _ = tx.send((sky_gen, base, desired_key, mips));
-                        }));
-                    if spawned.is_ok() {
-                        self.sky_env_job = Some((desired_key, rx));
-                    } else {
-                        let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
-                        self.upload_sky_env_mips(queue, base, mips);
-                        self.sky_env_key = desired_key;
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        // Lighting may change again before this is done. It still
+                        // runs to its end, or steady changes would never show.
+                        let steps = sky_env_filter::Steps::new(async move {
+                            let mips = prefilter_env_mips_async(&base_raw, pre, atmos.as_ref(), true).await;
+                            (sky_gen, base, desired_key, mips)
+                        });
+                        self.sky_env_job = Some((desired_key, steps));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let job_raw = base_raw.clone();
+                        let spawned = std::thread::Builder::new()
+                            .name("rustudio-sky-env".into())
+                            .spawn(rustudio_core::loading::counted(move || {
+                                let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
+                                let _ = tx.send((sky_gen, base, desired_key, mips));
+                            }));
+                        if spawned.is_ok() {
+                            self.sky_env_job = Some((desired_key, rx));
+                        } else {
+                            let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
+                            self.upload_sky_env_mips(queue, base, mips);
+                            self.sky_env_key = desired_key;
+                        }
                     }
                 }
             }
         }
-        globals.atmos_glare[3] = if active && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
+        // How the shader reads the mips. Until a removed Atmosphere's are
+        // replaced they still need its encoding.
+        globals.atmos_glare[3] = if globals.params[3] > 0.5 && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
+    }
+
+    /// Whether the current sky is still waiting for its first reflections
+    /// with the Atmosphere.
+    pub fn sky_env_awaited(&self) -> bool {
+        self.sky_env_job.is_some() && self.sky_env_key.is_none()
+    }
+
+    /// Whether the sky's reflections are still being prepared.
+    #[cfg(target_arch = "wasm32")]
+    pub fn sky_env_pending(&self) -> bool {
+        self.sky_env_job.is_some()
     }
 
     /// Loads or caches a single celestial texture (`Sky.SunTextureId` or `Sky.MoonTextureId`).
@@ -19024,10 +19157,28 @@ impl SkyEnvKey {
     }
 }
 
+/// Where `sky_env_job`'s `(sky_gen, base_mip, key, mips)` come from: a thread,
+/// or in the browser a little work in each frame.
+#[cfg(not(target_arch = "wasm32"))]
+type SkyEnvReceiver = std::sync::mpsc::Receiver<SkyEnvMips>;
+#[cfg(target_arch = "wasm32")]
+type SkyEnvReceiver = sky_env_filter::Steps<SkyEnvMips>;
+type SkyEnvMips = (u64, u32, Option<SkyEnvKey>, Vec<(u32, Vec<u8>)>);
+
 /// Evaluates Studio's `AdvSkyLinearEnvFS` (when `atmos` is `Some`) at `base_size`
 /// or SkyLinearFS for a plain sky, filters its environment mips, and
 /// encodes each mip level as 6 contiguous RGBA8 cube faces.
 fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) -> Vec<(u32, Vec<u8>)> {
+    sky_env_filter::finish(prefilter_env_mips_async(base_raw, base_size, atmos, false))
+}
+
+/// `prefilter_env_mips`, pausing after every row when `in_steps`.
+async fn prefilter_env_mips_async(
+    base_raw: &[u8],
+    base_size: u32,
+    atmos: Option<&Globals>,
+    in_steps: bool,
+) -> Vec<(u32, Vec<u8>)> {
     use rustudio_core::mech as m;
     let bw = base_size as usize;
     // Six faces of exactly base_size; anything else would read or write past
@@ -19092,17 +19243,25 @@ fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) 
                     }
                     mip0.push(lin);
                 }
+                if in_steps {
+                    sky_env_filter::pause().await;
+                }
             }
         }
     } else {
         // SkyLinearFS: square the sky texel before filtering. The visible
         // sky shares this texture and still needs the exact original base.
-        for p in base_raw.chunks_exact(4) {
-            let rgb = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.0;
-            mip0.push((rgb * rgb * (p[3] as f32 / 255.0)).to_array());
+        for row in base_raw.chunks_exact(4 * bw) {
+            for p in row.chunks_exact(4) {
+                let rgb = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.0;
+                mip0.push((rgb * rgb * (p[3] as f32 / 255.0)).to_array());
+            }
+            if in_steps {
+                sky_env_filter::pause().await;
+            }
         }
     }
-    sky_env_filter::filter(mip0, base_size, levels, atmos.is_none().then_some(base_raw))
+    sky_env_filter::filter(mip0, base_size, levels, atmos.is_none().then_some(base_raw), in_steps).await
 }
 
 /// Six square faces, each with its mip chain, layer-major (a cube upload).

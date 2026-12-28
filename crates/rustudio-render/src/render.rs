@@ -19989,26 +19989,41 @@ mod gles_shader_tests {
     use wgpu::naga;
 
     fn compile_gles(wgsl: &str, stage: naga::ShaderStage, entry: &str, version: u16) -> String {
+        let (module, info) = parse_and_validate(wgsl, entry);
+        write_glsl(&module, &info, stage, entry, naga::back::glsl::Version::new_gles(version)).0
+    }
+
+    fn parse_and_validate(wgsl: &str, label: &str) -> (naga::Module, naga::valid::ModuleInfo) {
         let module = naga::front::wgsl::parse_str(wgsl)
-            .unwrap_or_else(|e| panic!("WGSL parse failed for {entry}: {}", e.emit_to_string(wgsl)));
+            .unwrap_or_else(|e| panic!("WGSL parse failed for {label}: {}", e.emit_to_string(wgsl)));
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
         )
         .validate(&module)
-        .unwrap_or_else(|e| panic!("WGSL validate failed for {entry}: {e:?}"));
+        .unwrap_or_else(|e| panic!("WGSL validate failed for {label}: {e:?}"));
+        (module, info)
+    }
+
+    /// One entry point of a validated module as GLSL, and the number of
+    /// textures it samples (from naga's reflection, one per texture and
+    /// sampler pair).
+    fn write_glsl(
+        module: &naga::Module,
+        info: &naga::valid::ModuleInfo,
+        stage: naga::ShaderStage,
+        entry: &str,
+        version: naga::back::glsl::Version,
+    ) -> (String, usize) {
         let (module, info) = naga::back::pipeline_constants::process_overrides(
-            &module,
-            &info,
+            module,
+            info,
             Some((stage, entry)),
             &Default::default(),
         )
         .unwrap_or_else(|e| panic!("override resolution failed for {entry}: {e:?}"));
         let mut glsl = String::new();
-        let opts = naga::back::glsl::Options {
-            version: naga::back::glsl::Version::new_gles(version),
-            ..Default::default()
-        };
+        let opts = naga::back::glsl::Options { version, ..Default::default() };
         let pipe = naga::back::glsl::PipelineOptions {
             shader_stage: stage,
             entry_point: entry.to_string(),
@@ -20022,11 +20037,12 @@ mod gles_shader_tests {
             &pipe,
             naga::proc::BoundsCheckPolicies::default(),
         )
-        .unwrap_or_else(|e| panic!("GLSL ES {version} writer init failed for {entry}: {e:?}"));
-        writer
+        .unwrap_or_else(|e| panic!("GLSL {version:?} writer init failed for {entry}: {e:?}"));
+        let reflection = writer
             .write()
-            .unwrap_or_else(|e| panic!("GLSL ES {version} write failed for {entry}: {e:?}"));
-        glsl
+            .unwrap_or_else(|e| panic!("GLSL {version:?} write failed for {entry}: {e:?}"));
+        drop(writer);
+        (glsl, reflection.texture_mapping.len())
     }
 
     fn count_samplers(glsl: &str) -> usize {
@@ -20034,6 +20050,35 @@ mod gles_shader_tests {
             .filter(|l| {
                 let t = l.trim_start();
                 t.starts_with("uniform ") && t.contains("sampler")
+            })
+            .count()
+    }
+
+    /// Uniform blocks that ANGLE's Direct3D backend can turn into structured
+    /// buffers. ANGLE converts a std140 block whose single member is an array
+    /// of 50 or more (`CanTranslateUniformBlockToStructuredBuffer` and
+    /// `kMinArraySizeUseStructuredBuffer` in its
+    /// RecordUniformBlocksWithLargeArrayMember.cpp). ANGLE also checks the
+    /// element type and that the shader only indexes the array. This skips
+    /// both checks, so it may count a block that ANGLE leaves alone, but it
+    /// never misses one that ANGLE converts.
+    fn count_angle_structured_buffers(glsl: &str) -> usize {
+        glsl.lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                let (true, Some(open), Some(close)) =
+                    (t.starts_with("layout(std140) uniform "), t.find('{'), t.rfind('}'))
+                else {
+                    return false;
+                };
+                let members: Vec<&str> =
+                    t[open + 1..close].split(';').map(str::trim).filter(|m| !m.is_empty()).collect();
+                let [member] = members.as_slice() else { return false };
+                member
+                    .strip_suffix(']')
+                    .and_then(|m| m.rsplit_once('['))
+                    .and_then(|(_, n)| n.parse::<u32>().ok())
+                    .is_some_and(|n| n >= 50)
             })
             .count()
     }
@@ -20240,6 +20285,77 @@ mod gles_shader_tests {
                 assert!(!glsl.is_empty());
             }
         }
+    }
+
+    /// Chrome and Firefox draw WebGL on Windows through ANGLE's Direct3D 11
+    /// backend. ANGLE numbers each structured buffer it makes (see
+    /// `count_angle_structured_buffers`) in the same register range as the
+    /// shader's textures (ResourcesHLSL.cpp). Direct3D 11 has 128 of those
+    /// registers, but ANGLE's state keeps only 16 per stage
+    /// (`StateManager11::ensureInitialized`, from `maxShaderTextureImageUnits`),
+    /// and a shader that needs more indexes past the end. In Chromium and
+    /// Firefox that crashed the GPU process on the first draw, and the page
+    /// stayed blank.
+    #[test]
+    fn webgl_shaders_fit_angle_direct3d_texture_slots() {
+        // What wgpu's GL backend asks naga for in a browser.
+        let webgl = naga::back::glsl::Version::Embedded { version: 300, is_webgl: true };
+
+        // Both counts must read naga's output correctly. Otherwise this test
+        // passes without checking anything.
+        let probe = "@group(0) @binding(0) var<uniform> bare: array<vec4<f32>, 64>;\n\
+            struct Wrapped { rows: array<vec4<f32>, 64> };\n\
+            @group(0) @binding(1) var<uniform> wrapped: Wrapped;\n\
+            @group(0) @binding(2) var tex: texture_2d<f32>;\n\
+            @group(0) @binding(3) var samp: sampler;\n\
+            @fragment fn fs_bare(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {\n\
+                return bare[u32(p.x) % 64u] + textureSample(tex, samp, p.xy);\n\
+            }\n\
+            @fragment fn fs_wrapped(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {\n\
+                return wrapped.rows[u32(p.x) % 64u] + textureSample(tex, samp, p.xy);\n\
+            }\n";
+        let (module, info) = parse_and_validate(probe, "probe");
+        for (entry, buffers) in [("fs_bare", 1), ("fs_wrapped", 0)] {
+            let (glsl, textures) = write_glsl(&module, &info, naga::ShaderStage::Fragment, entry, webgl);
+            assert_eq!((textures, count_angle_structured_buffers(&glsl)), (1, buffers), "{entry}:\n{glsl}");
+        }
+
+        // WebGL always takes reduced bindings and never storage buffers. These
+        // are the only shaders on the web with a uniform array of 50 or more
+        // (the ReShade effects are desktop only).
+        let mut sources = Vec::new();
+        for (tight, full_mat) in [(false, true), (false, false), (true, true), (true, false)] {
+            let src = shader_source(true, tight, false, full_mat)
+                .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
+            sources.push((
+                format!("shader.wgsl (tight={tight}, full_mat={full_mat})"),
+                crate::gpu_caps::gl_shader(&single_sample_shader(src)),
+            ));
+        }
+        sources.push((
+            "world_gui".to_string(),
+            crate::gpu_caps::gl_shader(&crate::world_gui::gles_shader_source_for_test(false)),
+        ));
+        sources.push(("env_probe.wgsl".to_string(), crate::gpu_caps::gl_shader(include_str!("env_probe.wgsl"))));
+
+        let mut over = Vec::new();
+        let mut checked = 0;
+        for (label, src) in &sources {
+            let (module, info) = parse_and_validate(src, label);
+            for ep in &module.entry_points {
+                if !matches!(ep.stage, naga::ShaderStage::Vertex | naga::ShaderStage::Fragment) {
+                    continue;
+                }
+                let (glsl, textures) = write_glsl(&module, &info, ep.stage, &ep.name, webgl);
+                let buffers = count_angle_structured_buffers(&glsl);
+                checked += 1;
+                if textures + buffers > 16 {
+                    over.push(format!("{label} `{}`: {textures} textures + {buffers} structured buffers", ep.name));
+                }
+            }
+        }
+        assert!(checked > 0);
+        assert!(over.is_empty(), "over ANGLE's 16 texture slots on Direct3D 11:\n{}", over.join("\n"));
     }
 
     #[test]

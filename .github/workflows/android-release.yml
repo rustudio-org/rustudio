@@ -1,27 +1,17 @@
-name: Build Android APK and publish release
+name: Build Android ARM64 APK and publish release
 
 on:
   # Publish automatically whenever a version tag is pushed, e.g. v0.11.4.
   push:
     tags:
       - "v*"
-  # Also allow a tagged build to be started manually from Actions.
+  # Also allow a tagged ARM64 build to be started manually from Actions.
   workflow_dispatch:
     inputs:
       tag_name:
         description: Existing Git tag to build and publish (example: v0.11.4)
         required: true
         type: string
-      abi:
-        description: Android ABI
-        required: true
-        default: arm64-v8a
-        type: choice
-        options:
-          - arm64-v8a
-          - armeabi-v7a
-          - x86_64
-          - universal
 
 permissions:
   contents: write
@@ -32,7 +22,7 @@ env:
 
 jobs:
   build-and-release:
-    name: Build APK and attach it to GitHub Release
+    name: Build ARM64 APK and attach it to GitHub Release
     timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
@@ -41,26 +31,11 @@ jobs:
         with:
           ref: ${{ inputs.tag_name || github.ref }}
 
-      - name: Select Android ABI
-        id: abi
-        shell: bash
-        run: |
-          ABI="${{ inputs.abi || 'arm64-v8a' }}"
-          case "$ABI" in
-            arm64-v8a) TARGETS="aarch64-linux-android" ;;
-            armeabi-v7a) TARGETS="armv7-linux-androideabi" ;;
-            x86_64) TARGETS="x86_64-linux-android" ;;
-            universal) TARGETS="aarch64-linux-android,x86_64-linux-android" ;;
-            *) echo "Unsupported ABI: $ABI" >&2; exit 1 ;;
-          esac
-          echo "abi=$ABI" >> "$GITHUB_OUTPUT"
-          echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Rust toolchain
+      - name: Set up Rust toolchain (Android ARM64 only)
         uses: ./.github/actions/rust
         with:
-          targets: ${{ steps.abi.outputs.targets }}
-          shared-key: android-${{ steps.abi.outputs.abi }}-android-release
+          targets: aarch64-linux-android
+          shared-key: android-arm64-v8a-android-release
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -78,7 +53,7 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.2.12479018"
 
-      - name: Build signed APK
+      - name: Build signed ARM64 APK
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
@@ -92,31 +67,26 @@ jobs:
           fi
           trap 'rm -f "$RUNNER_TEMP/axiom-release.keystore"' EXIT
           chmod +x tools/android/build-apk.sh
-          case "${{ steps.abi.outputs.abi }}" in
-            armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
-            x86_64) tools/android/build-apk.sh --x86_64 --release ;;
-            universal) tools/android/build-apk.sh --universal ;;
-            *) tools/android/build-apk.sh --arm64 ;;
-          esac
+          tools/android/build-apk.sh --arm64
 
-      - name: Verify APK and generate checksum
+      - name: Verify ARM64 APK and generate checksum
         id: apk
         shell: bash
         run: |
-          APK="$(find target/android -maxdepth 1 -type f -name "rustudio-*-${{ steps.abi.outputs.abi }}.apk" -print -quit)"
+          APK="$(find target/android -maxdepth 1 -type f -name "rustudio-*-arm64-v8a.apk" -print -quit)"
           test -n "$APK"
           test -s "$APK"
           unzip -l "$APK" | grep -q 'classes.dex'
-          case "${{ steps.abi.outputs.abi }}" in
-            x86_64) unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so' ;;
-            armeabi-v7a) unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so' ;;
-            *) unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so' ;;
-          esac
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
+          if unzip -l "$APK" | grep -Eq 'lib/(armeabi-v7a|x86_64)/'; then
+            echo "Unexpected non-ARM64 native library found in APK" >&2
+            exit 1
+          fi
           sha256sum "$APK" > "$APK.sha256"
           echo "path=$APK" >> "$GITHUB_OUTPUT"
           echo "checksum=$APK.sha256" >> "$GITHUB_OUTPUT"
 
-      - name: Publish APK to GitHub Release
+      - name: Publish ARM64 APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag_name || github.ref_name }}

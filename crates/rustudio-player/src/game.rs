@@ -164,6 +164,11 @@ pub struct Game {
     /// `frame_no` on which `pre_capture_focused_client_input` already
     /// accumulated locked mouse deltas in single-window mode before `play_tick`.
     pub pre_captured_mouse_frame: u64,
+    /// The same for the pointer's movement, the buttons and the wheel.
+    pub(crate) pre_captured_move_frame: u64,
+    pub(crate) pre_captured_buttons_frame: u64,
+    pub(crate) pre_captured_wheel_frame: u64,
+    pub(crate) game_view: Option<crate::play::game::GameView>,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
@@ -300,6 +305,16 @@ fn load_window_screen_size() -> Option<[f32; 2]> {
 
 #[cfg(test)]
 pub(crate) static TOUCH_VM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// GUI channel 2, for one test at a time, because tests sharing it would change
+/// each other's held buttons and focus. (A menu another test opens stays on its
+/// own channel.)
+#[cfg(test)]
+pub(crate) fn test_gui_channel() -> (rustudio_engine::gui::ShareChannel, std::sync::MutexGuard<'static, ()>) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    (rustudio_engine::gui::share_channel(2), one)
+}
 
 impl Game {
     /// Active native safe-area insets `[left, top, right, bottom]` clamped so
@@ -656,6 +671,10 @@ impl Game {
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
             right_pan: false,
             pre_captured_mouse_frame: u64::MAX,
+            pre_captured_move_frame: u64::MAX,
+            pre_captured_buttons_frame: u64::MAX,
+            pre_captured_wheel_frame: u64::MAX,
+            game_view: None,
             render_state,
             renderer,
             automatic_quality,

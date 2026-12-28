@@ -357,6 +357,9 @@ pub struct GuiShare {
     pub tb_focus_click: Option<(Ref, usize)>,
     pub hovered: HashSet<Ref>,
     pub pressed: Option<Ref>,
+    /// Objects with a script connected to one of their mouse events, and in how
+    /// many script worlds (see `MouseListening`).
+    pub mouse_listeners: HashMap<Ref, u32>,
     /// Image content ids decoded for drawing.
     pub loaded: HashSet<String>,
     /// Mouse button presses / releases over the view this frame, in order:
@@ -442,6 +445,45 @@ pub struct GuiShare {
     pub toggle_emotes_req: bool,
     /// Emote error toast message (e.g. "You can't use Emotes right now.").
     pub emote_notice: Option<String>,
+}
+
+/// One script world's part of `GuiShare::mouse_listeners`. It leaves with the
+/// world, so a client that stops doesn't take another client's.
+#[derive(Default)]
+pub struct MouseListening(rustc_hash::FxHashSet<Ref>);
+
+impl MouseListening {
+    pub fn insert(&mut self, r: Ref) {
+        if self.0.insert(r) {
+            *share().mouse_listeners.entry(r).or_default() += 1;
+        }
+    }
+
+    pub fn remove(&mut self, r: Ref) {
+        if self.0.remove(&r) {
+            Self::release(&mut share(), r);
+        }
+    }
+
+    fn release(sh: &mut GuiShare, r: Ref) {
+        if let Some(n) = sh.mouse_listeners.get_mut(&r) {
+            *n -= 1;
+            if *n == 0 {
+                sh.mouse_listeners.remove(&r);
+            }
+        }
+    }
+}
+
+impl Drop for MouseListening {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let mut sh = share();
+            for r in self.0.drain() {
+                Self::release(&mut sh, r);
+            }
+        }
+    }
 }
 
 /// What the inspect menu shows: "<name>'s Avatar", the Robux total of
@@ -1225,6 +1267,13 @@ struct Hit {
     surface: bool,
 }
 
+impl Hit {
+    /// The mouse over it is the GUI's, not the world's.
+    fn takes_mouse(&self) -> bool {
+        self.sink || self.button || self.textbox || self.scrolling || self.drag || self.page_layout.is_some()
+    }
+}
+
 enum Img {
     Ready {
         handle: TextureHandle,
@@ -1535,6 +1584,10 @@ pub struct Gui {
     last_sink_on_surface: bool,
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
+    /// The game world already got this frame's clicks or wheel, so a GUI that
+    /// has only just appeared under the pointer must not act on them too.
+    pub world_took_clicks: bool,
+    pub world_took_wheel: bool,
     /// The object being dragged with the left button.
     dragging: Option<(Ref, Pos2, bool)>,
     /// Desktop mouse scrollbar thumb drag: `(sf_ref, is_horizontal, start_canvas_axis, start_pointer)`.
@@ -6544,6 +6597,19 @@ mod tests {
     /// A SurfaceGui piece reaching behind the camera is cut at the near
     /// plane, not dropped: what's left lies wholly in front, covers the
     /// part of the piece that was, and keeps its uvs and colours there.
+    #[test]
+    fn a_world_that_ends_leaves_other_worlds_mouse_listeners() {
+        let _share = own_share();
+        let (mut a, mut b, r) = (MouseListening::default(), MouseListening::default(), Ref::new());
+        a.insert(r);
+        a.insert(r);
+        b.insert(r);
+        drop(a);
+        assert!(share().mouse_listeners.contains_key(&r));
+        b.remove(r);
+        assert!(!share().mouse_listeners.contains_key(&r));
+    }
+
     #[test]
     fn surface_mesh_behind_the_camera_is_cut_at_the_near_plane() {
         let mut m = Mesh::default();

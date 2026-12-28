@@ -870,6 +870,8 @@ side {
     /// The TextLabels / TextButtons / TextBoxes among `gui_listening`.
     pub text_listening: rustc_hash::FxHashSet<Ref>,
     pub layout_listening: rustc_hash::FxHashSet<Ref>,
+    /// GUI objects with a mouse event connected, for the view.
+    pub mouse_listening: crate::gui::MouseListening,
     /// Newly listened GUI objects and the listened objects drawn last pass.
     pub listen_new: rustc_hash::FxHashSet<Ref>,
     pub abs_laid: rustc_hash::FxHashSet<Ref>,
@@ -2632,6 +2634,7 @@ impl World {
             scroll_listening: Default::default(),
             text_listening: Default::default(),
             layout_listening: Default::default(),
+            mouse_listening: Default::default(),
             listen_new: Default::default(),
             abs_laid: Default::default(),
             layout_content: Default::default(),
@@ -2948,6 +2951,13 @@ impl World {
         self.listening.insert(r);
         if !self.destroyed.is_empty() && self.destroyed.contains(&r) {
             return;
+        }
+        const MOUSE_EVENTS: [&str; 8] = [
+            "InputBegan", "InputChanged", "InputEnded", "MouseEnter", "MouseLeave", "MouseMoved",
+            "MouseWheelForward", "MouseWheelBackward",
+        ];
+        if MOUSE_EVENTS.contains(&name) {
+            self.mouse_listening.insert(r);
         }
         // Only derived-layout property signals (and generic Changed) need
         // layout-change tracking; unrelated GUI events like MouseButton1Click,
@@ -11631,6 +11641,7 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         };
         for &x in &listened {
             w.forget_layout_listener(x);
+            w.mouse_listening.remove(x);
             w.abs_seen.remove(&x);
             w.scroll_seen.remove(&x);
         }
@@ -18348,6 +18359,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.desc_rig.remove(x);
                 w.listening.remove(x);
                 w.forget_layout_listener(*x);
+                w.mouse_listening.remove(*x);
                 w.abs_seen.remove(x);
                 w.scroll_seen.remove(x);
                 w.abs_memo.remove(x);

@@ -4556,6 +4556,7 @@ impl Game {
         // A TextBox focused in Play (the chat bar) doesn't keep the
         // editor's keyboard after the session ends.
         self.gui.drop_focus();
+        self.game_view = None;
         // Restore the editor camera's projection from the edit document.
         self.apply_camera_projection_from_doc();
         if self.play.is_some() {
@@ -12778,7 +12779,7 @@ mod client_start_order_tests {
             ("under PlayerGui", "{ playerGui = true }", true),
         ];
         // A menu opened by another test would hide these GUIs from the mouse.
-        let _channel = rustudio_engine::gui::share_channel(2);
+        let _channel = crate::game::test_gui_channel();
         let mut game = Game::new(None);
         let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         game.viewport_rect = view;
@@ -13182,7 +13183,7 @@ mod client_start_order_tests {
             ("class = 'TextButton', playerGui = true", false, true),
         ];
         // (a menu another test opens would hide these GUIs from the mouse)
-        let _channel = rustudio_engine::gui::share_channel(2);
+        let _channel = crate::game::test_gui_channel();
         let mut game = Game::new(None);
         let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         game.viewport_rect = view;

@@ -4087,6 +4087,41 @@ impl Gui {
             .any(|h| (h.sink || h.button || h.textbox) && point_in_hit(h, p))
     }
 
+    /// Whether the GUI gets a say in mouse input at screen point `p`. That's over
+    /// an object that takes it, and anywhere while an earlier press or a focused
+    /// TextBox still has the mouse. With `heard`, an object that lets it through
+    /// is enough if a script listens to it, also when the pointer just left it.
+    pub fn claims_mouse_at(&self, p: Pos2, heard: bool) -> bool {
+        let busy = self.pressed.is_some()
+            || self.dragging.is_some()
+            || self.mouse_scroll_drag.is_some()
+            || self.tb_selecting.is_some()
+            || self.focus.is_some();
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        let listeners = heard.then(super::share);
+        let heard = |r: &Ref| listeners.as_ref().is_some_and(|sh| sh.mouse_listeners.contains_key(r));
+        busy || self.pointer_hovered.iter().any(heard)
+            || self.hit_iter_at_rev(p).any(|h| (h.takes_mouse() || heard(&h.r)) && point_in_hit(h, p))
+    }
+
+    /// Tells the scripts' side about this frame's buttons before the view is
+    /// drawn, when the world gets them.
+    pub fn share_world_clicks(ctx: &egui::Context) {
+        let mut sh = super::share();
+        sh.buttons = held_buttons(ctx);
+        ctx.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => sh.mouse_edges.push((1, *pressed, false)),
+                    egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed, .. } => sh.mouse_edges.push((2, *pressed, false)),
+                    _ => {}
+                }
+            }
+        });
+        let extra = sh.mouse_edges.len().saturating_sub(64);
+        sh.mouse_edges.drain(..extra);
+    }
+
     /// `sinks_mouse_move` for screen point `p`.
     pub fn sinks_mouse_move_at(&self, p: Pos2) -> bool {
         let p = self.pointer_map.map_or(p, |m| m * p);
@@ -4898,6 +4933,8 @@ impl Gui {
         // (a simulated device: window points to its points, where it was laid
         // out; a finger touches only while pressed: no hover)
         let map = self.pointer_map;
+        let world_took_clicks = std::mem::take(&mut self.world_took_clicks);
+        let world_took_wheel = std::mem::take(&mut self.world_took_wheel);
         let touching = self.touch_id.is_none()
             || ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed());
         let bounds = self.device.map_or(rect, |f| f.screen);
@@ -5030,7 +5067,8 @@ impl Gui {
                 (!has_scroll)
                     .then(|| under.iter().rev().find(|h| h.button || h.textbox).cloned())
                     .flatten()
-            });
+            })
+            .filter(|_| !world_took_clicks);
         self.last_over_sink = top_sink.is_some() || has_scroll || self.pointer_touch_scroll.is_some();
         self.last_sink_on_surface = self.pointer_touch_scroll.is_none()
             && !under.iter().any(|h| !h.surface && (h.sink || h.scrolling));
@@ -5169,13 +5207,7 @@ impl Gui {
         {
             let mut sh = super::share();
             sh.hovered = self.hovered.clone();
-            sh.buttons = ctx.input(|i| {
-                [
-                    i.pointer.primary_down(),
-                    i.pointer.secondary_down(),
-                    i.pointer.middle_down(),
-                ]
-            });
+            sh.buttons = held_buttons(ctx);
         }
 
         let mut took = top.is_some() && (resp.clicked() || resp.secondary_clicked());
@@ -5228,7 +5260,7 @@ impl Gui {
                 _ => continue,
             };
             let Some(p) = pointer else { continue };
-            {
+            if !world_took_clicks {
                 let mut sh = super::share();
                 sh.mouse_edges.push((b, pressed, top.is_some()));
                 if sh.mouse_edges.len() > 64 {
@@ -5263,13 +5295,13 @@ impl Gui {
                     self.clear_ime_focus();
                 }
                 let began_at = self.events.len();
-                for h in &under {
+                for h in under.iter().filter(|h| !world_took_clicks || !h.takes_mouse()) {
                     self.events
                         .push(GuiEvent::Fire(h.r, "InputBegan", vec![input.clone()]));
                 }
                 // A left press on a ScrollingFrame's scrollbar starts a desktop thumb drag.
                 let mut started_scroll_drag = false;
-                if b == 1 && raw_touches.is_empty() {
+                if b == 1 && raw_touches.is_empty() && !world_took_clicks {
                     if let Some(sf) = under.iter().rev().find(|h| h.scrolling && h.scroll_thickness > 0.0) {
                         if let Some(gb) = self.layout.get(&sf.r) {
                             let win = gb.window.unwrap_or(gb.size);
@@ -5301,7 +5333,7 @@ impl Gui {
                 }
                 // A left press starts dragging the top-most draggable object
                 // that nothing in front of it took.
-                if b == 1 && !started_scroll_drag {
+                if b == 1 && !started_scroll_drag && !world_took_clicks {
                     let top_i = under.iter().rposition(|h| h.sink);
                     let drag = under
                         .iter()
@@ -5411,7 +5443,7 @@ impl Gui {
                         super::share().drags.push((d, 2, x, y));
                     }
                 }
-                for h in &under {
+                for h in under.iter().filter(|h| !world_took_clicks || !h.takes_mouse()) {
                     self.events
                         .push(GuiEvent::Fire(h.r, "InputEnded", vec![input.clone()]));
                 }
@@ -5763,7 +5795,7 @@ impl Gui {
             if let Some(p) = pointer {
                 let (x, y) = gui_xy(p);
                 let fwd = wheel > 0.0;
-                for h in &under {
+                for h in under.iter().filter(|h| !world_took_wheel || !h.takes_mouse()) {
                     self.events.push(GuiEvent::Fire(
                         h.r,
                         if fwd { "MouseWheelForward" } else { "MouseWheelBackward" },
@@ -5776,7 +5808,9 @@ impl Gui {
                     ));
                 }
             }
-            if let Some(sf) = under.iter().rev().find(|h| h.scrolling) {
+            if world_took_wheel {
+                // (it zoomed the camera or went to a script already)
+            } else if let Some(sf) = under.iter().rev().find(|h| h.scrolling) {
                 let (mut sx, mut sy) = (-wheel_x, -wheel_y);
                 if sx == 0.0 && sy != 0.0 {
                     if let Some(gb) = self.layout.get(&sf.r) {
@@ -6467,6 +6501,11 @@ impl Gui {
             );
         });
     }
+}
+
+/// Whether the left, right and middle mouse buttons are down.
+fn held_buttons(ctx: &egui::Context) -> [bool; 3] {
+    ctx.input(|i| [i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.middle_down()])
 }
 
 fn char_idx_to_byte_offset(text: &str, char_idx: usize) -> usize {

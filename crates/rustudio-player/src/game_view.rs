@@ -1263,6 +1263,7 @@ impl Game {
                 !i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
                     || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseMoved(_)))
             }));
+        let moved = moved && self.pre_captured_move_frame != self.frame_no;
         let hover_pos = resp.hover_pos();
         let wheel_sunk = menu || (!studio && hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p)));
         let move_sunk = menu || self.gui.sinks_mouse_move();
@@ -1276,16 +1277,16 @@ impl Game {
                 s.mouse_moved = true;
                 s.mouse_move_processed |= move_sunk;
             }
-            if (resp.hovered() || grabbed) && !wheel.is_empty() {
+            if (resp.hovered() || grabbed) && !wheel.is_empty() && self.pre_captured_wheel_frame != self.frame_no {
                 s.wheel.extend_from_slice(wheel);
                 s.wheel_processed |= wheel_sunk;
             }
         }
     }
 
-    /// Captures the focused Play client's keyboard and already-grabbed mouse
-    /// deltas at the start of the frame *before* `play_tick` dispatches input
-    /// to `LocalClientWorker` / `PlayWorker`. Eliminates the 1-frame delay
+    /// Captures the focused Play client's keyboard and mouse input at the start
+    /// of the frame *before* `play_tick` dispatches input to
+    /// `LocalClientWorker` / `PlayWorker`. Eliminates the 1-frame delay
     /// caused by `render_client_window_opts` / `viewport_ui` running after
     /// `play_tick`, while guarding against double-consumption when those draw
     /// passes execute later in the same frame.
@@ -1551,6 +1552,115 @@ impl Game {
                 }
                 self.pre_captured_mouse_frame = frame_no;
             }
+            if !menu && !touch {
+                self.pre_capture_view_mouse(ctx);
+            }
+        }
+    }
+
+    /// Reads the single view's pointer, buttons and wheel before `play_tick`, so
+    /// scripts get them in the same frame. Whatever this leaves alone is read by
+    /// the view after the tick and reaches scripts in the next one.
+    fn pre_capture_view_mouse(&mut self, ctx: &egui::Context) {
+        use egui::PointerButton::Secondary;
+        use rustudio_engine::gui::GuiEvent;
+        // (a simulated device has its own input rules, which the view applies)
+        if self.device.is_some() || rustudio_core::profiler::pixel_inspect::armed() {
+            return;
+        }
+        let (Some(s), Some(view)) = (self.play.as_ref(), self.game_view.as_ref()) else { return };
+        if view.window != ctx.content_rect() || view.client != s.viewed_client {
+            return;
+        }
+        let rect = view.rect;
+        // (egui works out hover and clicks at the start of a pass, from the last layout)
+        let Some(resp) = ctx.read_response(view.id) else { return };
+        // A tick fires every press, then the GUI's events, then the wheel and
+        // every release, all at one pointer position. Two frames' input would get
+        // mixed up in it, so this frame waits while the last one is still queued.
+        let queued = !s.game.uis_mouse.is_empty()
+            || !s.game.input.buttons.is_empty()
+            || !s.game.input.clicks.is_empty()
+            || !s.game.input.ray_clicks.is_empty()
+            || !s.wheel.is_empty()
+            || s.game.gui_events.iter().any(|e| {
+                matches!(e, GuiEvent::Fire(r, ..) if rustudio_engine::gui::share().mouse_listeners.contains_key(r))
+            });
+        // The view starts and ends grabs, and that frame's input follows the new one.
+        let grabbed = self.game_grab.is_some();
+        let wants_grab = s.mouse_behavior != 0 || self.right_pan;
+        if queued || grabbed != wants_grab {
+            return;
+        }
+        let (moved, buttons, keys_changed) = ctx.input(|i| {
+            let buttons: Vec<_> = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::PointerButton { pos, button, pressed, .. } => Some((*pos, *button, *pressed)),
+                    _ => None,
+                })
+                .collect();
+            let keys = i.raw.events.iter().any(|e| matches!(e, egui::Event::Key { repeat: false, .. }));
+            (i.pointer.delta() != Vec2::ZERO, buttons, keys || i.modifiers != view.modifiers)
+        });
+        let wheel = wheel_events(ctx);
+        // The right button starts and ends a grab too. That matters to a button
+        // event outside the view, and where only that button holds the mouse.
+        let right_grabs = buttons.iter().any(|(_, b, _)| *b == Secondary)
+            && if s.mouse_behavior == 0 {
+                !resp.hovered() || buttons.iter().any(|(pos, ..)| !rect.contains(*pos))
+            } else {
+                self.studio_tool_active(None) || rustudio_engine::gui_modal::modal_shown(&self.doc, &self.gui.layout)
+            };
+        // Keys go first in a tick that has both (Ctrl for a drag, a tool's number).
+        if right_grabs || (keys_changed && !(buttons.is_empty() && wheel.is_empty())) {
+            return;
+        }
+        // What a GUI object takes, or a script hears from it, waits to stay in
+        // order with its own events. (A press comes before those anyway, so it
+        // only waits for an object that takes it.) Clicks and wheel in one frame
+        // go together, wherever in it the pointer was.
+        let at = rustudio_engine::mouse_lock::game_pointer(self.lock_center_held(), rect, resp.hover_pos());
+        let ends: Vec<Pos2> = at.into_iter().chain(ctx.input(|i| i.pointer.interact_pos())).collect();
+        let hotbar = self.native_hotbar_rects(rect);
+        let claims = |p: Pos2, heard| hotbar.iter().any(|r| r.contains(p)) || self.gui.claims_mouse_at(p, heard);
+        let heard = ends.iter().any(|&p| claims(p, true));
+        let waits = (!wheel.is_empty() && heard)
+            || buttons.iter().any(|&(pos, _, pressed)| {
+                let heard = !pressed || !wheel.is_empty();
+                ends.iter().chain([&pos]).any(|&p| claims(p, heard))
+            });
+        let take_move = moved && resp.hovered() && !heard;
+        let take_buttons = !waits && !buttons.is_empty();
+        let take_wheel = !waits && !wheel.is_empty() && (resp.hovered() || grabbed);
+        if !take_move && !take_buttons && !take_wheel {
+            return;
+        }
+        let pointer = at.map(|p| {
+            let pointer = self.view_pointer(rect, p, rustudio_engine::runtime::Side::Client);
+            if self.play_thread.is_some() { pointer } else { self.resolve_play_pointer(pointer) }
+        });
+        if take_buttons {
+            rustudio_engine::gui::Gui::share_world_clicks(ctx);
+            let input = self.world_mouse_input(ctx, &resp, rect, pointer, false);
+            self.queue_world_mouse(input);
+            self.pre_captured_buttons_frame = self.frame_no;
+        }
+        let Some(s) = self.play.as_mut() else { return };
+        if pointer.is_some() {
+            s.game.input.pointer = pointer;
+        }
+        if take_move {
+            // A move the view left for this tick becomes one with this newer one,
+            // as two moves in one frame do. No GUI is under the new position.
+            s.mouse_moved = true;
+            s.mouse_move_processed = false;
+            self.pre_captured_move_frame = self.frame_no;
+        }
+        if take_wheel {
+            s.wheel.extend(wheel);
+            self.pre_captured_wheel_frame = self.frame_no;
         }
     }
 
@@ -4940,6 +5050,8 @@ impl Game {
                     .hover_pos()
                     .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
                     .is_some_and(|p| hotbar_rects.iter().any(|r| r.contains(p)));
+                self.gui.world_took_clicks = self.pre_captured_buttons_frame == self.frame_no;
+                self.gui.world_took_wheel = self.pre_captured_wheel_frame == self.frame_no;
                 self.gui.input(&ctx, &resp, gui_rect) || over_hotbar
             };
             if !studio && self.gui.wheel_sunk() {
@@ -9849,6 +9961,320 @@ mod decal_tests {
         assert!(win.pending_keyboard.is_some());
         assert!(win.pending_mouse_delta.x > 0.0 && win.pending_mouse_delta.y < 0.0);
         assert!(win.pending_mouse_moved);
+    }
+
+    /// Plays in the single view in the app's order, which is the early input,
+    /// then the tick, then the view. Without `early` the view reads the mouse.
+    struct SingleView {
+        game: crate::game::Game,
+        ctx: egui::Context,
+        early: bool,
+        _channel: (rustudio_engine::gui::ShareChannel, std::sync::MutexGuard<'static, ()>),
+    }
+
+    impl SingleView {
+        const SIZE: egui::Rect = egui::Rect { min: egui::Pos2::ZERO, max: egui::pos2(800.0, 600.0) };
+        const BUTTON: egui::Pos2 = egui::pos2(150.0, 150.0);
+        const FRAME: egui::Pos2 = egui::pos2(350.0, 150.0);
+        const SCROLLING: egui::Pos2 = egui::pos2(550.0, 150.0);
+        const TEXT_BOX: egui::Pos2 = egui::pos2(150.0, 350.0);
+        const HIDDEN: egui::Pos2 = egui::pos2(350.0, 350.0);
+        const SILENT: egui::Pos2 = egui::pos2(550.0, 350.0);
+        const WORLD: egui::Pos2 = egui::pos2(420.0, 510.0);
+        const WORLD_2: egui::Pos2 = egui::pos2(620.0, 510.0);
+
+        /// `_G.log` gets each click and notch with the pointer's X, and `-gui`
+        /// when it was processed. A lowercase name is a GUI object's own event.
+        const SETUP: &str = r#"
+            local UIS = game:GetService("UserInputService")
+            local player = game:GetService("Players").LocalPlayer
+            _G.log, _G.moved = {}, 0
+            local function add(what) table.insert(_G.log, what) end
+            local names = { MouseButton1 = "Left", MouseButton2 = "Right", MouseWheel = "Wheel" }
+            local function log(what, input, processed)
+                local name = names[input.UserInputType.Name]
+                if name then add(`{name}{what}@{input.Position.X}{processed and "-gui" or ""}`) end
+                _G.held = #UIS:GetMouseButtonsPressed()
+            end
+            UIS.InputBegan:Connect(function(input, processed) log("Down", input, processed) end)
+            UIS.InputEnded:Connect(function(input, processed) log("Up", input, processed) end)
+            UIS.InputChanged:Connect(function(input, processed)
+                log(input.Position.Z, input, processed)
+                if input.UserInputType == Enum.UserInputType.MouseMovement then
+                    _G.moved = `{UIS:GetMouseLocation().X}{processed and "-gui" or ""}`
+                end
+            end)
+            local gui = Instance.new("ScreenGui")
+            gui.IgnoreGuiInset, gui.ResetOnSpawn = true, false
+            -- nothing listens to these two
+            local backdrop, silent = Instance.new("Frame", gui), Instance.new("TextButton", gui)
+            backdrop.Size, backdrop.BackgroundTransparency = UDim2.fromScale(1, 1), 1
+            silent.Position, silent.Size = UDim2.fromOffset(500, 300), UDim2.fromOffset(100, 100)
+            local function object(class, x, y)
+                local o = Instance.new(class)
+                o.Position, o.Size, o.Parent = UDim2.fromOffset(x, y), UDim2.fromOffset(100, 100), gui
+                local function hear(what, input)
+                    local name = names[input.UserInputType.Name]
+                    if name then add(`{class:lower()}-{name:lower()}{what}`) end
+                end
+                o.InputBegan:Connect(function(input) hear("Down", input) end)
+                o.InputEnded:Connect(function(input) hear("Up", input) end)
+                o.InputChanged:Connect(function(input) hear("", input) end)
+                if o:IsA("GuiButton") then o.MouseButton1Click:Connect(function() add(`{class:lower()}-click`) end) end
+                return o
+            end
+            local button = object("TextButton", 100, 100)
+            object("Frame", 300, 100).MouseLeave:Connect(function() add("frame-leave") end)
+            object("ScrollingFrame", 500, 100)
+            object("TextBox", 100, 300)
+            local hidden = object("ImageButton", 300, 300)
+            hidden.Visible = false
+            game:GetService("RunService").RenderStepped:Connect(function()
+                if _G.reveal then hidden.Visible = true end
+                if _G.modal then button.Modal = true end
+                if _G.behavior then UIS.MouseBehavior = _G.behavior end
+            end)
+            gui.Parent = player.PlayerGui
+        "#;
+
+        fn start(early: bool) -> Self {
+            // (a menu another test opens would take the mouse from these GUIs)
+            let _channel = crate::game::test_gui_channel();
+            let mut game = crate::game::Game::new(None);
+            game.default_player_scripts = false;
+            game.show_core_gui = false;
+            game.start_play_joined();
+            let mut view = Self { game, ctx: egui::Context::default(), early, _channel };
+            for _ in 0..10 {
+                view.frame(vec![]);
+            }
+            view.luau(Self::SETUP);
+            view.frame(vec![egui::Event::PointerMoved(Self::WORLD)]);
+            view.idle();
+            view.log();
+            view
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let raw = egui::RawInput { screen_rect: Some(Self::SIZE), focused: true, events, ..Default::default() };
+            let (ctx, game, early) = (self.ctx.clone(), &mut self.game, self.early);
+            game.frame_no += 1;
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                if !early {
+                    game.game_view = None;
+                }
+                game.pre_capture_focused_client_input(&ctx);
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                game.player_viewport(ui, rustudio_core::time::Instant::now());
+            });
+            out.textures_delta.clear();
+        }
+
+        fn idle(&mut self) {
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+        }
+
+        fn luau(&mut self, source: &str) {
+            assert_eq!(self.game.run_luau(rustudio_engine::runtime::Side::Client, source), None, "{source}");
+        }
+
+        /// What the scripts have logged since the last call.
+        fn log(&mut self) -> String {
+            let source = "local got = table.concat(_G.log, ' ') table.clear(_G.log) error('LOG[' .. got .. ']', 0)";
+            let e = self.game.run_luau(rustudio_engine::runtime::Side::Client, source).unwrap_or_default();
+            e.split_once("LOG[").and_then(|(_, log)| log.rsplit_once(']')).unwrap_or_else(|| panic!("{e}")).0.to_owned()
+        }
+    }
+
+    fn move_to(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(pos)
+    }
+
+    fn mouse_button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    fn left(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        mouse_button(pos, egui::PointerButton::Primary, pressed)
+    }
+
+    fn wheel(notches: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, notches),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn single_view_mouse_reaches_scripts_in_its_own_frame() {
+        let mut view = SingleView::start(true);
+        let at = SingleView::WORLD_2;
+        view.frame(vec![move_to(SingleView::SILENT)]);
+        for (event, log, held) in [
+            (move_to(at), "", 0),
+            (left(at, true), "LeftDown@620", 1),
+            (left(at, false), "LeftUp@620", 0),
+            (wheel(1.0), "Wheel1@620", 0),
+            (wheel(-1.0), "Wheel-1@620", 0),
+        ] {
+            view.frame(vec![event.clone()]);
+            view.luau(&format!("assert(_G.held == {held}, _G.held)"));
+            view.luau("assert(_G.moved == '620', _G.moved)");
+            assert_eq!(view.log(), log, "{event:?}");
+            view.idle();
+            assert_eq!(view.log(), "", "again after {event:?}");
+        }
+    }
+
+    /// Reading the mouse early must only change when scripts get it. Each case is
+    /// played both ways, with nothing between its frames that would hide a mix-up.
+    #[test]
+    fn single_view_early_mouse_keeps_its_order() {
+        use SingleView as V;
+        let right = |pos, pressed| mouse_button(pos, egui::PointerButton::Secondary, pressed);
+        let cases: [(&str, &str, Vec<Vec<egui::Event>>, &str); 12] = [
+            (
+                "a button's whole click in one frame",
+                "",
+                vec![vec![move_to(V::BUTTON)], vec![left(V::BUTTON, true), left(V::BUTTON, false)]],
+                "LeftDown@150-gui textbutton-leftDown textbutton-leftUp textbutton-click LeftUp@150-gui",
+            ),
+            (
+                "a press in the world right after a button's click",
+                "",
+                vec![
+                    vec![move_to(V::BUTTON), left(V::BUTTON, true)],
+                    vec![left(V::BUTTON, false)],
+                    vec![move_to(V::WORLD), left(V::WORLD, true)],
+                ],
+                "LeftDown@150-gui textbutton-leftDown textbutton-leftUp textbutton-click LeftUp@150-gui LeftDown@420",
+            ),
+            (
+                "a press that ends typing, then a move",
+                "",
+                vec![
+                    vec![move_to(V::TEXT_BOX), left(V::TEXT_BOX, true)],
+                    vec![left(V::TEXT_BOX, false)],
+                    vec![move_to(V::WORLD)],
+                    vec![left(V::WORLD, true)],
+                    vec![move_to(V::WORLD_2)],
+                ],
+                "LeftDown@150-gui textbox-leftDown textbox-leftUp LeftUp@150-gui LeftDown@420",
+            ),
+            (
+                "a click over a Frame that only hears it",
+                "",
+                vec![vec![move_to(V::FRAME)], vec![left(V::FRAME, true)], vec![left(V::FRAME, false)]],
+                "LeftDown@350 frame-leftDown frame-leftUp LeftUp@350",
+            ),
+            (
+                "the wheel over a ScrollingFrame, then over the world",
+                "",
+                vec![vec![move_to(V::SCROLLING)], vec![wheel(1.0)], vec![move_to(V::WORLD), wheel(1.0)]],
+                "scrollingframe-wheel Wheel1@550-gui Wheel1@420",
+            ),
+            (
+                "the wheel while the pointer leaves a Frame",
+                "",
+                vec![vec![move_to(V::FRAME)], vec![], vec![move_to(V::WORLD), wheel(1.0)]],
+                "frame-leave Wheel1@420",
+            ),
+            (
+                "a right button that holds the mouse while a Modal button is shown",
+                "_G.behavior, _G.modal = Enum.MouseBehavior.LockCenter, true",
+                vec![vec![], vec![], vec![right(V::WORLD, true)], vec![], vec![], vec![right(V::WORLD, false)]],
+                "RightDown@400 RightUp@420",
+            ),
+            (
+                "a press, then a move onto a button in the same frame",
+                "",
+                vec![vec![move_to(V::WORLD), left(V::WORLD, true), move_to(V::BUTTON)]],
+                "LeftDown@150",
+            ),
+            (
+                "both buttons in the world",
+                "",
+                vec![vec![left(V::WORLD, true)], vec![right(V::WORLD, true)], vec![left(V::WORLD, false), right(V::WORLD, false)]],
+                "LeftDown@420 RightDown@420 LeftUp@420 RightUp@420",
+            ),
+            (
+                "a right-drag that ends outside the view",
+                "",
+                vec![
+                    vec![right(V::WORLD, true)],
+                    vec![move_to(egui::pos2(900.0, 510.0))],
+                    vec![right(egui::pos2(900.0, 510.0), false)],
+                ],
+                "RightDown@420 RightUp@900-gui",
+            ),
+            (
+                "a click with the mouse locked to the center",
+                "_G.behavior = Enum.MouseBehavior.LockCenter",
+                vec![vec![], vec![left(V::WORLD, true)], vec![left(V::WORLD, false)]],
+                "LeftDown@400 LeftUp@400",
+            ),
+            (
+                "back in the view with the wheel turning",
+                "",
+                vec![vec![egui::Event::PointerGone], vec![move_to(V::WORLD_2), wheel(1.0)]],
+                "Wheel1@620",
+            ),
+        ];
+        for (name, setup, frames, log) in cases {
+            for early in [false, true] {
+                let mut view = V::start(early);
+                view.luau(setup);
+                for events in &frames {
+                    view.frame(events.clone());
+                }
+                view.idle();
+                assert_eq!(view.log(), log, "{name}, early: {early}");
+            }
+        }
+    }
+
+    /// egui still counts a press as the view's when it is let go just inside a
+    /// slot of the native hotbar.
+    #[test]
+    fn single_view_click_that_ends_on_the_hotbar_is_not_the_worlds() {
+        for early in [false, true] {
+            let mut view = SingleView::start(early);
+            let tool = "Instance.new('Tool', game:GetService('Players'):GetPlayers()[1].Backpack)";
+            assert_eq!(view.game.run_luau(rustudio_engine::runtime::Side::Server, tool), None);
+            view.game.show_core_gui = true;
+            view.game.play.as_mut().unwrap().game.core_scripts_active = false;
+            view.idle();
+            let slot = view.game.native_hotbar_rects(SingleView::SIZE)[0].center_top();
+            let (above, inside) = (slot - egui::vec2(0.0, 2.0), slot + egui::vec2(0.0, 2.0));
+            view.frame(vec![move_to(above)]);
+            view.frame(vec![left(above, true)]);
+            view.frame(vec![move_to(inside), left(inside, false)]);
+            view.idle();
+            let (log, x) = (view.log(), slot.x);
+            assert_eq!(log, format!("LeftDown@{x} LeftUp@{x}-gui"), "early: {early}");
+        }
+    }
+
+    /// The world gets a click made before a button appeared under the pointer,
+    /// so the button must not act on it as well.
+    #[test]
+    fn single_view_click_is_not_shared_with_a_new_button() {
+        let mut view = SingleView::start(true);
+        let at = SingleView::HIDDEN;
+        view.frame(vec![move_to(at)]);
+        view.idle();
+        view.luau("_G.reveal = true");
+        view.frame(vec![left(at, true), left(at, false)]);
+        view.idle();
+        assert_eq!(view.log(), "LeftDown@350 LeftUp@350");
+        view.frame(vec![left(at, true), left(at, false)]);
+        view.idle();
+        let log = view.log();
+        assert!(log.contains("imagebutton-click"), "{log}");
     }
 
     #[test]

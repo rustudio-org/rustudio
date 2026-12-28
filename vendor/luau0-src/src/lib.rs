@@ -140,7 +140,10 @@ impl Build {
                 .map(PathBuf::from)
                 .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/wasi-sdk")));
             let sdk = candidate
-                .filter(|p| p.join("bin/clang++").is_file() && p.join("share/wasi-sysroot").is_dir())
+                // rustudio: the Windows wasi-sdk names it clang++.exe. Only this
+                // check needs the ending, because Command adds .exe on Windows
+                // when it runs the tool paths given to cc below.
+                .filter(|p| p.join(format!("bin/clang++{}", env::consts::EXE_SUFFIX)).is_file() && p.join("share/wasi-sysroot").is_dir())
                 .expect(
                     "Building Luau for wasm32-unknown-unknown requires wasi-sdk (set WASI_SDK_PATH or install to ~/.local/wasi-sdk)",
                 );

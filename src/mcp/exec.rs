@@ -133,6 +133,7 @@ impl Editor {
             "profile_diff" => self.mcp_profile_diff(a).map(Into::into),
             "inspect_pixel" => self.mcp_inspect_pixel(a),
             "run_luau" => self.mcp_run_luau(a),
+            "save_custom_tool" => super::custom::save(a).map(|m| ToolResult::text(m).into()),
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),

@@ -29,7 +29,7 @@ import java.util.Locale;
  * Studio content) remains private and is never exposed through this provider.
  */
 public class RustudioDocumentsProvider extends DocumentsProvider {
-    public static final String AUTHORITY = "io.github.rippelz.rustudio.documents";
+    public static final String AUTHORITY = "io.github.custom.rustudiomcp.documents";
     public static final String ROOT_ID = "rustudio";
     public static final String ROOT_DOCUMENT_ID = "root";
 

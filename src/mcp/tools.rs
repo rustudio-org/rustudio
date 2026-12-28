@@ -211,6 +211,9 @@ pub static TOOLS: &[ToolDef] = &[
         "Gets an experience's monetization settings and summary: Paid Access (`is_for_sale`, `price`), Private/VIP Servers (`allow_private_servers`, `private_server_price`, `active_vip_servers`, `active_vip_subscriptions`), `allow_third_party_sales`, `allow_rewarded_ads`, `rewarded_ads_eligible`, marketplace `tax_rate` / `minimum_fee`, and counts for `game_passes`, `dev_products`, `subscriptions`, and `badges`.",
         r#"{"universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"}}"#, []),
     // ---- edit
+    tool!("save_custom_tool", Edit, true, false,
+        "Creates or replaces a user-defined MCP tool that runs Luau. In `code`, `args` holds the call's arguments and the returned value is the result.",
+        r#"{"name": {"type": "string"}, "description": {"type": "string"}, "code": {"type": "string"}, "properties": {"type": "object", "description": "JSON schema of each argument"}, "required": {"type": "array", "items": {"type": "string"}}}"#, ["name", "description", "code"]),
     tool!("run_luau", Edit, true, false,
         "Runs Luau like the Command Bar and returns the chunk's return values (as JSON; Instances as full names) and the Output printed while it ran. target \"edit\" (default) runs in the edit DataModel (needs no Play; on a live Team Create place its writes reach the server and need the live group); \"server\" / \"client\" run in the Play DataModels (Play group). The chunk may yield (task.wait); it is waited for up to `timeout` seconds.",
         r#"{"code": {"type": "string"}, "target": {"enum": ["edit", "server", "client"]}, "timeout": {"type": "number", "minimum": 0.1, "maximum": 600, "description": "Seconds, default 15"}}"#, ["code"]),

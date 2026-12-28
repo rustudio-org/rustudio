@@ -144,7 +144,7 @@ impl Bridge {
             }
             "ping" => result(&id, json!({})),
             "tools/list" => {
-                let mut tools = super::tools::list();
+                let mut tools = super::custom::list_all();
                 tools.push(json!({ "name": "rustudio_windows", "description": "Lists the open rustudio windows with MCP on (pid, title, place, mode, url) and which one calls go to.", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true } }));
                 tools.push(json!({ "name": "rustudio_use_window", "description": "Sends the following calls to the rustudio window with this pid  Without a pick, calls go to the only window open and stay on it; with several open, pick one first.", "inputSchema": { "type": "object", "properties": { "pid": { "type": "integer" } } }, "annotations": { "readOnlyHint": true } }));
                 result(&id, json!({ "tools": tools }))

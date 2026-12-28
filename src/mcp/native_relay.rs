@@ -645,7 +645,7 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
                     });
                     return Some(json!({ "type": "response", "id": req_id, "response": resp }).to_string());
                 };
-                if super::tools::find(name).is_none() {
+                if !super::custom::exists(name) {
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": rpc_id,

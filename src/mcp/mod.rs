@@ -28,6 +28,7 @@ mod badges;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 mod bee;
+pub mod custom;
 mod exec;
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
@@ -850,8 +851,9 @@ impl crate::app::Editor {
         if let Some(w) = &mut self.mcp.web {
             jobs.extend(w.drain_jobs());
         }
-        for job in jobs {
+        for mut job in jobs {
             let act = self.mcp.log_start(&job);
+            custom::expand(&mut job);
             match self.mcp_gate(&job) {
                 Err(e) => self.mcp_finish(job.reply, act, ToolResult::error(e)),
                 Ok(true) => {

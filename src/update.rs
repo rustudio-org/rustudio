@@ -581,6 +581,10 @@ fn asset_suffix() -> Option<&'static str> {
 fn check() -> Result<Option<Release>, String> {
     #[cfg(target_os = "android")]
     {
+        // This is a separate app: the original's APKs are not updates to it.
+        if std::env::var_os("RUSTUDIO_ANDROID_UPDATES").is_none() {
+            return Ok(None);
+        }
         return check_android();
     }
     #[cfg(not(target_os = "android"))]

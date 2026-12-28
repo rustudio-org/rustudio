@@ -503,7 +503,7 @@ impl WebTransport {
                             let _ = ws_msg.send_with_str(&json!({ "type": "response", "id": req_id, "response": resp }).to_string());
                             return;
                         };
-                        if super::tools::find(name).is_none() {
+                        if !super::custom::exists(name) {
                             let resp = json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": -32602, "message": format!("Unknown tool: {name}") } });
                             let _ = ws_msg.send_with_str(&json!({ "type": "response", "id": req_id, "response": resp }).to_string());
                             return;

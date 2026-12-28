@@ -1,0 +1,8 @@
+{
+  "description": "Adds a white PointLight to the part at `path` (a dot path under game, such as Workspace.Lamp).",
+  "properties": {
+    "path": { "type": "string" },
+    "brightness": { "type": "number" }
+  },
+  "required": ["path"]
+}

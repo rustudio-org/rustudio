@@ -397,12 +397,12 @@ pub fn handle_message(msg: &J, info: &J, call: &mut dyn FnMut(&str, J) -> ToolRe
             r
         }
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({ "tools": super::tools::list() })),
+        "tools/list" => ok(json!({ "tools": super::custom::list_all() })),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(|n| n.as_str()) else {
                 return err(-32602, "tools/call needs a name".into());
             };
-            if super::tools::find(name).is_none() {
+            if !super::custom::exists(name) {
                 return err(-32602, format!("Unknown tool: {name}"));
             }
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));

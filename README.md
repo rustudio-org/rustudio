@@ -81,6 +81,8 @@ and GUIs, without Wine.
   external AI agents can read and edit an open place, run Luau, inspect
   bytecode, capture profiles, upload assets, press Play and send input
   (`rustudio mcp`).
+  Add your own tools without rebuilding: put `<name>.json` and `<name>.luau`
+  in `rustudio/mcp-tools/` in your local data folder (see `examples/mcp-tools`).
 - **Profiler:** MicroProfiler window (`Ctrl+F6`), Pixel Path Inspector (GPU
   passes, 3D ray stack, and 2D GUI inspection), and command-line captures
   ([docs/PROFILING.md](docs/PROFILING.md)).

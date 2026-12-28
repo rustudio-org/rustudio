@@ -97,7 +97,7 @@ pub fn is_mutating_tool(name: &str) -> bool {
     ) {
         return true;
     }
-    crate::mcp::tools::find(name).is_some_and(|t| t.write)
+    crate::mcp::tools::find(name).map_or_else(|| crate::mcp::custom::exists(name), |t| t.write)
 }
 
 /// Returns the full tool suite for BYOK providers: every available Rustudio MCP tool
@@ -107,11 +107,11 @@ pub fn byok_tool_definitions(plan_mode: bool, has_roblox_session: bool) -> Vec<T
     let mut tools = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    for entry in crate::mcp::tools::list() {
+    for entry in crate::mcp::custom::list_all() {
         let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        if plan_mode && crate::mcp::tools::find(name).is_some_and(|t| t.write) {
+        if plan_mode && crate::mcp::tools::find(name).map_or(true, |t| t.write) {
             continue;
         }
         let description = entry
@@ -527,9 +527,11 @@ pub(crate) fn execute_tool(ed: &mut Editor, ctx: &egui::Context, name: &str, arg
         },
         other => {
             // Full Rustudio MCP passthrough for BYOK providers (40+ desktop / 24+ web tools).
-            if crate::mcp::tools::find(other).is_some() {
+            if crate::mcp::custom::exists(other) {
                 let is_screenshot = other == "screenshot";
-                match ed.mcp_call(ctx, other, args) {
+                let run = crate::mcp::custom::resolve(other, args);
+                let (tool, args) = run.as_ref().map_or((other, args), |run| ("run_luau", run));
+                match ed.mcp_call(ctx, tool, args) {
                     Step::Done(r) => {
                         let (content, is_error) = mcp_result_to_content(r, is_screenshot);
                         ToolExec::Done { content, is_error }

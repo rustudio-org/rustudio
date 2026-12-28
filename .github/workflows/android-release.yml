@@ -1,0 +1,128 @@
+name: Build Android APK and publish release
+
+on:
+  # Publish automatically whenever a version tag is pushed, e.g. v0.11.4.
+  push:
+    tags:
+      - "v*"
+  # Also allow a tagged build to be started manually from Actions.
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Existing Git tag to build and publish (example: v0.11.4)
+        required: true
+        type: string
+      abi:
+        description: Android ABI
+        required: true
+        default: arm64-v8a
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+          - universal
+
+permissions:
+  contents: write
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build-and-release:
+    name: Build APK and attach it to GitHub Release
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+
+      - name: Select Android ABI
+        id: abi
+        shell: bash
+        run: |
+          ABI="${{ inputs.abi || 'arm64-v8a' }}"
+          case "$ABI" in
+            arm64-v8a) TARGETS="aarch64-linux-android" ;;
+            armeabi-v7a) TARGETS="armv7-linux-androideabi" ;;
+            x86_64) TARGETS="x86_64-linux-android" ;;
+            universal) TARGETS="aarch64-linux-android,x86_64-linux-android" ;;
+            *) echo "Unsupported ABI: $ABI" >&2; exit 1 ;;
+          esac
+          echo "abi=$ABI" >> "$GITHUB_OUTPUT"
+          echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust toolchain
+        uses: ./.github/actions/rust
+        with:
+          targets: ${{ steps.abi.outputs.targets }}
+          shared-key: android-${{ steps.abi.outputs.abi }}-android-release
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK 27 and SDK 35
+        shell: bash
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+      - name: Build signed APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        shell: bash
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/axiom-release.keystore"
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/axiom-release.keystore"
+          fi
+          trap 'rm -f "$RUNNER_TEMP/axiom-release.keystore"' EXIT
+          chmod +x tools/android/build-apk.sh
+          case "${{ steps.abi.outputs.abi }}" in
+            armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
+            x86_64) tools/android/build-apk.sh --x86_64 --release ;;
+            universal) tools/android/build-apk.sh --universal ;;
+            *) tools/android/build-apk.sh --arm64 ;;
+          esac
+
+      - name: Verify APK and generate checksum
+        id: apk
+        shell: bash
+        run: |
+          APK="$(find target/android -maxdepth 1 -type f -name "rustudio-*-${{ steps.abi.outputs.abi }}.apk" -print -quit)"
+          test -n "$APK"
+          test -s "$APK"
+          unzip -l "$APK" | grep -q 'classes.dex'
+          case "${{ steps.abi.outputs.abi }}" in
+            x86_64) unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so' ;;
+            armeabi-v7a) unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so' ;;
+            *) unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so' ;;
+          esac
+          sha256sum "$APK" > "$APK.sha256"
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          echo "checksum=$APK.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: Axiom Studio ${{ inputs.tag_name || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ steps.apk.outputs.path }}
+            ${{ steps.apk.outputs.checksum }}

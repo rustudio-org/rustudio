@@ -1628,9 +1628,9 @@ fn mutates(name: &str) -> bool {
 // - once a frame the renderer (`sync_live`, viewport.rs) takes the changed
 //   meshes' journals: value edits (SetPosition, SetNormal, SetUV, SetColor,
 //   BatchSetValues) rewrite only the corners that use those ids (and the
-//   automatic normals of the triangles around moved vertices) in the GPU
-//   buffer in place; layout edits (faces, ids per corner, bones) rebuild the
-//   copy. Skinned meshes: colour / UV edits go into the renderer's copies
+//   split and automatic normals of the faces around moved vertices) in the
+//   GPU buffer in place; layout edits (faces, ids per corner, bones) rebuild
+//   the copy. Skinned meshes: colour / UV edits go into the renderer's copies
 //   in place (`LivePatch::SkinAttrs`: the skin base, the shared rest mesh,
 //   each posed part's slot, which the compute pass skins again); any other
 //   edit re-snapshots their bytes under the same id and their parts are
@@ -1698,6 +1698,8 @@ struct Copy {
     tint: bool,
     /// Faces of more than 3 vertices: automatic normals by face.
     polys: bool,
+    /// The face each triangle is from, with `polys`.
+    faces: Vec<u64>,
     verts: Vec<rustudio_render::render::Vertex>,
 }
 
@@ -1886,7 +1888,16 @@ fn build_copy(m: &Mesh, lo: Vec3, hi: Vec3) -> Copy {
         by_color.entry(id[3]).or_default().push(c);
     }
     let polys = m.faces.iter().any(|(_, f)| f.v.len() > 3);
-    Copy { ids, by_vertex, by_normal, by_uv, by_color, tint, polys, verts }
+    let mut faces = Vec::new();
+    if polys {
+        let mut of_face = Vec::new();
+        for (id, f) in m.faces.iter() {
+            of_face.clear();
+            m.face_corner_ids(f, &mut of_face);
+            faces.extend(std::iter::repeat_n(id, of_face.len() / 3));
+        }
+    }
+    Copy { ids, by_vertex, by_normal, by_uv, by_color, tint, polys, faces, verts }
 }
 
 fn face_bounds(m: &Mesh) -> (Vec3, Vec3) {
@@ -1986,15 +1997,66 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
     let mut corners: Vec<u32> = Vec::new();
     let mut autos: HashSet<u64> = HashSet::new();
     let tri_of = |c: u32| c / 3 * 3;
-    for v in &j.verts {
-        let Some(cs) = copy.by_vertex.get(v) else { continue };
-        if let Some(pos) = m.pos(*v) {
-            // Vertex left the current normalisation box: rebuild so the GPU
-            // vertices stay inside [-0.5, +0.5] and culling/shadow AABBs track it.
-            if pos.cmplt(lo).any() || pos.cmpgt(hi).any() {
+    // (a vertex set several times since the last frame counts once)
+    let mut moved = j.verts.clone();
+    moved.sort_unstable();
+    moved.dedup();
+    // Vertex left the current normalisation box: rebuild so the GPU
+    // vertices stay inside [-0.5, +0.5] and culling/shadow AABBs track it.
+    let outside = |p: Vec3| p.cmplt(lo).any() || p.cmpgt(hi).any();
+    if moved.iter().any(|v| copy.by_vertex.contains_key(v) && m.pos(*v).is_some_and(outside)) {
+        return None;
+    }
+    if copy.polys {
+        // The faces around the moved vertices, by their first triangle.
+        let mut around: Vec<usize> = Vec::new();
+        for c in moved.iter().filter_map(|v| copy.by_vertex.get(v)).flatten() {
+            let t = *c as usize / 3;
+            around.push(t - usize::from(t > 0 && copy.faces[t - 1] == copy.faces[t]));
+        }
+        around.sort_unstable();
+        around.dedup();
+        let mut ids = Vec::new();
+        // The ids some corner no longer has, and the corners that got another.
+        let mut lost: HashSet<(usize, u64)> = HashSet::new();
+        let mut gained: Vec<(usize, u64, u32)> = Vec::new();
+        for t in around {
+            let f = m.faces.get(copy.faces[t])?;
+            // Its automatic normals follow all its corners, on both triangles.
+            autos.extend(f.n.iter().copied().filter(|n| m.normal_is_auto(*n)));
+            // A quad is split along its shorter diagonal, which may be the
+            // other one now. It keeps its six corners.
+            ids.clear();
+            m.face_corner_ids(f, &mut ids);
+            if ids.len() != copy.faces[t..].iter().take_while(|x| **x == copy.faces[t]).count() * 3 {
                 return None;
             }
+            let old = &mut copy.ids[t * 3..t * 3 + ids.len()];
+            if *old == *ids {
+                continue;
+            }
+            for (c, (old, new)) in (t as u32 * 3..).zip(old.iter_mut().zip(&ids)) {
+                for k in (0..4).filter(|k| old[*k] != new[*k]) {
+                    lost.insert((k, old[k]));
+                    gained.push((k, new[k], c));
+                }
+                *old = *new;
+                corners.push(c);
+            }
         }
+        // (one pass over each id's corners, however many quads changed)
+        let by = [&mut copy.by_vertex, &mut copy.by_normal, &mut copy.by_uv, &mut copy.by_color];
+        for (k, id) in lost {
+            if let Some(cs) = by[k].get_mut(&id) {
+                cs.retain(|c| copy.ids[*c as usize][k] == id);
+            }
+        }
+        for (k, id, c) in gained {
+            by[k].entry(id).or_default().push(c);
+        }
+    }
+    for v in &moved {
+        let Some(cs) = copy.by_vertex.get(v) else { continue };
         for &c in cs {
             let t = tri_of(c);
             for k in t..t + 3 {
@@ -2005,6 +2067,10 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
                 }
             }
         }
+    }
+    // Faces that didn't move can share these automatic normals.
+    for n in &autos {
+        corners.extend(copy.by_normal.get(n).into_iter().flatten());
     }
     for n in &j.normals {
         if let Some(cs) = copy.by_normal.get(n) {
@@ -2028,11 +2094,15 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
     if corners.is_empty() {
         return Some(Vec::new());
     }
-    // Automatic normals around what moved, from the triangles that use them.
+    // Automatic normals around what moved, from the faces that use them.
     let mut normal: HashMap<u64, Vec3> = HashMap::with_capacity(autos.len());
     for n in autos {
         let v = if copy.polys {
-            m.normal_value(n).unwrap_or(Vec3::ZERO)
+            let mut of: Vec<u64> =
+                copy.by_normal.get(&n).into_iter().flatten().map(|c| copy.faces[*c as usize / 3]).collect();
+            of.sort_unstable();
+            of.dedup();
+            m.auto_normal(n, of.iter().filter_map(|f| m.faces.get(*f)))
         } else {
             let mut s = Vec3::ZERO;
             for &c in copy.by_normal.get(&n).into_iter().flatten() {
@@ -2055,7 +2125,10 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
         let t = tri_of(c) as usize;
         let p = [0, 1, 2].map(|k| m.pos(copy.ids[t + k][0]).unwrap_or(Vec3::ZERO));
         let flat = (p[1] - p[0]).cross(p[2] - p[0]);
-        let n = normal.get(&id[1]).copied().or_else(|| m.normal_set(id[1]));
+        // An automatic normal that isn't in `normal` hasn't changed, so the
+        // one already drawn is kept. Only the UV or colour is new here.
+        let drawn = || m.normal_is_auto(id[1]).then(|| Vec3::from(copy.verts[c as usize].normal) / extent);
+        let n = normal.get(&id[1]).copied().or_else(|| m.normal_set(id[1])).or_else(drawn);
         let uv = m.uv(id[2]).unwrap_or(Vec2::ZERO);
         let col = m.color(id[3]).unwrap_or(([1.0; 3], 1.0));
         let pos = m.pos(id[0]).unwrap_or(Vec3::ZERO);
@@ -2269,3 +2342,133 @@ fn mesh_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
     result.map(Option::unwrap_or_default)
 }
 
+#[cfg(test)]
+mod live_patch_tests {
+    use super::*;
+    use rustudio_render::render::Vertex;
+
+    const LO: Vec3 = Vec3::ZERO;
+    const HI: Vec3 = Vec3::new(8.0, 8.0, 3.0);
+
+    /// A flat sheet of 4 x 4 squares on screen, with 5 x 5 vertices.
+    struct Sheet {
+        m: Mesh,
+        v: Vec<u64>,
+        copy: Copy,
+        /// The renderer's vertices, which only get what a patch returns.
+        drawn: Vec<Vertex>,
+    }
+
+    impl Sheet {
+        fn new(quads: bool) -> Sheet {
+            let mut m = Mesh::default();
+            let v: Vec<u64> =
+                (0..25).map(|i| m.add_vertex(Vec3::new((i % 5) as f32, (i / 5) as f32, 0.0) * 2.0)).collect();
+            for (x, y) in (0..16).map(|i| (i % 4, i / 4)) {
+                let a = y * 5 + x;
+                let face = [v[a], v[a + 1], v[a + 6], v[a + 5]];
+                if quads {
+                    m.add_face(&face).unwrap();
+                } else {
+                    m.add_face(&[face[0], face[1], face[2]]).unwrap();
+                    m.add_face(&[face[0], face[2], face[3]]).unwrap();
+                }
+            }
+            // One vertex isn't white, so the colours are drawn.
+            let first = m.faces.iter().next().unwrap().1.c[0];
+            m.colors.get_mut(first).unwrap().0 = [1.0, 0.0, 0.0];
+            let copy = build_copy(&m, LO, HI);
+            let drawn = copy.verts.clone();
+            Sheet { m, v, copy, drawn }
+        }
+
+        /// The UV and colour ids of vertex `i`.
+        fn uv_and_color(&self, i: usize) -> (u64, u64) {
+            let corner = |f: &em::Face| f.v.iter().position(|v| *v == self.v[i]).map(|k| (f.uv[k], f.c[k]));
+            self.m.faces.iter().find_map(|(_, f)| corner(f)).unwrap()
+        }
+
+        /// How many triangles vertex `i` is a corner of.
+        fn triangles(&self, i: usize) -> usize {
+            self.copy.ids.iter().filter(|id| id[0] == self.v[i]).count()
+        }
+
+        /// Patches the copy, which has to match one built from the mesh as it
+        /// is now.
+        fn patch(&mut self, edit: em::Journal, what: &str) {
+            let runs = patch_copy(&self.m, &mut self.copy, &edit, LO, HI);
+            for (a, b) in runs.unwrap_or_else(|| panic!("{what}: built again")) {
+                let run = a as usize..=b as usize;
+                self.drawn[run.clone()].copy_from_slice(&self.copy.verts[run]);
+            }
+            let built = build_copy(&self.m, LO, HI);
+            assert!(self.copy.ids == built.ids, "{what}: split another way");
+            // (a list that keeps old corners grows with every edit)
+            let listed = |c: &Copy| {
+                [&c.by_vertex, &c.by_normal, &c.by_uv, &c.by_color].map(|by| by.values().map(Vec::len).sum::<usize>())
+            };
+            assert_eq!(listed(&self.copy), listed(&built), "{what}: corners listed by id");
+            let near = |a: [f32; 3], b: [f32; 3]| Vec3::from(a).abs_diff_eq(Vec3::from(b), 1e-4);
+            let same = |a: &Vertex, b: &Vertex| {
+                [near(a.pos, b.pos), near(a.normal, b.normal), a.uv == b.uv, a.color == b.color]
+            };
+            for (c, (a, b)) in self.drawn.iter().zip(&built.verts).enumerate() {
+                assert_eq!(same(a, b), [true; 4], "{what}, corner {c}: position, normal, UV, colour");
+            }
+        }
+
+        fn lift(&mut self, vertices: &[usize], z: f32, what: &str) {
+            let verts: Vec<u64> = vertices.iter().map(|i| self.v[*i]).collect();
+            for v in &verts {
+                self.m.verts.get_mut(*v).unwrap().p.z = z;
+            }
+            self.patch(em::Journal { verts, ..Default::default() }, what);
+        }
+
+        fn paint(&mut self, i: usize, what: &str) {
+            let (uv, color) = self.uv_and_color(i);
+            *self.m.uvs.get_mut(uv).unwrap() += Vec2::new(0.25, 0.5);
+            self.patch(em::Journal { uvs: vec![uv], ..Default::default() }, &format!("{what}, UV of {i}"));
+            self.m.colors.get_mut(color).unwrap().0 = [0.0, 0.0, 1.0];
+            self.patch(em::Journal { colors: vec![color], ..Default::default() }, &format!("{what}, colour of {i}"));
+        }
+    }
+
+    /// Moving vertices leaves the copy as if it had been built that way, with
+    /// quads split along their shorter diagonal and smooth normals on the
+    /// faces around them.
+    #[test]
+    fn a_moved_vertex_patches_the_faces_around_it() {
+        for quads in [true, false] {
+            let mut s = Sheet::new(quads);
+            assert_eq!(s.triangles(12), 6);
+            s.lift(&[12], 2.5, "one up");
+            // The shorter diagonal of each quad around it misses it now.
+            assert_eq!(s.triangles(12), if quads { 4 } else { 6 });
+            s.lift(&[6, 18], 2.5, "two more up");
+            s.lift(&[12], 0.0, "the first one down");
+            s.lift(&[7, 12, 12], 2.0, "two next to each other, one of them twice");
+            s.lift(&[6, 7, 18], 0.0, "all but one down");
+            assert_eq!(s.triangles(12), if quads { 4 } else { 6 });
+            s.lift(&[12], 0.0, "flat again");
+            assert_eq!(s.triangles(12), 6);
+        }
+    }
+
+    /// A new UV or colour leaves the smooth normals alone, and reaches every
+    /// corner that uses it after quads were split another way.
+    #[test]
+    fn a_new_uv_or_colour_keeps_the_smooth_normals() {
+        for quads in [true, false] {
+            let mut s = Sheet::new(quads);
+            s.lift(&[12], 2.5, "up");
+            for i in [6, 7, 11, 12, 13] {
+                s.paint(i, "up");
+            }
+            s.lift(&[12], 0.0, "down");
+            for i in [6, 7, 11, 12, 13] {
+                s.paint(i, "down");
+            }
+        }
+    }
+}

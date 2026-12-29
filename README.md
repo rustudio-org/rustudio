@@ -6,15 +6,15 @@
 
 Axiom Studio is an independent project built from the open-source [Rustudio](https://github.com/rustudio-org/rustudio) codebase. Our goal is to develop a distinct, mobile-conscious Roblox development environment while preserving the existing game editor.
 
-> **Status: Early fork / planning stage.** Axiom branding and this README are being established first. The planned Axiom interface, embedded browser tab, and expanded AI workspace are not implemented yet. Features inherited from Rustudio remain subject to the current state of this fork.
+> **Status: Active fork development.** The existing Rustudio editor is retained. The in-editor browser is already implemented in the current source. Axiom-specific branding and the OpenCode coding-agent integration are being developed; OpenCode is not yet implemented.
 
 ## Project direction
 
 - **Axiom identity:** professional dark interface with electric-blue accents.
 - **Custom home experience:** a redesigned dashboard, project entry points, settings, and update information.
 - **Existing editor:** preserve Rustudio's Roblox editor and its established workflows rather than replacing the editor.
-- **Browser tab:** plan for an integrated browser inside the editor.
-- **AI Providers tab:** plan for a unified AI workspace with provider selection, coding-agent workflows, and MCP connectivity.
+- **Browser tab:** integrated browser inside the editor (implemented in the current source; platform behavior still requires testing).
+- **AI Providers / OpenCode:** planned unified AI workspace with ChatGPT provider support, coding-agent workflows, and MCP connectivity; not yet implemented.
 - **Android-conscious UX:** prioritize responsive layouts, touch interaction, and sensible memory use.
 
 These items describe the roadmap, not completed functionality. Implementation and platform support will be documented as they become available and tested.

@@ -1,40 +1,30 @@
-name: Android APK
+name: Axiom Studio Android APK
 
-# Manual trigger only so private repo runs never burn Actions minutes on normal pushes.
+# Manual trigger only; builds the ARM64 APK on demand.
 on:
   workflow_dispatch:
-    inputs:
-      abi:
-        description: Target ABI (arm64-v8a for 64-bit devices, armeabi-v7a for 32-bit ARM devices, x86_64 for emulator, universal for arm64+x86_64)
-        required: false
-        default: arm64-v8a
-        type: choice
-        options:
-          - arm64-v8a
-          - armeabi-v7a
-          - x86_64
-          - universal
 
 permissions:
   contents: read
 
 env:
-  # The same as in ci.yml: they are part of the cache key.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
 
 jobs:
   android-build:
+    name: Build Axiom Studio (ARM64)
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out source
+        uses: actions/checkout@v5
 
-      - uses: ./.github/actions/rust
+      - name: Set up Rust toolchain (ARM64 only)
+        uses: ./.github/actions/rust
         with:
-          targets: ${{ inputs.abi == 'x86_64' && 'x86_64-linux-android' || (inputs.abi == 'armeabi-v7a' && 'armv7-linux-androideabi' || (inputs.abi == 'universal' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android')) }}
-          # The cache ci.yml's android-release job saves on main ("universal" has none).
-          shared-key: android-${{ inputs.abi }}-android-release
+          targets: aarch64-linux-android
+          shared-key: android-arm64-v8a-android-release
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -42,7 +32,8 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android NDK 27 & SDK 35
+      - name: Install Android NDK 27 and SDK 35
+        shell: bash
         run: |
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
@@ -51,42 +42,42 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.2.12479018"
 
-      - name: Build Android APK
+      - name: Build ARM64 APK
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        shell: bash
         run: |
           if [ -n "$ANDROID_KEYSTORE_B64" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
-            export ANDROID_KEYSTORE="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/axiom-release.keystore"
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/axiom-release.keystore"
           fi
-          trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
+          trap 'rm -f "$RUNNER_TEMP/axiom-release.keystore"' EXIT
           chmod +x tools/android/build-apk.sh
-          case "${{ inputs.abi }}" in
-            armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
-            x86_64)      tools/android/build-apk.sh --x86_64 ;;
-            universal)   tools/android/build-apk.sh --universal ;;
-            *)           tools/android/build-apk.sh --arm64 ;;
-          esac
+          tools/android/build-apk.sh --arm64
 
-      - name: Verify APK contents
+      - name: Verify ARM64 APK contents
+        id: apk
+        shell: bash
         run: |
-          APK=$(ls target/android/rustudio-*-${{ inputs.abi }}.apk | head -n 1)
-          test -f "$APK"
+          APK="$(find target/android -maxdepth 1 -type f -name 'axiom-studio-*-arm64-v8a.apk' -print -quit)"
+          test -n "$APK"
+          test -s "$APK"
           unzip -l "$APK" | grep -q 'classes.dex'
           unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
-          if [ "${{ inputs.abi }}" = "x86_64" ]; then
-            unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so'
-          elif [ "${{ inputs.abi }}" = "armeabi-v7a" ]; then
-            unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so'
-          else
-            unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
+          if unzip -l "$APK" | grep -Eq 'lib/(armeabi-v7a|x86_64)/'; then
+            echo "Unexpected non-ARM64 native library found in APK" >&2
+            exit 1
           fi
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Axiom Studio APK
+        uses: actions/upload-artifact@v4
         with:
-          name: rustudio-android-${{ inputs.abi }}
-          path: target/android/rustudio-*-${{ inputs.abi }}.apk
+          name: axiom-studio-android-arm64-v8a
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
           retention-days: 14

@@ -1683,6 +1683,9 @@ impl Game {
                     self.meshes.forget(&id);
                     if skinned {
                         rustudio_render::skin::forget_base(&id);
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.forget_skinned_mesh(&id);
+                        }
                     }
                     redo.extend(users);
                 }
@@ -1698,15 +1701,13 @@ impl Game {
                     }
                     let done = match (rustudio_render::skin::patch_base(&id, &colors, &uvs), self.renderer.as_mut(), &queue) {
                         (Some(b), Some(r), Some(q)) if !rustudio_render::skin::cpu_skinning() => {
-                            let plane = b.extent.extend(0.0).to_array();
-                            let shared = self.meshes.loaded(&id).is_none_or(|m| {
-                                r.rewrite_mesh(q, m.index, &b.positions, &b.normals, &b.uvs, &b.colors, plane)
-                            });
+                            let shared = self.meshes.loaded(&id).is_none_or(|m| r.rewrite_mesh(q, m.index, &b));
                             shared
                                 && users.iter().all(|u| {
-                                    rustudio_render::skin::slot_of(*u, b.positions.len()).is_none_or(|slot| {
-                                        r.rewrite_mesh(q, slot, &b.positions, &b.normals, &b.uvs, &b.colors, plane)
-                                    })
+                                    // (a part can show another mesh by now)
+                                    rustudio_render::skin::slot_of(*u, b.positions.len())
+                                        .filter(|slot| r.slot_draws(*slot, &id))
+                                        .is_none_or(|slot| r.rewrite_mesh(q, slot, &b))
                                 })
                         }
                         _ => false,
@@ -1717,6 +1718,9 @@ impl Game {
                         let users = editable::live_resnap(&id);
                         self.meshes.forget(&id);
                         rustudio_render::skin::forget_base(&id);
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.forget_skinned_mesh(&id);
+                        }
                         redo.extend(users);
                     }
                 }
@@ -2184,7 +2188,7 @@ impl Game {
                                         skin_pose = Some(Some((palette.clone(), scale, origin)));
                                         let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
                                         let have = rustudio_render::skin::slot_of(sp.r, p.len());
-                                        let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
+                                        let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors, Some(&base));
                                         rustudio_render::skin::set_slot(sp.r, idx, p.len());
                                         recipe.job((sp.r, 0), &base, mesh_id, true, idx);
                                         d.custom_mesh = Some(idx);
@@ -2193,7 +2197,7 @@ impl Game {
                                     skin_pose = Some(Some((palette.clone(), scale, origin)));
                                     // GPU skinning (skin_gpu.rs): only the palette goes up.
                                     let corners = base.positions.len();
-                                    let have = rustudio_render::skin::slot_of(sp.r, corners);
+                                    let have = rustudio_render::skin::slot_of_any_mesh(sp.r);
                                     // Redone with the pose its slot already holds
                                     // (another reason, or a Bone it doesn't use):
                                     // no skinning pass, no upload.
@@ -2650,7 +2654,7 @@ impl Game {
                                 let have = rustudio_render::skin::slot_of_tag(sp.r, tag, corners);
                                 let idx = if rustudio_render::skin::cpu_skinning() {
                                     let (p, n) = rustudio_render::skin::deform(&cb, palette, *scale, *origin);
-                                    renderer.set_mesh(&device, &queue, have, &p, &n, &cb.uvs, &cb.colors)
+                                    renderer.set_mesh(&device, &queue, have, &p, &n, &cb.uvs, &cb.colors, Some(&cb))
                                 } else {
                                     match have {
                                         Some(i) if rustudio_render::skin::same_pose(sp.r, tag, &cb, palette, *scale, *origin) => i,
@@ -2857,7 +2861,7 @@ impl Game {
                             let have = rustudio_render::skin::slot_of_tag(sp.r, tag, corners);
                             let idx = if rustudio_render::skin::cpu_skinning() {
                                 let (p, n) = rustudio_render::skin::deform(&db, palette, *scale, *origin);
-                                renderer.set_mesh(&device, &queue, have, &p, &n, &db.uvs, &[])
+                                renderer.set_mesh(&device, &queue, have, &p, &n, &db.uvs, &[], Some(&db))
                             } else {
                                 let dkey = format!("{}|decal{}", skin_base.as_ref().map(|s| s.0.as_str()).unwrap_or(""), dec.face);
                                 let req = rustudio_render::skin_gpu::Request { key: &dkey, base: &db, palette, scale: *scale, origin: *origin };
@@ -3200,7 +3204,7 @@ impl Game {
                             let have = rustudio_render::skin::slot_of(slot_key, corners);
                             let mesh = if rustudio_render::skin::cpu_skinning() {
                                 let (p, n) = rustudio_render::skin::deform(&gm.base, &palette, Vec3::ONE, Vec3::ZERO);
-                                renderer.set_mesh(&device, &queue, have, &p, &n, &gm.base.uvs, &[])
+                                renderer.set_mesh(&device, &queue, have, &p, &n, &gm.base.uvs, &[], Some(&gm.base))
                             } else {
                                 let req = rustudio_render::skin_gpu::Request { key: &gm.key, base: &gm.base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
                                 renderer.skin_mesh(&device, &queue, have, &req)
@@ -6745,7 +6749,7 @@ fn repose(
         let idx = if skin::cpu_skinning() {
             let (p, n) = skin::deform(&job.base, palette, scale, origin);
             let colors: &[glam::Vec4] = if job.colors { &job.base.colors } else { &[] };
-            renderer.set_mesh(device, queue, have, &p, &n, &job.base.uvs, colors)
+            renderer.set_mesh(device, queue, have, &p, &n, &job.base.uvs, colors, Some(&job.base))
         } else {
             let req = rustudio_render::skin_gpu::Request { key: &job.key, base: &job.base, palette, scale, origin };
             renderer.skin_mesh(device, queue, have, &req)

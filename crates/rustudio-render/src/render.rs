@@ -1946,15 +1946,15 @@ mod gpu_tests {
         let corners = (max as usize / std::mem::size_of::<Vertex>() / 3 + 1) * 3;
         let positions: Vec<Vec3> = (0..corners).map(|i| Vec3::new(i as f32, 0.0, 0.0)).collect();
         let normals = vec![Vec3::Y; corners];
-        let first = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[]);
+        let first = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[], None);
         let meshes = r.meshes.len();
         for _ in 0..3 {
-            assert_eq!(r.set_mesh(&device, &queue, Some(first), &positions, &normals, &[], &[]), first);
+            assert_eq!(r.set_mesh(&device, &queue, Some(first), &positions, &normals, &[], &[], None), first);
         }
         assert_eq!(r.meshes.len(), meshes);
         assert_eq!(r.meshes[first as usize + BUILTIN_MESHES].count, 0);
         let shared: Vec<_> = positions[..3].iter().cycle().take(corners).copied().collect();
-        assert_eq!(r.set_mesh(&device, &queue, Some(first), &shared, &normals, &[], &[]), first);
+        assert_eq!(r.set_mesh(&device, &queue, Some(first), &shared, &normals, &[], &[], None), first);
         assert_eq!(r.meshes.len(), meshes);
         let recovered = &r.meshes[first as usize + BUILTIN_MESHES];
         assert_eq!(recovered.count as usize, corners);
@@ -1987,7 +1987,7 @@ mod gpu_tests {
 
         let positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
         let normals = vec![Vec3::Z; 3];
-        let mesh_slot = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[]);
+        let mesh_slot = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[], None);
         assert_eq!(mesh_slot, 0);
         assert_eq!(r.meshes.len(), BUILTIN_MESHES + 1);
 
@@ -2010,7 +2010,7 @@ mod gpu_tests {
 
         // Subsequent uploads cleanly reuse fresh indices starting from slot 1 / mesh 0.
         assert_eq!(r.add_texture(&device, &queue, 16, 16, &vec![255u8; 16 * 16 * 4]), 1);
-        assert_eq!(r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[]), 0);
+        assert_eq!(r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[], None), 0);
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
@@ -3014,6 +3014,182 @@ mod cull_tests {
             }
             r.set_item(item, vec![]);
         }
+    }
+
+    /// A mesh with one bone, its corners' material planes as the loader
+    /// makes them.
+    fn one_bone_base(positions: &[Vec3], normals: &[Vec3], extent: Vec3) -> crate::skin::Base {
+        use rustudio_core::mesh::{Skin, SkinBone};
+        let n = positions.len();
+        crate::skin::Base {
+            positions: positions.to_vec(),
+            normals: normals.to_vec(),
+            uvs: vec![glam::Vec2::ZERO; n],
+            colors: vec![glam::Vec4::ONE; n],
+            planes: rustudio_core::mesh::mesh_file_planes(&positions.iter().map(|p| *p * extent).collect::<Vec<_>>()),
+            extent,
+            center: Vec3::ZERO,
+            skin: Skin {
+                bones: vec![SkinBone { name: "Root".into(), parent: None, pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }],
+                corner_bones: vec![[0; 4]; n],
+                corner_weights: vec![[1.0, 0.0, 0.0, 0.0]; n],
+                corner_vertex: (0..n as u32).collect(),
+                vertex_bones: vec![],
+                vertex_weights: vec![],
+            },
+            firsts: (0..n as u32).collect(),
+            corner_unique: (0..n as u32).collect(),
+            facs: None,
+            whole: true,
+        }
+    }
+
+    /// The material coordinates (their fractions, as red and green) over the
+    /// middle of an 8 stud wide MeshPart whose front is 7.9 studs away.
+    fn material_coordinates(r: &mut Renderer, rs: &egui_wgpu::RenderState, block: PartDraw, mesh: u32, size: Vec3, uvt: [f32; 4]) -> Vec<[u8; 2]> {
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 128usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let mut fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        // The debug view RUSTUDIO_SHADE_DEBUG=uv, at full shading detail.
+        fl.globals.sky_rot[2] = 3.0;
+        fl.globals.perf[0] = 2.0;
+        let draw = PartDraw {
+            custom_mesh: Some(mesh),
+            color: [1.0; 3],
+            material: 0.0,
+            material_id: 256,
+            cast_shadow: false,
+            uvt,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -7.9 - size.z * 0.5), size)
+        };
+        let item = Ref::new();
+        r.set_item(item, vec![draw]);
+        let frame = Frame {
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: true,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+            adorn: &[],
+        };
+        r.render_with_effects(rs, [sz as u32, sz as u32], &frame, None);
+        r.finish_frame(rs);
+        let img = r.read_frame(rs).unwrap().2;
+        r.set_item(item, vec![]);
+        (36..92).flat_map(|y| (36..92).map(move |x| (y * sz + x) * 4)).map(|i| [img[i], img[i + 1]]).collect()
+    }
+
+    fn assert_same_coordinates(name: &str, got: &[[u8; 2]], want: &[[u8; 2]]) {
+        assert!((0..2).all(|k| want.iter().any(|p| p[k] > 200) && want.iter().any(|p| p[k] < 50)), "{name}: nothing to compare");
+        let off = got.iter().zip(want).filter(|(g, w)| (0..2).any(|k| g[k].abs_diff(w[k]) > 3)).count();
+        assert_eq!(off, 0, "{name}: {off} of {} pixels have other coordinates", want.len());
+    }
+
+    /// A MeshPart's material takes one plane per triangle, so corner normals
+    /// pointing along three axes don't smear it. A posed mesh keeps the rest
+    /// pose's coordinates (Studio 0.751).
+    #[test]
+    fn mesh_material_takes_one_plane_per_triangle() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        // Two triangles facing the camera, drawn at twice the mesh's size.
+        let extent = Vec3::new(4.0, 4.0, 0.1);
+        let size = extent * 2.0;
+        let positions = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.5));
+        let normals = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::X, Vec3::Z, Vec3::NEG_Y].map(|n| n * extent);
+        let base = one_bone_base(&positions, &normals, extent);
+        let planes: Vec<glam::Vec4> = base.planes.iter().map(|p| extent.extend((rustudio_core::vertex::MESH_FILE_PLANE + p) as f32)).collect();
+        let quarter = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2) }];
+        let still = r.add_mesh_projected(&rs.device, &positions, &normals, &base.uvs, &[], &planes);
+        let (turned, turned_normals) = crate::skin::deform(&base, &quarter, size / extent, Vec3::ZERO);
+        let on_cpu = r.set_mesh(&rs.device, &rs.queue, None, &turned, &turned_normals, &base.uvs, &[], Some(&base));
+        // What each should look like, with the +Z plane's (x, -y) in
+        // studs of the drawn size, written into the mesh's own UVs.
+        let written = positions.map(|p| glam::Vec2::new(p.x * size.x, -p.y * size.y) / 16.0);
+        let still_want = r.add_mesh(&rs.device, &positions, &normals, &written);
+        let turned_want = r.add_mesh(&rs.device, &turned, &turned_normals, &written);
+        // CSG bytes in a MeshPart, tagged with another plane.
+        let csg = r.add_mesh_projected(&rs.device, &positions, &[Vec3::Z * extent; 6], &base.uvs, &[], &[extent.extend(8.0 + 2.0); 6]);
+        let mut cases = vec![("at rest", still, still_want), ("CSG", csg, still_want), ("turned on the CPU", on_cpu, turned_want)];
+        if r.can_skin_gpu() {
+            let req = crate::skin_gpu::Request { key: "quad", base: &base, palette: &quarter, scale: size / extent, origin: Vec3::ZERO };
+            cases.push(("turned on the GPU", r.skin_mesh(&rs.device, &rs.queue, None, &req), turned_want));
+        }
+        for (name, mesh, want) in cases {
+            let got = material_coordinates(&mut r, &rs, block, mesh, size, [1.0 / 16.0, 1.0 / 16.0, 0.0, -2.0]);
+            let want = material_coordinates(&mut r, &rs, block, want, size, [1.0, 1.0, 0.0, 0.0]);
+            assert_same_coordinates(name, &got, &want);
+        }
+    }
+
+    /// A skinned part given another mesh with as many corners draws that one,
+    /// though its slot's vertices and indices were laid out for the first.
+    /// So does one whose mesh was edited under the same id.
+    #[test]
+    fn skinned_slot_is_rebuilt_for_another_mesh() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        if !r.can_skin_gpu() {
+            return;
+        }
+        let extent = Vec3::new(4.0, 4.0, 2.0);
+        // A 4 by 4 grid of quads, its middle vertex at `z`.
+        let grid = |z: f32| {
+            let at = |x: usize, y: usize| Vec3::new(x as f32 / 4.0 - 0.5, y as f32 / 4.0 - 0.5, if (x, y) == (2, 2) { z } else { 0.5 });
+            let positions: Vec<Vec3> = (0..16)
+                .map(|i| (i % 4, i / 4))
+                .flat_map(|(x, y)| [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y), at(x + 1, y + 1), at(x, y + 1)])
+                .collect();
+            one_bone_base(&positions, &vec![Vec3::Z * extent; 96], extent)
+        };
+        let (flat, dented) = (grid(0.5), grid(-0.5));
+        let palette = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }];
+        let skin = |r: &mut Renderer, slot: Option<u32>, key: &str, base: &crate::skin::Base| {
+            let req = crate::skin_gpu::Request { key, base, palette: &palette, scale: Vec3::splat(2.0), origin: Vec3::ZERO };
+            r.skin_mesh(&rs.device, &rs.queue, slot, &req)
+        };
+        // A slot's own buffer and how many vertices it holds.
+        let buffer = |r: &Renderer, slot: u32| {
+            let m = &r.meshes[slot as usize + BUILTIN_MESHES];
+            (m.bind_key, m.vbuf.size() as usize / std::mem::size_of::<Vertex>())
+        };
+        let mut compare = |r: &mut Renderer, name: &str, slot: u32, fresh: u32| {
+            let [got, want] = [slot, fresh].map(|mesh| material_coordinates(r, &rs, block, mesh, extent * 2.0, [1.0 / 16.0, 1.0 / 16.0, 0.0, -2.0]));
+            assert_same_coordinates(name, &got, &want);
+        };
+        let slot = skin(&mut r, None, "flat", &flat);
+        assert_eq!(buffer(&r, slot).1, 25);
+        let slot = skin(&mut r, Some(slot), "dented", &dented);
+        // The dent's sides take other planes, so its corners share less.
+        let made = buffer(&r, slot);
+        assert_eq!(made.1, 38);
+        let fresh = skin(&mut r, None, "dented", &dented);
+        compare(&mut r, "after the swap", slot, fresh);
+        // The same mesh again keeps its buffer.
+        let again = skin(&mut r, Some(slot), "dented", &dented);
+        assert_eq!((again, buffer(&r, again)), (slot, made));
+        r.forget_skinned_mesh("dented");
+        let slot = skin(&mut r, Some(slot), "dented", &flat);
+        let fresh = skin(&mut r, None, "flat", &flat);
+        compare(&mut r, "after the edit", slot, fresh);
+        // One with fewer corners takes the slot over as well.
+        let quad = one_bone_base(&flat.positions[..6], &flat.normals[..6], extent);
+        let count = r.meshes.len();
+        assert_eq!(skin(&mut r, Some(slot), "quad", &quad), slot);
+        assert_eq!((buffer(&r, slot).1, r.meshes.len()), (6, count));
     }
 
     #[test]
@@ -17887,34 +18063,24 @@ impl Renderer {
         true
     }
 
-    /// Rewrites loaded mesh `index` whole from these arrays (the same
-    /// layout `add_mesh_projected` builds), in place. A skinning slot gets
-    /// its rest pose here and is queued for the compute pass again with the
-    /// palette it already holds. False when the sizes differ.
-    #[allow(clippy::too_many_arguments)]
-    pub fn rewrite_mesh(
-        &mut self, queue: &wgpu::Queue, index: u32, positions: &[Vec3], normals: &[Vec3],
-        uvs: &[glam::Vec2], colors: &[glam::Vec4], projection: [f32; 4],
-    ) -> bool {
+    /// Rewrites loaded mesh `index` whole from its skin base (the same
+    /// layout the mesh loader and `skin_mesh` build), in place. A skinning
+    /// slot gets its rest pose here and is queued for the compute pass again
+    /// with the palette it already holds. False when the sizes differ.
+    pub fn rewrite_mesh(&mut self, queue: &wgpu::Queue, index: u32, base: &crate::skin::Base) -> bool {
         self.pool.flush();
         self.mesh_gen += 1;
         let Some(m) = self.meshes.get(index as usize + BUILTIN_MESHES) else { return false };
-        if m.corners() as usize != positions.len() || normals.len() != positions.len() {
+        let n = base.positions.len();
+        if m.corners() as usize != n || base.normals.len() != n {
             return false;
         }
-        let projection = if m.storage { [0.0; 4] } else { projection };
-        let verts: Vec<Vertex> = positions
-            .iter()
-            .zip(normals)
-            .enumerate()
-            .map(|(i, (p, n))| Vertex {
-                pos: p.to_array(),
-                normal: n.to_array(),
-                projection,
-                uv: uvs.get(i).map(|u| u.to_array()).unwrap_or([0.0, 0.0]),
-                color: colors.get(i).map(|c| c.to_array()).unwrap_or([0.0; 4]),
-            })
-            .collect();
+        let planes: Vec<glam::Vec4> = if m.storage {
+            (0..n).map(|i| base.projection(i)).collect()
+        } else {
+            base.planes.iter().map(|p| base.extent.extend((rustudio_core::vertex::MESH_FILE_PLANE + p) as f32)).collect()
+        };
+        let verts = rustudio_core::vertex::corners(&base.positions, &base.normals, &base.uvs, &base.colors, &planes);
         let Some(verts) = m.contents(&verts) else { return false };
         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
         rustudio_core::bench::add("live_mesh_bytes", 0.0, (verts.len() * std::mem::size_of::<Vertex>()) as u64);
@@ -17933,14 +18099,24 @@ impl Renderer {
         true
     }
 
+    /// The skinned mesh `id` has new bytes (an EditableMesh was edited).
+    pub fn forget_skinned_mesh(&mut self, id: &str) {
+        self.skin.forget(id);
+    }
+
+    /// Whether skinning slot `slot` still draws the mesh `id`.
+    pub fn slot_draws(&self, slot: u32, id: &str) -> bool {
+        self.skin.made_from(slot, id)
+    }
+
     /// Whether GPU compute skinning is supported on this device.
     pub fn can_skin_gpu(&self) -> bool {
         self.skin.is_available()
     }
 
     /// A skinned part's mesh slot deformed on the GPU (skin_gpu.rs): the
-    /// slot `index` when it is one made for skinning with the same corner
-    /// count, else a new one holding the mesh's unique rest vertices (sharing
+    /// slot `index` when it is one made for skinning this mesh, else a new
+    /// one holding the mesh's unique rest vertices (sharing
     /// the mesh's index buffer across all rigs); then this frame's palette is
     /// queued for the compute pass. Returns the index to draw with.
     pub fn skin_mesh(
@@ -17950,12 +18126,14 @@ impl Renderer {
         let base = req.base;
         let ok = index
             .and_then(|i| self.meshes.get(i as usize + BUILTIN_MESHES))
-            .is_some_and(|m| m.storage && m.corners() as usize == base.positions.len());
+            .is_some_and(|m| m.storage && m.corners() as usize == base.positions.len())
+            && index.is_some_and(|i| self.skin.made_from(i, req.key));
         let idx = match index {
             Some(i) if ok => i,
             _ => {
                 if let Some(i) = index {
                     self.free_skin_slot(i);
+                    self.mesh_gen += 1;
                 }
                 let src = self.skin.prepare_source(device, req.key, base);
                 let verts: Vec<Vertex> = src
@@ -17966,7 +18144,7 @@ impl Renderer {
                         Vertex {
                             pos: base.positions[i].to_array(),
                             normal: base.normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
-                            projection: [0.0; 4],
+                            projection: base.projection(i).to_array(),
                             uv: base.uvs.get(i).copied().unwrap_or(glam::Vec2::ZERO).to_array(),
                             color: base.colors.get(i).copied().unwrap_or(glam::Vec4::ZERO).to_array(),
                         }
@@ -18039,6 +18217,7 @@ impl Renderer {
         let fallback = self.meshes[0].clone();
         let old = std::mem::replace(&mut self.meshes[idx], fallback);
         if old._pool_range.is_none() && old.bind_key != self.meshes[0].bind_key {
+            self.wire_indices.retain(|key, _| key.0 != old.bind_key);
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             {
                 old.vbuf.destroy();
@@ -18061,28 +18240,21 @@ impl Renderer {
 
     /// Rewrites a loaded mesh's vertices in place (skinned parts re-upload
     /// their deformed copy, skin.rs), or adds a new mesh when `index` is
-    /// None or its size differs. Returns the index to draw with.
+    /// None or its size differs. `rest` is the skin base it was deformed
+    /// from. Returns the index to draw with.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_mesh(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: Option<u32>,
         positions: &[Vec3], normals: &[Vec3], uvs: &[glam::Vec2], colors: &[glam::Vec4],
+        rest: Option<&crate::skin::Base>,
     ) -> u32 {
+        let planes: Vec<glam::Vec4> = rest.map_or_else(Vec::new, |b| (0..b.planes.len()).map(|i| b.projection(i)).collect());
         self.pool.flush();
         self.mesh_gen += 1;
         let slot = index.map(|i| i as usize + BUILTIN_MESHES);
         match (index, slot.and_then(|s| self.meshes.get_mut(s))) {
             (Some(i), Some(m)) if m.count == 0 || m.corners() as usize == positions.len() => {
-                let verts: Vec<Vertex> = positions
-                    .iter()
-                    .zip(normals)
-                    .enumerate()
-                    .map(|(i, (p, n))| Vertex {
-                        pos: p.to_array(),
-                        normal: n.to_array(),
-                        projection: [0.0; 4],
-                        uv: uvs.get(i).map(|u| u.to_array()).unwrap_or([0.0, 0.0]),
-                        color: colors.get(i).map(|c| c.to_array()).unwrap_or([0.0; 4]),
-                    })
-                    .collect();
+                let verts = rustudio_core::vertex::corners(positions, normals, uvs, colors, &planes);
                 if m.count == 0 {
                     // A new pose can share enough corners to fit. Keep the
                     // same slot even when the upload still exceeds the limit.
@@ -18099,10 +18271,10 @@ impl Renderer {
                         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
                         i
                     }
-                    None => self.add_mesh_colored(device, positions, normals, uvs, colors),
+                    None => self.add_mesh_projected(device, positions, normals, uvs, colors, &planes),
                 }
             }
-            _ => self.add_mesh_colored(device, positions, normals, uvs, colors),
+            _ => self.add_mesh_projected(device, positions, normals, uvs, colors, &planes),
         }
     }
 }

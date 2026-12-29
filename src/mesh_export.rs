@@ -2165,7 +2165,7 @@ mod export_integration_tests {
         let positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
         let base = std::sync::Arc::new(skin::Base {
             positions: positions.clone(), normals: vec![Vec3::Z;3], uvs: vec![Vec2::ZERO;3],
-            colors: vec![glam::Vec4::ONE;3], extent: Vec3::ONE, center: Vec3::ZERO,
+            colors: vec![glam::Vec4::ONE;3], planes: vec![], extent: Vec3::ONE, center: Vec3::ZERO,
             skin: mesh::Skin {
                 bones: vec![mesh::SkinBone { name: "Joint".into(), parent: None, rot: bone.rot, pos: bone.pos }],
                 corner_bones: vec![[0;4];3], corner_weights: vec![[1.0,0.0,0.0,0.0];3],

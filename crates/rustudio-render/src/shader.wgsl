@@ -1021,15 +1021,22 @@ fn part_out(v: PartIn) -> PartOut {
     // Texture's negative V offset is an ordinary signed translation.
     let projected_mesh = (u32(v.extra.x + 0.5) & 8u) != 0u && v.extra.w == 0.0 && v.uvt.w < 0.0;
     if (projected_mesh && v.uvt.w > -2.5) {
+        // One plane per triangle. If its corners took different planes, the
+        // material would smear across it.
         // CSGMDL plane IDs: Studio. Tag zero preserves UVs.
-        // MeshParts without TextureID share the normal-selected stud projection below.
         // Loaded positions are centered and divided by decoded extent.
         // local restores studs (normalized position * current Size).
         // This branch is for resized unions and MeshParts. Unchanged
         // unions use the -3 sentinel above to preserve authored UVs.
-        let p = local;
-        let modern = v.projection.w >= 9.0;
-        let tag = u32(v.projection.w) - select(0u, 8u, modern);
+        // The plane's owner (vertex.rs): 0 CSGMDL, 1 SolidMesh, 2 mesh file,
+        // 3 a posed skinned mesh, projected from its rest position. A
+        // MeshPart of CSG bytes (FragmentAsync) doesn't take their planes,
+        // which have a union's bias.
+        let mesh_part = v.uvt.w < -1.5;
+        let code = u32(v.projection.w + 0.5);
+        let owner = code >> 3u;
+        let tag = select(code & 7u, 0u, (owner >= 2u) != mesh_part);
+        let p = select(local, v.projection.xyz * v.size.xyz, owner == 3u);
         var uv = v.uv;
         if (tag == 1u) { uv = vec2<f32>(-p.z, -p.y); }
         else if (tag == 2u) { uv = vec2<f32>(-p.x, -p.z); }
@@ -1037,9 +1044,9 @@ fn part_out(v: PartIn) -> PartOut {
         else if (tag == 4u) { uv = vec2<f32>(p.z, -p.y); }
         else if (tag == 5u) { uv = vec2<f32>(p.x, -p.z); }
         else if (tag == 6u) { uv = vec2<f32>(-p.x, -p.y); }
-        if (v.uvt.w < -1.5 || all(v.projection.xyz == vec3<f32>(0.0))) {
+        if (tag == 0u && (mesh_part || all(v.projection.xyz == vec3<f32>(0.0)))) {
             // Uploaded mesh normals include the normalization extent.
-            let source_normal = select(v.normal, v.normal / max(v.projection.xyz, vec3<f32>(1e-4)), v.uvt.w < -1.5);
+            let source_normal = select(v.normal, v.normal / max(v.projection.xyz, vec3<f32>(1e-4)), mesh_part);
             let a = abs(source_normal);
             uv = vec2<f32>(p.x, -p.y);
             if (a.x >= a.y && a.x >= a.z) {

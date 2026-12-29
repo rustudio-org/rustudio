@@ -822,6 +822,7 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                     .collect(),
                 uvs: (0..n).map(|i| render.uvs.get(i).copied().unwrap_or_default()).collect(),
                 colors: Vec::new(),
+                planes: Vec::new(),
                 extent,
                 center,
                 skin: rustudio_core::mesh::Skin {
@@ -1198,6 +1199,7 @@ mod tests {
                 normals: Vec::new(),
                 uvs: Vec::new(),
                 colors: Vec::new(),
+                planes: Vec::new(),
                 skin: rustudio_core::mesh::Skin {
                     bones: Vec::new(),
                     corner_bones: Vec::new(),

@@ -4631,7 +4631,12 @@ fn normalize_mesh(m: mesh::MeshData) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec2>,
     let positions = m.positions.iter().map(|p| (*p - center) / extent).collect();
     // Normals are pre-scaled by the extent; the shader divides by the drawn size.
     let normals = m.normals.iter().map(|n| *n * extent).collect();
-    let planes = (0..m.positions.len()).map(|i| extent.extend(m.projection_tags.get(i).copied().unwrap_or(0) as f32)).collect();
+    let planes = if m.projection_tags.is_empty() {
+        let plane = |p| extent.extend((crate::vertex::MESH_FILE_PLANE + p) as f32);
+        mesh::mesh_file_planes(&m.positions).into_iter().map(plane).collect()
+    } else {
+        (0..m.positions.len()).map(|i| extent.extend(m.projection_tags.get(i).copied().unwrap_or(0) as f32)).collect()
+    };
     let colors = m.gpu_colors();
     Ok((positions, normals, m.uvs, extent, colors, planes, center))
 }
@@ -7055,6 +7060,16 @@ mod tests {
         assert!((center - Vec3::new(1.0, 2.0, 0.5)).length() < 1e-5, "{center:?}");
         assert!((extent - Vec3::new(2.0, 2.0, 1.0)).length() < 1e-5, "{extent:?}");
         assert!((pos[0] - Vec3::new(-0.5, -0.5, -0.5)).length() < 1e-5, "{:?}", pos[0]);
+    }
+
+    /// Every corner of a triangle carries the triangle's own material plane,
+    /// whatever way its smoothed normals point.
+    #[test]
+    fn loaded_mesh_has_one_material_plane_per_triangle() {
+        // Facing +Z, its corners' normals along +X, +Y and +Z.
+        let v1 = b"version 1.01\n1\n[0,0,0][1,0,0][0,0,0][2,0,0][0,1,0][1,0,0][0,3,0.5][0,0,1][0,1,0]";
+        let (_, _, _, extent, _, planes, _) = load_mesh_projected(v1).unwrap();
+        assert_eq!(planes, [extent.extend((crate::vertex::MESH_FILE_PLANE + 3) as f32); 3]);
     }
 
     fn transient(status: u16, retry_after: Option<&str>) -> AssetDownloadError {

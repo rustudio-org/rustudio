@@ -17350,6 +17350,10 @@ mod editable_mesh_local_origin_parity_tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
 
+    /// `sync_live` takes every mesh's edits in the process, so tests that
+    /// call it hold this.
+    static LIVE_EDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn run_script(src: &str) -> (crate::runtime::Runtime, Vec<String>) {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
@@ -17553,8 +17557,75 @@ print("ALL_OK")
         );
     }
 
+    /// An EditableMesh edited in place keeps one material plane per
+    /// triangle, the one the mesh loader gives its bytes.
+    #[test]
+    fn live_edit_moves_the_material_plane_of_the_whole_triangle() {
+        let _edits = LIVE_EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        let src = r#"
+local AS = game:GetService("AssetService")
+local em = AS:CreateEditableMesh()
+local v1 = em:AddVertex(Vector3.new(0, 0, 0))
+local v2 = em:AddVertex(Vector3.new(4, 0, 0))
+local v3 = em:AddVertex(Vector3.new(0, 4, 0))
+local v4 = em:AddVertex(Vector3.new(0, 0, 4))
+em:AddTriangle(v1, v2, v3)
+em:AddTriangle(v1, v4, v2)
+-- Y and Z of this one's normal differ in the last bits only.
+local v5 = em:AddVertex(Vector3.new(1, 0, 0))
+local v6 = em:AddVertex(Vector3.new(0, 1.5000006, -1.5000005))
+local close = em:AddTriangle(v1, v5, v6)
+local uvs = { em:AddUV(Vector2.new(0, 0)), em:AddUV(Vector2.new(1, 0)), em:AddUV(Vector2.new(0, 1)) }
+em:SetFaceUVs(close, uvs)
+local mp = AS:CreateMeshPartAsync(Content.fromObject(em))
+mp.Name = "Live"
+mp.Parent = workspace
+shared.lean = function() em:SetPosition(v3, Vector3.new(0, 1, 3)) end
+shared.uv = function() em:SetUV(uvs[1], Vector2.new(0.5, 0.5)) end
+print("READY")
+"#;
+        let (rt, msgs) = run_script(src);
+        assert!(msgs.iter().any(|m| m.contains("READY")), "output: {msgs:?}");
+        let (id, r) = {
+            let w = rt.lua.app_data_ref::<World>().unwrap();
+            let d = w.d();
+            let r = d.find_named(d.workspace().unwrap(), "Live").unwrap();
+            (rustudio_render::scene::content_string(d.prop(r, "MeshId")).unwrap(), r)
+        };
+        let tag = |plane: u8| (rustudio_core::vertex::MESH_FILE_PLANE + plane) as f32;
+        let bytes = rustudio_core::assets::generated(&id).expect("mesh bytes");
+        let loaded = rustudio_core::mesh::mesh_file_planes(&rustudio_core::mesh::parse(&bytes).unwrap().positions);
+        super::editable::live_user(&id, r);
+        let (verts, ..) = super::editable::live_build(&id).expect("live_build");
+        let live: Vec<f32> = verts.iter().map(|v| v.projection[3]).collect();
+        // The first faces +Z, the second +Y, the third +Z by a hair.
+        assert_eq!(live, [3, 3, 3, 2, 2, 2, 3, 3, 3].map(tag));
+        assert_eq!(live, loaded.iter().map(|p| tag(*p)).collect::<Vec<_>>());
+
+        // One corner moves inside the same bounds, and the first faces -Y.
+        // Then one corner of the third gets another UV and nothing else.
+        let mut now = live.clone();
+        for edit in ["shared.lean()", "shared.uv()"] {
+            rt.lua.load(edit).exec().unwrap();
+            let patches = super::editable::sync_live();
+            let mut wrote = 0;
+            for (_, patch) in patches.iter().filter(|(i, _)| *i == id) {
+                let super::editable::LivePatch::Ranges(runs) = patch else { panic!("{edit}: expected an edit in place") };
+                for (first, run) in runs {
+                    for (k, v) in run.iter().enumerate() {
+                        now[*first as usize + k] = v.projection[3];
+                        wrote += 1;
+                    }
+                }
+            }
+            assert!(wrote > 0, "{edit}: nothing was written");
+            assert_eq!(now, [5, 5, 5, 2, 2, 2, 3, 3, 3].map(tag), "{edit}");
+        }
+    }
+
     #[test]
     fn live_build_tracks_moved_bounds_and_skinned_offset_stays_at_rest() {
+        let _edits = LIVE_EDITS.lock().unwrap_or_else(|e| e.into_inner());
         let src = r#"
 local AS = game:GetService("AssetService")
 local em = AS:CreateEditableMesh()

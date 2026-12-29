@@ -31,6 +31,9 @@ pub struct Base {
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
     pub colors: Vec<Vec4>,
+    /// Each corner's material plane (mesh.rs `mesh_file_planes`), or empty
+    /// for a copy that is never drawn with one.
+    pub planes: Vec<u8>,
     pub extent: Vec3,
     pub center: Vec3,
     pub skin: rustudio_core::mesh::Skin,
@@ -42,6 +45,16 @@ pub struct Base {
     /// Every corner's weights sum to 255/255 (else even the rest pose
     /// moves: Studio pulls the missing weight toward the world origin).
     pub whole: bool,
+}
+
+impl Base {
+    /// Corner `i`'s `Vertex::projection` in a posed copy. Studio 0.751 lays
+    /// the material on in the rest pose, so turning a Bone turns it too.
+    pub fn projection(&self, i: usize) -> Vec4 {
+        self.planes.get(i).map_or(Vec4::ZERO, |p| {
+            self.positions[i].extend((rustudio_core::vertex::SKINNED_PLANE + p) as f32)
+        })
+    }
 }
 
 /// Parsed skinned meshes by content id (None: not skinned / unreadable).
@@ -135,6 +148,7 @@ fn parse_base(bytes: &[u8]) -> Option<Arc<Base>> {
             normals: m.normals.iter().map(|n| *n * extent).collect(),
             uvs: m.uvs,
             colors,
+            planes: rustudio_core::mesh::mesh_file_planes(&m.positions),
             extent,
             center,
             skin,
@@ -146,8 +160,10 @@ fn parse_base(bytes: &[u8]) -> Option<Arc<Base>> {
 /// The skinned base of a mesh already parsed by `base`, without its bytes.
 /// Drops the skin base of `id` (its bytes changed: a live EditableMesh).
 pub fn forget_base(id: &str) {
-    if let Ok(mut b) = BASES.lock() {
-        b.remove(id);
+    let old = BASES.lock().ok().and_then(|mut b| b.remove(id)).flatten();
+    if let (Some(old), Ok(mut m)) = (old, LAST.lock()) {
+        // (the next base can land at the same address)
+        m.retain(|_, (base, ..)| *base != Arc::as_ptr(&old) as usize);
     }
     if let Ok(mut p) = PARSING.lock() {
         p.1.remove(id);
@@ -1235,6 +1251,7 @@ pub fn r15_clothing_base(base: &Base, key: &str, part_name: &str) -> Option<Arc<
             normals: base.normals.clone(),
             uvs,
             colors: Vec::new(),
+            planes: Vec::new(),
             extent: base.extent,
             center: base.center,
             skin: base.skin.clone(),
@@ -1275,6 +1292,12 @@ pub fn slot_of(part: Ref, corners: usize) -> Option<u32> {
     slot_of_tag(part, 0, corners)
 }
 
+/// The part's slot, whatever mesh it was made from. `Renderer::skin_mesh`
+/// makes it again for another one.
+pub fn slot_of_any_mesh(part: Ref) -> Option<u32> {
+    SLOTS.lock().ok()?.get(&(part, 0)).map(|(i, _)| *i)
+}
+
 pub fn set_slot(part: Ref, idx: u32, corners: usize) {
     set_slot_tag(part, 0, idx, corners)
 }
@@ -1310,6 +1333,7 @@ pub fn decal_base(base: &Base, key: &str, face: u32) -> Option<Arc<Base>> {
         normals: Vec::new(),
         uvs: Vec::new(),
         colors: Vec::new(),
+        planes: Vec::new(),
         extent: base.extent,
         center: base.center,
         skin: rustudio_core::mesh::Skin {
@@ -1400,6 +1424,7 @@ mod tests {
             normals: vec![Vec3::Z, Vec3::Z],
             uvs: vec![Vec2::ZERO; 2],
             colors: Vec::new(),
+            planes: Vec::new(),
             extent: Vec3::ONE,
             center: Vec3::ZERO,
             facs: None,
@@ -1579,6 +1604,7 @@ mod tests {
             normals: vec![Vec3::Z],
             uvs: vec![Vec2::ZERO],
             colors: Vec::new(),
+            planes: Vec::new(),
             extent: Vec3::ONE,
             center: Vec3::ZERO,
             facs: None,
@@ -1694,6 +1720,7 @@ mod tests {
                 normals: vec![Vec3::Z; n],
                 uvs: vec![Vec2::ZERO; n],
                 colors: Vec::new(),
+                planes: Vec::new(),
                 extent: Vec3::ONE,
                 center: Vec3::ZERO,
                 facs: None,
@@ -1819,6 +1846,7 @@ mod tests {
             normals: vec![Vec3::Y; 3],
             uvs: vec![Vec2::ZERO; 3],
             colors: vec![Vec4::ONE; 3],
+            planes: Vec::new(),
             extent: Vec3::new(2.0, 2.0, 1.0),
             center: Vec3::ZERO,
             skin: Skin {
@@ -1899,6 +1927,7 @@ mod tests {
             normals: vec![Vec3::Y; 3],
             uvs: vec![Vec2::ZERO; 3],
             colors: vec![Vec4::ONE; 3],
+            planes: Vec::new(),
             extent: Vec3::splat(2.0),
             center: Vec3::ZERO,
             skin: Skin {
@@ -2020,6 +2049,7 @@ mod tests {
             normals: vec![Vec3::X; 3],
             uvs: vec![Vec2::ZERO; 3],
             colors: vec![Vec4::ONE; 3],
+            planes: Vec::new(),
             extent: Vec3::ONE,
             center: Vec3::ZERO,
             skin: Skin {

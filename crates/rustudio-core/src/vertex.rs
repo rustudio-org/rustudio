@@ -3,12 +3,24 @@
 
 use bytemuck::{Pod, Zeroable};
 
+/// Added to a `Vertex::projection` plane that comes from a mesh file's own
+/// triangle. Only MeshParts use it. Anything else keeps the file's UVs.
+pub const MESH_FILE_PLANE: u8 = 16;
+/// The same for a posed skinned mesh, whose `projection` xyz is then the
+/// corner's rest position, so the material bends with the mesh.
+pub const SKINNED_PLANE: u8 = 24;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
 pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// How a material without the mesh's UVs is laid on (shader.wgsl
+    /// `part_out`). xyz: the mesh's extent, or the corner's rest position
+    /// with `SKINNED_PLANE`. w: the plane the triangle projects onto, 1..=6
+    /// for +X +Y +Z -X -Y -Z (0: none), plus 0 for CSGMDL, 8 for SolidMesh,
+    /// or one of the constants above.
     pub projection: [f32; 4],
     /// Per-vertex colour (sRGB 0..1); alpha 0 = use the part's Color.
     pub color: [f32; 4],

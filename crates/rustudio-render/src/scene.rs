@@ -591,6 +591,8 @@ pub struct SceneChanges {
     /// skinned copies are posed again, by the viewport.
     pub reposed: Vec<Ref>,
     pub removed: Vec<Ref>,
+    /// How many of `removed` `newly_removed` has given.
+    removed_seen: usize,
 }
 
 /// A property whose change only moves what is skinned to the instance
@@ -1286,6 +1288,7 @@ impl Scene {
         }
         let root = Self::root(doc);
         let Some(layer) = self.membership(doc, root, r) else { return };
+        crate::skin::forget_lookup(r);
         if let Some(mut p) = part_draw(doc, inst) {
             p.layer = layer;
             self.insert(p);
@@ -1413,6 +1416,14 @@ impl Scene {
     /// Parts removed since `take_changes`, without taking them.
     pub fn peek_removed(&self) -> Vec<Ref> {
         self.changes.removed.clone()
+    }
+
+    /// Parts removed since the last call. `take_changes` still gives them.
+    pub fn newly_removed(&mut self) -> Vec<Ref> {
+        let c = &mut self.changes;
+        let new = c.removed[c.removed_seen..].to_vec();
+        c.removed_seen = c.removed.len();
+        new
     }
 
     /// Changes since the last call.
@@ -2627,6 +2638,10 @@ fn affects_parent_draw(class: &str) -> bool {
                         self.membership_of_parent(doc, root, parent)
                     }
                 });
+            // (a part from another scene may have been posed by other Bones there)
+            if layer.is_some() && !was_present {
+                crate::skin::forget_lookup(r);
+            }
             let p = layer.and_then(|l| {
                 part_draw_with_ctx(doc, inst?, None, ms_cache.as_ref()).map(|mut p| {
                     p.layer = l;

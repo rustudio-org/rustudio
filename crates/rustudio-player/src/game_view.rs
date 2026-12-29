@@ -1731,14 +1731,31 @@ impl Game {
         // and in ViewportFrames.
         let mut removed = self.scene.peek_removed();
         removed.extend(self.vf_scene.peek_removed());
-        let (live_redo, patched) = self.sync_live_meshes(&removed);
+        let (mut redo, patched) = self.sync_live_meshes(&removed);
         if patched {
             if let Some(r) = self.renderer.as_mut() {
                 r.touch_layers();
             }
         }
-        self.sync_draws_of(false, &live_redo);
-        self.sync_viewport_frame_draws(&live_redo);
+        // (a part that only moved between the world and a ViewportFrame is
+        // drawn again where it is now, from new skinned copies)
+        self.free_skinned_copies(&removed);
+        redo.extend(removed);
+        self.sync_draws_of(false, &redo);
+        self.sync_viewport_frame_draws(&redo);
+    }
+
+    /// Frees the skinned copies of parts that left the world or a
+    /// ViewportFrame. This has to come before either is drawn. Copies are
+    /// kept by part, so freeing them later would also take the ones a moved
+    /// part is drawn from in its new place.
+    fn free_skinned_copies(&mut self, removed: &[Ref]) {
+        let Some(renderer) = self.renderer.as_mut() else { return };
+        for r in removed {
+            for slot in rustudio_render::skin::forget_part(*r) {
+                renderer.free_skin_slot(slot);
+            }
+        }
     }
 
     fn sync_viewport_frame_draws(&mut self, live_redo: &[Ref]) {
@@ -1857,9 +1874,6 @@ impl Game {
                 renderer.remove_item(*r);
             }
             draw_cache.forget(*r);
-            for slot in rustudio_render::skin::forget_part(*r) {
-                renderer.free_skin_slot(slot);
-            }
         }
         // Moved parts: carry their resolved draws along rigidly.
         for r in &changes.moved {
@@ -4981,10 +4995,15 @@ impl Game {
         let roots = requests.keys().copied().collect();
         self.vf_scene.set_viewport_frames(&self.doc, &roots);
         self.vf_scene.sync(&mut self.doc);
-        if self.renderer.is_none() {
-            return;
-        }
+        let Some(renderer) = self.renderer.as_ref() else { return };
         rustudio_render::render_thread::wait();
+        // (a part that moved gives up its old copies here too, unless the
+        // place it moved to has already drawn it. The world isn't drawn now,
+        // so the parts that left it stay listed for later)
+        let mut removed = self.vf_scene.peek_removed();
+        removed.retain(|r| renderer.is_layered(*r));
+        removed.extend(self.scene.newly_removed().into_iter().filter(|r| !renderer.is_layered(*r)));
+        self.free_skinned_copies(&removed);
         self.sync_viewport_frame_draws(&[]);
         if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
             r.reset_material_uploads();
@@ -10857,5 +10876,340 @@ mod decal_tests {
                 draw.mat_layer
             );
         }
+    }
+
+    /// A game with a Workspace and a ViewportFrame, drawn on this machine's
+    /// GPU. None if it has no GPU.
+    fn game_with_viewport_frame() -> Option<(Game, Ref, Ref)> {
+        use rbx_dom_weak::InstanceBuilder;
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let adapter = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok()?;
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: rustudio_render::gpu_caps::required_limits(&adapter.limits()),
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let format = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+        let mut game = Game::new(Some(egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            queue,
+            target_format: format,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                format,
+                Default::default(),
+            ))),
+            device,
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        }));
+        game.doc = rustudio_core::doc::Document::empty();
+        let root = game.doc.dom.root_ref();
+        let ws = game.doc.insert(root, InstanceBuilder::new("Workspace"));
+        let vf = game.doc.insert(root, InstanceBuilder::new("ViewportFrame"));
+        game.vf_scene.set_viewport_frames(&game.doc, &std::collections::HashSet::from([vf]));
+        Some((game, ws, vf))
+    }
+
+    /// Corners of a `jointed_card`, and how many of them differ.
+    const CARD_CORNERS: usize = 12;
+    const CARD_VERTICES: usize = 6;
+
+    /// The id of a card 8 studs tall and `width` wide, whose upper half
+    /// follows the Bone Upper.
+    fn jointed_card(width: f32) -> rbx_dom_weak::types::ContentId {
+        use rustudio_core::fbx::{Geometry, MeshSkin, MeshSkinBone};
+        let x1 = width / 2.0;
+        let (mut positions, mut corner_bones) = (Vec::new(), Vec::new());
+        for (y0, y1) in [(-4.0f32, 0.0f32), (0.0, 4.0)] {
+            for (x, y) in [(-x1, y0), (x1, y0), (x1, y1), (-x1, y0), (x1, y1), (-x1, y1)] {
+                positions.push(Vec3::new(x, y, 0.0));
+                corner_bones.push([(y > 0.0) as u16, 0, 0, 0]);
+            }
+        }
+        let bone = |name: &str, parent, y| MeshSkinBone { name: name.into(), parent, pos: Vec3::Y * y, rot: Mat3::IDENTITY };
+        let card = Geometry {
+            normals: vec![Vec3::Z; CARD_CORNERS],
+            uvs: vec![glam::Vec2::ZERO; CARD_CORNERS],
+            skin: Some(MeshSkin {
+                bones: vec![bone("Lower", None, -4.0), bone("Upper", Some(0), 0.0)],
+                corner_bones,
+                corner_weights: vec![[255, 0, 0, 0]; CARD_CORNERS],
+            }),
+            positions,
+        };
+        let uri = format!("rbxtemp://rustudio/test/jointed_card_{width}.mesh");
+        rustudio_core::assets::register_generated(&uri, rustudio_core::fbx::mesh_v4_skinned(&card).unwrap());
+        uri.into()
+    }
+
+    /// A Bone's `Transform`, turned by `degrees`.
+    fn bent(degrees: f32) -> rbx_dom_weak::types::CFrame {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let m = Mat3::from_rotation_z(degrees.to_radians()).transpose().to_cols_array_2d();
+        let [x, y, z] = m.map(|r| Vector3::new(r[0], r[1], r[2]));
+        CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::new(x, y, z))
+    }
+
+    /// Gives `part` the Bones of a `jointed_card` and returns Upper.
+    fn add_card_bones(doc: &mut rustudio_core::doc::Document, part: Ref, degrees: f32) -> Ref {
+        use rbx_dom_weak::{types::{CFrame, Matrix3, Vector3}, InstanceBuilder};
+        let bone = |name: &str, y: f32| {
+            InstanceBuilder::new("Bone")
+                .with_name(name)
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()))
+        };
+        let lower = doc.insert(part, bone("Lower", -4.0));
+        doc.insert(lower, bone("Upper", 4.0).with_property("Transform", bent(degrees)))
+    }
+
+    fn card_part(doc: &mut rustudio_core::doc::Document, parent: Ref, mesh: &rbx_dom_weak::types::ContentId) -> Ref {
+        let part = rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", mesh.clone())
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 8.0, 1.0));
+        doc.insert(parent, part)
+    }
+
+    /// Draws the world and the ViewportFrames until `done`, with no part
+    /// left for a later frame.
+    fn draw_until(game: &mut Game, done: impl Fn(&Game) -> bool) {
+        let ctx = egui::Context::default();
+        for _ in 0..400 {
+            game.poll_assets();
+            game.scene.sync(&mut game.doc);
+            game.vf_scene.sync(&mut game.doc);
+            game.sync_view_draws(&ctx);
+            if game.draw_cache.deferred_set.is_empty() && game.vf_draw_cache.deferred_set.is_empty() && done(game) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the parts were never drawn");
+    }
+
+    /// A small picture of `vf`, as a plugin's widget asks for it.
+    fn widget_request(vf: Ref) -> std::collections::HashMap<Ref, Request> {
+        let request = Request {
+            size: [64, 64],
+            cam: Xform { pos: Vec3::Z * 20.0, rot: Mat3::IDENTITY },
+            fov_y: 1.0,
+            ambient: [1.0; 3],
+            light: [0.0; 3],
+            light_dir: Vec3::NEG_Y,
+            background: [0.0; 4],
+        };
+        std::collections::HashMap::from([(vf, request)])
+    }
+
+    /// Draws `vf` while another tab covers the world. The world's part list
+    /// is still kept up to date then, but a part can move `late`, after that
+    /// was done for the frame.
+    fn draw_hidden(game: &mut Game, vf: Ref, late: bool) {
+        for _ in 0..400 {
+            if !late {
+                game.scene.sync(&mut game.doc);
+            }
+            game.render_widget_viewport_frames(&widget_request(vf));
+            if game.vf_draw_cache.deferred_set.is_empty() {
+                return;
+            }
+        }
+        panic!("the ViewportFrame was never drawn");
+    }
+
+    /// Whether the picture of `vf` shows a 4 studs wide `jointed_card` bent.
+    /// Straight, it stays within 6 pixels of the middle.
+    fn looks_bent(game: &Game, vf: Ref) -> bool {
+        let (renderer, rs) = (game.renderer.as_ref().unwrap(), game.render_state.as_ref().unwrap());
+        let png = renderer.readback_vf_png(rs, vf).expect("the frame was drawn");
+        let picture = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert!(picture.pixels().any(|p| p.0[3] > 0), "nothing in the frame");
+        picture.enumerate_pixels().any(|(x, _, p)| p.0[3] > 0 && x.abs_diff(32) > 8)
+    }
+
+    /// Whether meshes are posed by the GPU here. `skin_bytes` doesn't count
+    /// what posing on the CPU uploads.
+    fn poses_on_gpu(game: &Game) -> bool {
+        !rustudio_render::skin::cpu_skinning() && game.renderer.as_ref().is_some_and(|r| r.can_skin_gpu())
+    }
+
+    /// Bytes uploaded for skinning since the last call.
+    fn skin_bytes(game: &mut Game) -> u64 {
+        game.renderer.as_mut().unwrap().take_skin_bytes()
+    }
+
+    fn skinned_copy(part: Ref) -> Option<u32> {
+        rustudio_render::skin::slot_of(part, CARD_CORNERS)
+    }
+
+    fn drawn_mesh(game: &Game, part: Ref) -> Option<u32> {
+        game.renderer.as_ref()?.item_draws(part)?[0].custom_mesh
+    }
+
+    /// A posed MeshPart that moved from a ViewportFrame to the world lost its
+    /// skinned copy after the world had already drawn from it. The part turned
+    /// into a plain box, and then into the next mesh to use that copy.
+    #[test]
+    fn a_posed_mesh_stays_posed_when_it_leaves_a_viewport_frame() {
+        let Some((mut game, ws, vf)) = game_with_viewport_frame() else { return };
+        let mesh = jointed_card(4.0);
+        let moved = card_part(&mut game.doc, vf, &mesh);
+        add_card_bones(&mut game.doc, moved, 45.0);
+        let other = card_part(&mut game.doc, ws, &mesh);
+        let other_bone = add_card_bones(&mut game.doc, other, 0.0);
+        draw_until(&mut game, |game| skinned_copy(moved).is_some() && drawn_mesh(game, other).is_some());
+
+        let check = |game: &Game, place: &str| {
+            assert!(skinned_copy(moved).is_some(), "no skinned copy left in {place}");
+            assert_eq!(drawn_mesh(game, moved), skinned_copy(moved), "drawn from another mesh in {place}");
+        };
+        for (parent, place) in [(ws, "the world"), (vf, "the ViewportFrame"), (ws, "the world again")] {
+            game.doc.reparent(&[moved], parent);
+            draw_until(&mut game, |_| true);
+            check(&game, place);
+        }
+
+        // It moves while another tab covers the world.
+        for late in [false, true] {
+            game.doc.reparent(&[moved], ws);
+            draw_until(&mut game, |_| true);
+            game.doc.reparent(&[moved], vf);
+            draw_hidden(&mut game, vf, late);
+            check(&game, "the ViewportFrame, with the world hidden");
+            assert!(looks_bent(&game, vf), "drawn in its rest pose with the world hidden, late: {late}");
+            skin_bytes(&mut game);
+            draw_hidden(&mut game, vf, false);
+            check(&game, "the ViewportFrame, with the world still hidden");
+            assert_eq!(skin_bytes(&mut game), 0, "posed again though nothing changed, late: {late}");
+            assert!(game.scene.newly_removed().is_empty() && game.scene.peek_removed().contains(&moved));
+        }
+        draw_until(&mut game, |_| true);
+        check(&game, "the ViewportFrame, with the world back");
+        // It moves back, and the world is drawn before the ViewportFrames
+        // are updated.
+        game.doc.reparent(&[moved], ws);
+        game.scene.sync(&mut game.doc);
+        let ctx = egui::Context::default();
+        for _ in 0..400 {
+            game.sync_view_draws(&ctx);
+            if game.draw_cache.deferred_set.is_empty() {
+                break;
+            }
+        }
+        check(&game, "the world, drawn first");
+        draw_hidden(&mut game, vf, false);
+        check(&game, "the world, drawn first and then hidden");
+
+        // The next part to be posed takes a copy of its own.
+        game.doc.set_prop_live(other_bone, "Transform".into(), bent(-60.0).into());
+        draw_until(&mut game, |_| skinned_copy(other).is_some());
+        check(&game, "the world, next to another posed part");
+        assert_ne!(drawn_mesh(&game, other), drawn_mesh(&game, moved));
+
+        game.doc.remove(&[moved]);
+        draw_until(&mut game, |_| true);
+        assert_eq!(skinned_copy(moved), None, "a destroyed part kept its skinned copy");
+        game.doc.reparent(&[other], vf);
+        draw_hidden(&mut game, vf, false);
+        assert!(skinned_copy(other).is_some());
+        game.doc.remove(&[other]);
+        draw_hidden(&mut game, vf, false);
+        assert_eq!(skinned_copy(other), None, "a part destroyed with the world hidden kept its skinned copy");
+    }
+
+    /// A part can get another mesh in the same frame as it moves. When that
+    /// mesh has as many corners as the old one, the old skinned copy still
+    /// fits, but it holds the old mesh's vertices.
+    #[test]
+    fn a_posed_mesh_that_changes_as_it_moves_gets_a_new_copy() {
+        let Some((mut game, ws, vf)) = game_with_viewport_frame() else { return };
+        if !poses_on_gpu(&game) {
+            return;
+        }
+        let [wide, narrow] = [jointed_card(4.0), jointed_card(2.0)];
+        let moved = card_part(&mut game.doc, vf, &wide);
+        add_card_bones(&mut game.doc, moved, 45.0);
+        // (has the other mesh loaded before the first move)
+        let other = card_part(&mut game.doc, ws, &narrow);
+        add_card_bones(&mut game.doc, other, 45.0);
+        draw_until(&mut game, |_| skinned_copy(moved).is_some() && skinned_copy(other).is_some());
+
+        let copy_bytes = (CARD_VERTICES * std::mem::size_of::<rustudio_core::vertex::Vertex>()) as u64;
+        let check = |game: &mut Game, step: &str| {
+            let bytes = skin_bytes(game);
+            assert!(bytes >= copy_bytes, "{step}: still drawn from the old mesh's copy ({bytes} bytes uploaded)");
+            assert!(skinned_copy(moved).is_some(), "{step}: not posed");
+            assert_eq!(drawn_mesh(game, moved), skinned_copy(moved), "{step}");
+        };
+        for (parent, mesh, step) in [(ws, &narrow, "moved to the world"), (vf, &wide, "moved to the ViewportFrame")] {
+            skin_bytes(&mut game);
+            game.doc.set_prop_live(moved, "MeshId".into(), mesh.clone().into());
+            game.doc.reparent(&[moved], parent);
+            draw_until(&mut game, |_| true);
+            check(&mut game, step);
+        }
+        // The same with the world hidden behind another tab.
+        for (parent, mesh, step) in [(ws, &narrow, "moved to the hidden world"), (vf, &wide, "moved out of the hidden world")] {
+            skin_bytes(&mut game);
+            game.doc.set_prop_live(moved, "MeshId".into(), mesh.clone().into());
+            game.doc.reparent(&[moved], parent);
+            draw_hidden(&mut game, vf, false);
+            if parent == ws {
+                draw_until(&mut game, |_| true);
+            }
+            check(&mut game, step);
+        }
+    }
+
+    /// A mesh without Bones of its own is posed by the Bones of the parts it's
+    /// jointed to. When only the mesh moves to another rig, it follows that
+    /// rig from then on.
+    #[test]
+    fn a_mesh_moved_to_another_rig_follows_its_bones() {
+        use rbx_dom_weak::InstanceBuilder;
+        let Some((mut game, ws, vf)) = game_with_viewport_frame() else { return };
+        let rigs = [ws, vf].map(|parent| game.doc.insert(parent, InstanceBuilder::new("Model")));
+        let mesh = jointed_card(4.0);
+        let card = card_part(&mut game.doc, rigs[0], &mesh);
+        let bones = rigs.map(|rig| {
+            let base = game.doc.insert(rig, InstanceBuilder::new("Part").with_name("Base"));
+            let weld = InstanceBuilder::new("Weld").with_property("Part0", base).with_property("Part1", card);
+            game.doc.insert(base, weld);
+            add_card_bones(&mut game.doc, base, 45.0)
+        });
+        let on_gpu = poses_on_gpu(&game);
+        draw_until(&mut game, |_| skinned_copy(card).is_some());
+
+        for (here, there, place) in [(1, 0, "the ViewportFrame"), (0, 1, "the world")] {
+            game.doc.reparent(&[card], rigs[here]);
+            draw_until(&mut game, |_| true);
+            assert!(skinned_copy(card).is_some(), "not posed in {place}");
+            for (rig, follows) in [(here, true), (there, false)].into_iter().filter(|_| on_gpu) {
+                skin_bytes(&mut game);
+                game.doc.set_prop_live(bones[rig], "Transform".into(), bent(10.0 + 20.0 * here as f32).into());
+                draw_until(&mut game, |_| true);
+                let posed = skin_bytes(&mut game) > 0;
+                assert_eq!(posed, follows, "in {place}, after a Bone moved in {}", ["the world", "the ViewportFrame"][rig]);
+            }
+        }
+
+        // A new Size keeps the Bones it found. (Tests beside this one can
+        // drop them too, so it tries a few times.)
+        let base = rustudio_render::skin::cached_base(mesh.as_str()).expect("the card's mesh");
+        let kept = (0..20).any(|i| {
+            let before = rustudio_render::skin::lookup(&game.doc, card, &base);
+            let size = rbx_dom_weak::types::Vector3::new(4.0, 8.0, 1.1 + 0.1 * i as f32);
+            game.doc.set_prop_live(card, "Size".into(), size.into());
+            draw_until(&mut game, |_| true);
+            std::sync::Arc::ptr_eq(&before, &rustudio_render::skin::lookup(&game.doc, card, &base))
+        });
+        assert!(kept, "a new Size made the mesh look up its Bones again");
     }
 }

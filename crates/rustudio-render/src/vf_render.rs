@@ -284,6 +284,11 @@ impl Renderer {
         }
     }
 
+    /// Whether `r` was last drawn in a ViewportFrame.
+    pub fn is_layered(&self, r: Ref) -> bool {
+        self.vf.layer_of.contains_key(&r)
+    }
+
     /// Every ViewportFrame part goes (their scene is rebuilt).
     pub fn clear_layered_items(&mut self) {
         let all: Vec<Ref> = self.vf.layer_of.keys().copied().collect();
@@ -500,6 +505,8 @@ impl Renderer {
             let enc = encoder.get_or_insert_with(|| {
                 let mut e = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") });
                 self.encode_pending_mips(&rs.device, &mut e);
+                // (these frames can be drawn before the world, or without it)
+                self.skin.encode(&mut e);
                 e
             });
             self.draw_vf(rs, enc, vf, req, size, base, &glass_bg);

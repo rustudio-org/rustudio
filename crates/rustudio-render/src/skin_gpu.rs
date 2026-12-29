@@ -333,7 +333,7 @@ impl SkinGpu {
         self.due.clear();
     }
 
-    /// Records this frame's dispatches.
+    /// Records the dispatches queued since the last call.
     pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(pipeline) = self.pipeline.as_ref().filter(|_| !self.due.is_empty()) else {
             self.due.clear();

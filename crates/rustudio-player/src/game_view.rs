@@ -2861,6 +2861,8 @@ impl Game {
                             } else {
                                 let dkey = format!("{}|decal{}", skin_base.as_ref().map(|s| s.0.as_str()).unwrap_or(""), dec.face);
                                 let req = rustudio_render::skin_gpu::Request { key: &dkey, base: &db, palette, scale: *scale, origin: *origin };
+                                // (remembered for `repose`)
+                                rustudio_render::skin::same_pose(sp.r, tag, &db, palette, *scale, *origin);
                                 renderer.skin_mesh(&device, &queue, have, &req)
                             };
                             rustudio_render::skin::set_slot_tag(sp.r, tag, idx, corners);
@@ -6718,6 +6720,7 @@ fn repose(
     if recipe.base.is_some() && pose.is_some() != skinned_main {
         return false;
     }
+    let mut posed = false;
     for job in &recipe.jobs {
         let garment;
         let (palette, scale, origin) = match &job.garment {
@@ -6739,9 +6742,9 @@ fn repose(
         if have != Some(job.mesh) {
             return false;
         }
-        // (the slots whose resolve records the pose it skinned with: the
-        // mesh and its R15 clothing, GPU skinned)
-        let recorded = !skin::cpu_skinning() && job.garment.is_none() && (tag == 0 || tag == skin::R15_CLOTHING_TAG);
+        // (a copy skinned on the GPU whose resolve records the pose, which
+        // a garment's doesn't)
+        let recorded = !skin::cpu_skinning() && job.garment.is_none();
         if recorded && skin::same_pose(part, tag, &job.base, palette, scale, origin) {
             continue;
         }
@@ -6757,6 +6760,11 @@ fn repose(
         if idx != job.mesh {
             return false;
         }
+        posed = true;
+    }
+    // (a part that has to be resolved again marks its frame in `set_item`)
+    if posed {
+        renderer.touch_layer_of(r);
     }
     true
 }
@@ -9139,6 +9147,294 @@ mod sky_turn_tests {
             "terrain water must survive a full scene rebuild on the same document"
         );
         assert_water_height(&game);
+    }
+
+    /// A 4 x 8 stud card in a ViewportFrame with a still camera. The card's
+    /// upper half follows the Bone Upper.
+    struct PosedCard {
+        game: Game,
+        vf: Ref,
+        card: Ref,
+        upper: Ref,
+        decal: Ref,
+        requests: std::collections::HashMap<Ref, Request>,
+        ctx: egui::Context,
+        time: f64,
+    }
+
+    /// Corners of the card's mesh, and of its Decal's copy.
+    const CARD_CORNERS: usize = 12;
+
+    /// `degrees` to the left, `y` studs up.
+    fn turned(degrees: f32, y: f32) -> rbx_dom_weak::types::CFrame {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let m = Mat3::from_rotation_z(degrees.to_radians()).transpose().to_cols_array_2d();
+        let [a, b, c] = m.map(|r| Vector3::new(r[0], r[1], r[2]));
+        CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::new(a, b, c))
+    }
+
+    impl PosedCard {
+        /// None without a GPU, without compute shaders or with
+        /// RUSTUDIO_SKIN_CPU set. Without compute shaders, a part whose pose
+        /// changed is resolved again, which always drew its frame again.
+        fn new() -> Option<Self> {
+            use rbx_dom_weak::{types::{ContentId, Enum, Vector3}, InstanceBuilder};
+            use rustudio_core::fbx::{Geometry, MeshSkin, MeshSkinBone};
+            let instance = egui_wgpu::wgpu::Instance::default();
+            let adapter = rustudio_render::gpu_caps::block_on(
+                instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+            )
+            .ok()?;
+            let desc = egui_wgpu::wgpu::DeviceDescriptor {
+                required_limits: rustudio_render::gpu_caps::required_limits(&adapter.limits()),
+                required_features: adapter.features()
+                    & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+                ..Default::default()
+            };
+            let (device, queue) =
+                rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+            let format = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+            let mut game = Game::new(Some(egui_wgpu::RenderState {
+                adapter,
+                available_adapters: Vec::new(),
+                instance,
+                queue,
+                target_format: format,
+                renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                    &device,
+                    format,
+                    Default::default(),
+                ))),
+                device,
+                surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+            }));
+            if rustudio_render::skin::cpu_skinning() || !game.renderer.as_ref()?.can_skin_gpu() {
+                return None;
+            }
+
+            let (mut positions, mut corner_bones) = (Vec::new(), Vec::new());
+            for (y0, y1) in [(-4.0f32, 0.0f32), (0.0, 4.0)] {
+                for (x, y) in [(-2.0, y0), (2.0, y0), (2.0, y1), (-2.0, y0), (2.0, y1), (-2.0, y1)] {
+                    positions.push(Vec3::new(x, y, 0.0));
+                    corner_bones.push([(y > 0.0) as u16, 0, 0, 0]);
+                }
+            }
+            let bone = |name: &str, parent, y| MeshSkinBone { name: name.into(), parent, pos: Vec3::Y * y, rot: Mat3::IDENTITY };
+            let mesh = Geometry {
+                normals: vec![Vec3::Z; CARD_CORNERS],
+                uvs: vec![glam::Vec2::ZERO; CARD_CORNERS],
+                skin: Some(MeshSkin {
+                    bones: vec![bone("Lower", None, -4.0), bone("Upper", Some(0), 0.0)],
+                    corner_bones,
+                    corner_weights: vec![[255, 0, 0, 0]; CARD_CORNERS],
+                }),
+                positions,
+            };
+            let [mesh_id, image_id] = ["card.mesh", "card.png"].map(|n| format!("rbxtemp://rustudio/test/still_{n}"));
+            rustudio_core::assets::register_generated(&mesh_id, rustudio_core::fbx::mesh_v4_skinned(&mesh).unwrap());
+            rustudio_core::assets::register_generated(&image_id, png([90, 90, 200]).to_vec());
+
+            game.doc = rustudio_core::doc::Document::new_place();
+            let root = game.doc.dom.root_ref();
+            let vf = game.doc.insert(root, InstanceBuilder::new("ViewportFrame"));
+            // (SmoothPlastic, because Plastic's own textures load in the
+            // background and the card is drawn again when they arrive)
+            let card = InstanceBuilder::new("MeshPart")
+                .with_property("MeshId", ContentId::from(mesh_id))
+                .with_property("Material", Enum::from_u32(272))
+                .with_property("Size", Vector3::new(4.0, 8.0, 1.0));
+            let card = game.doc.insert(vf, card);
+            let bone = |name: &str, y| InstanceBuilder::new("Bone").with_name(name).with_property("CFrame", turned(0.0, y));
+            let lower = game.doc.insert(card, bone("Lower", -4.0));
+            let upper = game.doc.insert(lower, bone("Upper", 4.0).with_property("Transform", turned(20.0, 0.0)));
+            // (on the side the camera sees)
+            let decal = InstanceBuilder::new("Decal")
+                .with_property("Face", Enum::from_u32(2))
+                .with_property("Texture", ContentId::from(image_id));
+            let decal = game.doc.insert(card, decal);
+
+            let mut this = PosedCard { game, vf, card, upper, decal, requests: Default::default(), ctx: Default::default(), time: 1.0 };
+            this.show(vf);
+            let started = rustudio_core::time::Instant::now();
+            while started.elapsed() < Duration::from_secs(60) {
+                this.frame(true);
+                let posed = [0, rustudio_render::skin::DECAL_TAG + 2]
+                    .iter()
+                    .all(|tag| rustudio_render::skin::slot_of_tag(card, *tag, CARD_CORNERS).is_some());
+                if posed && this.game.vf_draw_cache.waiting.is_empty() && this.frame(true) == 0 {
+                    return Some(this);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("the card was never posed");
+        }
+
+        /// Asks for a picture of `vf` from now on.
+        fn show(&mut self, vf: Ref) {
+            let request = Request {
+                size: [96, 96],
+                cam: Xform { pos: Vec3::Z * 14.0, rot: Mat3::IDENTITY },
+                fov_y: 1.0,
+                ambient: [0.8; 3],
+                light: [0.8; 3],
+                light_dir: Vec3::NEG_Z,
+                background: [0.0, 0.0, 0.0, 1.0],
+            };
+            self.requests.insert(vf, request);
+            self.game.vf_scene.set_viewport_frames(&self.game.doc, &self.requests.keys().copied().collect());
+        }
+
+        /// Runs one frame and returns how many ViewportFrames it drew. Without
+        /// `world`, they are drawn as a plugin's are while the place is hidden.
+        fn frame(&mut self, world: bool) -> u32 {
+            let PosedCard { game, requests, ctx, time, .. } = self;
+            game.frame_no += 1;
+            *time += 0.02;
+            game.poll_assets();
+            if !world {
+                game.render_widget_viewport_frames(requests);
+                return game.renderer.as_ref().unwrap().vf_drawn();
+            }
+            let raw = egui::RawInput {
+                time: Some(*time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    game.scene.sync(&mut game.doc);
+                    game.vf_scene.sync(&mut game.doc);
+                    game.sync_view_draws(ui.ctx());
+                    let painter = ui.painter_at(rect);
+                    game.draw_world(ui.ctx(), &painter, rect, Vec::new(), rustudio_core::time::Instant::now(), 1.0 / 60.0);
+                    game.render_viewport_frames(requests);
+                });
+            });
+            out.textures_delta.clear();
+            game.renderer.as_ref().unwrap().vf_drawn()
+        }
+
+        fn picture(&self, vf: Ref) -> image::RgbaImage {
+            let (renderer, rs) = (self.game.renderer.as_ref().unwrap(), self.game.render_state.as_ref().unwrap());
+            let png = renderer.readback_vf_png(rs, vf).expect("the frame was drawn");
+            image::load_from_memory(&png).unwrap().to_rgba8()
+        }
+
+        /// Which way the card's upper half leans in the picture of `vf`.
+        fn lean(&self, vf: Ref) -> &'static str {
+            let picture = self.picture(vf);
+            let xs: Vec<f32> = picture
+                .enumerate_pixels()
+                .filter(|(_, y, p)| *y < 40 && p.0[..3].iter().any(|c| *c > 60))
+                .map(|(x, ..)| x as f32 - 47.5)
+                .collect();
+            assert!(!xs.is_empty(), "the card isn't in the picture");
+            match xs.iter().sum::<f32>() / xs.len() as f32 {
+                x if x < -2.0 => "left",
+                x if x > 2.0 => "right",
+                _ => "straight",
+            }
+        }
+
+        fn set(&mut self, r: Ref, name: &str, value: impl Into<rbx_dom_weak::types::Variant>) {
+            self.game.doc.set_prop_live(r, name.into(), value.into());
+        }
+    }
+
+    /// Posing a mesh rewrites its vertices in place. A ViewportFrame with
+    /// nothing else to redraw kept showing the first pose.
+    #[test]
+    fn a_still_viewport_frame_follows_its_bones() {
+        let Some(mut t) = PosedCard::new() else { return };
+        for world in [true, false] {
+            // (a Bone is turned by its CFrame and its Transform together)
+            for (name, value, lean) in [
+                ("Transform", turned(60.0, 0.0), "left"),
+                ("Transform", turned(-60.0, 0.0), "right"),
+                ("CFrame", turned(90.0, 4.0), "left"),
+                ("CFrame", turned(0.0, 4.0), "right"),
+            ] {
+                t.set(t.upper, name, value);
+                assert_eq!(t.frame(world), 1, "not drawn again for {name}, world drawn: {world}");
+                assert_eq!(t.lean(t.vf), lean, "after {name}, world drawn: {world}");
+                assert_eq!(t.frame(world), 0, "drawn again though nothing changed");
+            }
+        }
+    }
+
+    /// A ViewportFrame isn't drawn again when its picture would stay the same.
+    #[test]
+    fn a_viewport_frame_is_only_drawn_when_its_picture_changes() {
+        let Some(mut t) = PosedCard::new() else { return };
+        t.set(t.upper, "Transform", turned(60.0, 0.0));
+        t.frame(true);
+        let left = t.picture(t.vf);
+        // A Bone that moved and came back.
+        t.set(t.upper, "Transform", turned(-60.0, 0.0));
+        t.set(t.upper, "Transform", turned(60.0, 0.0));
+        assert_eq!(t.frame(true), 0, "drawn again with the pose it had");
+
+        // The card is resolved again with another pose. Going back to the
+        // first one is a change then, for the Decal too.
+        t.set(t.upper, "Transform", turned(-60.0, 0.0));
+        t.set(t.card, "DoubleSided", true);
+        t.frame(true);
+        assert_eq!(t.lean(t.vf), "right");
+        t.set(t.upper, "Transform", turned(60.0, 0.0));
+        assert_eq!(t.frame(true), 1);
+        assert!(t.picture(t.vf) == left, "the card or its Decal kept the other pose");
+
+        // The card and its Decal are hidden, and the Decal is shown again.
+        for r in [t.card, t.decal] {
+            t.set(r, "Transparency", 1.0f32);
+        }
+        t.frame(true);
+        t.set(t.upper, "Transform", turned(-60.0, 0.0));
+        assert_eq!(t.frame(true), 0, "drawn again for a part that doesn't show");
+        t.set(t.decal, "Transparency", 0.0f32);
+        t.frame(true);
+        assert_eq!(t.lean(t.vf), "right");
+        t.set(t.upper, "Transform", turned(60.0, 0.0));
+        assert_eq!(t.frame(true), 1, "not drawn again for a Decal on a transparent part");
+        assert_eq!(t.lean(t.vf), "left");
+    }
+
+    /// When one of a part's copies can't be posed in place, the part is
+    /// resolved again, maybe some frames later. Until then, the copies that
+    /// were posed don't make its ViewportFrame draw again.
+    #[test]
+    fn a_viewport_frame_waits_for_all_copies_of_a_mesh() {
+        let Some(mut t) = PosedCard::new() else { return };
+        let jobs = &mut t.game.vf_draw_cache.skin.get_mut(&t.card).unwrap().jobs;
+        assert_eq!(jobs.len(), 2, "the card and its Decal");
+        jobs[1].mesh = u32::MAX;
+        t.set(t.upper, "Transform", turned(-60.0, 0.0));
+        let rs = t.game.render_state.clone().unwrap();
+        let recipe = t.game.vf_draw_cache.skin.get(&t.card);
+        let renderer = t.game.renderer.as_mut().unwrap();
+        assert!(!repose(&t.game.doc, t.card, recipe, renderer, &rs.device, &rs.queue));
+        renderer.render_viewport_frames(&rs, &t.requests);
+        assert_eq!(renderer.vf_drawn(), 0, "drawn with only one copy posed");
+        assert_eq!(t.frame(true), 1);
+        assert_eq!(t.lean(t.vf), "right");
+    }
+
+    /// A ViewportFrame that a game shows for the first time is prepared after
+    /// the world was drawn. Its meshes have to be posed before it is drawn.
+    #[test]
+    fn a_new_viewport_frame_shows_its_pose_at_once() {
+        let Some(mut t) = PosedCard::new() else { return };
+        // (by its CFrame, because a copied Bone loses its Transform)
+        t.set(t.upper, "CFrame", turned(60.0, 4.0));
+        t.frame(true);
+        let copy = t.game.doc.duplicate(&[t.vf])[0];
+        t.show(copy);
+        t.game.vf_scene.sync(&mut t.game.doc);
+        let ctx = t.ctx.clone();
+        t.game.sync_view_draws(&ctx);
+        t.game.render_viewport_frames(&t.requests);
+        assert_eq!(t.lean(copy), "left");
     }
 
     /// A part whose redraw the frame's draw budget put off

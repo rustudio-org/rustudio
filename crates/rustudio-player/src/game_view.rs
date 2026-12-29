@@ -2709,47 +2709,7 @@ impl Game {
             // metalness maps). Its six ColorMap decals stay only as the
             // fallback when the pack can't be built.
             let sd_variant = rustudio_core::bench::scope("sd_variant");
-            let variant_maps = match sp.variant_pack {
-                Some((pack, _)) if d.texture.is_none() && !d.placeholder && d.material < 0.5 => {
-                    match rustudio_render::matpack::pack_maps(pack, 0xffff_ffff) {
-                        // Fall back to the ColorMap decals when array growth failed
-                        // or there are no remaining shader parameter slots.
-                        rustudio_render::matpack::Lookup::Ready(m) => {
-                            match renderer.can_bind_variant(pack) {
-                                rustudio_render::render::VariantBind::Ready => {
-                                    if renderer.material_layer(&device, &queue, &m) >= 0 {
-                                        Some(Some(m))
-                                    } else {
-                                        match renderer.can_bind_variant(pack) {
-                                            rustudio_render::render::VariantBind::Ready => {
-                                                waiting = true;
-                                                Some(None)
-                                            }
-                                            rustudio_render::render::VariantBind::RetryLater => {
-                                                waiting = true;
-                                                None
-                                            }
-                                            rustudio_render::render::VariantBind::Exhausted => None,
-                                        }
-                                    }
-                                }
-                                rustudio_render::render::VariantBind::RetryLater => {
-                                    waiting = true;
-                                    None
-                                }
-                                rustudio_render::render::VariantBind::Exhausted => None,
-                            }
-                        }
-                        // (loading, or its released maps on their way back)
-                        rustudio_render::matpack::Lookup::Pending => {
-                            waiting = true;
-                            Some(None)
-                        }
-                        rustudio_render::matpack::Lookup::Unavailable(_) => None,
-                    }
-                }
-                _ => None,
-            };
+            let variant_maps = find_variant_maps(renderer, &device, &queue, sp, &d, &mut waiting);
             drop(sd_variant);
             // LocalTransparencyModifier fades a part's Decals and Textures too
             // (Studio: the first-person camera hides the head's face this way),
@@ -3194,9 +3154,20 @@ impl Game {
                         let mut drew_garment = false;
                         for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
                             drew_garment = true;
+                            let bare = !rustudio_render::scene::textured(&self.doc, gm.handle);
+                            let on_material = bare.then(|| gm.on_material(&self.doc));
+                            let gm = on_material.as_ref().unwrap_or(gm);
                             let Some(palette) = rustudio_render::wrap::garment_palette(&self.doc, gm) else { continue };
                             let corners = gm.base.positions.len();
                             let slot_key = gm.handle;
+                            // A slot on the GPU keeps the UVs it was made with,
+                            // so a mesh with other UVs needs a new slot.
+                            let last = draw_cache.skin.get(&r).and_then(|s| s.jobs.iter().find(|j| j.slot == (slot_key, 0)));
+                            if !rustudio_render::skin::cpu_skinning() && last.is_none_or(|j| !std::sync::Arc::ptr_eq(&j.base, &gm.base)) {
+                                for slot in rustudio_render::skin::forget_part(slot_key) {
+                                    renderer.free_skin_slot(slot);
+                                }
+                            }
                             let have = rustudio_render::skin::slot_of(slot_key, corners);
                             let mesh = if rustudio_render::skin::cpu_skinning() {
                                 let (p, n) = rustudio_render::skin::deform(&gm.base, &palette, Vec3::ONE, Vec3::ZERO);
@@ -3354,6 +3325,35 @@ impl Game {
                                     g.surface_tint = Some([1.0, 1.0, 1.0]);
                                     if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
                                 }
+                            } else if bare {
+                                let maps = find_variant_maps(renderer, &device, &queue, hsp, &g, &mut waiting);
+                                let mut color_mul = [1.0; 3];
+                                lay_material(&self.doc, renderer, &device, &queue, use2022, hsp, &maps, false, &mut g, &mut color_mul, &mut waiting);
+                                if g.mat_layer >= 0 {
+                                    // Its UVs are in studs already. A MaterialVariant isn't shifted.
+                                    let [u, v] = if maps.is_some() { [0.0; 2] } else { rustudio_render::wrap::material_shift(&self.doc, gm.handle, g.material_id) };
+                                    g.uvt = [g.uvt[0], g.uvt[1], u, v];
+                                } else if let Some(map) = hsp.decals.iter().find(|d| d.base_surface && maps.is_none()) {
+                                    // A variant whose maps can't be bound shows its
+                                    // ColorMap over the Color, as other parts do
+                                    // with decals.
+                                    match textures.image(&map.id, dir, assets, &mut |img, slot| {
+                                        rustudio_render::render::reuse_texture_slot(slot);
+                                        renderer.add_texture(&device, &queue, img.width, img.height, &img.pixels)
+                                    }) {
+                                        Some(t) => {
+                                            let k = map.tiling.map_or(1.0, |t| 1.0 / t[0].max(0.01));
+                                            g.texture = Some(t.index);
+                                            g.tex_mode = TexMode::Over;
+                                            g.surface_tint = Some(map.color.map(f32::sqrt));
+                                            g.alpha = g.alpha.clamp(0.0, 1.0);
+                                            (g.material, g.material_id, g.reflectance) = (0.0, 256, 0.0);
+                                            g.uvt = [k, k, 0.0, 0.0];
+                                        }
+                                        None if !textures.failed(&map.id) => tex_wait.push(map.id.clone()),
+                                        None => {}
+                                    }
+                                }
                             }
                             extra.push(g);
                         }
@@ -3372,188 +3372,7 @@ impl Game {
                     rustudio_render::wrap::Lookup::None => {}
                 }
             }
-            if let (Some(Some(m)), Some((_, studs))) = (&variant_maps, sp.variant_pack) {
-                d.mat_layer = renderer.material_layer(&device, &queue, m);
-                // The variant's ColorMap × Color (the table albedo is not applied).
-                let fb = rustudio_render::matpack::fallback_albedo(d.material_id, use2022);
-                for c in 0..3 {
-                    if fb[c] > 0.0 {
-                        d.color[c] /= fb[c];
-                        color_mul[c] /= fb[c];
-                    }
-                }
-                d.tex_albedo = 1.0;
-                // Studio: a variant's uv scale is 1 / StudsPerTile on
-                // every shape; render.rs leaves its uvOffset at zero.
-                let k = 1.0 / studs.max(0.01);
-                let union_projection = self.doc.class_of(sp.r).is_some_and(|c|
-                    matches!(c.as_str(), "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"));
-                let meshpart_projection = d.custom_mesh.is_some() && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
-                let union_authored = union_projection && mesh_uvs && match self.doc.prop(sp.r, "InitialSize") {
-                    Some(rbx_dom_weak::types::Variant::Vector3(v)) =>
-                        d.size == glam::Vec3::new(v.x, v.y, v.z),
-                    _ => false,
-                };
-                d.uvt = [k, k, 0.0, if union_authored { -3.0 } else if meshpart_projection { -2.0 } else if union_projection { -1.0 } else { 0.0 }];
-                // Plain Tiled shader, textureTiling 1, no detail pack or detiling.
-                renderer.set_material_params(&queue, d.mat_layer, [[-1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]]);
-            }
-            // Material texture packs (matpack.rs) on untextured parts.
-            let sd_matpack = rustudio_core::bench::scope("sd_matpack");
-            if d.texture.is_none() && !d.placeholder && !sp.variant && uses_part_pack(d.material, d.material_id) {
-                if let Some(e) = rustudio_render::matpack::entry(d.material_id, use2022) {
-                    if e.pack == 0 && e.detail != 0 {
-                        // Detail-only materials (e.g. Plastic's micro-grain normal map):
-                        // load the detail normal pack directly as a shader_type=0 layer,
-                        // falling back to local plastic/normaldetail.dds when offline.
-                        let (lookup, c_use2022) = match rustudio_render::matpack::pack_maps(e.detail, e.color) {
-                            rustudio_render::matpack::Lookup::Unavailable(_)
-                                if e.detail != rustudio_render::matpack::PLASTIC_LOCAL_DETAIL_PACK =>
-                            {
-                                (
-                                    rustudio_render::matpack::pack_maps(
-                                        rustudio_render::matpack::PLASTIC_LOCAL_DETAIL_PACK,
-                                        e.color,
-                                    ),
-                                    false,
-                                )
-                            }
-                            other => (other, use2022),
-                        };
-                        match lookup {
-                            rustudio_render::matpack::Lookup::Ready(m)
-                                if renderer.material_layer(&device, &queue, &m) < 0 =>
-                            {
-                                waiting = true;
-                            }
-                            rustudio_render::matpack::Lookup::Ready(m) => {
-                                d.mat_layer = renderer.material_layer(&device, &queue, &m);
-                                let c = rustudio_render::matpack::consts(d.material_id, c_use2022);
-                                let union_projection = self.doc.class_of(sp.r).is_some_and(|c| {
-                                    matches!(
-                                        c.as_str(),
-                                        "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
-                                    )
-                                });
-                                let meshpart_projection =
-                                    d.custom_mesh.is_some() && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
-                                let union_authored = union_projection
-                                    && mesh_uvs
-                                    && match self.doc.prop(sp.r, "InitialSize") {
-                                        Some(rbx_dom_weak::types::Variant::Vector3(v)) => {
-                                            d.size == glam::Vec3::new(v.x, v.y, v.z)
-                                        }
-                                        _ => false,
-                                    };
-                                let stud_projection = union_projection || meshpart_projection;
-                                let k = if d.custom_mesh.is_some() && !stud_projection {
-                                    m.tiling
-                                } else {
-                                    m.tiling / c[5]
-                                };
-                                d.uvt = [
-                                    k,
-                                    k,
-                                    0.0,
-                                    if union_authored {
-                                        -3.0
-                                    } else if meshpart_projection {
-                                        -2.0
-                                    } else if union_projection {
-                                        -1.0
-                                    } else {
-                                        0.0
-                                    },
-                                ];
-                                renderer.set_material_params(
-                                    &queue,
-                                    d.mat_layer,
-                                    [[-1.0, c[1], c[2], c[0]], [c[3], c[4], 0.0, 0.0]],
-                                );
-                            }
-                            rustudio_render::matpack::Lookup::Pending => waiting = true,
-                            rustudio_render::matpack::Lookup::Unavailable(_) => {}
-                        }
-                    } else {
-                    match rustudio_render::matpack::maps(e) {
-                        // (a pack whose maps were released comes back like a loading one)
-                        rustudio_render::matpack::Lookup::Ready(m) if renderer.material_layer(&device, &queue, &m) < 0 => waiting = true,
-                        rustudio_render::matpack::Lookup::Ready(m) => {
-                            d.mat_layer = renderer.material_layer(&device, &queue, &m);
-                            // The maps carry the material's colour now.
-                            let fb = rustudio_render::matpack::fallback_albedo(d.material_id, use2022);
-                            for c in 0..3 {
-                                if fb[c] > 0.0 {
-                                    d.color[c] /= fb[c];
-                                    color_mul[c] /= fb[c];
-                                }
-                            }
-                            d.tex_albedo = 1.0;
-                            // Box faces: one repeat per the material's studs
-                            // per tile (Studio's uvScale). Untextured MeshParts use studs too.
-                            let c = rustudio_render::matpack::consts(d.material_id, use2022);
-                            let union_projection = self.doc.class_of(sp.r).is_some_and(|c|
-                                matches!(c.as_str(), "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"));
-                            let meshpart_projection = d.custom_mesh.is_some() && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
-                            // Studio only regenerates CSG UVs when Size
-                            // differs from InitialSize; unchanged unions retain authored UVs.
-                            // A union with no UVs (every SolidMesh: its UV array is
-                            // empty) has none to keep and takes the plane projection
-                            // at any Size, as Studio draws it: a test place's Graveyard Slate
-                            // rock and Ground cliff unions show their material maps in
-                            // Studio 0.747 (agent Vinegar, 2026-11-15) and drew one
-                            // flat texel here.
-                            let union_authored = union_projection && mesh_uvs && match self.doc.prop(sp.r, "InitialSize") {
-                                Some(rbx_dom_weak::types::Variant::Vector3(v)) =>
-                                    d.size == glam::Vec3::new(v.x, v.y, v.z),
-                                _ => false,
-                            };
-                            let stud_projection = union_projection || meshpart_projection;
-                            let k = if d.custom_mesh.is_some() && !stud_projection {
-                                m.tiling
-                            } else {
-                                m.tiling / c[5]
-                            };
-                            // Negative w selects shared mesh stud-space projection in the vertex shader.
-                            d.uvt = [k, k, 0.0, if union_authored { -3.0 } else if meshpart_projection { -2.0 } else if union_projection { -1.0 } else { 0.0 }];
-                            if meshpart_projection && env_mesh_density_trace() {
-                                static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
-                                if SEEN.get_or_init(Default::default).lock().unwrap().insert(format!("{:?}", sp.r)) {
-                                    eprintln!("MESHPART_DENSITY {:?} drawn_extent={:?} MeshSize={:?} InitialSize={:?} uv=stud-projection repeats_per_stud={} map_width={} texels_per_stud={}", sp.r, d.size, self.doc.prop(sp.r,"MeshSize"), self.doc.prop(sp.r,"InitialSize"), k, rustudio_render::matpack::LAYER_SIZE, k * rustudio_render::matpack::LAYER_SIZE as f32);
-                                }
-                            }
-                            if union_projection && env_union_density_trace() {
-                                static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
-                                let key = format!("{:?}:{:?}", sp.r, d.size);
-                                if SEEN.get_or_init(Default::default).lock().unwrap().insert(key) {
-                                    eprintln!("UNION_UV {:?} Size={:?} actual_uvt={:?} pack_tiling={} studs_per_tile={}", sp.r, d.size, d.uvt, m.tiling, c[5]);
-                                }
-                            }
-                            // The detail normal pack, drawn once it's loaded.
-                            let mut detail = -1.0;
-                            if e.detail != 0 && c[1] * c[2] != 0.0 {
-                                match rustudio_render::matpack::pack_maps(e.detail, 0xffff_ffff) {
-                                    rustudio_render::matpack::Lookup::Ready(dm) => {
-                                        detail = renderer.material_layer(&device, &queue, &dm) as f32;
-                                        waiting |= detail < 0.0;
-                                    }
-                                    rustudio_render::matpack::Lookup::Pending => waiting = true,
-                                    rustudio_render::matpack::Lookup::Unavailable(_) => {}
-                                }
-                            }
-                            renderer.set_material_params(
-                                &queue,
-                                d.mat_layer,
-                                [[detail, c[1], c[2], c[0]], [c[3], c[4], 0.0, 0.0]],
-                            );
-                        }
-                        rustudio_render::matpack::Lookup::Pending => waiting = true,
-                        rustudio_render::matpack::Lookup::Unavailable(_) => {}
-                    }
-                    }
-                }
-            }
-            drop(sd_matpack);
+            lay_material(&self.doc, renderer, &device, &queue, use2022, sp, &variant_maps, mesh_uvs, &mut d, &mut color_mul, &mut waiting);
             let flags = [
                 (sp.mesh_asset.is_some() && d.custom_mesh.is_some()) as u32,
                 matches!(
@@ -6759,6 +6578,260 @@ fn repose(
         }
     }
     true
+}
+
+/// A MaterialVariant's maps for part `sp` drawn as `d`. Some(None) while
+/// they're on their way, and None if it has none or draws the ColorMap.
+fn find_variant_maps(
+    renderer: &mut rustudio_render::render::Renderer,
+    device: &egui_wgpu::wgpu::Device,
+    queue: &egui_wgpu::wgpu::Queue,
+    sp: &rustudio_render::scene::ScenePart,
+    d: &PartDraw,
+    waiting: &mut bool,
+) -> Option<Option<std::sync::Arc<rustudio_render::matpack::Maps>>> {
+    match sp.variant_pack {
+        Some((pack, _)) if d.texture.is_none() && !d.placeholder && d.material < 0.5 => {
+            match rustudio_render::matpack::pack_maps(pack, 0xffff_ffff) {
+                // Fall back to the ColorMap decals when array growth failed
+                // or there are no remaining shader parameter slots.
+                rustudio_render::matpack::Lookup::Ready(m) => {
+                    match renderer.can_bind_variant(pack) {
+                        rustudio_render::render::VariantBind::Ready => {
+                            if renderer.material_layer(device, queue, &m) >= 0 {
+                                Some(Some(m))
+                            } else {
+                                match renderer.can_bind_variant(pack) {
+                                    rustudio_render::render::VariantBind::Ready => {
+                                        *waiting = true;
+                                        Some(None)
+                                    }
+                                    rustudio_render::render::VariantBind::RetryLater => {
+                                        *waiting = true;
+                                        None
+                                    }
+                                    rustudio_render::render::VariantBind::Exhausted => None,
+                                }
+                            }
+                        }
+                        rustudio_render::render::VariantBind::RetryLater => {
+                            *waiting = true;
+                            None
+                        }
+                        rustudio_render::render::VariantBind::Exhausted => None,
+                    }
+                }
+                // (loading, or its released maps on their way back)
+                rustudio_render::matpack::Lookup::Pending => {
+                    *waiting = true;
+                    Some(None)
+                }
+                rustudio_render::matpack::Lookup::Unavailable(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Puts part `sp`'s Material on its draw, from the MaterialVariant's maps or
+/// the built-in material's texture pack. `color_mul` follows what is divided out
+/// of the colour.
+#[allow(clippy::too_many_arguments)]
+fn lay_material(
+    doc: &rustudio_core::doc::Document,
+    renderer: &mut rustudio_render::render::Renderer,
+    device: &egui_wgpu::wgpu::Device,
+    queue: &egui_wgpu::wgpu::Queue,
+    use2022: bool,
+    sp: &rustudio_render::scene::ScenePart,
+    variant: &Option<Option<std::sync::Arc<rustudio_render::matpack::Maps>>>,
+    mesh_uvs: bool,
+    d: &mut PartDraw,
+    color_mul: &mut [f32; 3],
+    waiting: &mut bool,
+) {
+    if let (Some(Some(m)), Some((_, studs))) = (variant, sp.variant_pack) {
+        d.mat_layer = renderer.material_layer(device, queue, m);
+        // The variant's ColorMap × Color (the table albedo is not applied).
+        let fb = rustudio_render::matpack::fallback_albedo(d.material_id, use2022);
+        for c in 0..3 {
+            if fb[c] > 0.0 {
+                d.color[c] /= fb[c];
+                color_mul[c] /= fb[c];
+            }
+        }
+        d.tex_albedo = 1.0;
+        // Studio: a variant's uv scale is 1 / StudsPerTile on
+        // every shape; render.rs leaves its uvOffset at zero.
+        let k = 1.0 / studs.max(0.01);
+        let union_projection = doc.class_of(sp.r).is_some_and(|c|
+            matches!(c.as_str(), "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"));
+        let meshpart_projection = d.custom_mesh.is_some() && doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
+        let union_authored = union_projection && mesh_uvs && match doc.prop(sp.r, "InitialSize") {
+            Some(rbx_dom_weak::types::Variant::Vector3(v)) =>
+                d.size == glam::Vec3::new(v.x, v.y, v.z),
+            _ => false,
+        };
+        d.uvt = [k, k, 0.0, if union_authored { -3.0 } else if meshpart_projection { -2.0 } else if union_projection { -1.0 } else { 0.0 }];
+        // Plain Tiled shader, textureTiling 1, no detail pack or detiling.
+        renderer.set_material_params(queue, d.mat_layer, [[-1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]]);
+    }
+    // Material texture packs (matpack.rs) on untextured parts.
+    let sd_matpack = rustudio_core::bench::scope("sd_matpack");
+    if d.texture.is_none() && !d.placeholder && !sp.variant && uses_part_pack(d.material, d.material_id) {
+        if let Some(e) = rustudio_render::matpack::entry(d.material_id, use2022) {
+            if e.pack == 0 && e.detail != 0 {
+                // Detail-only materials (e.g. Plastic's micro-grain normal map):
+                // load the detail normal pack directly as a shader_type=0 layer,
+                // falling back to local plastic/normaldetail.dds when offline.
+                let (lookup, c_use2022) = match rustudio_render::matpack::pack_maps(e.detail, e.color) {
+                    rustudio_render::matpack::Lookup::Unavailable(_)
+                        if e.detail != rustudio_render::matpack::PLASTIC_LOCAL_DETAIL_PACK =>
+                    {
+                        (
+                            rustudio_render::matpack::pack_maps(
+                                rustudio_render::matpack::PLASTIC_LOCAL_DETAIL_PACK,
+                                e.color,
+                            ),
+                            false,
+                        )
+                    }
+                    other => (other, use2022),
+                };
+                match lookup {
+                    rustudio_render::matpack::Lookup::Ready(m)
+                        if renderer.material_layer(device, queue, &m) < 0 =>
+                    {
+                        *waiting = true;
+                    }
+                    rustudio_render::matpack::Lookup::Ready(m) => {
+                        d.mat_layer = renderer.material_layer(device, queue, &m);
+                        let c = rustudio_render::matpack::consts(d.material_id, c_use2022);
+                        let union_projection = doc.class_of(sp.r).is_some_and(|c| {
+                            matches!(
+                                c.as_str(),
+                                "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
+                            )
+                        });
+                        let meshpart_projection =
+                            d.custom_mesh.is_some() && doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
+                        let union_authored = union_projection
+                            && mesh_uvs
+                            && match doc.prop(sp.r, "InitialSize") {
+                                Some(rbx_dom_weak::types::Variant::Vector3(v)) => {
+                                    d.size == glam::Vec3::new(v.x, v.y, v.z)
+                                }
+                                _ => false,
+                            };
+                        let stud_projection = union_projection || meshpart_projection;
+                        let k = if d.custom_mesh.is_some() && !stud_projection {
+                            m.tiling
+                        } else {
+                            m.tiling / c[5]
+                        };
+                        d.uvt = [
+                            k,
+                            k,
+                            0.0,
+                            if union_authored {
+                                -3.0
+                            } else if meshpart_projection {
+                                -2.0
+                            } else if union_projection {
+                                -1.0
+                            } else {
+                                0.0
+                            },
+                        ];
+                        renderer.set_material_params(
+                            queue,
+                            d.mat_layer,
+                            [[-1.0, c[1], c[2], c[0]], [c[3], c[4], 0.0, 0.0]],
+                        );
+                    }
+                    rustudio_render::matpack::Lookup::Pending => *waiting = true,
+                    rustudio_render::matpack::Lookup::Unavailable(_) => {}
+                }
+            } else {
+            match rustudio_render::matpack::maps(e) {
+                // (a pack whose maps were released comes back like a loading one)
+                rustudio_render::matpack::Lookup::Ready(m) if renderer.material_layer(device, queue, &m) < 0 => *waiting = true,
+                rustudio_render::matpack::Lookup::Ready(m) => {
+                    d.mat_layer = renderer.material_layer(device, queue, &m);
+                    // The maps carry the material's colour now.
+                    let fb = rustudio_render::matpack::fallback_albedo(d.material_id, use2022);
+                    for c in 0..3 {
+                        if fb[c] > 0.0 {
+                            d.color[c] /= fb[c];
+                            color_mul[c] /= fb[c];
+                        }
+                    }
+                    d.tex_albedo = 1.0;
+                    // Box faces: one repeat per the material's studs
+                    // per tile (Studio's uvScale). Untextured MeshParts use studs too.
+                    let c = rustudio_render::matpack::consts(d.material_id, use2022);
+                    let union_projection = doc.class_of(sp.r).is_some_and(|c|
+                        matches!(c.as_str(), "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"));
+                    let meshpart_projection = d.custom_mesh.is_some() && doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
+                    // Studio only regenerates CSG UVs when Size
+                    // differs from InitialSize; unchanged unions retain authored UVs.
+                    // A union with no UVs (every SolidMesh: its UV array is
+                    // empty) has none to keep and takes the plane projection
+                    // at any Size, as Studio draws it: a test place's Graveyard Slate
+                    // rock and Ground cliff unions show their material maps in
+                    // Studio 0.747 (agent Vinegar, 2026-11-15) and drew one
+                    // flat texel here.
+                    let union_authored = union_projection && mesh_uvs && match doc.prop(sp.r, "InitialSize") {
+                        Some(rbx_dom_weak::types::Variant::Vector3(v)) =>
+                            d.size == glam::Vec3::new(v.x, v.y, v.z),
+                        _ => false,
+                    };
+                    let stud_projection = union_projection || meshpart_projection;
+                    let k = if d.custom_mesh.is_some() && !stud_projection {
+                        m.tiling
+                    } else {
+                        m.tiling / c[5]
+                    };
+                    // Negative w selects shared mesh stud-space projection in the vertex shader.
+                    d.uvt = [k, k, 0.0, if union_authored { -3.0 } else if meshpart_projection { -2.0 } else if union_projection { -1.0 } else { 0.0 }];
+                    if meshpart_projection && env_mesh_density_trace() {
+                        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+                        if SEEN.get_or_init(Default::default).lock().unwrap().insert(format!("{:?}", sp.r)) {
+                            eprintln!("MESHPART_DENSITY {:?} drawn_extent={:?} MeshSize={:?} InitialSize={:?} uv=stud-projection repeats_per_stud={} map_width={} texels_per_stud={}", sp.r, d.size, doc.prop(sp.r,"MeshSize"), doc.prop(sp.r,"InitialSize"), k, rustudio_render::matpack::LAYER_SIZE, k * rustudio_render::matpack::LAYER_SIZE as f32);
+                        }
+                    }
+                    if union_projection && env_union_density_trace() {
+                        static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+                        let key = format!("{:?}:{:?}", sp.r, d.size);
+                        if SEEN.get_or_init(Default::default).lock().unwrap().insert(key) {
+                            eprintln!("UNION_UV {:?} Size={:?} actual_uvt={:?} pack_tiling={} studs_per_tile={}", sp.r, d.size, d.uvt, m.tiling, c[5]);
+                        }
+                    }
+                    // The detail normal pack, drawn once it's loaded.
+                    let mut detail = -1.0;
+                    if e.detail != 0 && c[1] * c[2] != 0.0 {
+                        match rustudio_render::matpack::pack_maps(e.detail, 0xffff_ffff) {
+                            rustudio_render::matpack::Lookup::Ready(dm) => {
+                                detail = renderer.material_layer(device, queue, &dm) as f32;
+                                *waiting |= detail < 0.0;
+                            }
+                            rustudio_render::matpack::Lookup::Pending => *waiting = true,
+                            rustudio_render::matpack::Lookup::Unavailable(_) => {}
+                        }
+                    }
+                    renderer.set_material_params(
+                        queue,
+                        d.mat_layer,
+                        [[detail, c[1], c[2], c[0]], [c[3], c[4], 0.0, 0.0]],
+                    );
+                }
+                rustudio_render::matpack::Lookup::Pending => *waiting = true,
+                rustudio_render::matpack::Lookup::Unavailable(_) => {}
+            }
+            }
+        }
+    }
+    drop(sd_matpack);
 }
 
 impl DrawCache {
@@ -10708,6 +10781,280 @@ mod decal_tests {
     }
 
 
+
+    /// A game that draws `doc` on the GPU, for the clothing tests. None without one.
+    fn game_with_gpu(doc: rustudio_core::doc::Document) -> Option<(Game, egui_wgpu::RenderState)> {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let adapter = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok()?;
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let mut game = Game::new(Some(rs.clone()));
+        game.doc = doc;
+        game.renderer = Some(Box::new(renderer));
+        Some((game, rs))
+    }
+
+    /// The mesh of an open tube, with the UVs the cages are matched by.
+    fn tube_mesh(name: &str, radius: f32, height: f32) -> rbx_dom_weak::types::ContentId {
+        let at = |i: usize, j: usize| {
+            let (turn, y) = (i as f32 / 16.0, height * (j as f32 / 4.0 - 0.5));
+            let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+            (Vec3::new(radius * cos, y, radius * sin), Vec3::new(cos, 0.0, sin), glam::Vec2::new(turn, y / 8.0 + 0.5))
+        };
+        let corners: Vec<_> = (0..64)
+            .flat_map(|q| {
+                let (i, j) = (q % 16, q / 16);
+                [(i, j), (i, j + 1), (i + 1, j + 1), (i, j), (i + 1, j + 1), (i + 1, j)].map(|(i, j)| at(i, j))
+            })
+            .collect();
+        let uri = format!("rbxtemp://rustudio/test/clothing_{name}.mesh");
+        let mesh = rustudio_core::fbx::Geometry {
+            positions: corners.iter().map(|c| c.0).collect(),
+            normals: corners.iter().map(|c| c.1).collect(),
+            uvs: corners.iter().map(|c| c.2).collect(),
+            skin: None,
+        };
+        rustudio_core::assets::register_generated(&uri, rustudio_core::fbx::encode_mesh(&mesh));
+        uri.into()
+    }
+
+    fn tube(name: &str, radius: f32, height: f32) -> rbx_dom_weak::InstanceBuilder {
+        rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", tube_mesh(name, radius, height))
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(radius * 2.0, height, radius * 2.0))
+    }
+
+    /// Puts a shirt on a body half as wide again as the one it was made for.
+    /// Returns the character, its torso and the shirt.
+    fn wear(doc: &mut rustudio_core::doc::Document, parent: Ref, shirt: rbx_dom_weak::InstanceBuilder) -> [Ref; 3] {
+        use rbx_dom_weak::InstanceBuilder;
+        let [body, inner, outer] = [("body", 3.0), ("inner", 2.0), ("outer", 2.2)].map(|(name, radius)| tube_mesh(name, radius, 8.0));
+        let model = doc.insert(parent, InstanceBuilder::new("Model"));
+        // (SmoothPlastic, which has no maps to wait for)
+        let torso = tube("body", 3.0, 8.0).with_name("UpperTorso").with_property("Material", rbx_dom_weak::types::Enum::from_u32(272));
+        let torso = doc.insert(model, torso);
+        doc.insert(torso, InstanceBuilder::new("WrapTarget").with_property("CageMeshId", body));
+        let accessory = doc.insert(model, InstanceBuilder::new("Accessory"));
+        let handle = doc.insert(accessory, shirt.with_name("Handle"));
+        let layer = InstanceBuilder::new("WrapLayer");
+        doc.insert(handle, layer.with_property("ReferenceMeshId", inner).with_property("CageMeshId", outer));
+        [model, torso, handle]
+    }
+
+    fn picture(name: &str, size: u32, rgba: &[u8]) -> rbx_dom_weak::types::ContentId {
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        let enc = image::codecs::png::PngEncoder::new(&mut png);
+        enc.write_image(rgba, size, size, image::ExtendedColorType::Rgba8).unwrap();
+        let uri = format!("rbxtemp://rustudio/test/clothing_{name}.png");
+        rustudio_core::assets::register_generated(&uri, png);
+        uri.into()
+    }
+
+    /// Fitted clothing without a texture shows its Material as a MeshPart does,
+    /// laid on the mesh as it was before the fit. A textured garment keeps its
+    /// own UVs. Neither its texture nor its Size changes how it was fitted.
+    #[test]
+    fn fitted_clothing_shows_its_material() {
+        use rbx_dom_weak::{types::{ContentId, Enum, Vector3}, InstanceBuilder};
+        // A material that no other test uploads: a pack gives up its pixels
+        // to the first renderer that takes them.
+        const CARDBOARD: u32 = 2304;
+        let entry = rustudio_render::matpack::entry(CARDBOARD, false).expect("material entry");
+        rustudio_render::matpack::seed_ready_pack_for_test(entry.pack, entry.color);
+        assert_eq!(entry.detail, 0);
+        let grey = picture("grey", 2, &[200; 16]);
+
+        let mut doc = rustudio_core::doc::Document::empty();
+        let root = doc.dom.root_ref();
+        let ws = doc.insert(root, InstanceBuilder::new("Workspace"));
+        doc.insert(root, InstanceBuilder::new("MaterialService").with_property("Use2022MaterialsXml", false));
+        let shirt = || tube("shirt", 2.2, 6.0).with_property("Material", Enum::from_u32(CARDBOARD));
+        let plain = doc.insert(ws, shirt());
+        let [model, torso, handle] = wear(&mut doc, ws, shirt());
+        let [_, textured_torso, textured] = wear(&mut doc, ws, shirt().with_property("TextureID", grey.clone()));
+        // (one with no maps doesn't hide the Material)
+        doc.insert(handle, InstanceBuilder::new("SurfaceAppearance"));
+
+        let Some((mut game, _)) = game_with_gpu(doc) else { return };
+        let ctx = egui::Context::default();
+        let draw = |game: &Game, part, i: usize| game.renderer.as_ref().unwrap().item_draws(part).and_then(|d| d.get(i)).copied();
+        // The largest U and V that a garment is drawn with.
+        let reach = |game: &Game, torso, handle| {
+            let job = game.draw_cache.skin.get(&torso)?.jobs.iter().find(|j| j.slot == (handle, 0))?;
+            Some(job.base.uvs.iter().fold(glam::Vec2::ZERO, |m, uv| m.max(uv.abs())))
+        };
+        let run = |game: &mut Game, done: &dyn Fn(&Game) -> bool| {
+            for _ in 0..600 {
+                game.renderer.as_mut().unwrap().reset_material_uploads();
+                game.poll_assets();
+                game.scene.sync(&mut game.doc);
+                game.sync_view_draws(&ctx);
+                if done(game) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("still waiting for {:?}", game.draw_cache.waiting);
+        };
+        run(&mut game, &|g| {
+            let dressed = [torso, textured_torso].iter().all(|t| draw(g, *t, 1).is_some());
+            dressed && !g.draw_cache.has_deferred() && g.draw_cache.waiting.is_empty()
+        });
+
+        let plain = draw(&game, plain, 0).unwrap();
+        let worn = draw(&game, torso, 1).unwrap();
+        assert!(plain.mat_layer >= 0, "the plain MeshPart has no material");
+        assert_eq!((worn.mat_layer, worn.uvt[0], worn.color, worn.tex_albedo), (plain.mat_layer, plain.uvt[0], plain.color, plain.tex_albedo));
+        // Its shift is the Handle's own, and not the body's.
+        let shift = |handle: Ref, size| {
+            let id = u64::from_str_radix(&handle.to_string()[16..], 16).unwrap();
+            rustudio_render::matpack::uv_offset(size, CARDBOARD, id)
+        };
+        assert_eq!(worn.uvt[2..], shift(handle, Vec3::new(4.4, 6.0, 4.4)));
+        // Each side reaches 45 degrees around the 2.2 stud mesh, which is
+        // wider once it's worn.
+        let side = glam::Vec2::new(2.2 * std::f32::consts::FRAC_1_SQRT_2, 3.0);
+        assert!(worn.size.x > 6.0, "{}", worn.size);
+        let at = reach(&game, torso, handle).unwrap();
+        assert!(at.abs_diff_eq(side, 1e-3), "{at}");
+
+        let other = draw(&game, textured_torso, 1).unwrap();
+        assert!(other.texture.is_some() && other.mat_layer < 0);
+        assert!(reach(&game, textured_torso, textured).unwrap().max_element() <= 1.0);
+
+        // A texture can come and go while it's worn, and a new Size brings
+        // more of the material, all on the first fit.
+        let fit = |game: &Game| match rustudio_render::wrap::fitted(&game.doc, model) {
+            rustudio_render::wrap::Lookup::Ready(fit) => fit,
+            _ => panic!("fitted again"),
+        };
+        let first = fit(&game);
+        for (id, uvs) in [(grey, glam::Vec2::new(1.0, 0.875)), (ContentId::from(""), side)] {
+            game.doc.set_prop_live(handle, "TextureID".into(), id.into());
+            run(&mut game, &|g| reach(g, torso, handle).is_some_and(|r| r.abs_diff_eq(uvs, 1e-3)));
+            run(&mut game, &|g| g.draw_cache.waiting.is_empty());
+            let worn = draw(&game, torso, 1).unwrap();
+            assert_eq!((worn.texture.is_some(), worn.mat_layer < 0), (uvs != side, uvs != side));
+            assert!(std::sync::Arc::ptr_eq(&first, &fit(&game)));
+        }
+        game.doc.set_prop_live(handle, "Size".into(), Vector3::new(6.6, 9.0, 4.4).into());
+        run(&mut game, &|g| reach(g, torso, handle).is_some_and(|r| r.abs_diff_eq(side * 1.5, 1e-3)));
+        assert!(std::sync::Arc::ptr_eq(&first, &fit(&game)));
+    }
+
+    /// A worn shirt shows a MaterialVariant whose ColorMap is not an uploaded
+    /// image, and its own Color where that map is transparent. What is drawn
+    /// follows the Handle's Size and its TextureID.
+    #[test]
+    fn worn_clothing_shows_a_variants_color_map() {
+        use rbx_dom_weak::{types::{ContentId, Enum, Vector3}, InstanceBuilder};
+        // Green above nothing, once every 2 studs of a pink shirt.
+        let stripes: Vec<u8> = (0..256).flat_map(|i| if i < 128 { [0, 255, 0, 255] } else { [0; 4] }).collect();
+        let stripes = picture("stripes", 16, &stripes);
+        let grey = picture("grey", 2, &[200; 16]);
+
+        let mut doc = rustudio_core::doc::Document::empty();
+        let root = doc.dom.root_ref();
+        let ws = doc.insert(root, InstanceBuilder::new("Workspace"));
+        let service = doc.insert(root, InstanceBuilder::new("MaterialService"));
+        doc.insert(
+            service,
+            InstanceBuilder::new("MaterialVariant")
+                .with_name("Stripes")
+                .with_property("BaseMaterial", Enum::from_u32(272))
+                .with_property("StudsPerTile", 2.0f32)
+                .with_property("ColorMap", stripes),
+        );
+        // (a ColorMap doesn't mirror the sky at any Reflectance)
+        let shirt = tube("shirt", 2.2, 6.0)
+            .with_property("Material", Enum::from_u32(272))
+            .with_property("MaterialVariant", "Stripes")
+            .with_property("Color", rbx_dom_weak::types::Color3uint8::new(230, 130, 230))
+            .with_property("Reflectance", 1.0f32);
+        let [_, torso, handle] = wear(&mut doc, ws, shirt);
+
+        let Some((mut game, rs)) = game_with_gpu(doc) else { return };
+        (game.cam.pos, game.cam.yaw, game.cam.pitch) = (Vec3::new(0.0, 0.0, 14.0), 0.0, 0.0);
+        let ctx = egui::Context::default();
+        let started = rustudio_core::time::Instant::now();
+        let mut step = 0;
+        // How often the colour changes down the middle of the picture, as
+        // soon as that is `want`.
+        let mut changes = |game: &mut Game, want: usize| {
+            let mut seen = None;
+            for _ in 0..200 {
+                step += 1;
+                game.frame_no += 1;
+                let raw = egui::RawInput {
+                    time: Some(1.0 + step as f64 * 0.02),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let rect = ui.available_rect_before_wrap();
+                        game.poll_assets();
+                        game.scene.sync(&mut game.doc);
+                        game.sync_view_draws(ui.ctx());
+                        let painter = ui.painter_at(rect);
+                        game.draw_world(ui.ctx(), &painter, rect, Vec::new(), started, 1.0 / 60.0);
+                    });
+                });
+                out.textures_delta.clear();
+                let dressed = game.renderer.as_ref().unwrap().item_draws(torso).is_some_and(|d| d.len() > 1);
+                if dressed && game.draw_cache.waiting.is_empty() {
+                    let (w, h, pixels) = game.renderer.as_ref().unwrap().read_frame(&rs).unwrap();
+                    let column = (0..h).map(|y| &pixels[((y * w + w / 2) * 4) as usize..][..3]);
+                    let mut stripes: Vec<bool> = column
+                        .filter(|p| p[0].abs_diff(p[1]) > 40 && p[0].abs_diff(p[2]) < p[0].abs_diff(p[1]) / 2)
+                        .map(|p| p[1] > p[0])
+                        .collect();
+                    stripes.dedup();
+                    seen = Some(stripes.len().saturating_sub(1));
+                    if seen == Some(want) {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            seen
+        };
+        // 6 studs of cloth have 6 stripes, and twice the Size has 12.
+        assert_eq!(changes(&mut game, 5), Some(5));
+        game.doc.set_prop_live(handle, "Size".into(), Vector3::new(8.8, 12.0, 8.8).into());
+        assert_eq!(changes(&mut game, 11), Some(11));
+        for (id, want) in [(grey, 0), (ContentId::from(""), 11)] {
+            game.doc.set_prop_live(handle, "TextureID".into(), id.into());
+            assert_eq!(changes(&mut game, want), Some(want));
+        }
+    }
 
     #[test]
     fn deferred_materials_finish_loading_across_frames_without_playtest() {

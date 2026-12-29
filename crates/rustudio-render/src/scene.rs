@@ -238,6 +238,16 @@ fn surface_emissive(doc: &Document, inst: &Instance) -> Option<(String, [f32; 3]
     Some((mask, factor))
 }
 
+/// Whether a texture or surface map covers a MeshPart, so its Material doesn't
+/// show. A SurfaceAppearance with no maps changes nothing.
+pub fn textured(doc: &Document, part: Ref) -> bool {
+    let Some(inst) = doc.dom.get_by_ref(part) else { return false };
+    surface_details(doc, inst).0.is_some()
+        || surface_emissive(doc, inst).is_some()
+        || surface_maps(doc, part).is_some()
+        || ["TextureID", "TextureContent"].iter().any(|p| content_string(doc.prop(part, p)).is_some())
+}
+
 /// Whether a part's active SurfaceAppearance uses `ResampleMode = Pixelated`.
 fn surface_pixelated(doc: &Document, inst: &Instance) -> bool {
     let mut pixelated = false;

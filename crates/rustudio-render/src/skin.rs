@@ -26,6 +26,7 @@ use rustudio_core::math::Xform;
 
 /// A skinned mesh in the renderer's normalized space (unit box), with what
 /// is needed to deform it.
+#[derive(Clone)]
 pub struct Base {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,

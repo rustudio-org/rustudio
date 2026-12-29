@@ -4628,12 +4628,12 @@ fn normalize_mesh(m: mesh::MeshData) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec2>,
     if std::env::var_os("RUSTUDIO_MESH_DENSITY_TRACE").is_some() {
         eprintln!("MESH_BOUNDS {:?}..{:?} extent={:?} authored_uvs={} projection_tags={}", m.min, m.max, extent, m.uvs.len(), m.projection_tags.len());
     }
-    let positions = m.positions.iter().map(|p| (*p - center) / extent).collect();
+    let positions: Vec<Vec3> = m.positions.iter().map(|p| (*p - center) / extent).collect();
     // Normals are pre-scaled by the extent; the shader divides by the drawn size.
     let normals = m.normals.iter().map(|n| *n * extent).collect();
     let planes = if m.projection_tags.is_empty() {
-        let plane = |p| extent.extend((crate::vertex::MESH_FILE_PLANE + p) as f32);
-        mesh::mesh_file_planes(&m.positions).into_iter().map(plane).collect()
+        let plane = |(at, p): (&Vec3, u8)| crate::vertex::mesh_file_projection(*at, center, extent, p);
+        positions.iter().zip(mesh::mesh_file_planes(&m.positions)).map(plane).collect()
     } else {
         (0..m.positions.len()).map(|i| extent.extend(m.projection_tags.get(i).copied().unwrap_or(0) as f32)).collect()
     };
@@ -4660,6 +4660,12 @@ struct ParsedMesh {
 }
 type Parsed = Result<ParsedMesh, String>;
 
+/// Whether `id` is a MeshPart that GeometryService made (FragmentAsync,
+/// SweepPartAsync).
+fn geometry_mesh_part(id: &str) -> bool {
+    id.starts_with("rbxtemp://rustudio/geometry/")
+}
+
 fn smooth_angle_from_id(id: &str) -> f32 {
     let Some(pos) = id.find("#smooth=") else {
         return 0.0;
@@ -4670,14 +4676,19 @@ fn smooth_angle_from_id(id: &str) -> f32 {
 }
 
 /// Parses `bytes` for upload; `colors` false drops the per-corner colours.
+/// `mesh_part`: CSG bytes that are a MeshPart's, which takes its material as
+/// a mesh file does.
 /// The corners are laid out (and shared through an index) here, on the
 /// asset workers: done at upload, a large mesh's hashing held the render
 /// thread for tens of ms.
-fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool) -> Parsed {
+fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool, mesh_part: bool) -> Parsed {
     let (mut mesh, lods) = mesh::parse_with_lods(bytes)
         .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))?;
     if smooth_deg > 0.0 {
         mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
+    }
+    if mesh_part {
+        mesh.projection_tags.clear();
     }
     let skinned = mesh.skin.is_some();
     let (pos, nrm, uv, extent, mut corner_colors, planes, center) = normalize_mesh(mesh)?;
@@ -4831,12 +4842,13 @@ impl MeshCache {
                 }
                 // (A union with UsePartColor: its own Color, not its children's.)
                 Fetch::Ready(bytes) if sync_decode() => {
-                    parse_for_upload(&bytes, smooth_angle_from_id(id), colors && !id.contains("#partcolor"))
+                    parse_for_upload(&bytes, smooth_angle_from_id(id), colors && !id.contains("#partcolor"), geometry_mesh_part(id))
                 }
                 Fetch::Ready(bytes) => {
                     let smooth = smooth_angle_from_id(id);
                     let colors = colors && !id.contains("#partcolor");
-                    self.parses.start(key, move || parse_for_upload(&bytes, smooth, colors));
+                    let mesh_part = geometry_mesh_part(id);
+                    self.parses.start(key, move || parse_for_upload(&bytes, smooth, colors, mesh_part));
                     return None;
                 }
             },
@@ -7063,13 +7075,31 @@ mod tests {
     }
 
     /// Every corner of a triangle carries the triangle's own material plane,
-    /// whatever way its smoothed normals point.
+    /// whatever way its smoothed normals point, and its place in the file.
     #[test]
     fn loaded_mesh_has_one_material_plane_per_triangle() {
         // Facing +Z, its corners' normals along +X, +Y and +Z.
         let v1 = b"version 1.01\n1\n[0,0,0][1,0,0][0,0,0][2,0,0][0,1,0][1,0,0][0,3,0.5][0,0,1][0,1,0]";
         let (_, _, _, extent, _, planes, _) = load_mesh_projected(v1).unwrap();
-        assert_eq!(planes, [extent.extend((crate::vertex::MESH_FILE_PLANE + 3) as f32); 3]);
+        let places = [Vec3::ZERO, Vec3::X * 2.0, Vec3::new(0.0, 3.0, 0.5)];
+        assert_eq!(planes, places.map(|p| (p / extent).extend((crate::vertex::MESH_FILE_PLANE + 3) as f32)));
+    }
+
+    /// A piece that FragmentAsync cut is CSG bytes in a MeshPart, measured
+    /// from the source part's origin like the pieces beside it.
+    #[test]
+    fn a_cut_piece_takes_its_material_as_a_mesh_file_does() {
+        let corners = [Vec3::new(4.0, 1.0, 2.0), Vec3::new(6.0, 1.0, 2.0), Vec3::new(4.0, 3.0, 2.5)];
+        let bytes = mesh::encode_csgmdl_v5(&[(corners, [1.0; 3])]).unwrap();
+        let load = |id: &str| parse_for_upload(&bytes, 0.0, true, geometry_mesh_part(id)).unwrap();
+        let piece = load("rbxtemp://rustudio/geometry/mesh/1");
+        for v in piece.prepared.corner_list().iter() {
+            let at = piece.center + Vec3::from(v.pos) * piece.extent;
+            assert_eq!(v.projection[3], (crate::vertex::MESH_FILE_PLANE + 3) as f32);
+            assert!((Vec3::from_slice(&v.projection) * piece.extent).abs_diff_eq(at, 1e-3), "{at}");
+        }
+        let union = load("rbxtemp://rustudio/union/1");
+        assert!(union.prepared.corner_list().iter().all(|v| v.projection[3] < crate::vertex::MESH_FILE_PLANE as f32));
     }
 
     fn transient(status: u16, retry_after: Option<&str>) -> AssetDownloadError {

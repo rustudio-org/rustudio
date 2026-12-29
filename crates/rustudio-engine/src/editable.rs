@@ -1849,11 +1849,13 @@ fn gpu_vertex(
     let face = flat.try_normalize().unwrap_or(Vec3::Y);
     let n = n.filter(|n| n.length_squared() > 1e-12).and_then(Vec3::try_normalize).unwrap_or(face);
     let color = if tint { [quant(c.0[0]), quant(c.0[1]), quant(c.0[2]), -1.0 - quant(c.1)] } else { [0.0; 4] };
+    let pos = (p - centre) / extent;
+    let plane = rustudio_core::mesh::mesh_file_plane(flat);
     rustudio_render::render::Vertex {
-        pos: ((p - centre) / extent).to_array(),
+        pos: pos.to_array(),
         normal: (n * extent).to_array(),
         uv: uv.to_array(),
-        projection: extent.extend((rustudio_core::vertex::MESH_FILE_PLANE + rustudio_core::mesh::mesh_file_plane(flat)) as f32).to_array(),
+        projection: rustudio_core::vertex::mesh_file_projection(pos, centre, extent, plane).to_array(),
         color,
     }
 }

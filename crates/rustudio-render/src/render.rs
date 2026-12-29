@@ -3047,14 +3047,19 @@ mod cull_tests {
     /// The material coordinates (their fractions, as red and green) over the
     /// middle of an 8 stud wide MeshPart whose front is 7.9 studs away.
     fn material_coordinates(r: &mut Renderer, rs: &egui_wgpu::RenderState, block: PartDraw, mesh: u32, size: Vec3, uvt: [f32; 4]) -> Vec<[u8; 2]> {
+        // RUSTUDIO_SHADE_DEBUG=uv
+        debug_view(r, rs, block, mesh, size, uvt, 3.0).iter().map(|p| [p[0], p[1]]).collect()
+    }
+
+    fn debug_view(r: &mut Renderer, rs: &egui_wgpu::RenderState, block: PartDraw, mesh: u32, size: Vec3, uvt: [f32; 4], view: f32) -> Vec<[u8; 3]> {
         let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
         let sz = 128usize;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
         let doc = rustudio_core::doc::Document::new_place();
         let irr = [Vec3::splat(0.5); 6];
         let mut fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
-        // The debug view RUSTUDIO_SHADE_DEBUG=uv, at full shading detail.
-        fl.globals.sky_rot[2] = 3.0;
+        // One of RUSTUDIO_SHADE_DEBUG's views, at full shading detail.
+        fl.globals.sky_rot[2] = view;
         fl.globals.perf[0] = 2.0;
         let draw = PartDraw {
             custom_mesh: Some(mesh),
@@ -3089,7 +3094,7 @@ mod cull_tests {
         r.finish_frame(rs);
         let img = r.read_frame(rs).unwrap().2;
         r.set_item(item, vec![]);
-        (36..92).flat_map(|y| (36..92).map(move |x| (y * sz + x) * 4)).map(|i| [img[i], img[i + 1]]).collect()
+        (36..92).flat_map(|y| (36..92).map(move |x| (y * sz + x) * 4)).map(|i| [img[i], img[i + 1], img[i + 2]]).collect()
     }
 
     fn assert_same_coordinates(name: &str, got: &[[u8; 2]], want: &[[u8; 2]]) {
@@ -3099,8 +3104,9 @@ mod cull_tests {
     }
 
     /// A MeshPart's material takes one plane per triangle, so corner normals
-    /// pointing along three axes don't smear it. A posed mesh keeps the rest
-    /// pose's coordinates (Studio 0.751).
+    /// pointing along three axes don't smear it. It starts at the file's own
+    /// origin, and a posed mesh keeps the rest pose's coordinates (Studio
+    /// 0.751).
     #[test]
     fn mesh_material_takes_one_plane_per_triangle() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3110,20 +3116,24 @@ mod cull_tests {
         let size = extent * 2.0;
         let positions = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.5));
         let normals = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::X, Vec3::Z, Vec3::NEG_Y].map(|n| n * extent);
-        let base = one_bone_base(&positions, &normals, extent);
-        let planes: Vec<glam::Vec4> = base.planes.iter().map(|p| extent.extend((rustudio_core::vertex::MESH_FILE_PLANE + p) as f32)).collect();
+        let mut base = one_bone_base(&positions, &normals, extent);
+        base.center = Vec3::new(1.5, -0.5, 2.0);
+        let planes: Vec<glam::Vec4> = (0..positions.len()).map(|i| base.projection(i)).collect();
         let quarter = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2) }];
         let still = r.add_mesh_projected(&rs.device, &positions, &normals, &base.uvs, &[], &planes);
         let (turned, turned_normals) = crate::skin::deform(&base, &quarter, size / extent, Vec3::ZERO);
         let on_cpu = r.set_mesh(&rs.device, &rs.queue, None, &turned, &turned_normals, &base.uvs, &[], Some(&base));
         // What each should look like, with the +Z plane's (x, -y) in
         // studs of the drawn size, written into the mesh's own UVs.
-        let written = positions.map(|p| glam::Vec2::new(p.x * size.x, -p.y * size.y) / 16.0);
+        let on_plane = |from: Vec3| positions.map(|p| glam::Vec2::new(p.x * size.x + from.x, -p.y * size.y - from.y) / 16.0);
+        let written = on_plane(base.center * (size / extent));
         let still_want = r.add_mesh(&rs.device, &positions, &normals, &written);
         let turned_want = r.add_mesh(&rs.device, &turned, &turned_normals, &written);
-        // CSG bytes in a MeshPart, tagged with another plane.
+        // CSG bytes in a MeshPart, tagged with another plane. They don't say
+        // where their origin is.
+        let csg_want = r.add_mesh(&rs.device, &positions, &normals, &on_plane(Vec3::ZERO));
         let csg = r.add_mesh_projected(&rs.device, &positions, &[Vec3::Z * extent; 6], &base.uvs, &[], &[extent.extend(8.0 + 2.0); 6]);
-        let mut cases = vec![("at rest", still, still_want), ("CSG", csg, still_want), ("turned on the CPU", on_cpu, turned_want)];
+        let mut cases = vec![("at rest", still, still_want), ("CSG", csg, csg_want), ("turned on the CPU", on_cpu, turned_want)];
         if r.can_skin_gpu() {
             let req = crate::skin_gpu::Request { key: "quad", base: &base, palette: &quarter, scale: size / extent, origin: Vec3::ZERO };
             cases.push(("turned on the GPU", r.skin_mesh(&rs.device, &rs.queue, None, &req), turned_want));
@@ -3133,6 +3143,41 @@ mod cull_tests {
             let want = material_coordinates(&mut r, &rs, block, want, size, [1.0, 1.0, 0.0, 0.0]);
             assert_same_coordinates(name, &got, &want);
         }
+
+        // A corner 99 mesh widths from the origin isn't taken for the slope
+        // of a wedge, which would change its vertex color.
+        let mut tinted = |x: f32| {
+            base.center.x = x * extent.x;
+            let planes: Vec<glam::Vec4> = (0..positions.len()).map(|i| base.projection(i)).collect();
+            let mesh = r.add_mesh_projected(&rs.device, &positions, &normals, &base.uvs, &[glam::Vec4::new(1.0, 0.5, 0.2, -2.0); 6], &planes);
+            // (RUSTUDIO_SHADE_DEBUG=albedo)
+            debug_view(&mut r, &rs, block, mesh, size, PartDraw::NO_UVT, 2.0)
+        };
+        let near = tinted(0.0);
+        assert!(near[0][0] > near[0][1] && near[0][1] > near[0][2], "{:?}", near[0]);
+        assert!(tinted(-98.5) == near);
+    }
+
+    /// A resized union made of a mesh file keeps the file's UVs at every
+    /// corner, also at one that sits on the file's origin.
+    #[test]
+    fn a_unions_mesh_file_keeps_its_uvs_at_the_origin() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let extent = Vec3::new(4.0, 4.0, 0.1);
+        let size = extent * 2.0;
+        let positions = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.5));
+        let normals = [Vec3::Z * extent; 6];
+        let mut base = one_bone_base(&positions, &normals, extent);
+        base.center = extent * Vec3::new(0.5, 0.5, -0.5);
+        let planes: Vec<glam::Vec4> = (0..positions.len()).map(|i| base.projection(i)).collect();
+        assert_eq!(planes[0].truncate(), Vec3::ZERO);
+        let uvs = positions.map(|p| glam::Vec2::new(p.x * size.x + 1.0, -p.y * size.y - 1.0));
+        let mesh = r.add_mesh_projected(&rs.device, &positions, &normals, &uvs, &[], &planes);
+        let k = 1.0 / 16.0;
+        let resized = material_coordinates(&mut r, &rs, block, mesh, size, [k, k, 0.0, -1.0]);
+        let authored = material_coordinates(&mut r, &rs, block, mesh, size, [k, k, 0.0, -3.0]);
+        assert_same_coordinates("resized union", &resized, &authored);
     }
 
     /// A skinned part given another mesh with as many corners draws that one,
@@ -18075,11 +18120,7 @@ impl Renderer {
         if m.corners() as usize != n || base.normals.len() != n {
             return false;
         }
-        let planes: Vec<glam::Vec4> = if m.storage {
-            (0..n).map(|i| base.projection(i)).collect()
-        } else {
-            base.planes.iter().map(|p| base.extent.extend((rustudio_core::vertex::MESH_FILE_PLANE + p) as f32)).collect()
-        };
+        let planes: Vec<glam::Vec4> = (0..n).map(|i| base.projection(i)).collect();
         let verts = rustudio_core::vertex::corners(&base.positions, &base.normals, &base.uvs, &base.colors, &planes);
         let Some(verts) = m.contents(&verts) else { return false };
         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));

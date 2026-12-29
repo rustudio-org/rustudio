@@ -1029,14 +1029,12 @@ fn part_out(v: PartIn) -> PartOut {
         // This branch is for resized unions and MeshParts. Unchanged
         // unions use the -3 sentinel above to preserve authored UVs.
         // The plane's owner (vertex.rs): 0 CSGMDL, 1 SolidMesh, 2 mesh file,
-        // 3 a posed skinned mesh, projected from its rest position. A
-        // MeshPart of CSG bytes (FragmentAsync) doesn't take their planes,
-        // which have a union's bias.
+        // projected from the file's own positions (Studio 0.751).
         let mesh_part = v.uvt.w < -1.5;
         let code = u32(v.projection.w + 0.5);
         let owner = code >> 3u;
-        let tag = select(code & 7u, 0u, (owner >= 2u) != mesh_part);
-        let p = select(local, v.projection.xyz * v.size.xyz, owner == 3u);
+        let tag = select(code & 7u, 0u, (owner == 2u) != mesh_part);
+        let p = select(local, v.projection.xyz * v.size.xyz, owner == 2u);
         var uv = v.uv;
         if (tag == 1u) { uv = vec2<f32>(-p.z, -p.y); }
         else if (tag == 2u) { uv = vec2<f32>(-p.x, -p.z); }
@@ -1044,7 +1042,8 @@ fn part_out(v: PartIn) -> PartOut {
         else if (tag == 4u) { uv = vec2<f32>(p.z, -p.y); }
         else if (tag == 5u) { uv = vec2<f32>(p.x, -p.z); }
         else if (tag == 6u) { uv = vec2<f32>(-p.x, -p.y); }
-        if (tag == 0u && (mesh_part || all(v.projection.xyz == vec3<f32>(0.0)))) {
+        // (a mesh file's corner can sit at zero too, and it comes with a plane)
+        if (tag == 0u && (mesh_part || all(v.projection == vec4<f32>(0.0)))) {
             // Uploaded mesh normals include the normalization extent.
             let source_normal = select(v.normal, v.normal / max(v.projection.xyz, vec3<f32>(1e-4)), mesh_part);
             let a = abs(source_normal);
@@ -1068,7 +1067,8 @@ fn part_out(v: PartIn) -> PartOut {
     let packed = extra_y & 0x7FFFFu;
     let pixelated = (extra_y >> 20u) & 1u;
     let mode = u32(v.extra.w + 0.5) & 0xFu;
-    let oblique = select(0u, 1u, v.projection.x == -99.0);
+    // (a mesh's own position can be -99 too, and it comes with a plane)
+    let oblique = select(0u, 1u, v.projection.x == -99.0 && v.projection.w == 0.0);
     let tint_on = select(0u, 1u, v.tint.w > 0.5);
     let decal_clamp = select(0u, 1u, mode == 2u && all(abs(v.uvt - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4)));
     let flags_u7 = mode | (has_vtint << 4u) | (tint_on << 5u) | (oblique << 6u);

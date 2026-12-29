@@ -17596,7 +17596,12 @@ print("READY")
         let bytes = rustudio_core::assets::generated(&id).expect("mesh bytes");
         let loaded = rustudio_core::mesh::mesh_file_planes(&rustudio_core::mesh::parse(&bytes).unwrap().positions);
         super::editable::live_user(&id, r);
-        let (verts, ..) = super::editable::live_build(&id).expect("live_build");
+        let (verts, extent, center) = super::editable::live_build(&id).expect("live_build");
+        for v in &verts {
+            // (measured from the mesh's own origin)
+            let at = center + Vec3::from(v.pos) * extent;
+            assert!((Vec3::from_slice(&v.projection) * extent).abs_diff_eq(at, 1e-4), "{at}");
+        }
         let live: Vec<f32> = verts.iter().map(|v| v.projection[3]).collect();
         // The first faces +Z, the second +Y, the third +Z by a hair.
         assert_eq!(live, [3, 3, 3, 2, 2, 2, 3, 3, 3].map(tag));

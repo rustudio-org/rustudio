@@ -3703,6 +3703,7 @@ fn part_draw_with_ctx(
             surfaces,
             material_id,
             mat_layer: -1,
+            offset_size: (class == "MeshPart").then_some(size),
             surface_tint,
             tex_pixelated,
             cast_shadow,
@@ -4277,6 +4278,23 @@ mod tests {
         scene.sync(&mut doc);
         let c = scene.take_changes();
         assert!(c.changed.is_empty() && c.moved.is_empty() && c.restyled.is_empty() && c.removed.is_empty());
+    }
+
+    /// An EditableMesh that grows past the part's bounds is drawn larger, and
+    /// its material still shifts by the part's Size (Studio 0.751).
+    #[test]
+    fn a_mesh_that_grows_keeps_the_size_its_material_shifts_by() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let size = rbx_dom_weak::types::Vector3::new(6.0, 6.0, 2.0);
+        let mesh = doc.insert(ws, InstanceBuilder::new("MeshPart").with_property("Size", size));
+        let block = doc.insert(ws, InstanceBuilder::new("Part").with_property("Size", size));
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.update_draw_bounds(mesh, Vec3::X, Vec3::new(8.5, 6.0, 2.0));
+        let draw = scene.get(mesh).unwrap().draw;
+        assert_eq!((draw.size.x, draw.offset_size), (8.5, Some(Vec3::new(6.0, 6.0, 2.0))));
+        assert_eq!(scene.get(block).unwrap().draw.offset_size, None);
     }
 
     /// The light grid keeps each mesh part's CollisionFidelity until the

@@ -1048,7 +1048,7 @@ fn part_out(v: PartIn) -> PartOut {
                 uv = vec2<f32>(select(p.x, -p.x, v.normal.y > 0.0), -p.z);
             } else if (v.normal.z < 0.0) { uv = vec2<f32>(-p.x, -p.y); }
         }
-        uv_out = uv * v.uvt.x + select(v.uvt.yz, vec2<f32>(0.0), v.uvt.w == -2.0);
+        uv_out = uv * v.uvt.x + v.uvt.yz;
     } else if (projected_mesh) {
         // Authored CSG coordinates use the same scale and phase as resized CSG.
         uv_out = v.uv * v.uvt.x + v.uvt.yz;

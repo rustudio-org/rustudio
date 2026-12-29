@@ -868,6 +868,11 @@ pub struct PartDraw {
     pub material_id: u32,
     /// Material texture array layer (-1: none, draw flat).
     pub mat_layer: i32,
+    /// A MeshPart's Size, which decides how far its material can shift. `size`
+    /// is what the mesh covers, and an EditableMesh can change that. Studio
+    /// 0.751 moves the material when Size changes, and leaves it in place
+    /// when a vertex moves outside the mesh's bounds.
+    pub offset_size: Option<Vec3>,
     /// Drawn with a SurfaceAppearance: its Color (sRGB, clamped 0..1), which
     /// multiplies the ColorMap texel before squaring; None for every other part.
     pub surface_tint: Option<[f32; 3]>,
@@ -1377,7 +1382,7 @@ mod gpu_tests {
     use super::*;
 
     #[test]
-    fn material_offsets_preserve_union_projection_and_scale() {
+    fn material_offsets_preserve_mesh_projection_and_scale() {
         // Synthetic eight-byte identities exercise the same FNV bits as
         // Studio 0.750, independent of ASLR.
         let size = Vec3::new(4.0, 5.0, 7.0);
@@ -1387,7 +1392,7 @@ mod gpu_tests {
         let wood = offset(512);
         assert_eq!(wood, [-3.0535998, 4.719616]);
         let k = 0.125;
-        for tag in [-1.0, -3.0] {
+        for tag in [-1.0, -2.0, -3.0] {
             let mesh = [k, k, 0.0, tag];
             assert_eq!(material_transform(mesh, true, wood), [k, wood[0], wood[1], tag]);
             assert_eq!(material_transform(mesh, true, [0.0; 2]), [k, 0.0, 0.0, tag]);
@@ -2945,6 +2950,84 @@ mod cull_tests {
         }
     }
 
+    /// Each MeshPart shifts its material by its own amount, as a Part does.
+    #[test]
+    fn mesh_parts_shift_their_material_apart() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let size = Vec3::new(8.0, 8.0, 0.2);
+        let positions = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.5));
+        let normals = [Vec3::Z * size; 6];
+        // The +Z plane's (x, -y) in studs, at 16 studs per tile.
+        let flat = positions.map(|p| glam::Vec2::new(p.x * size.x, -p.y * size.y) / 16.0);
+        let mesh = r.add_mesh(&rs.device, &positions, &normals, &[glam::Vec2::ZERO; 6]);
+        let mut picture = |r: &mut Renderer, item: Ref, mesh: u32, mat_layer: i32, uvt: [f32; 4]| {
+            let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+            let sz = 128usize;
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+            let irr = [Vec3::splat(0.5); 6];
+            let mut fl = crate::lighting::globals(&rustudio_core::doc::Document::new_place(), &cam, rect, 0, false, &irr, &irr);
+            // The debug view RUSTUDIO_SHADE_DEBUG=uv, at full shading detail.
+            fl.globals.sky_rot[2] = 3.0;
+            fl.globals.perf[0] = 2.0;
+            r.set_item(item, vec![PartDraw {
+                custom_mesh: Some(mesh),
+                color: [1.0; 3],
+                material_id: 864,
+                mat_layer,
+                cast_shadow: false,
+                uvt,
+                ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), size)
+            }]);
+            let frame = Frame {
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+            r.finish_frame(&rs);
+            let img = r.read_frame(&rs).unwrap().2;
+            r.set_item(item, vec![]);
+            (36..92).flat_map(|y| (36..92).map(move |x| (y * sz + x) * 4)).map(|i| [img[i], img[i + 1]]).collect::<Vec<_>>()
+        };
+        let mut seen = Vec::new();
+        // Fixed parts, since two random ones can get the same shift.
+        for item in [1, 2, 3].map(Ref::some) {
+            let off = crate::matpack::uv_offset(size, 864, u64::from_str_radix(&item.to_string()[16..], 16).unwrap());
+            let got = picture(&mut r, item, mesh, 0, [1.0 / 16.0, 1.0 / 16.0, 0.0, -2.0]);
+            let written = r.add_mesh(&rs.device, &positions, &normals, &flat.map(|uv| uv + glam::Vec2::from(off)));
+            let want = picture(&mut r, item, written, -1, [1.0, 1.0, 0.0, 0.0]);
+            let wrong = got.iter().zip(&want).filter(|(a, b)| (0..2).any(|c| a[c].abs_diff(b[c]) > 2 && a[c].abs_diff(b[c]) < 250)).count();
+            assert!(wrong * 50 < got.len(), "offset {off:?}: {wrong} of {} pixels have other coordinates", got.len());
+            seen.push(got);
+        }
+        assert!(seen[0] != seen[1] && seen[1] != seen[2]);
+
+        // The shift follows Size, whatever the mesh covers.
+        let item = Ref::some(1);
+        let mut shift = |covers: Vec3, offset_size| {
+            let base = part(block, MeshKind::Block, Vec3::ZERO, covers);
+            r.set_item(item, vec![PartDraw { custom_mesh: Some(mesh), material_id: 864, mat_layer: 0, uvt: [1.0, 1.0, 0.0, -2.0], offset_size, ..base }]);
+            r.item_draws(item).unwrap()[0].uvt
+        };
+        let at_first = shift(size, Some(size));
+        assert_eq!(shift(size * 1.5, Some(size)), at_first);
+        assert_ne!(shift(size, Some(size * 1.5)), at_first);
+    }
+
     /// UVs past a Decal's image hold its edge at low and full quality, however
     /// far they run per pixel, and never pick up the opposite edge.
     #[test]
@@ -4227,6 +4310,7 @@ mod caster_tests {
             surfaces: 0,
             material_id: 1568,
             mat_layer: -1,
+            offset_size: None,
             surface_tint: None,
             tex_pixelated: false,
             cast_shadow: true,
@@ -18134,10 +18218,10 @@ fn tex_mode(p: &PartDraw) -> f32 {
     }
 }
 
-// Studio 0.750: apply phase after scaling the union UV.
+// Studio 0.750: apply phase after scaling the projected UV.
 // Reuse the duplicate scale slot to retain the projection tag.
-fn material_transform(uvt: [f32; 4], union: bool, [du, dv]: [f32; 2]) -> [f32; 4] {
-    if union {
+fn material_transform(uvt: [f32; 4], projected: bool, [du, dv]: [f32; 2]) -> [f32; 4] {
+    if projected {
         [uvt[0], du, dv, uvt[3]]
     } else {
         [uvt[0], uvt[1], du, dv]
@@ -18154,21 +18238,22 @@ impl Renderer {
         let mut identity: Option<u64> = None;
         for d in &mut draws {
             // Union UVs are either regenerated in studs (-1) or authored (-3).
-            // MeshPart projection (-2) and explicit textures have separate UVs.
-            let union = d.custom_mesh.is_some() && matches!(d.uvt[3], -1.0 | -3.0);
-            if d.mat_layer >= 0 && (d.custom_mesh.is_none() || union) && d.tex_mode == TexMode::None {
+            // A MeshPart's are regenerated (-2), and Studio 0.751 offsets
+            // them as it does a Part's. Explicit textures have separate UVs.
+            let projected = d.custom_mesh.is_some() && matches!(d.uvt[3], -1.0 | -2.0 | -3.0);
+            if (projected || d.custom_mesh.is_none() && d.mat_layer >= 0) && d.tex_mode == TexMode::None {
                 // Studio returns no offset for a MaterialVariant.
-                let variant = self.materials.cpu.get(d.mat_layer as usize)
+                let variant = self.materials.cpu.get(d.mat_layer.max(0) as usize)
                     .is_some_and(|m| rustudio_core::texture_pack::is_variant_pack(m.pack));
-                let off = if variant {
+                let off = if variant || d.mat_layer < 0 {
                     [0.0; 2]
                 } else {
                     let id = *identity.get_or_insert_with(|| {
                         u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0)
                     });
-                    crate::matpack::uv_offset(d.size, d.material_id, id)
+                    crate::matpack::uv_offset(d.offset_size.unwrap_or(d.size), d.material_id, id)
                 };
-                d.uvt = material_transform(d.uvt, union, off);
+                d.uvt = material_transform(d.uvt, projected, off);
             }
         }
         if let Some(layer) = self.vf.layer_of.get(&r).copied() {

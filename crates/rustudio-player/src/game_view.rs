@@ -3168,6 +3168,7 @@ impl Game {
                     surfaces: 0,
                     material_id: if sp.draw.material == 2.0 { sp.draw.material_id } else { 256 },
                     mat_layer: -1,
+                    offset_size: None,
                     surface_tint: None,
                     tex_pixelated: false,
                     cast_shadow: false,

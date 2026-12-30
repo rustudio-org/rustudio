@@ -30,7 +30,7 @@ pub mod touch;
 mod play_worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
-mod virtual_pad;
+pub mod virtual_pad;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player_app;
 pub mod profiler_counters;

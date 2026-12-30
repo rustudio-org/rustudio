@@ -290,7 +290,8 @@ pub(crate) enum Op {
     /// `record_view`: pictures of the 3D view over time.
     Record(Box<record::Recording>),
     Play { want: bool },
-    Input { until: f32 },
+    /// `send_input`; pad: it drives the Controller Emulator meanwhile.
+    Input { until: f32, pad: bool },
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },
     /// A local model, image or sound decoding on a background thread; pasted

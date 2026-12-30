@@ -2487,7 +2487,7 @@ impl Editor {
         let full = ui.available_rect_before_wrap();
         let ctx = ui.ctx().clone();
         let sim = self.begin_device_sim_frame(ui, full, !immersive);
-        self.game.controller_on = !immersive && self.device_sim.controller;
+        self.game.controller_on = !immersive && self.device_sim.controller || self.mcp_drives_pad();
         if is_focused || !self.device_sim.shown {
             self.game.view_panel = sim.panel;
         }
@@ -2570,7 +2570,7 @@ impl Editor {
             self.game.view_panel = sim.panel;
             self.game.device = None;
         }
-        self.game.controller_on = !immersive && self.device_sim.controller;
+        self.game.controller_on = !immersive && self.device_sim.controller || self.mcp_drives_pad();
         self.game.viewport_rect = rect;
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ui.ctx());
         if self.game.play.is_some() {

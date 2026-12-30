@@ -31,6 +31,79 @@ pub(super) fn num(a: &J, k: &str) -> Option<f64> {
     a.get(k).and_then(|v| v.as_f64())
 }
 
+fn point(v: &J) -> Option<(f32, f32)> {
+    match v.as_array()?.as_slice() {
+        [x, y] => Some((x.as_f64()? as f32, y.as_f64()? as f32)),
+        _ => None,
+    }
+}
+
+/// The actions of a `send_input` step that is more than one press (`drag`,
+/// `click` with hold or button, `pad`), in seconds from the step's start;
+/// None: another kind of step. On a simulated phone or tablet the left button
+/// is a finger (rustudio_player::touch), which makes these its gestures.
+fn gesture_actions(st: &J) -> Result<Option<Vec<(f32, crate::app::HarnessAction)>>, String> {
+    use crate::app::HarnessAction as H;
+    const FRAME: f32 = 1.0 / 60.0;
+    // The pointer is over the spot, and a controller is on, before the press.
+    const LEAD: f32 = 0.1;
+    let hold = num(st, "hold").unwrap_or(0.0).max(0.0) as f32;
+    let right = match s(st, "button") {
+        None | Some("left") => false,
+        Some("right") => true,
+        Some(other) => return Err(format!("button {other:?}: left or right")),
+    };
+    let button = |(x, y): (f32, f32), down: bool| if right { H::RightButton(Some((x, y)), down) } else { H::LeftButton(x, y, down) };
+    if let Some(click) = st.get("click").filter(|_| right || hold > 0.0) {
+        let at = point(click).ok_or("click: [x, y]")?;
+        let up = LEAD + hold.max(FRAME);
+        return Ok(Some(vec![(0.0, H::PointerAt(at.0, at.1)), (LEAD, button(at, true)), (up, button(at, false))]));
+    }
+    if let Some(path) = st.get("drag") {
+        let path: Vec<(f32, f32)> = path.as_array().and_then(|p| p.iter().map(point).collect()).filter(|p: &Vec<_>| p.len() > 1).ok_or("drag: [[x, y], [x, y], …]")?;
+        // The Device Simulator's keys for a second finger.
+        let mods = match s(st, "fingers") {
+            None | Some("one") => egui::Modifiers::NONE,
+            Some("pinch") => egui::Modifiers::ALT,
+            Some("pan") => egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+            Some(other) => return Err(format!("fingers {other:?}: one, pinch or pan")),
+        };
+        // Every point gets a frame of its own, however short the time.
+        let legs = path.len() - 1;
+        let time = (num(st, "time").unwrap_or(0.5).clamp(0.0, 60.0) as f32).max(FRAME * legs as f32);
+        let mut out = vec![(0.0, H::PointerAt(path[0].0, path[0].1)), (0.0, H::Mods(mods)), (LEAD, button(path[0], true))];
+        let frames = (time / FRAME / legs as f32 + 1e-3) as usize * legs;
+        for frame in 1..=frames {
+            let along = frame as f32 / frames as f32 * legs as f32;
+            let leg = (along as usize).min(legs - 1);
+            let (a, b, f) = (path[leg], path[leg + 1], along - leg as f32);
+            out.push((LEAD + hold + time * frame as f32 / frames as f32, H::PointerAt(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)));
+        }
+        let up = LEAD + hold + time + FRAME;
+        out.push((up, button(path[path.len() - 1], false)));
+        out.push((up + FRAME, H::Mods(egui::Modifiers::NONE)));
+        return Ok(Some(out));
+    }
+    if let Some(pad) = s(st, "pad") {
+        let direction = st.get("direction").map(|d| point(d).ok_or("direction: [x, y]")).transpose()?;
+        // The emulated stick has no half way, so a slight tilt would arrive as a full one.
+        if direction.is_some_and(|(x, y)| [x, y].iter().any(|v| ![-1.0, 0.0, 1.0].contains(v))) {
+            return Err("direction: each of x and y is -1, 0 or 1".into());
+        }
+        let keys = rustudio_player::virtual_pad::keys_for(pad, direction.unwrap_or_default())
+            .ok_or_else(|| format!("{pad:?}: a gamepad KeyCode such as ButtonA, DPadUp or ButtonR2; Thumbstick1 and Thumbstick2 also need a direction other than [0, 0]"))?;
+        let mut out = Vec::new();
+        for name in keys {
+            let (key, mods) = rustudio_player::run_harness::parse_harness_key(name).ok_or_else(|| format!("no key for {pad}"))?;
+            out.push((LEAD, H::KeyState(key, mods, true)));
+            out.push((LEAD + hold.max(FRAME * 2.0), H::KeyState(key, mods, false)));
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
 fn flag(a: &J, k: &str, d: bool) -> bool {
     a.get(k).and_then(|v| v.as_bool()).unwrap_or(d)
 }
@@ -1254,10 +1327,19 @@ impl Editor {
         let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
         let mut out = Vec::new();
         let mut until = now;
+        // The Controller Emulator takes the whole keyboard, so a key can't
+        // arrive as a key while it is on.
+        let pad = steps.iter().any(|st| st.get("pad").is_some());
+        if pad && steps.iter().any(|st| st.get("key").is_some() || st.get("type").is_some()) {
+            return Err("Nothing was sent. pad steps can't be mixed with key or type steps: send them separately".into());
+        }
         for (i, st) in steps.iter().enumerate() {
             let at = now + num(st, "at").unwrap_or(0.0).max(0.0) as f32;
             let bad = |what: &str| format!("Nothing was sent. step {}: {what}", i + 1);
-            if let Some(k) = s(st, "key") {
+            if let Some(gesture) = gesture_actions(st).map_err(|why| bad(&why))? {
+                until = until.max(at + gesture.last().map_or(0.0, |(t, _)| *t));
+                out.extend(gesture.into_iter().map(|(t, action)| (at + t, action)));
+            } else if let Some(k) = s(st, "key") {
                 let (key, mods) = rustudio_player::run_harness::parse_harness_key(k).ok_or_else(|| bad(&format!("{k:?} isn't a key name (egui names: A, Space, Enter, ArrowUp, F1, ctrl+a…)")))?;
                 match num(st, "hold") {
                     Some(h) if h > 0.0 => {
@@ -1274,18 +1356,26 @@ impl Editor {
             } else if let Some(t) = s(st, "type") {
                 out.push((at, H::Text(t.to_string())));
             } else if let Some(n) = num(st, "wheel") {
-                out.push((at, H::Wheel(n as f32, None)));
+                let over = st.get("position").map(|p| point(p).ok_or_else(|| bad("position: [x, y]"))).transpose()?;
+                out.push((at, H::Wheel(n as f32, over)));
             } else if let Some(m) = st.get("move").and_then(|c| c.as_array()) {
                 let v: Vec<f32> = m.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
                 let [dx, dy] = v[..] else { return Err(bad("move: [dx, dy]")) };
                 out.push((at, H::MouseMotion(dx, dy)));
             } else {
-                return Err(bad("each step needs key, click, type, wheel or move"));
+                return Err(bad("each step needs key, click, drag, pad, type, wheel or move"));
             }
             until = until.max(at);
         }
+        // Actions of one frame are sent in list order.
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.harness.run.input.actions.extend(out);
-        Ok(Step::Wait(Op::Input { until: until + 0.1 }, Duration::from_secs_f32(until - now + 30.0)))
+        Ok(Step::Wait(Op::Input { until: until + 0.1, pad }, Duration::from_secs_f32(until - now + 30.0)))
+    }
+
+    /// The controller is on while a `send_input` call with pad steps runs.
+    pub(crate) fn mcp_drives_pad(&self) -> bool {
+        self.mcp.pending.iter().any(|p| matches!(p.op, Op::Input { pad: true, .. }))
     }
 
     fn mcp_set_camera(&mut self, a: &J) -> R<ToolResult> {
@@ -2017,7 +2107,7 @@ impl Editor {
                 None
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Op::Input { until } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
+            Op::Input { until, .. } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
             #[cfg(target_arch = "wasm32")]
             Op::Input { .. } => Some(ToolResult::error("send_input is unavailable on web")),
             Op::Load { live, frames } => {
@@ -2791,6 +2881,37 @@ mod tests {
         assert_eq!(super::base64(b"fo"), "Zm8=");
         assert_eq!(super::base64(b"foo"), "Zm9v");
         assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn send_input_gestures_become_presses_moves_and_keys() {
+        use crate::app::HarnessAction as H;
+        let actions = |step: serde_json::Value| super::gesture_actions(&step);
+        // A plain click, key or wheel step isn't a gesture.
+        for step in [json!({"click": [1, 2]}), json!({"key": "W", "hold": 1}), json!({"wheel": 1})] {
+            assert!(actions(step).unwrap().is_none());
+        }
+        let drag = actions(json!({"drag": [[0, 0], [100, 0], [100, 50]], "time": 1.0, "hold": 2.0, "fingers": "pinch"})).unwrap().unwrap();
+        assert!(matches!(drag[1].1, H::Mods(m) if m.alt && !m.shift));
+        assert!(matches!(drag[2].1, H::LeftButton(x, y, true) if x == 0.0 && y == 0.0));
+        assert!(drag[3].0 > 2.0);
+        // Held first, then through the corner halfway, let go at the end, no modifier left.
+        assert!(drag.iter().any(|(t, a)| (t - 2.6).abs() < 1e-3 && matches!(a, H::PointerAt(x, y) if (x - 100.0).abs() < 1e-2 && y.abs() < 1e-2)));
+        assert!(matches!(drag[drag.len() - 2].1, H::LeftButton(x, y, false) if x == 100.0 && y == 50.0));
+        assert!(matches!(drag[drag.len() - 1].1, H::Mods(egui::Modifiers::NONE)));
+        assert!(drag.windows(2).all(|w| w[0].0 <= w[1].0));
+        let there_and_back = actions(json!({"drag": [[0, 0], [90, 0], [0, 0]], "time": 0.0})).unwrap().unwrap();
+        assert!(there_and_back.iter().any(|(_, a)| matches!(a, H::PointerAt(x, _) if *x == 90.0)));
+        let press = actions(json!({"click": [5, 6], "hold": 1.0})).unwrap().unwrap();
+        assert!(matches!(press[2], (t, H::LeftButton(..)) if t > 1.0));
+        let right = actions(json!({"click": [5, 6], "button": "right"})).unwrap().unwrap();
+        assert!(matches!(right[1].1, H::RightButton(Some((5.0, 6.0)), true)));
+        assert!(actions(json!({"pad": "Thumbstick1", "direction": [0.01, 1]})).is_err());
+        let stick = actions(json!({"pad": "Thumbstick1", "direction": [1, 1], "hold": 0.5})).unwrap().unwrap();
+        assert!(matches!(stick[..], [(_, H::KeyState(egui::Key::W, _, true)), (_, H::KeyState(egui::Key::D, _, true)), (_, H::KeyState(egui::Key::W, _, false)), (_, H::KeyState(egui::Key::D, _, false))]));
+        for wrong in [json!({"drag": [[0, 0]]}), json!({"drag": [[0, 0], [1]]}), json!({"drag": [[0, 0], [1, 1]], "fingers": "three"}), json!({"pad": "ButtonQ"}), json!({"pad": "Thumbstick1"}), json!({"click": [1, 2], "button": "middle"})] {
+            assert!(actions(wrong).is_err());
+        }
     }
 
     #[test]

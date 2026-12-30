@@ -776,7 +776,8 @@ pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
         "tab" => egui::Key::Tab,
         "space" => egui::Key::Space,
         "slash" | "/" => egui::Key::Slash,
-        _ => egui::Key::from_name(key_name)?,
+        // (egui calls the digit keys Num0 to Num9 but reads only "0" to "9")
+        _ => egui::Key::from_name(key_name).or_else(|| egui::Key::from_name(key_name.strip_prefix("Num")?))?,
     };
     Some((key, mods))
 }

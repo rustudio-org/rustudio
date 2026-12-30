@@ -2043,6 +2043,7 @@ impl Scene {
         };
 
         let cframe_key = rustudio_core::ukey!("CFrame");
+        let mut joints = crate::skin::ModelJoints::default();
         for (mut sp, old_bound) in old_parts.into_iter().zip(old_bounds) {
             let old_r = sp.r;
             let Some(&new_r) = old_to_new.get(&old_r) else {
@@ -2069,7 +2070,17 @@ impl Scene {
                 && humanoid_unchanged
                 && children_unchanged(oi, ni)
                 && deps_unchanged(&sp.deps);
+            // The mesh or its rig may be elsewhere in `new_doc`, or have other
+            // joints. (The parts that a garment follows aren't in `now`.)
+            let same_rig = sp.mesh_asset.as_ref().filter(|_| ni.class == "MeshPart").is_none_or(|m| {
+                let now = crate::skin::deps_with(new_doc, new_r, Some(&m.id), &mut joints);
+                let had = |d: &Ref| sp.motion_deps.iter().any(|o| old_to_new.get(o) == Some(d));
+                let is_part = |d: Ref| old_doc.class_of(d).is_some_and(|c| doc::is_a(&c, "BasePart"));
+                let kept = |d: &Ref| old_to_new.get(d).is_some_and(|d| now.contains(d)) || is_part(*d);
+                now.is_empty() != sp.skinned && now.iter().all(had) && sp.motion_deps.iter().all(kept)
+            });
             let fast_identical = same_identity
+                && same_rig
                 && (oi.properties.ptr_eq(&ni.properties)
                     || (oi.properties.same_except_key(&ni.properties, cframe_key)
                         && match ni.properties.get(&cframe_key) {
@@ -2111,7 +2122,7 @@ impl Scene {
                 continue;
             };
             fresh.layer = None;
-            let same_look = scene_part_same_visual(&sp, &fresh);
+            let same_look = same_rig && scene_part_same_visual(&sp, &fresh);
             surviving.insert(old_r, new_r);
             seen_new.insert(new_r);
             if same_look {
@@ -2400,6 +2411,18 @@ fn affects_parent_draw(class: &str) -> bool {
         // it depends on, an added / removed subtree, a new rig.
         let mut why = [0u64; 4];
         let mut rigged = RiggedModels::default();
+        // Meshes that a new joint connects to a part with Bones, and the
+        // parts whose Bones changed. Either way, a rig may now pose a mesh
+        // that nothing posed so far.
+        let mut joined: HashSet<Ref> = HashSet::new();
+        let mut bone_parts: HashSet<Ref> = HashSet::new();
+        let mut boned: HashMap<Ref, bool> = HashMap::new();
+        let mut joins = |doc: &Document, x: Ref| {
+            bone_parts.extend(crate::skin::bone_part(doc, x));
+            let mesh = crate::skin::mesh_joined_to_bones(doc, x, &mut boned);
+            joined.extend(mesh);
+            mesh.is_some()
+        };
         let marks_scope = rustudio_core::bench::scope("ss_marks");
         for m in marks {
             match *m {
@@ -2418,15 +2441,19 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
                 doc::Mark::Prop(r, name) => {
                     let ns = name.as_str();
-                    if matches!(ns, "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
-                        && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
+                    // (a WeldConstraint has Part0Internal, Part1Internal and State)
+                    if matches!(
+                        ns,
+                        "Name" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "State" | "C0" | "C1" | "Attachment0" | "Attachment1"
+                    ) && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
                         if matches!(ns, "C0" | "C1") {
                             if let Some(model) = doc.dom.get_by_ref(r).and_then(|j| doc.dom.get_by_ref(j.parent())).map(|p| p.parent()) {
                                 rig_posed.insert(model);
                             }
-                        } else if !rig {
-                            rig = self.rig_relevant(doc, r, &mut rigged);
+                        } else {
+                            rig |= joins(doc, r);
+                            rig = rig || self.rig_relevant(doc, r, &mut rigged);
                         }
                     }
                     // A rigid joint's Transform (the Animator's pose, every
@@ -2513,12 +2540,15 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
                 doc::Mark::Tree(r) => {
                     for d in doc.subtree(r) {
-                        if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
-                            rig = self.rig_relevant(doc, d, &mut rigged);
+                        if doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
+                            rig |= joins(doc, d);
+                            rig = rig || self.rig_relevant(doc, d, &mut rigged);
                         }
                         if self.index.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| self.is_part_class(c))
                         {
+                            // (it may be in another rig now)
+                            crate::skin::forget_lookup(d);
                             why[2] += 1;
                             full.insert(d);
                         }
@@ -2565,8 +2595,15 @@ fn affects_parent_draw(class: &str) -> bool {
         drop(marks_scope);
         if rig || !rig_posed.is_empty() {
             crate::skin::rig_changed();
+            joined.extend(crate::skin::posed_by(doc, &bone_parts));
+            full.extend(joined.into_iter().filter(|r| self.get(*r).is_some_and(|p| p.mesh_asset.is_some())));
+            // (a loose mesh can hold the Weld to a loose part itself)
+            bone_parts.retain(|r| crate::skin::is_loose(doc, *r));
             for p in &self.parts {
                 if !p.skinned {
+                    if !bone_parts.is_empty() && p.mesh_asset.is_some() && crate::skin::holds_joint_to(doc, p.r, &bone_parts) {
+                        full.insert(p.r);
+                    }
                     continue;
                 }
                 if rig {
@@ -4481,6 +4518,231 @@ mod tests {
         assert_eq!(c.moved, vec![upper]);
         let reposed: std::collections::HashSet<Ref> = c.reposed.iter().copied().collect();
         assert_eq!(reposed, [lower, upper].into_iter().collect());
+    }
+
+    /// Makes `id` a loaded mesh with the mesh bone "Upper".
+    fn cache_one_bone_mesh(id: &str) {
+        use crate::skin::{cache_base, Base};
+        use rustudio_core::mesh::{Skin, SkinBone};
+        cache_base(id, Base {
+            positions: vec![Vec3::ZERO],
+            normals: vec![Vec3::Z],
+            uvs: vec![glam::Vec2::ZERO],
+            colors: Vec::new(),
+            extent: Vec3::ONE,
+            center: Vec3::ZERO,
+            facs: None,
+            whole: true,
+            firsts: vec![0],
+            corner_unique: vec![0],
+            skin: Skin {
+                bones: vec![SkinBone { name: "Upper".into(), parent: None, rot: Mat3::IDENTITY, pos: Vec3::ZERO }],
+                corner_bones: vec![[0; 4]],
+                corner_weights: vec![[1.0, 0.0, 0.0, 0.0]],
+                corner_vertex: vec![0],
+                vertex_bones: Vec::new(),
+                vertex_weights: Vec::new(),
+            },
+        });
+    }
+
+    /// A mesh without Bones of its own is posed by the rig it's welded to while
+    /// both are in the same Model [measured: Studio 0.751]. It doesn't matter
+    /// which of the two moves or, below a Model, which part holds the Weld.
+    #[test]
+    fn a_mesh_follows_the_rig_it_is_moved_into() {
+        const MESH: &str = "rbxassetid://9000003";
+        cache_one_bone_mesh(MESH);
+        // The rigs are in the Workspace or in one bigger Model, each Weld is in
+        // the mesh or in the rig, and the Bones are in a Part or a MeshPart.
+        for (nested, weld_in_mesh) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut doc = Document::new_place();
+            let ws = doc.default_parent();
+            let model = |doc: &mut Document, parent: Ref, name: &str| doc.insert(parent, InstanceBuilder::new("Model").with_name(name));
+            let around = if nested { model(&mut doc, ws, "Around") } else { ws };
+            let rigs = [model(&mut doc, around, "Rig0"), model(&mut doc, around, "Rig1")];
+            let armor = model(&mut doc, rigs[0], "Armor");
+            let mesh = InstanceBuilder::new("MeshPart").with_property("MeshId", Variant::String(MESH.into()));
+            let mesh = doc.insert(rigs[0], mesh);
+            let weld = |doc: &mut Document, base: Ref| {
+                let weld = InstanceBuilder::new("Weld").with_property("Part0", Variant::Ref(base)).with_property("Part1", Variant::Ref(mesh));
+                doc.insert(if weld_in_mesh { mesh } else { base }, weld)
+            };
+            let bases = rigs.map(|rig| doc.insert(rig, InstanceBuilder::new(if nested { "MeshPart" } else { "Part" }).with_name("Base")));
+            let bones = bases.map(|base| doc.insert(base, InstanceBuilder::new("Bone").with_name("Upper")));
+            weld(&mut doc, bases[1]);
+            let mut scene = Scene::default();
+            let mut check = |doc: &mut Document, bone: Option<Ref>, step: &str| {
+                scene.sync(doc);
+                let part = scene.get(mesh).unwrap();
+                assert_eq!(part.motion_deps, Vec::from_iter(bone), "{step}, nested: {nested}, Weld in the mesh: {weld_in_mesh}");
+                let c = scene.take_changes();
+                assert!(c.full || c.changed.contains(&mesh), "{step}: not drawn again");
+            };
+            check(&mut doc, None, "welded to the other rig");
+            weld(&mut doc, bases[0]);
+            check(&mut doc, Some(bones[0]), "welded to its rig");
+            for (to, bone, step) in [
+                (rigs[1], Some(bones[1]), "moved to Rig1"),
+                (around, None, "moved out"),
+                (rigs[0], Some(bones[0]), "moved to Rig0"),
+                (armor, None, "moved to a Model inside Rig0"),
+                (rigs[1], Some(bones[1]), "moved to Rig1 again"),
+            ] {
+                doc.reparent(&[mesh], to);
+                check(&mut doc, bone, step);
+            }
+            doc.reparent(&[bases[1]], rigs[0]);
+            check(&mut doc, None, "Rig1's Base moved out");
+            doc.reparent(&[bases[1]], rigs[1]);
+            check(&mut doc, Some(bones[1]), "Rig1's Base moved back");
+
+            // It leaves the scene, its Bones are looked up elsewhere (as a
+            // ViewportFrame does), and it comes back into the other rig.
+            let root = doc.dom.root_ref();
+            let storage = doc.insert(root, InstanceBuilder::new("Folder"));
+            doc.reparent(&[mesh], storage);
+            scene.sync(&mut doc);
+            assert!(scene.get(mesh).is_none());
+            assert!(crate::skin::deps_of(&doc, mesh, Some(MESH)).is_empty());
+            doc.reparent(&[mesh], rigs[0]);
+            scene.sync(&mut doc);
+            assert_eq!(scene.get(mesh).unwrap().motion_deps, [bones[0]], "came back");
+            scene.take_changes();
+
+            // A new Weld between two other meshes leaves it alone.
+            let [a, b] = [0, 1].map(|_| doc.insert(ws, InstanceBuilder::new("MeshPart")));
+            let other = InstanceBuilder::new("Weld").with_property("Part0", Variant::Ref(a)).with_property("Part1", Variant::Ref(b));
+            doc.insert(a, other);
+            scene.sync(&mut doc);
+            assert!(!scene.take_changes().changed.contains(&mesh));
+
+            // A mesh that nothing posed so far, so its skin isn't loaded yet. It
+            // is drawn again once it's welded to a rig, once the rig's Base
+            // moves to it, and once the Base gets its Bones.
+            let late = InstanceBuilder::new("MeshPart").with_property("MeshId", Variant::String("rbxassetid://9000004".into()));
+            let late = doc.insert(armor, late);
+            let mut check = |doc: &mut Document, bone: Option<Ref>, drawn: bool, step: &str| {
+                scene.sync(doc);
+                assert_eq!(scene.get(late).unwrap().motion_deps, Vec::from_iter(bone), "{step}");
+                assert_eq!(scene.take_changes().changed.contains(&late), drawn, "{step}: drawn again");
+            };
+            check(&mut doc, None, true, "added");
+            doc.reparent(&[bases[0]], armor);
+            check(&mut doc, None, false, "the Base moved in, not welded");
+            // (in streaming, a joint can arrive before the mesh it names, and
+            // that write marks only the name it came with)
+            let weld = InstanceBuilder::new("WeldConstraint").with_property("Part0Internal", Variant::Ref(bases[0]));
+            let weld = doc.insert(if weld_in_mesh { late } else { bases[0] }, weld);
+            check(&mut doc, None, false, "half a joint");
+            let part1 = rbx_dom_weak::ustr("Part1Internal");
+            doc.dom.get_by_ref_mut(weld).unwrap().properties.insert(part1, Variant::Ref(late));
+            doc.mark_prop(weld, part1);
+            check(&mut doc, Some(bones[0]), true, "welded to the Base");
+            doc.reparent(&[bases[0]], rigs[0]);
+            check(&mut doc, None, true, "the Base moved out");
+            let bone = doc.insert(bases[0], InstanceBuilder::new("Bone").with_name("Lower"));
+            check(&mut doc, None, false, "a new Bone in the other Model");
+            doc.remove(&[bone]);
+            doc.reparent(&[bases[0]], armor);
+            check(&mut doc, Some(bones[0]), true, "the Base moved in");
+            doc.remove(&[bones[0]]);
+            check(&mut doc, None, true, "without Bones");
+            let bone = doc.insert(bases[0], InstanceBuilder::new("Bone").with_name("Upper"));
+            check(&mut doc, Some(bone), true, "with a new Bone");
+
+            // A mesh welded to nothing gets a Bone, which is named afterwards.
+            let alone = InstanceBuilder::new("MeshPart").with_property("MeshId", Variant::String(MESH.into()));
+            let alone = doc.insert(rigs[1], alone);
+            let bone = doc.insert(alone, InstanceBuilder::new("Bone").with_name("Bone"));
+            scene.sync(&mut doc);
+            assert!(scene.get(alone).unwrap().motion_deps.is_empty());
+            doc.dom.get_by_ref_mut(bone).unwrap().name = "Upper".into();
+            doc.mark_prop(bone, rbx_dom_weak::ustr("Name"));
+            scene.sync(&mut doc);
+            assert_eq!(scene.get(alone).unwrap().motion_deps, [bone], "its own Bone has the name now");
+
+            // A mesh in no Model holds the Weld, and the Base leaves its rig.
+            let loose = InstanceBuilder::new("MeshPart").with_property("MeshId", Variant::String(MESH.into()));
+            let loose = doc.insert(ws, loose);
+            let weld = InstanceBuilder::new("Weld").with_property("Part0", Variant::Ref(bases[1])).with_property("Part1", Variant::Ref(loose));
+            doc.insert(loose, weld);
+            scene.sync(&mut doc);
+            assert!(scene.get(loose).unwrap().motion_deps.is_empty());
+            scene.take_changes();
+            doc.reparent(&[bases[1]], ws);
+            scene.sync(&mut doc);
+            assert_eq!(scene.get(loose).unwrap().motion_deps, [bones[1]], "both in the Workspace");
+            assert!(scene.take_changes().changed.contains(&loose));
+        }
+    }
+
+    /// A mesh that changed rigs during Play is posed by its own rig again after
+    /// Stop.
+    #[test]
+    fn stopping_play_puts_a_mesh_back_in_its_rig() {
+        const MESH: &str = "rbxassetid://9000005";
+        cache_one_bone_mesh(MESH);
+        let mut edit = Document::new_place();
+        let ws = edit.default_parent();
+        let rigs = [0, 1].map(|_| edit.insert(ws, InstanceBuilder::new("Model")));
+        let mesh = InstanceBuilder::new("MeshPart").with_property("MeshId", Variant::String(MESH.into()));
+        let mesh = edit.insert(rigs[0], mesh);
+        let bases = rigs.map(|rig| edit.insert(rig, InstanceBuilder::new("Part")));
+        let bones = bases.map(|base| edit.insert(base, InstanceBuilder::new("Bone").with_name("Upper")));
+        for base in bases {
+            let weld = InstanceBuilder::new("Weld").with_property("Part0", Variant::Ref(base)).with_property("Part1", Variant::Ref(mesh));
+            edit.insert(base, weld);
+        }
+        let mut scene = Scene::default();
+        let mut play_and_stop = |edit: &mut Document, moved: Ref, to: Ref, in_play: &[Ref], after: &[Ref]| {
+            // The scene sees the move and is built again, or the move is only
+            // in the document that the view switches to (Server and Client).
+            for seen in [true, false] {
+                scene.sync(edit);
+                scene.take_changes();
+                let (mut play, map) = edit.clone_for_play_mapped("play".into());
+                scene.rekey_and_diff(edit, &mut play, &map).expect("Play");
+                assert!(!scene.take_changes().changed.contains(&map[&mesh]), "Play alone changes nothing");
+                if seen {
+                    play.reparent(&[map[&moved]], map[&to]);
+                    scene.sync(&mut play);
+                    scene.rebuild(&play);
+                }
+                let (mut view, to_view) = play.clone_for_play_mapped("view".into());
+                let view_of = |r: &Ref| to_view[&map[r]];
+                if !seen {
+                    view.reparent(&[view_of(&moved)], view_of(&to));
+                }
+                scene.rekey_and_diff(&play, &mut view, &to_view).expect("view");
+                let deps = |scene: &Scene, r: Ref| scene.get(r).unwrap().motion_deps.clone();
+                assert_eq!(deps(&scene, view_of(&mesh)), Vec::from_iter(in_play.iter().map(view_of)), "seen: {seen}");
+                scene.take_changes();
+                let back = map.keys().map(|r| (view_of(r), *r)).collect();
+                scene.rekey_and_diff(&view, edit, &back).expect("Stop");
+                assert_eq!(deps(&scene, mesh), after, "seen: {seen}");
+                assert!(scene.take_changes().changed.contains(&mesh), "not drawn again after Stop, seen: {seen}");
+            }
+        };
+        play_and_stop(&mut edit, mesh, rigs[1], &[bones[1]], &[bones[0]]);
+        play_and_stop(&mut edit, mesh, ws, &[], &[bones[0]]);
+        play_and_stop(&mut edit, bases[0], ws, &[], &[bones[0]]);
+        // (the Bone moves below an Attachment, which moves it)
+        let attachment = edit.insert(bases[0], InstanceBuilder::new("Attachment"));
+        play_and_stop(&mut edit, bones[0], attachment, &[bones[0], attachment], &[bones[0]]);
+        // (two parts have a Bone of that name, and Play picks the same one)
+        let twin = edit.insert(rigs[0], InstanceBuilder::new("Part"));
+        let twin_bone = edit.insert(twin, InstanceBuilder::new("Bone").with_name("Upper"));
+        let weld = InstanceBuilder::new("Weld").with_property("Part0", Variant::Ref(twin)).with_property("Part1", Variant::Ref(mesh));
+        edit.insert(twin, weld);
+        for _ in 0..8 {
+            play_and_stop(&mut edit, mesh, rigs[1], &[bones[1]], &[bones[0]]);
+        }
+        edit.remove(&[twin_bone]);
+        // (still posed by its FaceControls after Stop)
+        let face = edit.insert(mesh, InstanceBuilder::new("FaceControls"));
+        edit.reparent(&[mesh], ws);
+        play_and_stop(&mut edit, mesh, rigs[1], &[face, bones[1]], &[face]);
     }
 
     /// A weld of a map breaking (removed, disabled) is no rig change for

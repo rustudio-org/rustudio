@@ -5630,6 +5630,8 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         || route.set_attachment
         || route.prop.is_some_and(|p| p.hidden)
         || info.read_only
+        // (paints the character: newindex_routed)
+        || class_u == "BodyColors"
         // (sets all four corner radii too: newindex_routed)
         || class_u == "UICorner"
         || class_u == "Debris"
@@ -5855,6 +5857,7 @@ pub(crate) fn typed_write_direct(
         || route.set_attachment
         || route.prop.is_some_and(|p| p.hidden)
         || info.read_only
+        || class_u == "BodyColors"
         || class_u == "UICorner"
         || class_u == "ScreenGui"
         || class_u == "Debris"
@@ -6781,7 +6784,21 @@ thread_local! {
 }
 
 pub fn set_parent(lua: &Lua, r: Ref, new_parent: Ref) -> mlua::Result<()> {
-    set_parent_opts(lua, r, new_parent, true, true, domains::world::part::EnterPose::Full, false)
+    set_parent_opts(lua, r, new_parent, true, true, domains::world::part::EnterPose::Full, false)?;
+    if world(lua)?.d().class_of(r).is_some_and(|c| c == "BodyColors") {
+        paint_body_colors(lua, r, None)?;
+    }
+    Ok(())
+}
+
+/// A BodyColors put in a character, or one of its colours (`only`) changed:
+/// the limbs take the colours.
+fn paint_body_colors(lua: &Lua, colors: Ref, only: Option<&str>) -> mlua::Result<()> {
+    let writes = crate::rig::body_color_writes(world(lua)?.d(), colors, only);
+    for (part, color) in writes {
+        store_prop(lua, part, "Color", Variant::Color3uint8(color))?;
+    }
+    Ok(())
 }
 
 /// `destroy_detach`: Destroy taking a descendant out of its destroyed
@@ -9914,9 +9931,17 @@ fn newindex_routed(
         && matches!(class, "Script" | "LocalScript");
     let carry = canon == "CFrame" && doc::is_a(class, "BasePart");
     let before = if carry { part_xform(lua, r).ok() } else { None };
+    // (HeadColor and HeadColor3 are one colour)
+    let aliases = if class == "BodyColors" { doc::property_aliases(class, None, canon, &v) } else { Vec::new() };
     store_prop_key(lua, r, info.canon, v)?;
     if carry {
         carry_assembly(lua, r, before)?;
+    }
+    if class == "BodyColors" {
+        for (name, value) in aliases {
+            store_prop(lua, r, name, value)?;
+        }
+        paint_body_colors(lua, r, Some(canon))?;
     }
     if enabling {
         start_if_enabled(lua, r)?;

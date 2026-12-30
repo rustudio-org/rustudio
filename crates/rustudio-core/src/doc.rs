@@ -7633,7 +7633,9 @@ pub fn prop_twins(
     twins
 }
 
-fn property_aliases(
+/// The other names a property's value is also kept under, with that value in
+/// each one's type (BodyColors.HeadColor and HeadColor3).
+pub fn property_aliases(
     class: &str,
     inst: Option<&rbx_dom_weak::Instance>,
     name: &str,

@@ -54,6 +54,41 @@ impl Default for BodyColors {
     }
 }
 
+/// The body parts a BodyColors paints and their new colours: every limb of the
+/// character it is directly in, a model with a Humanoid [documented: the
+/// BodyColors class reference]. `only`: just the limb of this property.
+pub fn body_color_writes(doc: &Document, colors: Ref, only: Option<&str>) -> Vec<(Ref, Color3uint8)> {
+    let Some(model) = doc.dom.get_by_ref(colors).and_then(|c| doc.dom.get_by_ref(c.parent())) else { return Vec::new() };
+    if doc.find_child(model.referent(), "Humanoid").is_none() {
+        return Vec::new();
+    }
+    model
+        .children()
+        .iter()
+        .filter_map(|&r| {
+            let part = doc.dom.get_by_ref(r).filter(|i| doc::is_a(&i.class, "BasePart"))?;
+            let key = match limb_of(&part.name)? {
+                Limb::Head => "HeadColor3",
+                Limb::Torso => "TorsoColor3",
+                Limb::LeftArm => "LeftArmColor3",
+                Limb::RightArm => "RightArmColor3",
+                Limb::LeftLeg => "LeftLegColor3",
+                Limb::RightLeg => "RightLegColor3",
+                Limb::Root => return None,
+            };
+            // (HeadColor, a BrickColor, is the same colour as HeadColor3)
+            if only.is_some_and(|name| name.trim_end_matches('3') != key.trim_end_matches('3')) {
+                return None;
+            }
+            match doc.prop(colors, key)? {
+                Variant::Color3(c) => Some((r, Color3uint8::from(c))),
+                Variant::Color3uint8(c) => Some((r, c)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// R15 body scales (HumanoidDescription / avatar scales).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scales {

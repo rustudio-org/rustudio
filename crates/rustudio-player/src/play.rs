@@ -6320,6 +6320,12 @@ impl Game {
                     i.name = name.clone();
                     i.properties.insert(ustr("Archivable"), Variant::Bool(false));
                 }
+                // Its BodyColors paint it, whatever colours its parts were saved with.
+                if let Some(colors) = self.doc.find_child(m, "BodyColors") {
+                    for (part, color) in rig::body_color_writes(&self.doc, colors, None) {
+                        self.doc.set_prop_live(part, ustr("Color"), Variant::Color3uint8(color));
+                    }
+                }
                 let display = self.player_display_name();
                 if let Some(h) = self.doc.dom.get_by_ref(m).and_then(|i| {
                     i.children().iter().copied().find(|c| self.doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
@@ -14616,6 +14622,54 @@ mod client_start_order_tests {
             assert(table.concat(_G.ready, ",") == "add=false,ready=true", table.concat(_G.ready, ","))
         "#), None);
         assert_eq!(game.run_luau(Side::Client, "assert(game.Players.LocalPlayer:HasAppearanceLoaded())"), None);
+    }
+
+    /// BodyColors paint the body: the StarterCharacter's own as it spawns, a
+    /// changed colour its limb only, an added one every limb; and the client
+    /// sees what the server painted.
+    #[test]
+    fn body_colors_paint_the_character() {
+        let mut game = Game::new(None);
+        let sp = game.doc.find_child(game.doc.dom.root_ref(), "StarterPlayer").unwrap();
+        let red = [255, 0, 0];
+        let sc = rustudio_engine::rig::insert_character(
+            &mut game.doc.dom,
+            sp,
+            "StarterCharacter",
+            rustudio_engine::rig::RigType::R15,
+            &rustudio_engine::rig::BodyColors { head: red, ..Default::default() },
+            &rustudio_engine::rig::Scales::default(),
+            rbx_dom_weak::InstanceBuilder::new("Humanoid"),
+        );
+        let head = game.doc.find_named(sc, "Head").unwrap();
+        let grey = rbx_dom_weak::types::Color3uint8::new(163, 162, 165);
+        game.doc.set_prop_live(head, rbx_dom_weak::ustr("Color"), rbx_dom_weak::types::Variant::Color3uint8(grey));
+        game.start_play_joined();
+        tick(&mut game, 30);
+        let check = |game: &mut Game, setup: &str, want: &str| {
+            assert_eq!(game.run_luau(Side::Server, &format!("local c = game.Players:GetPlayers()[1].Character\n{setup}")), None);
+            tick(game, 10);
+            for side in [Side::Server, Side::Client] {
+                let code = format!(r#"
+                    local c = game.Players:GetPlayers()[1].Character
+                    for name, color in {{ {want} }} do
+                        assert(c[name].Color == color, name .. " is " .. c[name].Color:ToHex())
+                    end
+                "#);
+                assert_eq!(game.run_luau(side, &code), None, "{side:?}: {setup}");
+            }
+        };
+        check(&mut game, "", "Head = Color3.new(1, 0, 0)");
+        check(
+            &mut game,
+            "c.Head.Color = Color3.new(0, 0, 1); c:FindFirstChildOfClass('BodyColors').TorsoColor3 = Color3.new(0, 1, 0)",
+            "Head = Color3.new(0, 0, 1), UpperTorso = Color3.new(0, 1, 0), LowerTorso = Color3.new(0, 1, 0)",
+        );
+        check(
+            &mut game,
+            "local b = c:FindFirstChildOfClass('BodyColors'):Clone(); c:FindFirstChildOfClass('BodyColors'):Destroy(); b.LeftArmColor = BrickColor.new('Really black'); b.Parent = c",
+            "Head = Color3.new(1, 0, 0), LeftHand = BrickColor.new('Really black').Color, UpperTorso = Color3.new(0, 1, 0)",
+        );
     }
 
     /// With `StarterPlayer.LoadCharacterAppearance` or the player's

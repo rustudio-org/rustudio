@@ -467,7 +467,7 @@ local function attach(char, acc, a)
 		for _, att in handle:GetChildren() do
 			if att:IsA("Attachment") then
 				for _, part in char:GetChildren() do
-					local body = part:IsA("BasePart") and part:FindFirstChild(att.Name)
+					local body = part:IsA("BasePart") and part:FindFirstChild(att.Name, true)
 					if body and body:IsA("Attachment") then
 						local w = Instance.new("Weld")
 						w.Name = "AccessoryWeld"
@@ -477,8 +477,14 @@ local function attach(char, acc, a)
 						if a and not a.IsLayered then
 							offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
 						end
+						-- (under a Bone: its place in the part, the Bones at rest)
+						local at, holder = body.CFrame, body.Parent
+						while holder ~= part do
+							at = holder.CFrame * at
+							holder = holder.Parent
+						end
 						w.C0 = att.CFrame
-						w.C1 = body.CFrame * offset
+						w.C1 = at * offset
 						w.Parent = handle
 						acc.Parent = char
 						return

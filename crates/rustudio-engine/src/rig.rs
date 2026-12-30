@@ -1775,21 +1775,6 @@ impl Rig {
                     .collect()
             })
             .unwrap_or_default();
-        let mut body_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
-        for p in &body {
-            for c in doc
-                .dom
-                .get_by_ref(*p)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default()
-            {
-                if let Some(i) = doc.dom.get_by_ref(c) {
-                    if i.class == "Attachment" {
-                        body_atts.insert(i.name.clone(), (*p, cf_prop(doc, c, "CFrame")));
-                    }
-                }
-            }
-        }
         let accessories: Vec<Ref> = doc
             .dom
             .get_by_ref(model)
@@ -1826,33 +1811,12 @@ impl Rig {
                     return None;
                 }
                 match i.class.as_str() {
-                    "Weld" | "ManualWeld" => {
+                    "Weld" | "ManualWeld" | "RigidConstraint" => {
                         let (p0, p1, c0, c1) = joint_frames(doc, c)?;
                         if p0 == handle && body.contains(&p1) {
                             Some((p1, cf_mul(&c1, &cf_inv(&c0))))
                         } else if p1 == handle && body.contains(&p0) {
                             Some((p0, cf_mul(&c0, &cf_inv(&c1))))
-                        } else {
-                            None
-                        }
-                    }
-                    "RigidConstraint" => {
-                        let a0 = match doc.prop(c, "Attachment0") {
-                            Some(Variant::Ref(x)) if x.is_some() => x,
-                            _ => return None,
-                        };
-                        let a1 = match doc.prop(c, "Attachment1") {
-                            Some(Variant::Ref(x)) if x.is_some() => x,
-                            _ => return None,
-                        };
-                        let p0 = doc.dom.get_by_ref(a0)?.parent();
-                        let p1 = doc.dom.get_by_ref(a1)?.parent();
-                        let cf0 = cf_prop(doc, a0, "CFrame");
-                        let cf1 = cf_prop(doc, a1, "CFrame");
-                        if p0 == handle && body.contains(&p1) {
-                            Some((p1, cf_mul(&cf1, &cf_inv(&cf0))))
-                        } else if p1 == handle && body.contains(&p0) {
-                            Some((p0, cf_mul(&cf0, &cf_inv(&cf1))))
                         } else {
                             None
                         }
@@ -1867,8 +1831,10 @@ impl Rig {
                     .filter(|c| doc.class_of(**c).is_some_and(|k| k == "Attachment"))
                     .find_map(|a| {
                         let name = doc.dom.get_by_ref(*a)?.name.clone();
-                        let (part, body_cf) = body_atts.get(&name)?;
-                        Some((*part, cf_mul(body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
+                        let (part, body_cf) = body
+                            .iter()
+                            .find_map(|p| rustudio_core::attachment::on_part(&doc.dom, *p, &name).map(|(_, at)| (*p, at)))?;
+                        Some((part, cf_mul(&body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
                     })
             });
             // 3. Legacy hats without a matching attachment sit on Head via

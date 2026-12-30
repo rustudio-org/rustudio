@@ -2190,8 +2190,9 @@ pub fn xform_of(doc: &Document, r: Ref) -> Option<Xform> {
             _ => return None,
         },
     };
-    // Old places can hold slightly skewed rotations.
-    Some(xf.orthonormalized())
+    // Old places can hold slightly skewed rotations; any other reads back as
+    // it was stored (what is read here is often written back).
+    Some(crate::math::cf32::stored_part(xf))
 }
 
 /// `ustr(name)` for the property names engine code reads by their text

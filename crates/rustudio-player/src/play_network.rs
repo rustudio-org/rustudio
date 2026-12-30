@@ -9476,6 +9476,51 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// An Anchored root keeps the CFrame a LocalScript gave it to the last bit,
+    /// as any Anchored part does (reported from Studio): scripts compare it with
+    /// what they set to see whether something else moved the character. The
+    /// solver's pose used to be written over it, through a quaternion.
+    #[test]
+    fn an_anchored_root_reads_back_the_cframe_its_client_gave_it() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        for _ in 0..30 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local root = game.Players.LocalPlayer.Character.HumanoidRootPart
+                root.Anchored = true
+                _G.kept = { frames = 0, changed = 0 }
+                task.spawn(function()
+                    local start = root.CFrame
+                    for i = 1, 60 do
+                        root.CFrame = start * CFrame.new(i * 0.0137, 0, i * 0.0071) * CFrame.Angles(0, i * 0.031, 0)
+                        local set = root.CFrame
+                        task.wait()
+                        _G.kept.frames += 1
+                        if root.CFrame ~= set then _G.kept.changed += 1 end
+                    end
+                end)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..80 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "local k = _G.kept; assert(k.frames == 60 and k.changed == 0, k.changed .. ' of ' .. k.frames .. ' frames changed')",
+            ),
+            None
+        );
+    }
+
     /// The ways a LocalScript moves its character, and when in the frame.
     const CLIENT_MOVES: [&str; 4] =
         ["hrp.CFrame = CFrame.new(to)", "hrp.Position = to", "char:PivotTo(CFrame.new(to))", "char:MoveTo(to)"];

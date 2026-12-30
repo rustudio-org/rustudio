@@ -1924,7 +1924,19 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
         let (Some(parent), Some(child)) = (d.dom.get_by_ref(p0), d.dom.get_by_ref(p1)) else {
             continue;
         };
-        let name = (ustr(&parent.name), ustr(&child.name));
+        // Clips pose the child under the Bone that holds an AnimationConstraint's
+        // Attachment0 (UpperTorso > LeftClavicle > LeftUpperArm), not under the
+        // part, whose own name Studio ignores then [reported from a rig with
+        // clavicles in Studio, not measured here].
+        let bone = match d.prop(i.referent(), "Attachment0") {
+            Some(Variant::Ref(a)) if i.class == "AnimationConstraint" => d
+                .dom
+                .get_by_ref(a)
+                .and_then(|a| d.dom.get_by_ref(a.parent()))
+                .filter(|b| b.class == "Bone"),
+            _ => None,
+        };
+        let name = (ustr(&bone.unwrap_or(parent).name), ustr(&child.name));
         let enabled = rustudio_core::body::joint_enabled(d, i.referent());
         if enabled {
             // If an enabled duplicate exists for this channel, drop any earlier disabled ones
@@ -3594,6 +3606,38 @@ mod tests {
         tracks(&rt.lua).load_ms = budget;
         step_animator(&rt.lua, Ref::new(), 0.0).unwrap();
         assert_eq!(tracks(&rt.lua).load_ms, budget);
+        rt.leave();
+    }
+
+    #[test]
+    fn an_animation_constraint_under_a_bone_takes_the_bones_pose() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Edit));
+        rt.bind_globals().unwrap();
+        let names = |bone: bool| {
+            let rig: LInst = rt.lua.load(format!(r#"
+                local rig = Instance.new("Model", workspace)
+                local torso, arm = Instance.new("Part", rig), Instance.new("Part", rig)
+                torso.Name, arm.Name = "UpperTorso", "LeftUpperArm"
+                local holder = torso
+                if {bone} then
+                    holder = Instance.new("Bone", torso)
+                    holder.Name = "LeftClavicle"
+                end
+                local joint = Instance.new("AnimationConstraint", arm)
+                joint.Attachment0 = Instance.new("Attachment", holder)
+                joint.Attachment1 = Instance.new("Attachment", arm)
+                return rig
+            "#)).eval().unwrap();
+            joints_of(&rt.lua, rig.0).unwrap().joints.iter()
+                .map(|j| (j.name.0.to_string(), j.name.1.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(names(false), [pair("UpperTorso", "LeftUpperArm")]);
+        let mut under_bone = names(true);
+        under_bone.sort();
+        assert_eq!(under_bone, [pair("LeftClavicle", "LeftUpperArm"), pair("UpperTorso", "LeftClavicle")]);
         rt.leave();
     }
 

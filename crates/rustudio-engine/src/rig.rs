@@ -1327,6 +1327,31 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
     }
 }
 
+/// The HipHeight an R15 rig's attachments give: the root's centre down the left
+/// leg to the sole, less half the root's height (how Roblox derives it). None
+/// without those attachments, or when they give nothing to stand on.
+pub fn hip_from_rig(doc: &Document, model: Ref) -> Option<f32> {
+    let part = |name: &str| doc.find_named(model, name);
+    let half = |part: Ref| vec3_of(doc.prop(part, "Size")).map(|s| s.y * 0.5);
+    let at = |part: Ref, joint: &str| {
+        let a = doc.find_named(part, &format!("{joint}RigAttachment"))?;
+        rustudio_core::attachment::in_part(doc, a, false).map(|(_, x)| x.pos.y)
+    };
+    let (root, foot) = (part("HumanoidRootPart")?, part("LeftFoot")?);
+    let mut y = 0.0;
+    let mut upper = root;
+    for (joint, lower) in [
+        ("Root", part("LowerTorso")?),
+        ("LeftHip", part("LeftUpperLeg")?),
+        ("LeftKnee", part("LeftLowerLeg")?),
+        ("LeftAnkle", foot),
+    ] {
+        y += at(upper, joint)? - at(lower, joint)?;
+        upper = lower;
+    }
+    Some(half(foot)? - y - half(root)?).filter(|hip| *hip > 0.0)
+}
+
 /// One Motor6D in a character.
 #[derive(Debug, Clone)]
 pub struct Joint {

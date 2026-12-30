@@ -6328,6 +6328,18 @@ impl Game {
                         i.properties.insert(ustr("DisplayName"), Variant::String(display));
                     }
                 }
+                // With AutomaticScalingEnabled an R15 body gets its HipHeight from
+                // its rig, whatever the model says (devforum 909106: 2 in the
+                // StarterCharacter, another value once it spawned, 2 again with
+                // automatic scaling off).
+                if let Some(h) = self.doc.find_child(m, "Humanoid").filter(|h| {
+                    rig_type == RigType::R15
+                        && matches!(self.doc.prop(*h, "AutomaticScalingEnabled"), Some(Variant::Bool(true)))
+                }) {
+                    if let Some(hip) = rig::hip_from_rig(&self.doc, m) {
+                        self.doc.set_prop_live(h, ustr("HipHeight"), Variant::Float32(hip));
+                    }
+                }
                 // Animate finds the Animator with FindFirstChildOfClass.
                 if let Some(h) = self.doc.dom.descendants_of(m).find(|i| i.class == "Humanoid").map(|i| i.referent()) {
                     let has = self.doc.dom.get_by_ref(h).is_some_and(|i| {
@@ -14673,6 +14685,39 @@ mod client_start_order_tests {
             look(&mut game, "", true);
             look(&mut game, "game.StarterPlayer.LoadCharacterAppearance = true", false);
             look(&mut game, "game.Players:GetPlayers()[1].CanLoadCharacterAppearance = false", true);
+        }
+    }
+
+    /// A StarterCharacter with automatic scaling stands on its own legs whatever
+    /// its HipHeight says; without it the model's HipHeight stays.
+    #[test]
+    fn an_automatically_scaled_starter_character_gets_its_hip_height() {
+        use rbx_dom_weak::{types::Variant, ustr};
+        for scaling in [true, false] {
+            let mut game = Game::new(None);
+            let sp = game.doc.find_child(game.doc.dom.root_ref(), "StarterPlayer").unwrap();
+            let sc = rustudio_engine::rig::insert_character(
+                &mut game.doc.dom,
+                sp,
+                "StarterCharacter",
+                rustudio_engine::rig::RigType::R15,
+                &rustudio_engine::rig::BodyColors::default(),
+                &rustudio_engine::rig::Scales::default(),
+                rbx_dom_weak::InstanceBuilder::new("Humanoid"),
+            );
+            let h = game.doc.find_child(sc, "Humanoid").unwrap();
+            let Some(Variant::Float32(built)) = game.doc.prop(h, "HipHeight") else { panic!("no HipHeight") };
+            game.doc.set_prop_live(h, ustr("HipHeight"), Variant::Float32(0.0));
+            game.doc.set_prop_live(h, ustr("AutomaticScalingEnabled"), Variant::Bool(scaling));
+            game.start_play_joined();
+            tick(&mut game, 30);
+            let want = if scaling { built } else { 0.0 };
+            let check = format!(r#"
+                local hip = game:GetService("Players"):GetPlayers()[1].Character.Humanoid.HipHeight
+                assert(math.abs(hip - {want}) < 0.01, "scaling {scaling}: wanted {want}, got " .. hip)
+            "#);
+            assert_eq!(game.run_luau(Side::Server, &check), None);
+            assert_eq!(game.run_luau(Side::Client, &check), None);
         }
     }
 

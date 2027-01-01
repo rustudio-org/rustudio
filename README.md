@@ -132,6 +132,10 @@ cargo build --release
 
 - **Linux:** `./install.sh` builds and installs for your user (`--no-build`
   installs an existing `target/release/rustudio`; `--help` for more).
+- **Nix (Linux):** `nix run "github:rustudio-org/rustudio?dir=nix"` builds and
+  runs it (`nix profile add` with the same address installs it), and
+  `nix develop ./nix` in a checkout opens a shell with everything the build
+  needs.
 - **macOS:** `tools/macos/bundle.sh` builds `rustudio.app` (`--universal` for
   Apple Silicon + Intel).
 - **Android:** `tools/android/build-apk.sh` builds a signed APK using Android

@@ -8528,6 +8528,13 @@ fn store_prop_in_world(
                 inst.properties.insert(ustr("Value"), v.clone());
             }
         }
+        // Files keep Humanoid.Health and TrussPart.Style under other names
+        // (Health_XML, style): left as read, they would be saved over this.
+        if matches!(inst.class.as_str(), "Humanoid" | "TrussPart") {
+            for (twin, tv) in doc::prop_twins(inst.class.as_str(), Some(inst), name, &v) {
+                inst.properties.insert(ustr(twin), tv);
+            }
+        }
         // A legacy asset id and its Content twin are one property in Roblox
         // (Texture / TextureContent …): keep the twin in step, or readers that
         // take the twin first see a stale value or the class default (every
@@ -21619,6 +21626,42 @@ mod tests {
             print("classifier arguments preserved")
         "#);
         assert!(out.iter().any(|(_, s)| s.starts_with("classifier arguments preserved")), "{out:?}");
+    }
+
+    /// A place keeps Humanoid.Health as Health_XML and TrussPart.Style as
+    /// `style`. A command bar write to an opened place saves under both.
+    #[test]
+    fn edit_writes_are_saved_under_the_file_names() {
+        let edit = |d: Document, code: &str| {
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Edit));
+            rt.bind_globals().unwrap();
+            security::with_main_identity(&rt.lua, security::COMMAND, || {
+                rt.lua.load(code).set_name("=harness").exec()
+            })
+            .unwrap();
+            rt.leave().doc.unwrap()
+        };
+        for xml in [false, true] {
+            let reopen = |d: &Document| {
+                Document::from_place_bytes(&d.encode_all(xml).unwrap(), "p".into()).unwrap()
+            };
+            let d = edit(Document::new_place(), r#"
+                local h = Instance.new("Humanoid", workspace)
+                h.MaxHealth = 200
+                h.Health = 40
+                local t = Instance.new("TrussPart", workspace)
+                t.Style = Enum.Style.BridgeStyleSupports
+            "#);
+            let d = edit(reopen(&d), r#"
+                workspace.Humanoid.Health = 150
+                workspace.Truss.Style = Enum.Style.NoSupports
+            "#);
+            edit(reopen(&d), r#"
+                assert(workspace.Humanoid.Health == 150, tostring(workspace.Humanoid.Health))
+                assert(workspace.Truss.Style == Enum.Style.NoSupports, tostring(workspace.Truss.Style))
+            "#);
+        }
     }
 
     /// MeshSize reads the size a union was made at (InitialSize), not its

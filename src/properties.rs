@@ -4852,7 +4852,7 @@ impl Editor {
                 let mut v: Vec<(String, Variant)> = a
                     .iter()
                     .filter(|(k, _)| !k.starts_with("RBX_"))
-                    .map(|(k, val)| (k.clone(), val.clone()))
+                    .map(|(k, val)| (k.clone(), as_attribute_text(val.clone())))
                     .collect();
                 v.sort_by(|a, b| a.0.cmp(&b.0));
                 v
@@ -4877,7 +4877,8 @@ impl Editor {
                         other != first
                             && match self.game.doc.prop(other, "Attributes") {
                                 Some(Variant::Attributes(oa)) => {
-                                    oa.get(k.as_str()).is_none_or(|ov| !variant_eq(&val, ov))
+                                    oa.get(k.as_str())
+                                        .is_none_or(|ov| !variant_eq(&val, &as_attribute_text(ov.clone())))
                                 }
                                 _ => true,
                             }
@@ -6509,6 +6510,18 @@ fn enum_items_for(ty: &str) -> Vec<(String, u32)> {
         return v;
     }
     Vec::new()
+}
+
+/// A string attribute read from a place or model file is a `BinaryString`
+/// (both are attribute type 0x02): shown and edited as text when it is UTF-8.
+fn as_attribute_text(v: Variant) -> Variant {
+    match v {
+        Variant::BinaryString(b) => match std::str::from_utf8(b.as_ref()) {
+            Ok(t) => Variant::String(t.to_string()),
+            Err(_) => Variant::BinaryString(b),
+        },
+        other => other,
+    }
 }
 
 /// Parses an attribute text edit back into the same `Variant` type.
@@ -8697,6 +8710,43 @@ mod tests {
             ed.game.doc.dom.get_by_ref(keep_b).unwrap().properties.get(&rbx_dom_weak::ustr("Texture")),
             Some(&Variant::ContentId(ContentId::from("rbxassetid://555555")))
         );
+    }
+
+    /// A place file keeps an attribute string as raw bytes (`BinaryString`).
+    #[test]
+    fn a_string_attribute_from_a_place_file_shows_its_text() {
+        use rbx_dom_weak::types::{Attributes, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let mut attrs = Attributes::new();
+        attrs.insert("Title".into(), Variant::BinaryString(b"hello there".to_vec().into()));
+        let part = InstanceBuilder::new("Part").with_property("Attributes", Variant::Attributes(attrs));
+        let part = ed.game.doc.insert(ws, part);
+        ed.game.doc.selection = vec![part];
+
+        let mut edits = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            ed.attributes_section(&mut p, part, &mut edits);
+        });
+        out.textures_delta.clear();
+        let texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"hello there"), "{texts:?}");
     }
 
     #[test]

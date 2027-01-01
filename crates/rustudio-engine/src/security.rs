@@ -2028,6 +2028,31 @@ mod tests {
         assert!(out.iter().any(|t| t.starts_with("spawnc false ") && t.ends_with(DENY_SETTINGS)), "{out:#?}");
     }
 
+    /// The command bar holds LocalUser, so it sets what needs it, as
+    /// Studio's does (HttpEnabled, which the reflection database has no write
+    /// for).
+    #[test]
+    fn command_bar_sets_local_user_properties() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Edit));
+        rt.bind_globals().unwrap();
+        harness(
+            &rt,
+            r#"
+            local http = game:GetService("HttpService")
+            http.HttpEnabled = true
+            assert(http.HttpEnabled == true)
+            http.HttpEnabled = false
+            assert(http.HttpEnabled == false)
+        "#,
+        );
+        // Read-only stays read-only.
+        harness(
+            &rt,
+            r#"assert(not pcall(function() game:GetService("Players").MaxPlayers = 12 end))"#,
+        );
+    }
+
     /// The command bar (harness) is identity 1: settings and Plugin /
     /// LocalUser members work, RobloxScript / RobloxEngine ones don't, and
     /// what it spawns keeps 1.

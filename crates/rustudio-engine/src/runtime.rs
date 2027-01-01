@@ -9796,7 +9796,13 @@ fn newindex_routed(
         }
     }
     if info.read_only {
-        let core_ok = security::current(lua) >= security::CORE && {
+        // The database has no write for what only some identities may set
+        // (HttpService.HttpEnabled: LocalUserSecurity, set from the command
+        // bar).
+        let privileged = security::current(lua) >= security::CORE
+            || (security::member_write_secured(class, canon)
+                && security::missing_prop_cap(lua, class, canon, true).is_none());
+        let writable = privileged && {
             let db = doc::db();
             db.classes
                 .get(class)
@@ -9806,7 +9812,7 @@ fn newindex_routed(
                         && matches!(p.scriptability, Scriptability::None | Scriptability::Read)
                 })
         };
-        if !core_ok {
+        if !writable {
             return Err(rt_err(format!(
                 "Unable to assign property {key}. Property is read only"
             )));

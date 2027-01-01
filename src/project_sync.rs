@@ -701,6 +701,34 @@ mod tests {
         assert_eq!(tab.file(), "-- pulled\nlocal a = 1\nlocal b = 205");
     }
 
+    /// A data file rustudio can't parse (a comment, a half-typed edit) is not
+    /// replaced with just the property that was edited.
+    #[test]
+    fn an_unreadable_data_file_is_left_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("rustudio-test-keep-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Fx":{"$path":"src"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/a.server.luau"), "print(1)").unwrap();
+        let meta = "{\n  // off while it is being fixed\n  \"properties\": {\"Disabled\": true}\n}\n";
+        std::fs::write(dir.join("src/a.meta.json"), meta).unwrap();
+        let (mut doc, mut st) = open(&dir.join("default.project.json")).unwrap();
+        st.warnings.clear();
+        let script = doc.dom.descendants().find(|i| i.name == "a").unwrap().referent();
+        let tags = Variant::Tags(vec!["x".to_string()].into());
+        doc.set_props("Tags", vec![(script, rbx_dom_weak::ustr("Tags"), tags)], None);
+        st.write_back(&mut doc);
+        crate::project_config::set_active(None);
+        let text = std::fs::read_to_string(dir.join("src/a.meta.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, meta);
+        assert!(st.warnings.iter().any(|w| w.contains("a.meta.json")), "{:?}", st.warnings);
+    }
+
     /// RUSTUDIO_PROJECTS=dir1:dir2…: each opened, re-read from disk and
     /// written back without edits — every file must stay byte-identical
     /// (run on /tmp copies of real projects).

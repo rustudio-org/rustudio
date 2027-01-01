@@ -50,6 +50,9 @@ rustudio --screenshot out.png # draw ~120 frames, save the window, exit
 # while nothing is loading (about 1.2 s instead of 2.9 s):
 rustudio place.rbxl --headless --no-ui --screenshot out.png
 rustudio --self-test out.json # drive the editor with scripted input, exit
+# One step of it (--self-test-list names them): seconds instead of minutes. It
+# runs at the highest graphics quality, the whole self-test at the automatic one.
+rustudio --self-test out.json --self-test-only part-drag
 rustudio place.rbxl --bench out.json [--play] [--seconds 10] # frame times (avg, 1% low, slowest frames)
 rustudio --stats place.rbxl # what's in a place (counts by class)
 rustudio --camera X,Y,Z,YAW,PITCH ... # start the camera somewhere (degrees)

@@ -253,6 +253,9 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        RUSTUDIO_RTT_MS)
   --screenshot FILE    draw ~120 frames, save the window as PNG, exit
   --self-test FILE     drive the editor with scripted input, write results, exit
+                       (FILE is kept up to date; `complete` is true at the end)
+  --self-test-only STEP  with --self-test: only what STEP needs, then stop
+  --self-test-list     the self-test's steps
   --shot-after S       with --screenshot: take it S seconds after start
   --shots T1,T2,…      with --screenshot: a shot (window and viewport) at each time,
                        the Output log and frame times with each (FILE-<t>s.png …)
@@ -858,6 +861,7 @@ pub fn run() -> eframe::Result<()> {
     let mut open: Option<PathBuf> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut selftest: Option<PathBuf> = None;
+    let mut selftest_only: Option<String> = None;
     let mut ui_shots: Option<PathBuf> = None;
     let mut demo = false;
     let mut start_play = false;
@@ -1124,6 +1128,19 @@ pub fn run() -> eframe::Result<()> {
             "--with-addons" => with_addons = true,
             "--no-addons" => no_addons = true,
             "--self-test" => selftest = args.next().map(PathBuf::from),
+            "--self-test-only" => {
+                let step = args.next().unwrap_or_default();
+                let steps = selftest::step_names();
+                if !steps.contains(&step.as_str()) {
+                    eprintln!("--self-test-only: no step {step:?}; the steps are: {}", steps.join(", "));
+                    std::process::exit(2);
+                }
+                selftest_only = Some(step);
+            }
+            "--self-test-list" => {
+                println!("{}", selftest::step_names().join("\n"));
+                std::process::exit(0);
+            }
             "--ui-shots" => ui_shots = args.next().map(PathBuf::from),
             "--stats" => {
                 // Counts of what's in a place (no window).
@@ -1354,6 +1371,10 @@ pub fn run() -> eframe::Result<()> {
             _ => open = Some(PathBuf::from(a)),
         }
     }
+    if selftest_only.is_some() && selftest.is_none() {
+        eprintln!("--self-test-only: only with --self-test FILE, which gets the result");
+        std::process::exit(2);
+    }
     if headless && !no_ui {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
         std::process::exit(2);
@@ -1468,7 +1489,7 @@ pub fn run() -> eframe::Result<()> {
             }),
             profile: profile_capture.map(|out| rustudio_core::profiler::cli::CliCapture::new(out, seconds, start_play, profile_instr)),
         },
-        selftest: selftest.map(selftest::SelfTest::new),
+        selftest: selftest.map(|out| selftest::SelfTest::new(out, selftest_only)),
         ui_shots: ui_shots.map(ui_shots::UiShots::new),
         open_roblox: open_roblox.map(|p| (p, local_copy)),
         team_create,

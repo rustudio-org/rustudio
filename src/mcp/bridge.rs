@@ -21,7 +21,7 @@ use serde_json::{json, Value as J};
 use super::server::PROTOCOL_VERSIONS;
 use super::{sessions, settings};
 
-struct Bridge {
+pub(super) struct Bridge {
     pid: Option<u64>,
     token: String,
 }
@@ -60,6 +60,12 @@ fn post(port: u16, token: &str, body: &J) -> Result<J, String> {
 }
 
 impl Bridge {
+    /// For the window `pid`, else the only one open, with the settings' token.
+    pub(super) fn new(pid: Option<u64>) -> Self {
+        let token = std::env::var("RUSTUDIO_MCP_TOKEN").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| settings::McpSettings::load(settings::path().as_deref()).token);
+        Bridge { pid, token }
+    }
+
     fn window(&self) -> Result<J, String> {
         Self::choose(self.pid, sessions::list())
     }
@@ -77,18 +83,18 @@ impl Bridge {
             1 => Ok(list.into_iter().next().unwrap_or_default()),
             n => {
                 let open: Vec<String> = list.iter().map(|v| format!("{} ({})", v["pid"], v["title"].as_str().unwrap_or("?"))).collect();
-                Err(format!("{n} rustudio windows are open: {}. Pick one with rustudio_use_window first, so this client can't edit another one's place.", open.join(", ")))
+                Err(format!("{n} rustudio windows are open: {}. Pick one with rustudio_use_window first (rustudio ctl: --pid PID), so this client can't edit another one's place.", open.join(", ")))
             }
         }
     }
 
-    fn call(&mut self, name: &str, args: &J) -> J {
+    pub(super) fn call(&mut self, name: &str, args: &J) -> J {
         match name {
             "rustudio_windows" => {
                 let list = sessions::list();
                 let chosen = self.window().ok().and_then(|w| w["pid"].as_u64());
                 text(
-                    serde_json::to_string_pretty(&json!({ "windows": list, "using_pid": chosen, "how": "rustudio_use_window picks one by pid" })).unwrap_or_default(),
+                    serde_json::to_string_pretty(&json!({ "windows": list, "using_pid": chosen, "how": "rustudio_use_window picks one by pid (rustudio ctl: --pid PID)" })).unwrap_or_default(),
                     false,
                 )
             }
@@ -165,8 +171,7 @@ impl Bridge {
 /// Runs the bridge until stdin closes. `argv`: the arguments after `mcp`.
 pub fn run(argv: &[String]) -> i32 {
     let pid = argv.iter().position(|a| a == "--pid").and_then(|i| argv.get(i + 1)).and_then(|p| p.parse().ok());
-    let token = std::env::var("RUSTUDIO_MCP_TOKEN").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| settings::McpSettings::load(settings::path().as_deref()).token);
-    let mut b = Bridge { pid, token };
+    let mut b = Bridge::new(pid);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {

@@ -27,6 +27,8 @@
 mod badges;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ctl;
 mod bee;
 mod exec;
 mod import;

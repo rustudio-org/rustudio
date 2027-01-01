@@ -335,6 +335,7 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --ui-shots DIR       pictures of the ribbon tabs, menus and panels in DIR, exit
 
 tools (no window; each exits when done):
+  ctl TOOL [key=value …]  call an MCP tool of an open window (rustudio ctl help)
   --stats PLACE        counts of what is in a place
   --script PLACE PATTERN  print the scripts whose full name contains PATTERN
   --fetch-assets DIR ID…  download public assets by id into DIR
@@ -602,6 +603,10 @@ pub fn run() -> eframe::Result<()> {
         let argv: Vec<String> = std::env::args().collect();
         if argv.get(1).is_some_and(|a| a == "mcp") {
             std::process::exit(mcp::bridge::run(&argv[2..]));
+        }
+        // `rustudio ctl TOOL …`: one call over the same connection (ctl.rs).
+        if argv.get(1).is_some_and(|a| a == "ctl") {
+            std::process::exit(mcp::ctl::run(&argv[2..]));
         }
     }
     {

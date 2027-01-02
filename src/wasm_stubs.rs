@@ -1030,6 +1030,7 @@ impl Editor {
         from_dialog: bool,
     ) -> Result<(), String> {
         self.check_cloud_submission(vt)?;
+        self.settle_collision_data(true);
         if let Some(live) = self
             .cloud
             .live
@@ -1125,6 +1126,7 @@ impl Editor {
         if self.refuse_during_play("save to Roblox") {
             return;
         }
+        self.settle_collision_data(true);
         let is_save_as = origin.is_none();
         let relink = is_save_as && self.live_team_create_ids().is_none();
         let source_place_name = self
@@ -1206,10 +1208,9 @@ impl Editor {
         match result {
             Ok(SaveOutcome::Saved { version }) => {
                 self.cloud.last_saved = Some((version, job.vt));
-                let moved = current
-                    && job.relink
-                    && self.live_team_create_ids().is_none()
-                    && job.origin.is_some();
+                // (the place saved: aside when Play started since)
+                let relink = job.relink && self.live_team_create_ids().is_none();
+                let moved = self.game.edit_doc().id == job.document && relink && job.origin.is_some();
                 let still_editing = (job.is_save_as && !moved && !job.source_place_name.is_empty())
                     .then_some(job.source_place_name.as_str());
                 self.system(format_cloud_save_message(
@@ -1224,24 +1225,25 @@ impl Editor {
                 } else {
                     self.cloud.toasts.show_saved(&place_name);
                 }
-                if current {
-                    if job.relink && self.live_team_create_ids().is_none() {
+                let doc = self.game.edit_doc_mut();
+                if doc.id == job.document {
+                    if relink {
                         if let Some(origin) = job.origin {
-                            self.game.doc.title.clone_from(&origin.name);
-                            self.game.doc.cloud = Some(origin);
+                            doc.title.clone_from(&origin.name);
+                            doc.set_cloud(origin);
+                            doc.mark_saved_at(job.revision);
                             self.cloud.status = None;
-                            self.game.doc.mark_saved_at(job.revision);
                             self.save_camera_state_now();
                         }
-                    } else if let Some(origin) = self.game.doc.cloud.as_mut().filter(|origin| {
+                    } else if let Some(origin) = doc.cloud.clone().filter(|origin| {
                         (origin.universe_id, origin.place_id) == (job.universe, job.place)
                     }) {
-                        origin.version = version;
-                        self.game.doc.mark_saved_at(job.revision);
+                        doc.set_cloud(rustudio_account::CloudOrigin { version, ..origin });
+                        doc.mark_saved_at(job.revision);
                     }
-                    if job.from_dialog && self.cloud_upload_mode().is_some() {
-                        self.cloud.upload_result = Some(Ok(Some(version)));
-                    }
+                }
+                if current && job.from_dialog && self.cloud_upload_mode().is_some() {
+                    self.cloud.upload_result = Some(Ok(Some(version)));
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
@@ -1339,7 +1341,7 @@ impl Editor {
                     match rustudio_core::doc::Document::from_place_bytes(&bytes, title.clone()) {
                         Ok(mut doc) => {
                             crate::start_page::templates::migrate_lighting(&mut doc);
-                            doc.cloud = Some(origin.clone());
+                            doc.set_cloud(origin.clone());
                             self.cloud.cache.remember_recent(origin.clone());
                             self.set_document(doc);
                             self.info(format!(
@@ -1383,6 +1385,11 @@ impl Editor {
     }
 
     pub(crate) fn mcp_flush_live_edits(&mut self) {
+        // (the session waits while Play runs, its place's edits too)
+        if self.game.play.is_some() {
+            return;
+        }
+        self.settle_collision_data(false);
         let Some(mut live) = self.cloud.live.take() else { return };
         if live.document_id == Some(self.game.doc.id) {
             self.flush_live_marks_web(&mut live);
@@ -5575,6 +5582,13 @@ impl Editor {
         })
     }
 
+    /// Play keeps the live session's place aside: its edits go to the server
+    /// when Play stops.
+    pub(crate) fn mcp_live_aside(&self) -> bool {
+        let live = self.cloud.live.as_ref().and_then(|l| l.document_id);
+        live.is_some() && self.game.play_saved_doc().map(|d| d.id) == live
+    }
+
     pub(crate) fn mcp_live_drafts(&self) -> Vec<Ref> {
         let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
             return Vec::new();
@@ -5904,6 +5918,7 @@ impl Editor {
 
     pub fn stop_play(&mut self) {
         self.with_web_game_host(|game, host| game.stop_play(host));
+        self.scripts.follow_document(&self.game.doc);
         self.sync_play_tools();
         self.flush_pending_asset_retries_for_play();
         self.weld_place = None;

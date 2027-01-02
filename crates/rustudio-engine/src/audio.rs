@@ -109,12 +109,17 @@ fn decoder(bytes: &Arc<Vec<u8>>) -> Result<Dec, String> {
     if bytes.is_empty() {
         return Err("cannot decode sound: the data is empty".into());
     }
-    Decoder::builder()
-        .with_data(Cursor::new(Bytes(bytes.clone())))
-        .with_byte_len(bytes.len() as u64)
-        .with_gapless(true)
-        .build()
-        .map_err(|e| {
+    // (a decoder that panics on a malformed file fails this sound only)
+    rustudio_core::crash::recoverable(|| {
+        Decoder::builder()
+            .with_data(Cursor::new(Bytes(bytes.clone())))
+            .with_byte_len(bytes.len() as u64)
+            .with_gapless(true)
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .unwrap_or_else(|_| Err("the decoder failed on malformed data".to_string()))
+    .map_err(|e| {
             format!(
                 "cannot decode sound ({} bytes, looks like {}): {e}",
                 bytes.len(),
@@ -2652,9 +2657,13 @@ pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
 
 /// Decodes a whole asset (Ogg / MP3 / WAV / FLAC) to planar f32.
 pub fn decode_pcm(bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
-    let mut d = PcmDecode::new(bytes)?;
-    while !d.advance(usize::MAX) {}
-    Ok(d.finish())
+    // (a decoder that panics on a malformed file fails this sound only)
+    rustudio_core::crash::recoverable(|| {
+        let mut d = PcmDecode::new(bytes)?;
+        while !d.advance(usize::MAX) {}
+        Ok(d.finish())
+    })
+    .unwrap_or_else(|_| Err("cannot decode sound: the decoder failed on malformed data".into()))
 }
 
 /// `decode_pcm` a slice at a time: the browser has no thread to do it on.

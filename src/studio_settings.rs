@@ -73,6 +73,7 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Camera Zoom to Mouse Position"),
     ("Studio", "PluginsDir"),
     ("Studio", "ReloadLocalPluginsOnChange"),
+    ("Studio", "Allow Local Plugins To Create Assets"),
     ("Studio", "Theme"),
     ("Studio", "Auto-Recovery Enabled"),
     ("Studio", "Auto-Recovery Interval (Minutes)"),

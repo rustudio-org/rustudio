@@ -793,16 +793,16 @@ impl Chunk<'_> {
         let source = Self::expression_source(source);
         // We don't need to compile source if no compiler options set
         #[cfg(feature = "luau")]
-        let source = self
-            .compiler
-            .as_ref()
-            .map(|c| c.compile(&source))
-            .transpose()?
-            .unwrap_or(source);
+        let (source, mode) = match self.compiler.as_ref() {
+            Some(c) => (c.compile(&source)?, ChunkMode::Binary),
+            None => (source, ChunkMode::Text),
+        };
+        #[cfg(not(feature = "luau"))]
+        let mode = ChunkMode::Text;
 
         let name = Self::convert_name(self.name.clone())?;
         let env = self.env.as_ref().map_err(Error::clone)?.as_ref();
-        self.lua.lock().load_chunk(Some(&name), env, None, &source)
+        self.lua.lock().load_chunk(Some(&name), env, Some(mode), &source)
     }
 
     fn detect_mode(&self) -> ChunkMode {

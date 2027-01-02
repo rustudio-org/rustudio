@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use rbx_dom_weak::types::Ref;
 
 use rustudio_core::doc::{Document, Mark, Marks, Reader};
+use rustudio_core::mech;
 use rustudio_engine::runtime::Runtime;
 
 #[derive(Default)]
@@ -257,7 +258,13 @@ impl Pending {
     /// with `relimbo` after the frame.
     pub fn fire(self, rt: &Runtime) -> Vec<Ref> {
         let mut lent = Vec::new();
-        for (r, old, new, below) in self.trees {
+        // (the handlers run between batches: an edit of a whole place would
+        // queue the arguments of every change at once)
+        let batch_ends = |i: usize| i % mech::EDIT_SIGNAL_BATCH == mech::EDIT_SIGNAL_BATCH - 1;
+        for (i, (r, old, new, below)) in self.trees.into_iter().enumerate() {
+            if batch_ends(i) {
+                rt.dispatch();
+            }
             if new.is_none() {
                 let immediate = {
                     let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) else { continue };
@@ -298,7 +305,10 @@ impl Pending {
             }
             rt.notify_parent(r, old, new, below);
         }
-        for (r, name) in self.props {
+        for (i, (r, name)) in self.props.into_iter().enumerate() {
+            if batch_ends(i) {
+                rt.dispatch();
+            }
             rt.notify_prop(r, &name);
         }
         if self.selection_changed {

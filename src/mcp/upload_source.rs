@@ -4,14 +4,13 @@
 //! address is checked where the connection resolves it, redirects included.
 
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use rustudio_account::cloud::UploadedAsset;
 use rustudio_account::session::Session;
 use rustudio_core::asset_import;
-use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use rustudio_core::public_net::{self, is_public};
 
 use crate::asset_manager::api::{classify_import_bytes, classify_import_file, upload_import_item_ex};
 use crate::asset_manager::ImportItem;
@@ -124,73 +123,14 @@ pub(super) fn upload(
     upload_import_item_ex(session, item, group_id, asset_id, expected_price, resolve_image_id)
 }
 
-/// Whether `ip` is on the public internet: not this device, its network, or
-/// a range IANA keeps for special purposes.
-fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            !(matches!(a, 0 | 10 | 127 | 224..=255)
-                || (a == 100 && b & 0xc0 == 64)
-                || (a == 169 && b == 254)
-                || (a == 172 && b & 0xf0 == 16)
-                || (a == 192 && (b == 168 || (b == 0 && matches!(c, 0 | 2)) || (b == 88 && c == 99)))
-                || (a == 198 && (b & 0xfe == 18 || (b == 51 && c == 100)))
-                || (a == 203 && b == 0 && c == 113))
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            // NAT64, as mobile networks without IPv4 give for a v4 host.
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                return is_public(IpAddr::V4(embedded_v4(v6)));
-            }
-            // Global unicast, less Teredo and the other 2001::/23 protocols,
-            // documentation and 6to4 (both can carry a private v4 address).
-            s[0] & 0xe000 == 0x2000
-                && !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0xdb8))
-                && s[0] != 0x2002
-                && !(s[0] == 0x3fff && s[1] < 0x1000)
-        }
-    }
-}
-
-fn embedded_v4(v6: Ipv6Addr) -> Ipv4Addr {
-    let o = v6.octets();
-    Ipv4Addr::new(o[12], o[13], o[14], o[15])
-}
-
-/// Looks a host up, and refuses it when any address isn't `allowed`. The
-/// connection is made to the addresses checked here, so a second DNS answer
-/// can't swap them.
-#[derive(Debug)]
-struct Checked {
-    dns: DefaultResolver,
-    allowed: fn(IpAddr) -> bool,
-}
-
-impl Resolver for Checked {
-    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let found = self.dns.resolve(uri, config, timeout)?;
-        match found.iter().find(|a| !(self.allowed)(a.ip())) {
-            Some(a) => Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("{} is at {}, a private or local address: rustudio doesn't download from those for an agent", uri.host().unwrap_or("the host"), a.ip()),
-            )
-            .into()),
-            None => Ok(found),
-        }
-    }
-}
-
 fn agent(allowed: fn(IpAddr) -> bool, https_only: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .https_only(https_only)
         .max_redirects(5)
-        // (a proxy would look the host up itself, unchecked)
-        .proxy(None)
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
-        .build();
-    ureq::Agent::with_parts(config, DefaultConnector::default(), Checked { dns: DefaultResolver::default(), allowed })
+        .timeout_global(Some(std::time::Duration::from_secs(60)));
+    public_net::agent(config, allowed, |host, ip| {
+        format!("{host} is at {ip}, a private or local address: rustudio doesn't download from those for an agent")
+    })
 }
 
 fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
@@ -261,20 +201,6 @@ mod tests {
         assert!(item("https://example.com/gem").is_err());
     }
 
-    #[test]
-    fn only_public_addresses_are_public() {
-        for ip in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "192.0.1.1", "2606:4700::1111", "64:ff9b::808:808"] {
-            assert!(is_public(ip.parse().unwrap()), "{ip}");
-        }
-        for ip in [
-            "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.1.1", "198.18.0.1", "224.0.0.1",
-            "255.255.255.255", "::", "::1", "::ffff:127.0.0.1", "::ffff:8.8.8.8", "fe80::1", "fc00::1", "fd12::1", "ff02::1", "2001::1", "2001:db8::1",
-            "2002:7f00:1::", "64:ff9b::7f00:1", "64:ff9b::a00:1",
-        ] {
-            assert!(!is_public(ip.parse().unwrap()), "{ip}");
-        }
-    }
-
     /// Answers one request with `response` on 127.0.0.1; its port.
     fn serve(response: String) -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -307,7 +233,7 @@ mod tests {
 
         // One loopback address stands for a public host, another for a private one.
         fn first(ip: IpAddr) -> bool {
-            ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
         }
         let agent = agent(first, false);
         let port = serve("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\npng".into());

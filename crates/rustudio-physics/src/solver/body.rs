@@ -311,25 +311,43 @@ impl BodySet {
         self.slot_of.get(h.into_raw_parts().0 as usize).copied().unwrap_or(NONE)
     }
 
+    /// Whether the solver has a slot for this body.
+    fn eligible(b: &rp::RigidBody) -> bool {
+        b.is_enabled() && b.is_dynamic_or_kinematic()
+    }
+
+    /// Bodies edited from outside (a pose, a velocity, a force, enabled, a
+    /// type): the next `gather` reads them again. rapier names an edited body
+    /// to one collision pass only, so every pass passes its list on here.
+    pub fn note_edits(&mut self, bodies: &rp::RigidBodySet, edited: &[rp::RigidBodyHandle]) {
+        if !self.initialized {
+            return;
+        }
+        for &h in edited {
+            let slot = self.slot(h);
+            let in_solver = self.handle.get(slot as usize) == Some(&h);
+            if bodies.get(h).is_some_and(Self::eligible) != in_solver {
+                self.initialized = false;
+                return;
+            }
+            if in_solver {
+                self.refresh_slots[slot as usize] = true;
+            }
+        }
+    }
+
     /// Refresh the dense entries without reallocating or revisiting fixed bodies
     /// unless a body is added, removed, enabled, disabled, or changes type.
     pub fn gather(&mut self, bodies: &rp::RigidBodySet, modified: Option<&[rp::RigidBodyHandle]>) {
-        let eligible = |b: &rp::RigidBody| b.is_enabled() && b.is_dynamic_or_kinematic();
-        let membership_changed = !self.initialized || self.body_count != bodies.len()
-            || modified.is_none_or(|handles| handles.iter().any(|&h| {
-                let slot = self.slot(h);
-                let in_solver = self.handle.get(slot as usize) == Some(&h);
-                if in_solver {
-                    self.refresh_slots[slot as usize] = true;
-                }
-                bodies.get(h).is_some_and(eligible) != in_solver
-            }));
-
-        if membership_changed {
+        match modified {
+            Some(edited) => self.note_edits(bodies, edited),
+            None => self.initialized = false,
+        }
+        if !self.initialized || self.body_count != bodies.len() {
             self.clear();
             self.initialized = true;
             self.body_count = bodies.len();
-            for (h, b) in bodies.iter().filter(|(_, b)| eligible(b)) {
+            for (h, b) in bodies.iter().filter(|(_, b)| Self::eligible(b)) {
                 let (idx, gen) = h.into_raw_parts();
                 let idx = idx as usize;
                 if self.slot_of.len() <= idx {

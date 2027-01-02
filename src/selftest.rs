@@ -50,8 +50,73 @@ struct Step {
     detail: String,
 }
 
+/// The opening steps, in order: each goes on from the one before.
+const OPENING: &[&str] = &[
+    "move", "act", "hud", "camera-look", "cursor-grab", "explorer-reveal", "luau", "play", "wheel-zoom",
+    "fly-acceleration", "client-server", "character", "assets",
+];
+
+/// The steps after them, in order, in blocks that set up a place of their
+/// own: the phase a block starts at and its steps.
+const BLOCKS: &[(u8, &[&str])] = &[
+    (0, &["content-folder"]),
+    (2, &["game-api"]),
+    (10, &["gui"]),
+    (20, &["fbx-pack"]),
+    (30, &["lobby-camera"]),
+    (40, &["lighting-day"]),
+    (42, &["lighting-night"]),
+    (44, &["lighting-materials"]),
+    (46, &["lighting-soft"]),
+    (48, &["lighting-setters"]),
+    (60, &["player-module", "game-lock-center"]),
+    (254, &["pause-menu-cursor"]),
+    (244, &["client-velocity"]),
+    (246, &["gui-modal-cursor"]),
+    (242, &["gui-resize-refit"]),
+    (70, &["material-textures"]),
+    (250, &["union-material-density"]),
+    (252, &["mesh-material-density"]),
+    (72, &["mesh-collision"]),
+    (74, &["material-packs"]),
+    (76, &["animation-r15"]),
+    (78, &["animation-r6"]),
+    (80, &["avatar-r15-layered"]),
+    (82, &["avatar-r6"]),
+    (84, &["account-session", "rig-picker", "catalog-assets"]),
+    (90, &["cloud-place"]),
+    (94, &["sound"]),
+    (240, &["gc"]),
+    (97, &["project-roundtrip", "project-sync"]),
+    (100, &["camera-qe-relative", "camera-keys-anywhere", "paste-into-shortcut", "explorer-plus-insert", "run-type-dropdown"]),
+    (105, &["part-drag", "box-select-live", "explorer-plus-name", "play-no-chat-hint", "output-studio-format", "properties-studio-order"]),
+    (111, &["brickcolor-palette", "color-dialog", "property-slider"]),
+    (114, &["bloom-smooth"]),
+    (117, &["panel-popout"]),
+    (116, &["terrain-editor", "terrain-region"]),
+    (4, &["perf"]),
+    (92, &[FIDELITY]),
+];
+
+const FIDELITY: &str = "fidelity-place_a";
+/// Runs as the report is written.
+const MOVEMENT: &str = "movement-r6-traces";
+
+/// Every step's name, in the order they run.
+pub fn step_names() -> Vec<&'static str> {
+    let blocks = BLOCKS.iter().flat_map(|(_, steps)| steps.iter());
+    OPENING.iter().chain(blocks).chain([&MOVEMENT]).copied().collect()
+}
+
+/// The phase `step`'s block starts at; None for an opening step.
+fn block_of(step: &str) -> Option<u8> {
+    BLOCKS.iter().find(|(_, steps)| steps.contains(&step)).map(|(phase, _)| *phase)
+}
+
 pub struct SelfTest {
     out: PathBuf,
+    /// `--self-test-only`: run what this step needs, then stop.
+    only: Option<String>,
     /// Seconds each step took (shown with the results), and the clock.
     step_secs: Vec<f32>,
     clock: Option<(std::time::Instant, f32)>,
@@ -145,7 +210,7 @@ pub fn running() -> bool {
 }
 
 impl SelfTest {
-    pub fn new(out: PathBuf) -> Self {
+    pub fn new(out: PathBuf, only: Option<String>) -> Self {
         RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
         // The asset check fills a throwaway cache, never the real one; the
         // content folder is our own generated files; sounds stay silent.
@@ -158,8 +223,14 @@ impl SelfTest {
             std::env::temp_dir().join("rustudio-selftest-content"),
         );
         std::env::set_var("RUSTUDIO_NO_AUDIO", "1");
+        // A short run ends before the automatic level has settled, and the
+        // low levels draw no bloom and coarser textures.
+        if only.is_some() && std::env::var_os("RUSTUDIO_AUTO_QUALITY_LEVEL").is_none() {
+            std::env::set_var("RUSTUDIO_AUTO_QUALITY_LEVEL", "21");
+        }
         SelfTest {
             out,
+            only,
             step_secs: Vec::new(),
             clock: None,
             frame: 0,
@@ -292,9 +363,23 @@ impl SelfTest {
         }
         let (t0, last) = *self.clock.get_or_insert((std::time::Instant::now(), 0.0));
         let now = t0.elapsed().as_secs_f32();
-        while self.step_secs.len() < self.steps.len() {
-            self.step_secs.push(now - last);
-            self.clock = Some((t0, now));
+        if self.step_secs.len() < self.steps.len() {
+            while self.step_secs.len() < self.steps.len() {
+                self.step_secs.push(now - last);
+                self.clock = Some((t0, now));
+            }
+            // A run that is cut short leaves the steps it got to. (A frame can
+            // still come after the last step.)
+            let _ = self.write_results(self.finished);
+        }
+        if let Some(only) = self.only.as_deref() {
+            if only == MOVEMENT || self.steps.iter().any(|s| s.step == only) {
+                return self.finish();
+            }
+            // (A few frames in, once the window is laid out.)
+            if let (10, Some(phase)) = (self.frame, block_of(only)) {
+                self.enter_block(ed, phase);
+            }
         }
         // RUSTUDIO_SELFTEST_FROM=<phase>: start at a later step (development).
         if self.frame == 1 {
@@ -308,7 +393,7 @@ impl SelfTest {
         }
         // The Place A playthrough runs in its own process alongside every other
         // step (the self-test has 90 s in all).
-        if !self.fid_started {
+        if !self.fid_started && self.only.as_deref().is_none_or(|o| o == FIDELITY) {
             self.fid_started = true;
             self.fid_spawn();
         }
@@ -708,17 +793,22 @@ impl SelfTest {
         false
     }
 
-    /// Writes the results file; returns true (the run is over).
-    fn finish(&mut self) -> bool {
-        if self.finished {
-            return true;
-        }
-        self.finished = true;
-        let movement_dir = self.out.with_extension("movement-r6");
-        let movement = movement_r6::run(&movement_dir);
-        self.steps.push(Step { step: "movement-r6-traces", passed: movement.is_ok(), detail: format!("{}; {}", movement_dir.display(), movement.unwrap_or_else(|e|e)) });
+    /// Jumps to a block's first phase, with the editor as the steps before
+    /// leave it.
+    fn enter_block(&mut self, ed: &mut Editor, phase: u8) {
+        write_content();
+        ed.game.snap_move = true;
+        ed.game.snap_rotate = true;
+        // Play opens on the client's view from the GUI step on.
+        ed.game.play_shows_client = !matches!(phase, 0 | 2);
+        self.frame = 813;
+        self.r4.phase = phase;
+    }
+
+    fn write_results(&self, complete: bool) -> std::io::Result<()> {
         let body = json!({
             "version": 1,
+            "complete": complete,
             "steps": self.steps.iter().map(|s| json!({"step": s.step, "passed": s.passed, "detail": s.detail})).collect::<Vec<_>>(),
         });
         if let Some(dir) = self.out.parent() {
@@ -726,10 +816,27 @@ impl SelfTest {
                 let _ = std::fs::create_dir_all(dir);
             }
         }
-        match std::fs::write(
-            &self.out,
-            serde_json::to_string_pretty(&body).unwrap_or_default(),
-        ) {
+        std::fs::write(&self.out, serde_json::to_string_pretty(&body).unwrap_or_default())
+    }
+
+    /// Writes the results file; returns true (the run is over).
+    fn finish(&mut self) -> bool {
+        if self.finished {
+            return true;
+        }
+        self.finished = true;
+        if self.only.as_deref().is_none_or(|o| o == MOVEMENT) {
+            let movement_dir = self.out.with_extension("movement-r6");
+            let movement = movement_r6::run(&movement_dir);
+            self.steps.push(Step { step: MOVEMENT, passed: movement.is_ok(), detail: format!("{}; {}", movement_dir.display(), movement.unwrap_or_else(|e|e)) });
+        }
+        if self.only.is_none() {
+            let names = step_names();
+            for s in self.steps.iter().filter(|s| !names.contains(&s.step)) {
+                eprintln!("self-test: {} isn't in BLOCKS, so --self-test-only can't run it", s.step);
+            }
+        }
+        match self.write_results(true) {
             Ok(()) => println!("self-test results written to {}", self.out.display()),
             Err(e) => eprintln!("could not write {}: {e}", self.out.display()),
         }
@@ -1957,16 +2064,7 @@ impl SelfTest {
         match self.r4.phase {
             // Content folder: rbxasset:// meshes and textures from our own files.
             0 => {
-                let dir = rustudio_core::assets::content_dir();
-                let _ = std::fs::create_dir_all(dir.join("fonts"));
-                let _ = std::fs::create_dir_all(dir.join("textures"));
-                let _ = std::fs::create_dir_all(dir.join("sounds"));
-                let _ = std::fs::write(dir.join("fonts/selftest.mesh"), tetra_mesh_v1());
-                let img = image::RgbaImage::from_fn(8, 8, |x, y| {
-                    image::Rgba([(x * 32) as u8, (y * 32) as u8, 160, 255])
-                });
-                let _ = img.save(dir.join("textures/selftest.png"));
-                let _ = std::fs::write(dir.join("sounds/selftest.wav"), wav(0.2));
+                write_content();
                 ed.set_document(Document::new_place());
                 let ws = ed.game.doc.workspace().expect("workspace");
                 ed.game.doc.insert(
@@ -2279,6 +2377,20 @@ impl SelfTest {
 }
 
 // ------------------------------------------------------------------ round 6
+
+/// The content folder's files: a mesh, a texture and a sound of our own.
+fn write_content() {
+    let dir = rustudio_core::assets::content_dir();
+    let _ = std::fs::create_dir_all(dir.join("fonts"));
+    let _ = std::fs::create_dir_all(dir.join("textures"));
+    let _ = std::fs::create_dir_all(dir.join("sounds"));
+    let _ = std::fs::write(dir.join("fonts/selftest.mesh"), tetra_mesh_v1());
+    let img = image::RgbaImage::from_fn(8, 8, |x, y| {
+        image::Rgba([(x * 32) as u8, (y * 32) as u8, 160, 255])
+    });
+    let _ = img.save(dir.join("textures/selftest.png"));
+    let _ = std::fs::write(dir.join("sounds/selftest.wav"), wav(0.2));
+}
 
 #[derive(Default)]
 struct R6Test {
@@ -2723,5 +2835,20 @@ end"#
             _ => {}
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_step_and_each_block_is_listed_once() {
+        let names = step_names();
+        let phases: std::collections::HashSet<u8> = BLOCKS.iter().map(|(p, _)| *p).collect();
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len());
+        assert_eq!(phases.len(), BLOCKS.len());
+        assert_eq!(block_of("move"), None);
+        assert_eq!(block_of("project-sync"), block_of("project-roundtrip"));
     }
 }

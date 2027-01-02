@@ -531,7 +531,7 @@ impl Store {
                             WEB_RUNNING.with(|r| *r.borrow_mut() = false);
                             return;
                         };
-                        let built = build_web_async(pack, color).await;
+                        let built = build_web_pack(pack, color).await;
                         let s = store();
                         let keep = s.wanted.lock().expect("material wants").remove(&pack) | keep;
                         let again = s.rebuilding.lock().expect("material rebuilds").remove(&pack);
@@ -540,7 +540,11 @@ impl Store {
                             (Ok(m), Some(State::Ready(old))) if again => {
                                 *old.pixels.lock().expect("pack pixels") = m.pixels();
                             }
-                            (Err(_), Some(State::Ready(_))) if again => {}
+                            // A pack that stays ready is asked for again right away.
+                            // Terrain packs fail here, so a refusal from Roblox
+                            // doesn't repeat forever.
+                            (Err(_), Some(State::Ready(_)))
+                                if again && pack & rustudio_core::texture_pack::ACR_BIT == 0 => {}
                             (Ok(m), _) => {
                                 if !keep {
                                     m.release_pixels();
@@ -589,6 +593,20 @@ async fn ensure_web_rbx_asset(id: u64) -> Result<Arc<Vec<u8>>, String> {
     let bytes = Arc::new(rustudio_core::studio_vfs::fetch_url_bytes(&url).await?);
     rustudio_core::studio_vfs::insert_rbx_asset(id, bytes.clone());
     Ok(bytes)
+}
+
+/// Builds a pack in the browser. The page only bundles the packs that parts use,
+/// so terrain's other packs come from Roblox, as the KTX2 files the desktop uses.
+#[cfg(target_arch = "wasm32")]
+async fn build_web_pack(pack_id: u64, color: u32) -> Result<Maps, String> {
+    let bundled = build_web_async(pack_id, color).await;
+    if bundled.is_ok() || pack_id & rustudio_core::texture_pack::ACR_BIT == 0 {
+        return bundled;
+    }
+    let base = pack_id & !TERRAIN_BIT & !rustudio_core::texture_pack::ACR_BIT;
+    let (found, mut pixels) = acr_pixels(base, &acr_levels_web(base).await?);
+    terrain_view(&mut pixels);
+    Ok(Maps::new(pack_id, found, color, pixels))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -977,6 +995,17 @@ fn is_surface_appearance_pack(pack: u64) -> bool {
     pack >> 60 == 1
 }
 
+/// Terrain needs both the tint mask and the height. Keep metalness in surface
+/// alpha and move the tint into the emission texture.
+fn terrain_view(terrain: &mut Pixels) {
+    for ((pixel, height), aux) in terrain.albedo.chunks_exact_mut(4)
+        .zip(&terrain.height).zip(terrain.emission_tint.chunks_exact_mut(2))
+    {
+        aux[1] = pixel[3];
+        pixel[3] = *height;
+    }
+}
+
 fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String> {
     if pack_id == PLASTIC_LOCAL_DETAIL_PACK {
         let bytes = rustudio_core::assets::read_studio_file("PlatformContent/pc/textures/plastic/normaldetail.dds")
@@ -1014,14 +1043,7 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
     }
     if pack_id & TERRAIN_BIT != 0 {
         let (found, mut terrain) = build_pixels(pack_id & !TERRAIN_BIT, color)?;
-        // Terrain needs both the tint mask and the height. Keep metalness
-        // in surface alpha and move the tint into the emission texture.
-        for ((pixel, height), aux) in terrain.albedo.chunks_exact_mut(4)
-            .zip(&terrain.height).zip(terrain.emission_tint.chunks_exact_mut(2))
-        {
-            aux[1] = pixel[3];
-            pixel[3] = *height;
-        }
+        terrain_view(&mut terrain);
         return Ok((found, terrain));
     }
     if pack_id & rustudio_core::texture_pack::ACR_BIT != 0 {
@@ -1445,6 +1467,15 @@ fn acr_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var("RUSTUDIO_TERRAIN_ACR").is_ok_and(|v| v == "0"))
 }
 
+/// One entry of an assetdelivery batch, for one KTX2 representation of a pack.
+fn acr_request(pack: u64, rep: usize, request: usize) -> String {
+    let list = ACR_REPS[rep].0;
+    format!(
+        "{{\"assetId\":{pack},\"contentRepresentationPriorityList\":\"{list}\",\
+         \"doNotFallbackToBaselineRepresentation\":\"true\",\"assetType\":\"TexturePack\",\"requestId\":\"{request}\"}}"
+    )
+}
+
 fn acr_cache_path(pack: u64, fidelity: &str) -> std::path::PathBuf {
     rustudio_core::assets::cache_dir().join("assets")
         .join(format!("{pack}_acr_ktx2-7rdo-{fidelity}.ktx2"))
@@ -1459,17 +1490,13 @@ fn acr_bytes(pack: u64, _rep: usize) -> Result<Vec<u8>, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
-    let (list, fid) = ACR_REPS[rep];
-    let path = acr_cache_path(pack, fid);
+    let path = acr_cache_path(pack, ACR_REPS[rep].1);
     if let Ok(b) = std::fs::read(&path) {
         return Ok(b);
     }
     use std::io::Read;
     let agent = rustudio_account::api::agent();
-    let body = format!(
-        "[{{\"assetId\":{pack},\"contentRepresentationPriorityList\":\"{list}\",\
-         \"doNotFallbackToBaselineRepresentation\":\"true\",\"assetType\":\"TexturePack\",\"requestId\":\"0\"}}]"
-    );
+    let body = format!("[{}]", acr_request(pack, rep, 0));
     let location = |text: &str| -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(text).ok()?;
         v.pointer("/0/location")?.as_str().map(str::to_string)
@@ -1530,6 +1557,41 @@ fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
     }
     let _ = std::fs::write(&path, &bytes);
     Ok(bytes)
+}
+
+/// The download address of file `request` in an assetdelivery batch's reply.
+#[cfg(any(target_arch = "wasm32", test))]
+fn acr_location(reply: &serde_json::Value, request: usize) -> Option<&str> {
+    let id = request.to_string();
+    reply.as_array()?.iter().find(|e| e["requestId"] == id.as_str())?["location"].as_str()
+}
+
+/// A pack's three KTX2 representations in the browser. They come from its asset
+/// cache, or from assetdelivery without signing in.
+#[cfg(target_arch = "wasm32")]
+async fn acr_levels_web(pack: u64) -> Result<Vec<Vec<(u32, Vec<u8>)>>, String> {
+    use rustudio_core::studio_vfs::{asset_cache_get, asset_cache_put, fetch_roblox_bytes};
+    let err = |e: String| format!("pack {pack} ktx2: {e}");
+    let mut reply = serde_json::Value::Null;
+    let mut reps = Vec::new();
+    for (rep, (_, fid)) in ACR_REPS.iter().enumerate() {
+        let key = format!("asset/{pack}_acr_ktx2-7rdo-{fid}");
+        if let Some(levels) = asset_cache_get(&key).await.and_then(|b| ktx2_levels(&b).ok()) {
+            reps.push(levels);
+            continue;
+        }
+        if reply.is_null() {
+            let body = format!("[{}]", [0, 1, 2].map(|rep| acr_request(pack, rep, rep)).join(","));
+            let text = fetch_roblox_bytes("POST", "https://assetdelivery.roblox.com/v1/assets/batch", Some(body.as_bytes())).await.map_err(err)?;
+            reply = serde_json::from_slice(&text).map_err(|e| err(e.to_string()))?;
+        }
+        let location = acr_location(&reply, rep)
+            .ok_or_else(|| err(format!("no location ({})", reply.to_string().chars().take(120).collect::<String>())))?;
+        let bytes = fetch_roblox_bytes("GET", location, None).await.map_err(err)?;
+        reps.push(ktx2_levels(&bytes).map_err(err)?);
+        asset_cache_put(&key, &bytes).await;
+    }
+    Ok(reps)
 }
 
 const KTX2_MAGIC: &[u8] = b"\xabKTX 20\xbb\r\n\x1a\n";
@@ -1593,7 +1655,11 @@ pub fn ktx2_levels_2d(d: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
 
 /// A KTX2 file's mip levels as RGBA8 (square 2D BC1 / BC3, zstd or none).
 pub fn ktx2_levels(d: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
-    Ok(ktx2_levels_2d(d)?.into_iter().map(|(w, _, px)| (w, px)).collect())
+    let levels = ktx2_levels_2d(d)?;
+    if levels.iter().any(|(w, h, _)| w != h || !w.is_power_of_two()) {
+        return Err("the KTX2 isn't square with a power of two side".into());
+    }
+    Ok(levels.into_iter().map(|(w, _, px)| (w, px)).collect())
 }
 
 fn rgb565(c: u16) -> [u32; 3] {
@@ -1697,12 +1763,16 @@ fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
     cur
 }
 
-/// A terrain pack's maps from its KTX2 representations, laid out like
-/// `build`'s (albedo sRGB RGB, surface normal X / Y / roughness / metalness,
-/// linear height and emission/tint), one mip chain level per KTX2 level.
 fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
     let reps = (0..3).map(|i| acr_bytes(pack, i).and_then(|b| ktx2_levels(&b)))
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(acr_pixels(pack, &reps))
+}
+
+/// A terrain pack's maps from its KTX2 representations, laid out like
+/// `build`'s (albedo sRGB RGB, surface normal X / Y / roughness / metalness,
+/// linear height and emission/tint), one mip chain level per KTX2 level.
+fn acr_pixels(pack: u64, reps: &[Vec<(u32, Vec<u8>)>]) -> ([bool; 5], Pixels) {
     let (mut albedo, mut surface, mut height, mut emission_tint) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Pre-2022 packs come as YCoCg, 2022 packs as RGB + tint mask.
     let ycocg = rustudio_core::terrain_mat::pre2022_pack(pack);
@@ -1722,7 +1792,7 @@ fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
         }
     }
     let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, size_y: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, emissive: None, _held: Held::new() }))
+    ([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, size_y: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, emissive: None, _held: Held::new() })
 }
 
 fn resized_2d(img: rustudio_core::texture::Rgba, w: u32, h: u32) -> rustudio_core::texture::Rgba {
@@ -1948,6 +2018,30 @@ mod ktx2_tests {
     }
 
     #[test]
+    fn acr_requests_batch_a_packs_representations() {
+        let body = format!("[{}]", [0, 1, 2].map(|rep| acr_request(123, rep, rep)).join(","));
+        let batch: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for (rep, (list, _)) in ACR_REPS.iter().enumerate() {
+            assert_eq!(batch[rep]["assetId"], 123);
+            assert_eq!(batch[rep]["assetType"], "TexturePack");
+            assert_eq!(batch[rep]["contentRepresentationPriorityList"], *list);
+            assert_eq!(batch[rep]["doNotFallbackToBaselineRepresentation"], "true");
+            assert_eq!(batch[rep]["requestId"], rep.to_string());
+        }
+    }
+
+    #[test]
+    fn acr_locations_go_by_request_id() {
+        let reply = serde_json::json!([
+            { "requestId": "2", "location": "c" },
+            { "requestId": "0", "location": "a" },
+            { "requestId": "1", "errors": [{ "code": 401 }] },
+        ]);
+        assert_eq!([0, 1, 2, 3].map(|request| acr_location(&reply, request)), [Some("a"), None, Some("c"), None]);
+        assert_eq!(acr_location(&serde_json::json!({ "errors": [] }), 0), None);
+    }
+
+    #[test]
     fn acr_levels_fill_the_layer_chain() {
         let levels = vec![(2u32, vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160]), (1, vec![1, 2, 3, 4])];
         // Bigger than the chain: nearest repeat of the top level.
@@ -1982,6 +2076,8 @@ mod ktx2_tests {
         assert_eq!(levels[0].2.len(), 8 * 4 * 4);
         assert_eq!(&levels[0].2[0..4], &[255, 255, 255, 255]);
         assert_eq!(&levels[0].2[4 * 4..5 * 4], &[0, 0, 0, 255]);
+        // Terrain only takes square ones.
+        assert!(ktx2_levels(&d).is_err());
     }
 
     #[test]

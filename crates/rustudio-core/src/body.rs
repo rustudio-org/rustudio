@@ -50,6 +50,19 @@ pub fn humanoid_can_collide(name: &str) -> Option<bool> {
     }
 }
 
+/// The CanCollide a Humanoid gives the character part of this name as it enters
+/// `state`: its arms and legs collide while it swims, falls down, ragdolls or
+/// leaves its body to physics, and in no other state (as observed in Studio
+/// 0.751, R15 and R6, on the owner and on the server). None for the parts it
+/// leaves alone. Studio also turns the torso off for Jumping's one step; here it
+/// is left as it is.
+pub fn humanoid_state_can_collide(name: &str, state: State) -> Option<bool> {
+    match humanoid_can_collide(name)? {
+        true => (state != State::Jumping).then_some(true),
+        false => Some(state.limbs_collide()),
+    }
+}
+
 /// Joint classes that can hold two parts rigidly together (one assembly).
 /// Note: `AnimationConstraint` is only rigid when `IsKinematic == true`;
 /// prefer [`is_rigid_joint_inst`] when a [`Document`] is available.
@@ -260,6 +273,12 @@ pub enum State {
 }
 
 impl State {
+    /// Whether a Humanoid's arms and legs collide in this state
+    /// (`humanoid_state_can_collide`).
+    pub fn limbs_collide(self) -> bool {
+        matches!(self, State::Swimming | State::FallingDown | State::Ragdoll | State::Physics)
+    }
+
     /// From an Enum.HumanoidStateType name (the states this simulation has).
     pub fn from_name(n: &str) -> Option<State> {
         Some(match n {
@@ -295,6 +314,36 @@ impl State {
             State::PlatformStanding => "PlatformStanding",
             State::Ragdoll => "Ragdoll",
             State::Physics => "Physics",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As observed in Studio 0.751 after `ChangeState` on an R15 player and an
+    /// R6 body the server simulates, read in the step that entered the state.
+    #[test]
+    fn arms_and_legs_collide_while_the_body_is_left_to_physics() {
+        for (state, collide) in [
+            (State::Physics, true),
+            (State::Ragdoll, true),
+            (State::FallingDown, true),
+            (State::Swimming, true),
+            (State::PlatformStanding, false),
+            (State::GettingUp, false),
+            (State::Freefall, false),
+            (State::Jumping, false),
+            (State::Climbing, false),
+            (State::Running, false),
+        ] {
+            for limb in ["LeftFoot", "RightUpperArm", "Left Leg", "Right Arm"] {
+                assert_eq!(humanoid_state_can_collide(limb, state), Some(collide), "{limb} in {state:?}");
+            }
+            for kept in ["Head", "HumanoidRootPart", "Handle"] {
+                assert_eq!(humanoid_state_can_collide(kept, state), None, "{kept} in {state:?}");
+            }
         }
     }
 }

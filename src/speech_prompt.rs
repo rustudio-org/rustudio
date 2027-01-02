@@ -71,15 +71,6 @@ fn shown_name(name: &str) -> String {
 mod tests {
     use super::*;
     use rustudio_core::speech::{Access, Place};
-    use std::sync::{Mutex, MutexGuard};
-
-    /// The question is the process's: one test at a time.
-    fn alone() -> MutexGuard<'static, ()> {
-        static ALONE: Mutex<()> = Mutex::new(());
-        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        speech::allow_run();
-        alone
-    }
 
     /// One frame at `time`, with Escape pressed.
     fn escape(ctx: &egui::Context, time: f64) {
@@ -91,10 +82,11 @@ mod tests {
 
     #[test]
     fn a_keypress_of_the_game_does_not_answer_and_closing_is_a_no() {
-        let _alone = alone();
-        speech::allow_run();
+        speech::isolate_test();
         speech::set_place(Place { key: None, name: "Castle".into() });
         speech::ask();
+        // (what a test that stops a playtest does meanwhile)
+        std::thread::spawn(speech::end_session).join().unwrap();
         let ctx = egui::Context::default();
         escape(&ctx, 1.0);
         escape(&ctx, 1.2);
@@ -118,10 +110,12 @@ mod tests {
         use crate::studio_ui::RunType;
         use rustudio_core::rustudio_settings::Permission;
         use rustudio_engine::{microphone, runtime::RunMode};
-        let _alone = alone();
+        speech::isolate_test();
         let ctx = egui::Context::default();
         let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
         let ed = &mut app.ed;
+        // (Play runs on this thread, which has the state)
+        ed.game.fixed_dt = Some(1.0 / 60.0);
         let blocked = || {
             let speech = speech::text_to_speech().is_err() && matches!(speech::speech_to_text(), Access::No(_));
             assert_eq!(speech, microphone::permission() == Permission::Denied, "one rule for both");
@@ -150,8 +144,7 @@ mod tests {
 
     #[test]
     fn waits_while_the_microphone_question_is_open() {
-        let _alone = alone();
-        speech::allow_run();
+        speech::isolate_test();
         speech::set_place(Place { key: None, name: "Stage".into() });
         speech::ask();
         let ctx = egui::Context::default();

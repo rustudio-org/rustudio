@@ -793,6 +793,25 @@ impl Context {
         self.read(|ctx| ctx.font_texture_update)
     }
 
+    /// rustudio: takes the font atlas's changes so far this pass, for a
+    /// caller that draws with the atlas before the pass ends and uploads them
+    /// itself at once. The end of the pass then sends only later changes.
+    /// None when nothing changed, or when an earlier pass of this frame still
+    /// waits to be uploaded (the changes must reach the texture in order).
+    pub fn take_font_image_delta(&self) -> Option<epaint::ImageDelta> {
+        self.write(|ctx| {
+            if ctx.viewports.values().any(|v| v.output.num_completed_passes > 0) {
+                return None;
+            }
+            let delta = ctx.take_font_image_delta()?;
+            // (later partial changes are checked against the size this gives
+            // the texture; and the empty image it was allocated with, on the
+            // first frame, must not follow)
+            ctx.tex_manager.0.write().set_uploaded(TextureId::default(), &delta);
+            Some(delta)
+        })
+    }
+
     /// Do read-only (shared access) transaction on Context
     fn read<R>(&self, reader: impl FnOnce(&ContextImpl) -> R) -> R {
         reader(&self.0.read())
@@ -2830,7 +2849,24 @@ impl Context {
 }
 
 impl ContextImpl {
+    /// rustudio: the font atlas's changes since the last upload, noted as
+    /// uploaded (`Context::font_texture_update`).
+    fn take_font_image_delta(&mut self) -> Option<epaint::ImageDelta> {
+        let delta = self.fonts.as_mut()?.font_image_delta()?;
+        let dirty = delta.pos.map(|[x, y]| {
+            let [w, h] = delta.image.size();
+            [x as u32, y as u32, (x + w) as u32, (y + h) as u32]
+        });
+        self.font_texture_update = (self.font_texture_update.0.wrapping_add(1), dirty);
+        Some(delta)
+    }
+
     fn end_pass(&mut self) -> FullOutput {
+        if let Some(font_image_delta) = self.take_font_image_delta() {
+            // A partial font atlas update, e.g. a new glyph has been entered.
+            self.tex_manager.0.write().set(TextureId::default(), font_image_delta);
+        }
+
         let ended_viewport_id = self.viewport_id();
         let viewport = self.viewports.entry(ended_viewport_id).or_default();
         let pixels_per_point = viewport.input.pixels_per_point;
@@ -2841,20 +2877,7 @@ impl ContextImpl {
 
         self.memory.end_pass(&viewport.this_pass.used_ids);
 
-        let mut font_atlas_needs_recreate = false;
-        if let Some(fonts) = self.fonts.as_mut() {
-            let tex_mngr = &mut self.tex_manager.0.write();
-            if let Some(font_image_delta) = fonts.font_image_delta() {
-                // A partial font atlas update, e.g. a new glyph has been entered.
-                let dirty = font_image_delta.pos.map(|[x, y]| {
-                    let [w, h] = font_image_delta.image.size();
-                    [x as u32, y as u32, (x + w) as u32, (y + h) as u32]
-                });
-                tex_mngr.set(TextureId::default(), font_image_delta);
-                self.font_texture_update = (self.font_texture_update.0.wrapping_add(1), dirty);
-            }
-            font_atlas_needs_recreate = fonts.atlas_needs_recreate();
-        }
+        let font_atlas_needs_recreate = self.fonts.as_mut().is_some_and(|fonts| fonts.atlas_needs_recreate());
 
         // Inform the backend of all textures that have been updated (including font atlas).
         let textures_delta = self.tex_manager.0.write().take_delta();

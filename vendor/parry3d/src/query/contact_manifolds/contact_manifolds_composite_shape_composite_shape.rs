@@ -97,13 +97,25 @@ pub fn contact_manifolds_composite_shape_composite_shape<'a, ManifoldData, Conta
     // Traverse bvh1 first.
     let ls_aabb2_1 = ls_aabb2.transform_by(&pos12).loosened(prediction);
     let mut old_manifolds = core::mem::take(manifolds);
+    manifolds.reserve(old_manifolds.len());
     let deformable = composite1.is_deformable() || composite2.is_deformable();
 
+    // The leaves' boxes, kept by the trees, tell most far parts apart before the parts' own.
+    let ls_near_aabb2 = ls_aabb2.loosened(prediction);
     let mut leaf_fn1 = |leaf1: u32| {
+        let leaf_aabb1 = bvh1.leaf_node(leaf1).map(|l| l.aabb());
+        if leaf_aabb1.is_some_and(|b| !b.transform_by(&pos21).intersects(&ls_near_aabb2)) {
+            return;
+        }
+        let ls_leaf_aabb1 = leaf_aabb1.map(|b| b.loosened(prediction));
         composite1.map_part_at(leaf1, &mut |part_pos1, part_shape1, normal_constraints1| {
             let pos211 = part_pos1.prepend_to(&pos21); // == pos21 * part_pos1
             let ls_part_aabb1_2 = part_shape1.compute_aabb(&pos211).loosened(prediction);
             let mut leaf_fn2 = |leaf2: u32| {
+                let leaf_aabb2 = bvh2.leaf_node(leaf2).map(|l| l.aabb());
+                if leaf_aabb2.zip(ls_leaf_aabb1).is_some_and(|(b2, b1)| !b2.transform_by(&pos12).intersects(&b1)) {
+                    return;
+                }
                 composite2.map_part_at(
                     leaf2,
                     &mut |part_pos2, part_shape2, normal_constraints2| {

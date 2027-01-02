@@ -42,6 +42,8 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::http::{Caller, PRIVATE_ADDRESS};
+
 /// Bound on name resolution + TCP connect (per address) and on the
 /// WebSocket handshake. A script's Close, its plugin's unload or its VM
 /// going away interrupts everything else at once (SSE / RawStream: the
@@ -94,6 +96,8 @@ pub struct Request {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// (a game script's request reaches public addresses only, as RequestAsync)
+    pub caller: Caller,
 }
 
 /// Stops a worker that is waiting on the network. The SSE / RawStream
@@ -327,7 +331,7 @@ fn header_text<'a>(h: impl Iterator<Item = (&'a str, String)>) -> String {
 
 /// The TCP connection for a ws(s) request, address by address (each
 /// bounded by CONNECT_TIMEOUT; a cancel is noticed between them).
-fn ws_connect(uri: &tungstenite::http::Uri, cancel: &Cancel) -> Result<TcpStream, (i64, String)> {
+fn ws_connect(uri: &tungstenite::http::Uri, caller: Caller, cancel: &Cancel) -> Result<TcpStream, (i64, String)> {
     use std::net::ToSocketAddrs;
     let host = uri.host().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
     let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
@@ -338,6 +342,9 @@ fn ws_connect(uri: &tungstenite::http::Uri, cancel: &Cancel) -> Result<TcpStream
         Ok(a) => a.collect(),
         Err(_) => return Err((0, "HttpError: DnsResolve".into())),
     };
+    if caller == Caller::Game && addrs.iter().any(|a| !rustudio_core::public_net::is_public(a.ip())) {
+        return Err((0, PRIVATE_ADDRESS.into()));
+    }
     for a in &addrs {
         if cancel.fired() {
             break;
@@ -397,7 +404,7 @@ pub(super) fn ws_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) 
             r.headers_mut().insert(n, v);
         }
     }
-    let sock = match ws_connect(r.uri(), cancel) {
+    let sock = match ws_connect(r.uri(), req.caller, cancel) {
         Ok(s) => s,
         Err((code, msg)) => {
             if !cancel.fired() {
@@ -577,13 +584,10 @@ fn ws_error(e: &tungstenite::Error) -> (i64, String) {
 // ------------------------------------------------------------------ SSE / RawStream
 
 pub(super) fn stream_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_resolve(Some(CONNECT_TIMEOUT))
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .http_status_as_error(false)
-        .user_agent("RobloxStudio/WinInet RobloxApp/0.746.0.7461269 (GlobalDist; RobloxDirectDownload)")
-        .build()
-        .into();
+        .timeout_connect(Some(CONNECT_TIMEOUT));
+    let agent = super::super::http::agent(config, req.caller);
     // From here a cancel shuts the agent down: the request, the wait for
     // the response and a body read in progress all return at once.
     if !cancel.set_agent(&agent) {
@@ -791,7 +795,7 @@ mod tests {
                 }
             }
         });
-        let id = start(Request { kind: Kind::WebSocket, method: "GET".into(), url: format!("ws://127.0.0.1:{port}/x"), headers: vec![], body: None });
+        let id = start(Request { kind: Kind::WebSocket, method: "GET".into(), url: format!("ws://127.0.0.1:{port}/x"), headers: vec![], body: None, caller: Caller::Studio });
         let ev = wait(id, |e| e.len() >= 2);
         assert!(matches!(&ev[0], Event::Opened(101, h) if h.to_ascii_lowercase().contains("upgrade: websocket")), "{ev:?}");
         assert_eq!(ev[1], Event::Message(vec![0, 1, 255]));
@@ -806,9 +810,23 @@ mod tests {
         let dead = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = dead.local_addr().unwrap().port();
         drop(dead);
-        let id = start(Request { kind: Kind::WebSocket, method: "GET".into(), url: format!("ws://127.0.0.1:{port}/"), headers: vec![], body: None });
+        let id = start(Request { kind: Kind::WebSocket, method: "GET".into(), url: format!("ws://127.0.0.1:{port}/"), headers: vec![], body: None, caller: Caller::Studio });
         let ev = wait(id, |e| !e.is_empty());
         assert_eq!(ev, vec![Event::Error(0, "HttpError: ConnectFail".into())]);
+    }
+
+    /// A game script's stream reaches this computer no more than its
+    /// RequestAsync does.
+    #[test]
+    fn game_scripts_stream_from_public_addresses_only() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        for (kind, scheme) in [(Kind::WebSocket, "ws"), (Kind::Raw, "http"), (Kind::Sse, "http")] {
+            let id = start(Request { caller: Caller::Game, ..req(kind, format!("{scheme}://localhost:{port}/")) });
+            assert_eq!(wait(id, |e| !e.is_empty()), vec![Event::Error(0, PRIVATE_ADDRESS.into())], "{kind:?}");
+        }
+        assert!(l.accept().is_err(), "nobody connected");
     }
 
     #[test]
@@ -827,7 +845,7 @@ mod tests {
             }
             s.write_all(b"0\r\n\r\n").unwrap();
         });
-        let id = start(Request { kind: Kind::Raw, method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: None });
+        let id = start(Request { kind: Kind::Raw, method: "GET".into(), url: format!("http://127.0.0.1:{port}/"), headers: vec![], body: None, caller: Caller::Studio });
         let ev = wait(id, |e| e.last() == Some(&Event::Closed));
         assert!(matches!(&ev[0], Event::Opened(200, _)), "{ev:?}");
         let data: Vec<u8> = ev.iter().filter_map(|e| if let Event::Message(m) = e { Some(m.clone()) } else { None }).flatten().collect();
@@ -901,7 +919,7 @@ mod tests {
     }
 
     fn req(kind: Kind, url: String) -> Request {
-        Request { kind, method: "GET".into(), url, headers: vec![], body: None }
+        Request { kind, method: "GET".into(), url, headers: vec![], body: None, caller: Caller::Studio }
     }
 
     /// An idle SSE / RawStream (headers and one message in, then nothing):

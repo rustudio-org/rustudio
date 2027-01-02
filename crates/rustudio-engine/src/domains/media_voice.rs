@@ -294,7 +294,9 @@ fn step_client(lua: &Lua, has_peer: bool) -> mlua::Result<()> {
         let heard: Vec<Ref> = own.iter().copied().filter(|i| in_dm(d, *i) && (has_company || goes_somewhere(i))).collect();
         let has_voice = is_hidden || !heard.is_empty();
         // (the client that has the speakers has the microphone: the focused one)
-        let is_needed = !w.input.audio_muted && (is_hidden || heard.iter().any(|i| !pb(d, *i, "Muted", false)));
+        let is_needed = !w.input.audio_muted
+            && w.session.may_speak().is_ok()
+            && (is_hidden || heard.iter().any(|i| !pb(d, *i, "Muted", false)));
         (own, user_id(d, me), has_voice, is_needed, has_company)
     };
     if cfg!(target_arch = "wasm32") && is_needed && !std::mem::replace(&mut voice(lua)?.is_web_told, true) {
@@ -644,6 +646,27 @@ mod tests {
         run(&rt, 0.15);
         assert!(!microphone.status().is_open);
         check("assert(not input.Active and level() == 0)");
+    }
+
+    /// Neither the client that had it, nor one whose VM is made only once the
+    /// next session runs.
+    #[test]
+    fn a_session_that_is_over_has_no_microphone() {
+        let (rt, microphone) = client(WIRED);
+        rt.step(1.0 / 60.0);
+        assert!(microphone.status().is_wanted);
+        world(&rt.lua).unwrap().session.stop();
+        rt.step(1.0 / 60.0);
+        assert!(!microphone.status().is_wanted);
+
+        microphone.end_session();
+        use_microphone(&rt.lua, &microphone);
+        rt.step(1.0 / 60.0);
+        assert!(!microphone.status().is_wanted);
+        // (which the next session's client gets)
+        world(&rt.lua).unwrap().session = Default::default();
+        rt.step(1.0 / 60.0);
+        assert!(microphone.status().is_wanted);
     }
 
     /// Without UseAudioApi: no instances, the other player heard from where

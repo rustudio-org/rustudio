@@ -44,7 +44,7 @@ pub(super) struct Rules {
 pub(super) static RULES: LazyLock<Rules> = LazyLock::new(|| read().expect("bundled avatar rules"));
 
 fn read() -> mlua::Result<Rules> {
-    let lua = mlua::Lua::new();
+    let lua = rustudio_engine::runtime::new_lua();
     lua.load(
         r#"
         Enum = { AssetType = setmetatable({}, {__index = function(_, key) return key end}) }

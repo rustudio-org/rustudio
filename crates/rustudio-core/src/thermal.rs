@@ -59,13 +59,13 @@ impl ThermalStatus {
     /// Converts a raw Apple `ProcessInfo.ThermalState` integer (`0..=3`):
     /// - `0` (`nominal`) -> `None`
     /// - `1` (`fair`) -> `Light` (mild warmth: step off L15 uber-shader, keep full DPR/FPS)
-    /// - `2` (`serious`) -> `Severe` (Apple recommends lowering resolution/effects & capping FPS)
+    /// - `2` (`serious`) -> `Moderate` (reduce quality/DPR without capping FPS at 30)
     /// - `3` (`critical`) -> `Critical` (extreme throttling / imminent thermal limit)
     pub const fn from_ios(raw: i32) -> Option<Self> {
         match raw {
             0 => Some(Self::None),
             1 => Some(Self::Light),
-            2 => Some(Self::Severe),
+            2 => Some(Self::Moderate),
             3 => Some(Self::Critical),
             _ => None,
         }
@@ -782,13 +782,18 @@ mod tests {
     #[test]
     fn the_hot_frame_limit_can_be_turned_off() {
         use crate::rustudio_settings::set_choice;
+        // iOS serious (2) lowers quality/DPR without capping FPS at 30.
         on_ios_thermal_changed(2, false);
-        assert_eq!(pressure(), ThermalPressure::Severe);
+        assert_eq!(pressure(), ThermalPressure::Moderate);
+        assert_eq!(fps_cap(), None);
+        // iOS critical (3) caps FPS at 30 unless fps_when_hot is turned off.
+        on_ios_thermal_changed(3, false);
+        assert_eq!(pressure(), ThermalPressure::Critical);
         assert_eq!(fps_cap(), Some(30.0));
         set_choice("fps_when_hot", "usual", "30");
         assert_eq!(fps_cap(), None);
         // Only the frame rate: quality and resolution still go down.
-        assert_eq!(render_dpr_cap(), Some(1.25));
+        assert_eq!(render_dpr_cap(), Some(1.0));
         set_choice("fps_when_hot", "30", "30");
         assert_eq!(fps_cap(), Some(30.0));
         on_ios_thermal_changed(0, false);
@@ -799,7 +804,7 @@ mod tests {
     fn ios_thermal_state_and_low_power_mode_mapping() {
         assert_eq!(ThermalStatus::from_ios(0), Some(ThermalStatus::None));
         assert_eq!(ThermalStatus::from_ios(1), Some(ThermalStatus::Light));
-        assert_eq!(ThermalStatus::from_ios(2), Some(ThermalStatus::Severe));
+        assert_eq!(ThermalStatus::from_ios(2), Some(ThermalStatus::Moderate));
         assert_eq!(ThermalStatus::from_ios(3), Some(ThermalStatus::Critical));
         assert_eq!(ThermalStatus::from_ios(-1), None);
         assert_eq!(ThermalStatus::from_ios(99), None);

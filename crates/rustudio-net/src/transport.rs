@@ -282,6 +282,24 @@ pub async fn connect_quic(
     let mut cfg = quinn::ClientConfig::new(Arc::new(qc));
     cfg.transport_config(Arc::new(build_transport_config()));
 
+    // quinn's drivers get their own thread: the session thread is busy decoding
+    // for seconds at a time, and an undrained socket drops packets until the
+    // relay ignores us.
+    static IO: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+    let io = IO.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("quic io runtime");
+        let handle = rt.handle().clone();
+        std::thread::Builder::new()
+            .name("rbx-quic-io".into())
+            .spawn(move || rt.block_on(std::future::pending::<()>()))
+            .expect("quic io thread");
+        handle
+    });
+    let in_io = io.enter();
+
     let sock = crate::rupp::RuppSocket::bind(t.relay, t.rcc, t.token)
         .map_err(|e| NetError::Other(format!("udp bind: {e}")))?;
     let mut ep = quinn::Endpoint::new_with_abstract_socket(
@@ -293,9 +311,11 @@ pub async fn connect_quic(
     .map_err(|e| NetError::Other(format!("endpoint: {e}")))?;
     ep.set_default_client_config(cfg);
     let server_name = t.rcc.0.to_string();
-    let conn = ep
+    let connecting = ep
         .connect(t.relay, &server_name)
-        .map_err(|e| NetError::Other(format!("connect: {e}")))?
+        .map_err(|e| NetError::Other(format!("connect: {e}")))?;
+    drop(in_io);
+    let conn = connecting
         .await
         .map_err(|e| NetError::Other(format!("QUIC handshake: {e}")))?;
     Ok((ep, conn, sock))

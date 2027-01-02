@@ -578,7 +578,7 @@ fn obstacles(doc: &Document, labels: &mut Vec<String>, lo: Vec2, hi: Vec2, near:
         let mut xf = xf;
         let mesh = mesh_id(doc, r, &class).and_then(|id| {
             let tris = rustudio_core::assets::mesh_triangles(&id)?;
-            // An off-centre union's geometry (GeometryService).
+            // A mesh or union whose geometry isn't centred on its part.
             xf.pos += xf.rot * (rustudio_core::mesh_bvh::union_offset(&id) * size.abs());
             Some(tris)
         });

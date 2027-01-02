@@ -94,6 +94,13 @@ impl crate::app::Editor {
         Some((total, items))
     }
 
+    /// Play keeps the live session's place aside: its edits go to the server
+    /// when Play stops.
+    pub(crate) fn mcp_live_aside(&self) -> bool {
+        let live = self.cloud.live.as_ref().and_then(|l| l.document_id);
+        live.is_some() && self.game.play_saved_doc().map(|d| d.id) == live
+    }
+
     /// Scripts of the live document with a draft.
     pub(crate) fn mcp_live_drafts(&self) -> Vec<Ref> {
         let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else { return Vec::new() };

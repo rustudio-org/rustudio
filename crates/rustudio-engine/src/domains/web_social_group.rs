@@ -148,7 +148,7 @@ mod tests {
     use super::*;
     #[test]
     fn join_dialog_cancel_pending_late_data_and_mock_join() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
 local client=true;local now=0;local queue={};local calls={};local toast={};local shown={};local mode='JoinCommunity';local fail;local module

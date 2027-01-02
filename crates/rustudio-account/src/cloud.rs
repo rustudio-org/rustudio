@@ -1187,6 +1187,23 @@ impl CloudApi {
         Ok(out)
     }
 
+    /// An asset's type and creator, for whoever may see it.
+    pub fn asset_owner(&self, asset_id: u64) -> Result<AssetOwner> {
+        let (status, text) = self.session.get(&format!("{}/v2/assets/{asset_id}/details", self.ep.economy))?;
+        if status != 200 {
+            return Err(Error(format!("asset {asset_id}: {}", refusal(status, &text))));
+        }
+        let v = json(&text).unwrap_or_default();
+        let creator = v.pointer("/Creator/CreatorTargetId").and_then(Value::as_u64);
+        match (v.get("AssetTypeId").and_then(Value::as_u64), creator) {
+            (Some(type_id), Some(creator_id)) => {
+                let group = v.pointer("/Creator/CreatorType").and_then(Value::as_str) == Some("Group");
+                Ok(AssetOwner { type_id, creator_id, group })
+            }
+            _ => Err(Error(format!("asset {asset_id}: Roblox didn't say what it is"))),
+        }
+    }
+
     /// Best-effort fetch of a Decal asset to extract its underlying Image asset
     /// ID (`Texture` / `rbxassetid://`). Retries briefly right after upload.
     pub fn resolve_decal_image_id(&self, decal_id: u64) -> Option<u64> {
@@ -1264,6 +1281,16 @@ pub struct AssetUploadRequest<'a> {
     /// For `Decal` uploads, fetch the created Decal to resolve its underlying
     /// Image asset ID (`image_asset_id`).
     pub resolve_image_id: bool,
+}
+
+/// What [`CloudApi::asset_owner`] tells of an asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetOwner {
+    /// The number of its Enum.AssetType.
+    pub type_id: u64,
+    pub creator_id: u64,
+    /// Whether the creator is a group, not a user.
+    pub group: bool,
 }
 
 /// Confirmed result of an asset upload or version update.

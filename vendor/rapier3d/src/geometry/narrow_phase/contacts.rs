@@ -256,15 +256,22 @@ impl NarrowPhase {
 
             // Small ticks run on the caller. Larger ticks expose whole chunks to
             // work stealing without requiring every worker to rendezvous each tick.
+            // (rustudio) A pair of compounds costs as much as its manifolds do.
             const BLOCK: usize = 128;
+            let work: usize = {
+                let edges = &self.contact_graph.graph.edges;
+                let cost = |id: &u32| 1 + edges[*id as usize].weight.manifolds().len();
+                update_candidates.iter().map(cost).sum()
+            };
+            let len = (update_candidates.len() * 2 * BLOCK / work.max(1)).clamp(1, BLOCK);
             let mut updates = ContactUpdates {
                 dirty: core::mem::take(&mut self.solver_graph_dirty),
                 ..ContactUpdates::default()
             };
             updates.dirty.clear();
-            if update_candidates.len() >= 2 * BLOCK && rayon::current_num_threads() > 1 {
+            if work >= 4 * BLOCK && rayon::current_num_threads() > 1 {
                 let blocks: Vec<_> = update_candidates
-                    .par_chunks(BLOCK)
+                    .par_chunks(len)
                     .map(|chunk| {
                         let mut block = ContactUpdates::default();
                         process_block(&mut block, chunk, worker_hooks);

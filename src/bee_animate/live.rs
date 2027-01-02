@@ -333,6 +333,6 @@ fn module_boundaries_survive_the_display_name_change() {
         assert_eq!(&text[body(&text, "Step").unwrap()], "print(parameter)");
         assert_eq!(&text[body(&text, "Land").unwrap()], "print(name)");
         assert!(text.contains(&format!("end -- {label} fragment \"Land\"")));
-        mlua::chunk::Compiler::new().compile(&text).unwrap();
+        rustudio_engine::runtime::new_compiler().compile(&text).unwrap();
     }
 }

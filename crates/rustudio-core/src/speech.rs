@@ -14,8 +14,9 @@
 //!   it. The answer is kept in the settings, by place. Scripts reach none of
 //!   this.
 
+use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value, json};
 
@@ -28,9 +29,12 @@ const PLACES: &str = "speech_to_text_places";
 const AGENT_START_S: f32 = 5.0;
 
 static PERSON: AtomicBool = AtomicBool::new(false);
-/// Moves whenever an earlier yes may no longer hold ([`still`]).
-static EPOCH: AtomicU64 = AtomicU64::new(1);
-static STATE: Mutex<State> = Mutex::new(State { place: None, answer: None, asking: false, agent: None });
+static STATE: Mutex<State> = Mutex::new(State::NEW);
+
+thread_local! {
+    /// A test's own state ([`isolate_test`]); None in the app.
+    static OWN: RefCell<Option<State>> = const { RefCell::new(None) };
+}
 
 struct State {
     place: Option<Place>,
@@ -39,6 +43,12 @@ struct State {
     asking: bool,
     /// When a program last ran something, until the person plays.
     agent: Option<Instant>,
+    /// Moves whenever an earlier yes may no longer hold ([`still`]).
+    epoch: u64,
+}
+
+impl State {
+    const NEW: State = State { place: None, answer: None, asking: false, agent: None, epoch: 1 };
 }
 
 /// The place a session plays.
@@ -66,8 +76,19 @@ pub enum Answer {
     NotNow,
 }
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    OWN.with_borrow_mut(|own| match own {
+        Some(own) => f(own),
+        None => f(&mut STATE.lock().unwrap_or_else(|e| e.into_inner())),
+    })
+}
+
+/// For a test that checks what is allowed: a person drives this run, and what
+/// this thread sets and sees is its own. The process's state follows whichever
+/// playtest another test starts or stops meanwhile.
+pub fn isolate_test() {
+    allow_run();
+    OWN.set(Some(State::NEW));
 }
 
 /// The app, at start: a person drives this run.
@@ -89,39 +110,36 @@ fn run_refused() -> Option<&'static str> {
 
 /// Whether a program, not the person, may be behind what the place does.
 pub fn agent_controls() -> bool {
-    state().agent.is_some()
+    with_state(|s| s.agent.is_some())
 }
 
 /// A program ran code, a plugin, the UI or Play.
 pub fn agent_ran() {
-    state().agent = Some(Instant::now());
-    EPOCH.fetch_add(1, Ordering::SeqCst);
+    with_state(|s| {
+        s.agent = Some(Instant::now());
+        s.epoch += 1;
+    });
 }
 
 /// The person pressed Play, with no program's call under way.
 pub fn person_plays() {
-    let mut s = state();
-    if s.agent.is_some_and(|t| t.elapsed().as_secs_f32() > AGENT_START_S) {
-        s.agent = None;
-    }
+    with_state(|s| s.agent = s.agent.filter(|t| t.elapsed().as_secs_f32() <= AGENT_START_S));
 }
 
 /// A session on `place` begins: what was allowed before was for another one.
+/// Whoever starts and stops the session says so, never a thread that works for
+/// it: that one may still be at it when the session is over.
 pub fn set_place(place: Place) {
-    let mut s = state();
-    s.place = Some(place);
-    s.answer = None;
-    s.asking = false;
-    EPOCH.fetch_add(1, Ordering::SeqCst);
+    begin(Some(place));
 }
 
 /// The playing session ended: nothing more may be asked or sent for it.
 pub fn end_session() {
-    let mut s = state();
-    s.place = None;
-    s.answer = None;
-    s.asking = false;
-    EPOCH.fetch_add(1, Ordering::SeqCst);
+    begin(None);
+}
+
+fn begin(place: Option<Place>) {
+    with_state(|s| *s = State { place, agent: s.agent, epoch: s.epoch + 1, ..State::NEW });
 }
 
 /// A place's name on one short line: it comes from the place, and must not
@@ -157,14 +175,15 @@ pub fn speech_to_text() -> Access {
     if !settings::speech_to_text() {
         return Access::No("turned off in Studio Settings > rustudio > Roblox speech services");
     }
-    let s = state();
-    let Some(place) = &s.place else { return Access::No("no place is playing") };
-    let saved = place.key.as_deref().and_then(saved_answer);
-    match s.answer.or(saved) {
-        Some(true) => Access::Yes(EPOCH.load(Ordering::SeqCst)),
-        Some(false) => Access::No("you did not allow it for this place (Studio Settings > rustudio > Roblox speech services)"),
-        None => Access::Ask,
-    }
+    with_state(|s| {
+        let Some(place) = &s.place else { return Access::No("no place is playing") };
+        let saved = place.key.as_deref().and_then(saved_answer);
+        match s.answer.or(saved) {
+            Some(true) => Access::Yes(s.epoch),
+            Some(false) => Access::No("you did not allow it for this place (Studio Settings > rustudio > Roblox speech services)"),
+            None => Access::Ask,
+        }
+    })
 }
 
 /// Whether the yes of `epoch` still holds.
@@ -174,27 +193,28 @@ pub fn still(epoch: u64) -> bool {
 
 /// Has the app ask the person about the place that plays.
 pub fn ask() {
-    state().asking = true;
+    with_state(|s| s.asking = true);
 }
 
 /// The place to ask the person about, while the question is open.
 pub fn question() -> Option<Place> {
-    let place = {
-        let s = state();
-        s.asking.then(|| s.place.clone())?
-    };
+    let place = with_state(|s| s.asking.then(|| s.place.clone()))?;
     if speech_to_text() == Access::Ask { place } else { None }
 }
 
 /// The person's answer about `place`; without effect once another one plays.
 pub fn answer(place: &Place, answer: Answer) {
-    let mut s = state();
-    if s.place.as_ref() != Some(place) {
+    let is_playing = with_state(|s| {
+        let is_playing = s.place.as_ref() == Some(place);
+        if is_playing {
+            s.asking = false;
+            s.answer = Some(answer == Answer::Allow);
+        }
+        is_playing
+    });
+    if !is_playing {
         return;
     }
-    s.asking = false;
-    s.answer = Some(answer == Answer::Allow);
-    drop(s);
     if let (Some(key), true) = (&place.key, answer != Answer::NotNow) {
         set_place_answer(key, &place.name, Some(answer == Answer::Allow));
     }
@@ -228,11 +248,12 @@ pub fn set_place_answer(key: &str, name: &str, allow: Option<bool>) {
         None => all.remove(key),
     };
     settings::set(PLACES, (!all.is_empty()).then_some(Value::Object(all)));
-    let mut s = state();
-    if s.place.as_ref().is_some_and(|p| p.key.as_deref() == Some(key)) {
-        s.answer = None;
-    }
-    EPOCH.fetch_add(1, Ordering::SeqCst);
+    with_state(|s| {
+        if s.place.as_ref().is_some_and(|p| p.key.as_deref() == Some(key)) {
+            s.answer = None;
+        }
+        s.epoch += 1;
+    });
 }
 
 #[cfg(test)]
@@ -293,7 +314,7 @@ mod tests {
         assert_eq!(question(), None, "a program could answer it");
         person_plays();
         assert!(text_to_speech().is_err(), "the call may have pressed Play");
-        state().agent = Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        with_state(|s| s.agent = Instant::now().checked_sub(std::time::Duration::from_secs(60)));
         set_place(place(None));
         assert!(agent_controls() && text_to_speech().is_err(), "a new session alone changes nothing");
         person_plays();

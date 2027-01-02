@@ -40,7 +40,7 @@ mod tests {
     use super::*;
     #[test]
     fn review_request_guards_and_response_contract() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("source", REVIEW)?;
         lua.load(r#"
 local calls={};local server=false

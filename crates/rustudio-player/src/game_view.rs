@@ -6437,7 +6437,8 @@ impl Game {
             fl.postfx.bloom_allowed = false;
         }
         let skip_lightocc = voxel_lights || fl.globals.perf[0] < 1.5;
-        if sync_grids {
+        // (--no-render: nothing reads the grids)
+        if sync_grids && self.renderer.is_some() {
             fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights);
             fl.globals.lightocc = if skip_lightocc { [0.0; 4] } else {
                 let _s = rustudio_core::bench::scope("lt_occ");
@@ -10190,6 +10191,16 @@ fn debounce_viewport_resize(
     }
     *pending = Some((desired, now));
     (cur, Some(settle))
+}
+
+#[cfg(test)]
+#[test]
+fn light_grids_are_not_built_without_a_renderer() {
+    let mut game = Game::new(None);
+    assert!(game.renderer.is_none());
+    game.frame_lighting(Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 360.0)));
+    assert!(game.lighting.lightgrid_job.is_none());
+    assert!(game.lighting.lightocc_job.is_none());
 }
 
 #[cfg(test)]

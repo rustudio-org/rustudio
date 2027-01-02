@@ -561,33 +561,13 @@ pub fn set_access(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiVal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::microphone::{Device, Ring};
+    use crate::microphone::Stepped;
     use rbx_dom_weak::InstanceBuilder;
     use rustudio_core::rustudio_settings::Permission;
-    use rustudio_core::time::{Duration, Instant};
 
-    /// A person's microphone with a steady sound.
-    fn humming(permission: Permission) -> Arc<Microphone> {
-        let open = |ring: Arc<Ring>| {
-            let (start, mut made) = (Instant::now(), 0);
-            Ok(Device {
-                rate: 48_000,
-                is_lost: Box::new(move || {
-                    let due = (start.elapsed().as_secs_f64() * 48_000.0) as usize;
-                    ring.push((made..due).map(|i| if i / 100 % 2 == 0 { 0.25 } else { -0.25 }));
-                    made = due;
-                    false
-                }),
-                stream: Box::new(()),
-            })
-        };
-        let microphone = Microphone::new(open, move || permission);
-        microphone.arm();
-        microphone
-    }
-
-    /// A client's VM whose player is "Me", and `lua` run in it.
-    fn client(lua: &str) -> (Runtime, Arc<Microphone>) {
+    /// A client's VM whose player is "Me" and has a steady sound, and `lua` run
+    /// in it.
+    fn client(lua: &str) -> (Runtime, Stepped) {
         let rt = Runtime::new().unwrap();
         let mut d = Document::new_place();
         d.ensure_services();
@@ -598,17 +578,17 @@ mod tests {
         w.side = Side::Client;
         rt.enter(w);
         rt.bind_globals().unwrap();
-        let microphone = humming(Permission::Allowed);
+        let microphone = Stepped::new(|| Permission::Allowed, |i| if i / 100 % 2 == 0 { 0.25 } else { -0.25 });
         use_microphone(&rt.lua, &microphone);
         rt.lua.load(lua).set_name("=t").exec().unwrap();
         (rt, microphone)
     }
 
-    fn run(rt: &Runtime, seconds: f64) {
-        let start = Instant::now();
-        while start.elapsed().as_secs_f64() < seconds {
+    /// Steps of the game, each with as much said as it plays.
+    fn run(rt: &Runtime, microphone: &Stepped, steps: usize) {
+        for _ in 0..steps {
             rt.step(1.0 / 60.0);
-            std::thread::sleep(Duration::from_millis(16));
+            microphone.speak(48_000 / 60);
         }
     }
 
@@ -628,22 +608,22 @@ mod tests {
     fn the_microphone_plays_into_the_graph() {
         let (rt, microphone) = client(WIRED);
         let check = |code: &str| rt.lua.load(code).exec().unwrap_or_else(|e| panic!("{code}: {e}"));
-        run(&rt, 0.5);
+        run(&rt, &microphone, 30);
         check("assert(input.Active and level() == 0.25, level())");
         check("input.Volume = 2");
-        run(&rt, 0.15);
+        run(&rt, &microphone, 9);
         check("assert(level() == 0.5, level())");
         // Not on the access list: not even the speaker hears it.
         check("input.AccessType = Enum.AccessModifierType.Allow");
-        run(&rt, 0.15);
+        run(&rt, &microphone, 9);
         check("assert(level() == 0, level())");
         check("input:SetUserIdAccessList({ 7, 'x', 8.6, 7 })");
         check("local l = input:GetUserIdAccessList() assert(#l == 2 and l[1] == 7 and l[2] == 9)");
-        run(&rt, 0.15);
+        run(&rt, &microphone, 9);
         check("assert(level() == 0.5, level())");
         // Muted: closed, not just silent.
         check("input.Muted = true");
-        run(&rt, 0.15);
+        run(&rt, &microphone, 9);
         assert!(!microphone.status().is_open);
         check("assert(not input.Active and level() == 0)");
     }
@@ -693,7 +673,7 @@ mod tests {
             d.dom.insert(players, InstanceBuilder::new("Player").with_name("Other").with_property("Character", head))
         };
         // There is somebody to speak to now.
-        run(&rt, 0.4);
+        run(&rt, &microphone, 24);
         assert!(microphone.status().is_open);
         let mut encoder = crate::opus::Encoder::new();
         let mut seq = 0;
@@ -813,7 +793,7 @@ mod tests {
             security::with_main_identity(&rt.lua, security::CORE, || rt.lua.load(code).exec())
                 .unwrap_or_else(|e| panic!("{code}: {e}"))
         };
-        run(&rt, 0.3);
+        run(&rt, &microphone, 18);
         core(
             r#"
             assert(game:GetEngineFeature("VoiceChatSupported") and game:GetEngineFeature("UseNewVoiceChatService"))
@@ -830,24 +810,24 @@ mod tests {
             end)
         "#,
         );
-        run(&rt, 0.3);
+        run(&rt, &microphone, 18);
         assert!(!microphone.status().is_open, "nobody pressed the button yet");
         core("assert(V.VoiceChatState == Enum.VoiceChatState.Joined) shown = false V:PublishPause(false)");
-        run(&rt, 0.3);
+        run(&rt, &microphone, 18);
         assert!(microphone.status().is_open, "unmuted there");
         // Muted in the window: their button follows, and doesn't unmute.
         core("is_late = true");
         microphone.set_muted(true);
-        run(&rt, 0.3);
+        run(&rt, &microphone, 18);
         assert!(!microphone.status().is_open, "their answer isn't a click");
-        run(&rt, 1.2);
+        run(&rt, &microphone, 72);
         core("assert(shown and V:IsPublishPaused())");
         microphone.set_muted(false);
-        run(&rt, 0.3);
+        run(&rt, &microphone, 18);
         core("assert(not shown and not V:IsPublishPaused())");
         assert!(microphone.status().is_open);
         core("shown = true V:PublishPause(true)");
-        run(&rt, 0.1);
+        run(&rt, &microphone, 6);
         assert!(!microphone.status().is_open, "muted there");
         // A script of the place learns and changes nothing.
         let place = r#"
@@ -855,15 +835,15 @@ mod tests {
             assert(V:GetVoiceChatAvailable() == -1)
             pcall(function() V:PublishPause(false) end)"#;
         rt.lua.load(place).exec().unwrap();
-        run(&rt, 0.1);
+        run(&rt, &microphone, 6);
         assert!(!microphone.status().is_open);
         // Refused: no voice to show a button for, and nothing opens it.
-        let refused = humming(Permission::Denied);
+        let refused = Stepped::new(|| Permission::Denied, |_| 0.0);
         use_microphone(&rt.lua, &refused);
         core("V:JoinByGroupIdToken('default', true)");
-        run(&rt, 0.1);
+        run(&rt, &refused, 6);
         core("assert(V.VoiceChatState ~= Enum.VoiceChatState.Joined) V:PublishPause(false)");
-        run(&rt, 0.1);
+        run(&rt, &refused, 6);
         assert!(!refused.status().is_open);
     }
 
@@ -885,7 +865,7 @@ mod tests {
             wire.SourceInstance, wire.TargetInstance, wire.Parent = input, emitter, emitter
         "#,
         );
-        run(&rt, 0.4);
+        run(&rt, &microphone, 24);
         assert!(!microphone.status().is_wanted && !microphone.status().is_open);
     }
 }

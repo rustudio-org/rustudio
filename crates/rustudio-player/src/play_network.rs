@@ -3228,6 +3228,12 @@ impl Guest {
         }
         self.last_recv_drain_ms = recv_start.elapsed().as_secs_f64() * 1000.0;
         self.last_host_msgs_drained = host_msgs_drained;
+        // (capped as the host's frames are: Game::step_play_with_pre_physics)
+        let real = dt;
+        let dt = if game.fixed_dt.is_none() { dt.min(rustudio_core::mech::MAX_FRAME_DT) } else { dt };
+        if let Some(s) = game.play.as_mut() {
+            s.real_dt = real;
+        }
         if self.is_early() {
             self.tick_early(game, host, dt);
             return Ok(false);

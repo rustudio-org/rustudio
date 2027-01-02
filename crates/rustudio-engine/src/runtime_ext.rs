@@ -12909,7 +12909,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             crate::runtime::fixed_epoch_time(lua).unwrap_or_else(rustudio_core::sim_clock::epoch_secs)
                 + crate::runtime::game_clock_spent(),
         )),
-        "GetRealPhysicsFPS" => one(Value::Number(rustudio_physics::physics::step_rate().0 as f64)),
+        "GetRealPhysicsFPS" => {
+            let w = world(lua)?;
+            one(Value::Number(w.physics_rate.fps(w.side)))
+        },
         "MoveTo" => {
             let target = vec3_arg(args, 1, "MoveTo")?;
             {

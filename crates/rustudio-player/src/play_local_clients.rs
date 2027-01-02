@@ -1060,10 +1060,9 @@ fn run_client_thread(
 
         let step_start = Instant::now();
         let raw_gap_ms = step_start.duration_since(last_step).as_secs_f64() * 1000.0;
-        let dt = step_start
-            .duration_since(last_step)
-            .as_secs_f32()
-            .clamp(1.0 / 360.0, rustudio_core::mech::MAX_FRAME_DT);
+        // (as measured: a shortest step would run this client's time ahead of
+        // the clock, and the cap comes where the game's clock takes it in)
+        let dt = step_start.duration_since(last_step).as_secs_f32();
         last_step = step_start;
 
         if joined {

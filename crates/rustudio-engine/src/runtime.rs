@@ -692,6 +692,11 @@ side {
     /// animations) but not waits (Studio 0.746 at 4 fps: delay(1) fired at
     /// time() +0.27). Play sets it; off for fixed-step (deterministic) runs.
     pub realtime: bool,
+    /// How much longer than its step the frame took (`advance_frame`), and
+    /// the same for every frame so far: what time() missed.
+    pub lost_dt: f64,
+    pub lost_time: f64,
+    pub(crate) physics_rate: PhysicsRate,
     /// Round-trip seconds. The host keeps a distinct measured value per
     /// connected player in addition to the simulated session default.
     pub network_ping: f64,
@@ -1162,6 +1167,35 @@ struct Timer {
     /// A WaitForChild's once-a-frame check (`child_wait_tick`) instead of a
     /// resume: `thread` is the waiting thread.
     child_wait: Option<Box<ChildWait>>,
+}
+
+/// The game time of the last frames against the time they took
+/// (Workspace:GetRealPhysicsFPS).
+#[derive(Default)]
+pub(crate) struct PhysicsRate {
+    /// (time it took, its step) of each frame.
+    frames: VecDeque<(f64, f64)>,
+    took: f64,
+    stepped: f64,
+}
+
+impl PhysicsRate {
+    fn frame(&mut self, took: f64, step: f64) {
+        self.frames.push_back((took, step));
+        self.took += took;
+        self.stepped += step;
+        while self.took > mech::PHYSICS_FPS_WINDOW_S && self.frames.len() > 1 {
+            let (took, step) = self.frames.pop_front().unwrap_or_default();
+            self.took -= took;
+            self.stepped -= step;
+        }
+    }
+
+    pub(crate) fn fps(&self, side: Side) -> f64 {
+        let share = if self.took > 0.0 { (self.stepped / self.took).min(1.0) } else { 1.0 };
+        let full = side == Side::Client && share >= mech::PHYSICS_FPS_CLIENT_FULL;
+        mech::PHYSICS_FPS * if full { 1.0 } else { share }
+    }
 }
 
 /// What a pending `Instance:WaitForChild` (the prelude's) checks once a
@@ -2698,6 +2732,9 @@ impl World {
             awaits_humanoid: None,
             open_point: false,
             realtime: false,
+            lost_dt: 0.0,
+            lost_time: 0.0,
+            physics_rate: PhysicsRate::default(),
             display_command_as_4: false,
             kept_gui_pos: Default::default(),
             rep_ranks: Default::default(),
@@ -17825,9 +17862,19 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     /// Advances simulation time and scheduler step counter for a new frame.
     pub fn advance_time(&self, dt: f64) {
+        self.advance_frame(dt, dt);
+    }
+
+    /// `advance_time` for a frame that took `real` seconds and gets a step of
+    /// `dt` (mech::MAX_FRAME_DT).
+    pub fn advance_frame(&self, dt: f64, real: f64) {
         let lua = &self.lua;
         if let Some(mut w) = lua.app_data_mut::<World>() {
             w.time += dt;
+            w.lost_dt = (real - dt).max(0.0);
+            w.lost_time += w.lost_dt;
+            let took = dt + w.lost_dt;
+            w.physics_rate.frame(took, dt);
         }
         if let Ok(mut s) = sched(lua) {
             s.step += 1;
@@ -17836,6 +17883,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 s.frame_spent0 = game_clock_spent();
             }
         }
+    }
+
+    /// The time a frame of step `dt` took: what Heartbeat's and
+    /// RenderStepped's handlers get.
+    pub fn real_dt(&self, dt: f64) -> f64 {
+        dt + self.lua.app_data_ref::<World>().map_or(0.0, |w| w.lost_dt)
     }
 
     /// Updates `Workspace.DistributedGameTime` to match `World::time` (after `PreSimulation`).

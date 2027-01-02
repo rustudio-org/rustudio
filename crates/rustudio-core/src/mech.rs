@@ -514,6 +514,9 @@ pub const CHARACTER_SKIN: [u8; 3] = [245, 205, 48]; // head and arms: Studio's o
 pub const CHARACTER_SHIRT: [u8; 3] = [13, 105, 172]; // torso (offline Studio: UpperTorso / LowerTorso.Color)
 pub const CHARACTER_PANTS: [u8; 3] = [164, 189, 71]; // legs (offline Studio: RightUpperLeg / LeftLowerLeg.Color)
 pub const WAIT_MIN_S: f64 = 0.0333; // legacy wait(): shortest wait (Roblox docs: about 1/30 s)
+pub const PHYSICS_FPS: f64 = 60.0; // Workspace:GetRealPhysicsFPS at full speed (as observed in Studio 0.751)
+pub const PHYSICS_FPS_WINDOW_S: f64 = 2.0; // the time GetRealPhysicsFPS covers (as observed in Studio 0.751: a slow frame shows until 2 s after it began)
+pub const PHYSICS_FPS_CLIENT_FULL: f64 = 0.98; // a client's GetRealPhysicsFPS reads full speed from this share of it (as observed in Studio 0.751: 58.5 was given as it is, 59.0 as 60; the limit between them is an estimate)
 pub const WHEEL_POINTS_PER_NOTCH: f32 = 40.0; // egui's line scroll size
 pub const R15_HIP_HEIGHT: f32 = 2.0; // Humanoid.HipHeight of Studio's default R15 body (content/avatar/characterR15DynamicHeadV2.rbxm)
 #[cfg_attr(not(test), allow(dead_code))] // checked by rig::hip_tests
@@ -665,7 +668,7 @@ pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 /// between the two: such a block sinks in by 0.0034 here, a tick of fall.
 pub const TOUCHING_MIN_DEPTH: f32 = 0.001;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
-pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
+pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746 and 0.751: PreAnimation's to PostSimulation's dt, time() and DistributedGameTime stop at 0.0667 s however long the frame; Heartbeat's, RenderStepped's and PreRender's dt and waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
 // Wayland frame pacing (src/present_pacing.rs, native_loop.rs): with the
 // compositor's presentation clock, a frame may begin before the one before it

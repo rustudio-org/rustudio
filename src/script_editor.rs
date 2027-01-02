@@ -76,6 +76,17 @@ fn should_show_desktop_touch_bar(
         && bottom_toolbar_enabled
 }
 
+fn should_compact_script_mobile_layout(
+    ime_compact: bool,
+    show_desktop_touch_bar: bool,
+    mobile: bool,
+    available_height: f32,
+) -> bool {
+    ime_compact
+        || show_desktop_touch_bar
+        || (mobile && available_height < 180.0)
+}
+
 fn script_selection_bar(
     has_selection: bool,
     native_ios: bool,
@@ -4255,7 +4266,7 @@ impl Editor {
             || ui.ctx().memory(|m| m.focused())
                 .map_or(self.scripts.last_focused == Some(r), |id| id == editor_id);
         let show_desktop_touch_bar = should_show_desktop_touch_bar(
-            desktop_touch_chrome,
+            desktop_touch_chrome && !mobile,
             web_dom_mode,
             ime_h,
             script_owns_keyboard,
@@ -4269,7 +4280,12 @@ impl Editor {
             None
         };
         let ime_compact = ime_h > 0.0 && touch_editor;
-        let compact_mobile = ime_compact || ((mobile || show_desktop_touch_bar) && full_avail.height() < 180.0);
+        let compact_mobile = should_compact_script_mobile_layout(
+            ime_compact,
+            show_desktop_touch_bar,
+            mobile,
+            full_avail.height(),
+        );
         let footer_h = buf.vim_prompt.as_ref().map_or(if compact_mobile { 0.0 } else { 22.0 }, VimPrompt::height);
         let problems_h = if !compact_mobile && buf.show_diags && !all_diags.is_empty() {
             140.0_f32.min((full_avail.height() - footer_h - 60.0).max(0.0))
@@ -8219,6 +8235,14 @@ mod tests {
         assert!(!should_show_desktop_touch_bar(true, false, 260.0, false, true));
         assert!(!should_show_desktop_touch_bar(false, false, 260.0, true, true));
         assert!(!should_show_desktop_touch_bar(true, true, 260.0, true, true));
+    }
+
+    #[test]
+    fn script_layout_compacts_when_desktop_touch_toolbar_is_present() {
+        assert!(should_compact_script_mobile_layout(false, true, false, 420.0));
+        assert!(should_compact_script_mobile_layout(true, false, false, 420.0));
+        assert!(should_compact_script_mobile_layout(false, false, true, 120.0));
+        assert!(!should_compact_script_mobile_layout(false, false, false, 420.0));
     }
 
     #[test]

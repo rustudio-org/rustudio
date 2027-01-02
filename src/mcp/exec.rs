@@ -2532,7 +2532,20 @@ impl Editor {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let now = self.harness.run.now().unwrap_or(0.0);
-                    self.harness.run.input.actions.clear();
+                    let rest = std::mem::take(&mut self.harness.run.input.actions);
+                    // The keys it holds: those whose next action lets go.
+                    let mut keys = Vec::new();
+                    for (_, action) in rest {
+                        if let crate::app::HarnessAction::KeyState(key, _, pressed) = action {
+                            if keys.contains(&key) {
+                                continue;
+                            }
+                            keys.push(key);
+                            if !pressed {
+                                self.harness.run.input.actions.push((now, action));
+                            }
+                        }
+                    }
                     self.harness.run.input.actions.push((now, crate::app::HarnessAction::Mods(egui::Modifiers::NONE)));
                     self.harness.run.input.actions.push((now, crate::app::HarnessAction::LeftButton(0.0, 0.0, false)));
                     self.harness.run.input.actions.push((now, crate::app::HarnessAction::RightButton(None, false)));
@@ -3057,6 +3070,38 @@ mod tests {
         assert!(matches!(stick[..], [(_, H::KeyState(egui::Key::W, _, true)), (_, H::KeyState(egui::Key::D, _, true)), (_, H::KeyState(egui::Key::W, _, false)), (_, H::KeyState(egui::Key::D, _, false))]));
         for wrong in [json!({"drag": [[0, 0]]}), json!({"drag": [[0, 0], [1]]}), json!({"drag": [[0, 0], [1, 1]], "fingers": "three"}), json!({"pad": "ButtonQ"}), json!({"pad": "Thumbstick1"}), json!({"click": [1, 2], "button": "middle"})] {
             assert!(actions(wrong).is_err());
+        }
+    }
+
+    /// A call that runs out of time lets go of the keys it holds, and only of
+    /// those: a key it hadn't pressed yet may be down under the person's finger.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn send_input_that_times_out_lets_go_of_its_keys() {
+        use egui::Key;
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let inject = |ed: &mut crate::app::Editor, now: f32| {
+            let mut raw = egui::RawInput::default();
+            ed.harness.run.input.inject(egui::Rect::NOTHING, 1.0, false, Some(now), &mut raw, |_, _| {});
+            ed.game.phys.ingest(&raw);
+            let key = |e: &egui::Event| if let egui::Event::Key { key, pressed, .. } = e { Some((*key, *pressed)) } else { None };
+            raw.events.iter().filter_map(key).collect::<Vec<_>>()
+        };
+        let calls = [
+            (json!({ "steps": [{ "key": "W", "hold": 50 }, { "key": "ctrl+A", "hold": 1 }, { "key": "D", "at": 40, "hold": 5 }] }), vec![Key::W]),
+            (json!({ "steps": [{ "pad": "Thumbstick1", "direction": [1, 1], "hold": 50 }, { "pad": "ButtonA", "at": 40 }] }), vec![Key::W, Key::D]),
+        ];
+        for (call, held) in calls {
+            let (until, pad) = ed.mcp_queue_input(&call, 0.0).unwrap();
+            inject(ed, 2.0);
+            assert!(held.iter().all(|k| ed.game.phys.down(*k)), "{call}");
+            assert!(ed.mcp_timeout(&super::Op::Input { until, pad }).is_error);
+            let sent = inject(ed, 1e6);
+            assert_eq!(sent, held.iter().map(|k| (*k, false)).collect::<Vec<_>>(), "{call}");
+            assert_eq!(ed.game.phys.iter().count(), 0, "{call}");
+            assert!(ed.harness.run.input.actions.is_empty());
         }
     }
 

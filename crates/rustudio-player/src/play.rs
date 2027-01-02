@@ -10872,7 +10872,7 @@ impl Game {
             None
         };
         let accepts_gamepad = is_focused && focused_now && (self.is_multi_window() || self.play_game_input()) && !menu_open;
-        let device_pad = self.device.as_ref().is_some_and(|v| v.device.native_gamepad()) || self.controller_on;
+        let device_pad = self.device.as_ref().is_some_and(|v| v.device.native_gamepad()) || self.virtual_controller();
         let virtual_pad = if is_focused {
             self.play.as_mut().and_then(|s| {
                 let slot = s.gamepads.reserve(device_pad);
@@ -13765,7 +13765,10 @@ mod client_start_order_tests {
         game.stop_play(&mut ());
     }
 
-    /// Closing the panel gives the phone back its own input (measured).
+    /// Closing the panel gives the phone back its own input. A stick still held
+    /// lets go before the gamepad is gone, and the keyboard doesn't hear its
+    /// key (measured in Studio 0.751, closed by the bar's button and by the
+    /// panel's own).
     #[test]
     fn closing_restores_the_device() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -13778,8 +13781,15 @@ mod client_start_order_tests {
         game.controller_on = false;
         ptick(&mut game, 3);
         let log = pad_log(&mut game);
-        assert_eq!(log[..3], ["GamepadEnabled=false", "PreferredInput=Enum.PreferredInput.Touch", "GamepadDisconnected Gamepad1"], "{log:?}");
-        assert!(!log.iter().any(|l| l.contains("Thumbstick")), "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "InputEnded Gamepad1 Thumbstick1 0,0,0",
+                "GamepadEnabled=false",
+                "PreferredInput=Enum.PreferredInput.Touch",
+                "GamepadDisconnected Gamepad1",
+            ]
+        );
         assert_eq!(client_flags(&mut game), "true false false false Touch");
     }
 

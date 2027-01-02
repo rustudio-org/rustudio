@@ -3,29 +3,34 @@
 use super::*;
 use std::collections::BTreeMap;
 #[derive(Default)]
-struct Memory { scripts:rustc_hash::FxHashMap<Ref,u8>, active:rustc_hash::FxHashMap<usize,u8>, vm:usize, instances:HashMap<Ref,Option<Ref>>, creations:u64,
-    /// Script by category id (id - 1): `scripts` the other way round.
+struct Memory { scripts:rustc_hash::FxHashMap<Ref,u32>,
+    /// The script each thread runs (its id, `by_id`), by thread pointer.
+    active:rustc_hash::FxHashMap<usize,u32>, vm:usize, instances:HashMap<Ref,Option<Ref>>, creations:u64,
+    /// Script by id (id - 1): `scripts` the other way round.
     by_id:Vec<Ref>,
     /// `instances` after the last prune: the next one waits until it doubles.
     pruned_len:usize }
-fn category(lua:&Lua,r:Ref)->u8{
+/// A script's id: 1, 2, 3, … in the order the VM met them (0: none).
+fn script_id(lua:&Lua,r:Ref)->u32{
     let Some(mut memory)=lua.app_data_mut::<Memory>()else{return 0};
     if let Some(&id)=memory.scripts.get(&r){return id}
-    if memory.scripts.len()>=255{return 0}
-    let id=(memory.scripts.len()+1)as u8;memory.scripts.insert(r,id);memory.by_id.push(r);id
+    memory.by_id.push(r);let id=memory.by_id.len()as u32;memory.scripts.insert(r,id);id
 }
+/// The VM's memory category of a script's id. Luau has 255 beside the
+/// engine's own (0), which the scripts after those share.
+fn category(id:u32)->u8{u8::try_from(id).unwrap_or(0)}
 /// Attribute allocations to a script without changing its source or environment.
-pub fn begin(lua:&Lua,r:Ref)->mlua::Result<u8>{
-    let category=category(lua,r);let mut old=0;
+pub fn begin(lua:&Lua,r:Ref)->mlua::Result<u32>{
+    let id=script_id(lua,r);let mut old=0;
     unsafe{lua.exec_raw::<()>((),|state|{
-        if let Some(mut memory)=lua.app_data_mut::<Memory>(){old=memory.active.insert(state as usize,category).unwrap_or(0);}
-        mlua::ffi::lua_setmemcat(state,category as i32);
+        if let Some(mut memory)=lua.app_data_mut::<Memory>(){old=memory.active.insert(state as usize,id).unwrap_or(0);}
+        mlua::ffi::lua_setmemcat(state,category(id)as i32);
     })}?;Ok(old)
 }
-pub fn restore(lua:&Lua,category:u8)->mlua::Result<()>{
+pub fn restore(lua:&Lua,id:u32)->mlua::Result<()>{
     unsafe{lua.exec_raw::<()>((),|state|{
-        if let Some(mut memory)=lua.app_data_mut::<Memory>(){memory.active.insert(state as usize,category);}
-        mlua::ffi::lua_setmemcat(state,category as i32);
+        if let Some(mut memory)=lua.app_data_mut::<Memory>(){memory.active.insert(state as usize,id);}
+        mlua::ffi::lua_setmemcat(state,category(id)as i32);
     })}
 }
 thread_local!{
@@ -49,18 +54,18 @@ fn drain_dead(lua:&Lua){
 }
 pub fn script_thread(lua:&Lua,thread:&mlua::Thread,r:Ref)->mlua::Result<()>{
     drain_dead(lua);
-    let category=category(lua,r);
+    let id=script_id(lua,r);
     // (Straight on the thread's state: neither call can raise a Lua error,
     // so no protected call is needed; one per signal delivery was ~2% of the
     // gameplay worker on a test place.)
     let thread=thread.state();
     if let Some(mut memory)=lua.app_data_mut::<Memory>(){
-        memory.active.insert(thread as usize,category);
+        memory.active.insert(thread as usize,id);
         // SAFETY: `thread` is a live Luau thread owned by `lua`; lua_callbacks only reads its global state.
         if memory.vm==0{memory.vm=unsafe{mlua::ffi::lua_callbacks(thread)}as usize;}
     }
     // SAFETY: as above; lua_setmemcat only stores the category on the thread.
-    unsafe{mlua::ffi::lua_setmemcat(thread,category as i32)};
+    unsafe{mlua::ffi::lua_setmemcat(thread,category(id)as i32)};
     Ok(())
 }
 /// The interned "script" key, kept per VM (pushing the &str re-hashed and
@@ -82,10 +87,11 @@ pub fn create_thread(lua:&Lua,f:mlua::Function)->mlua::Result<mlua::Thread>{
 }
 /// The script a thread was created for (script profiler), by thread pointer.
 pub fn thread_script(lua:&Lua,thread:usize)->Option<Ref>{
+    // (a coroutine can be at a destroyed thread's address)
+    drain_dead(lua);
     let memory=lua.app_data_ref::<Memory>()?;
-    let category=*memory.active.get(&thread)?;
-    if category==0{return None}
-    memory.scripts.iter().find_map(|(r,&id)|(id==category).then_some(*r))
+    let id=*memory.active.get(&thread)?;
+    memory.by_id.get((id as usize).checked_sub(1)?).copied()
 }
 /// Heap per script memory category (script profiler).
 pub struct ScriptHeap{pub total:usize,pub other:usize,pub scripts:Vec<(Ref,usize,u32)>}
@@ -94,8 +100,8 @@ pub fn memory_by_script(lua:&Lua)->Option<ScriptHeap>{
     let (scripts,mut threads)={
         let memory=lua.app_data_ref::<Memory>()?;
         let mut threads=[0u32;256];
-        for &c in memory.active.values(){threads[c as usize]+=1;}
-        (memory.scripts.iter().map(|(&r,&c)|(r,c)).collect::<Vec<_>>(),threads)
+        for &id in memory.active.values(){threads[category(id)as usize]+=1;}
+        ((1..=u8::MAX).zip(&memory.by_id).map(|(c,&r)|(r,c)).collect::<Vec<_>>(),threads)
     };
     let mut out=ScriptHeap{total:0,other:0,scripts:Vec::with_capacity(scripts.len())};
     unsafe{lua.exec_raw::<()>((),|state|{
@@ -140,10 +146,10 @@ pub fn scan_access(lua:&Lua,root:Ref)->mlua::Result<()>{
 pub fn track_instance(lua:&Lua,r:Ref)->mlua::Result<()>{
     scan_access(lua,r)?;
     crate::runtime::domains::media::script_made(lua,r)?;
-    let mut category=0;
-    unsafe{lua.exec_raw::<()>((),|state|{category=lua.app_data_ref::<Memory>().and_then(|m|m.active.get(&(state as usize)).copied()).unwrap_or(0);})}?;
+    let mut id=0;
+    unsafe{lua.exec_raw::<()>((),|state|{id=lua.app_data_ref::<Memory>().and_then(|m|m.active.get(&(state as usize)).copied()).unwrap_or(0);})}?;
     let cleanup=if let Some(mut memory)=lua.app_data_mut::<Memory>(){
-        let creator=(category as usize).checked_sub(1).and_then(|i|memory.by_id.get(i).copied());
+        let creator=(category(id)as usize).checked_sub(1).and_then(|i|memory.by_id.get(i).copied());
         if creator.is_some(){memory.instances.entry(r).or_insert(creator);}
         memory.creations+=1;
         // (Pruning every 256 creations walked the whole map each time: with
@@ -192,11 +198,11 @@ fn unparented(lua:&Lua)->mlua::Result<mlua::Table>{
     let root=node(lua,"UnparentedInstances",total)?;root.set("Children",children)?;Ok(root)
 }
 fn script_memory(lua:&Lua)->mlua::Result<mlua::Table>{
-    let scripts=lua.app_data_ref::<Memory>().map(|m|m.scripts.clone()).unwrap_or_default();
+    let scripts=lua.app_data_ref::<Memory>().map(|m|m.by_id.iter().copied().take(u8::MAX as usize).collect::<Vec<_>>()).unwrap_or_default();
     let mut sizes=Vec::new();let mut total=0;
     unsafe{lua.exec_raw::<()>((),|state|{
         total=mlua::ffi::lua_totalbytes(state,-1);
-        for(r,category)in scripts{sizes.push((r,mlua::ffi::lua_totalbytes(state,category as i32)));}
+        for(r,category)in scripts.into_iter().zip(1..){sizes.push((r,mlua::ffi::lua_totalbytes(state,category)));}
     })}?;
     let mut groups:BTreeMap<String,BTreeMap<&str,Vec<(String,usize)>>>=BTreeMap::new();
     {

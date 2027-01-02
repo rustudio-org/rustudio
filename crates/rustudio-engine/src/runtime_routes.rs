@@ -617,7 +617,8 @@ thread_local! {
 /// LInst / LObj metatables and a registry slot for handing results back.
 /// None (the full path only) when the userdata layout didn't match.
 pub(super) fn fast_index_fn(lua: &Lua) -> Option<(crate::cmeta::Fast, [Value; 4])> {
-    if std::env::var_os("RUSTUDIO_NO_FAST_INDEX").is_some() {
+    // (RUSTUDIO_API_SITES counts calls where the full path makes them)
+    if std::env::var_os("RUSTUDIO_NO_FAST_INDEX").is_some() || rustudio_core::bench::sites_on() {
         return None;
     }
     let [a, b] = probe_layout(lua)?;
@@ -629,7 +630,47 @@ pub(super) fn fast_index_fn(lua: &Lua) -> Option<(crate::cmeta::Fast, [Value; 4]
     // The instance cache's weak table: cached Instance userdata pushed
     // straight from it.
     let weak = lua.app_data_ref::<Cache>().and_then(|c| c.weak.clone()).map(Value::Table).unwrap_or(Value::Nil);
-    Some((fast_index as crate::cmeta::Fast, [a, b, slot, weak]))
+    let fast = if rustudio_core::bench::call_probes_on() { probed_index } else { fast_index as crate::cmeta::Fast };
+    Some((fast, [a, b, slot, weak]))
+}
+
+/// The member a bridge call names: by its atom, else the string at stack
+/// index 2 (a child's name).
+unsafe fn member_name(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std::borrow::Cow<'static, str> {
+    match ATOMS.names.get(atom as usize) {
+        Some(&name) => name.into(),
+        None => unsafe {
+            let mut len = 0usize;
+            let p = mlua::ffi::lua_tolstring(l, 2, &mut len);
+            if p.is_null() {
+                return "?".into();
+            }
+            String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, len)).into_owned().into()
+        },
+    }
+}
+
+/// `fast_index` while every engine call is timed (`bench::call_probes_on`):
+/// what is measured then is what runs otherwise.
+unsafe fn probed_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std::ffi::c_int {
+    unsafe { rustudio_core::bench::api_probed("index", &member_name(l, atom), || fast_index(l, atom), |&r| r != -1) }
+}
+
+/// `fast_newindex`, as `probed_index`.
+unsafe fn probed_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std::ffi::c_int {
+    unsafe { rustudio_core::bench::api_probed("newindex", &member_name(l, atom), || fast_newindex(l, atom), |&r| r != -1) }
+}
+
+/// `fast_namecall`, as `probed_index`.
+unsafe fn probed_namecall(
+    l: *mut mlua::ffi::lua_State,
+    name: *const std::ffi::c_char,
+    atom: std::ffi::c_int,
+    n: std::ffi::c_int,
+) -> std::ffi::c_int {
+    // (a method without an atom goes to the full path)
+    let Some(&member) = ATOMS.names.get(atom as usize) else { return -1 };
+    unsafe { rustudio_core::bench::api_probed("call", member, || fast_namecall(l, name, atom, n), |&r| r != -1) }
 }
 
 /// The registry slot in upvalue `up` (see `fast_index_fn`). (A pointer:
@@ -976,7 +1017,7 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
     use mlua::ffi;
     unsafe {
         let Some((r, class)) = self_ref_class(l, 7) else { return -1 };
-        if rustudio_core::bench::call_probes_on() || security::is_sandboxed_state(l) {
+        if security::is_sandboxed_state(l) {
             return -1;
         }
         let key: &str = if atom >= 0 {
@@ -1385,7 +1426,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
     use mlua::ffi;
     unsafe {
         let Some((r, class)) = self_ref_class(l, 7) else { return -1 };
-        if rustudio_core::bench::call_probes_on() || security::is_sandboxed_state(l) {
+        if security::is_sandboxed_state(l) {
             return -1;
         }
         let Some(&key) = ATOMS.names.get(atom as usize) else { return -1 };
@@ -1931,7 +1972,8 @@ impl FastPaths {
 /// The Instance `__newindex` fast path and its data (see `fast_index_fn`).
 pub(super) fn fast_newindex_fn(lua: &Lua) -> Option<(crate::cmeta::Fast, [Value; 4])> {
     let (_, data) = fast_index_fn(lua)?;
-    Some((fast_newindex as crate::cmeta::Fast, data))
+    let fast = if rustudio_core::bench::call_probes_on() { probed_newindex } else { fast_newindex as crate::cmeta::Fast };
+    Some((fast, data))
 }
 
 /// The Instance `__namecall`: the method by the name's atom,
@@ -1952,7 +1994,7 @@ unsafe fn fast_namecall(
             return -1;
         }
         let Some((r, inline_class)) = self_ref_class(l, 4) else { return -1 };
-        if rustudio_core::bench::call_probes_on() || security::is_sandboxed_state(l) {
+        if security::is_sandboxed_state(l) {
             return -1;
         }
         let Some(&name) = ATOMS.names.get(atom as usize) else { return -1 };
@@ -3237,7 +3279,8 @@ unsafe fn fast_namecall(
 /// The Instance `__namecall` fast path and its data.
 pub(super) fn fast_namecall_fn(lua: &Lua) -> Option<(crate::cmeta::FastCall, [Value; 4])> {
     let (_, data) = fast_index_fn(lua)?;
-    Some((fast_namecall as crate::cmeta::FastCall, data))
+    let fast = if rustudio_core::bench::call_probes_on() { probed_namecall } else { fast_namecall as crate::cmeta::FastCall };
+    Some((fast, data))
 }
 
 #[cfg(test)]

@@ -158,6 +158,43 @@ for i = 1, 1000 do
 end
 bmt_folder.Parent = workspace
 
+-- A map of 4,000 anchored parts on a 12 stud grid, rays from above it.
+local map = Instance.new("Folder")
+map.Name = "Map"
+for i = 0, 3999 do
+    local q = Instance.new("Part")
+    q.Anchored = true
+    q.Size = Vector3.new(8, 4, 8)
+    q.CFrame = CFrame.new(i % 64 * 12 - 384, 2, i // 64 * 12 - 384)
+    q.Parent = map
+end
+map.Parent = workspace
+local ray_from, ray_down = {}, Vector3.new(0, -100, 0)
+for i = 1, 64 do ray_from[i] = Vector3.new(i * 7 % 50 * 12 - 300, 60, i * 11 % 50 * 12 - 300) end
+local ray_params = RaycastParams.new()
+ray_params.FilterDescendantsInstances = {m}
+local away = {CFrame.new(40, 80, 3), CFrame.new(44, 82, 9) * CFrame.Angles(0.1, 0.5, 0)}
+local function make_prop(primary)
+    local prop = Instance.new("Model")
+    local face = Instance.new("Model")
+    face.Name = "Face"
+    for i = 1, 24 do
+        local q = Instance.new("Part")
+        q.Name = "B" .. i
+        q.Anchored = true
+        q.CFrame = CFrame.new(i % 5, i // 5, 0)
+        Instance.new("Attachment").Parent = q
+        if i % 3 == 0 then Instance.new("ParticleEmitter").Parent = q end
+        q.Parent = if i > 20 then face else prop
+        if primary and i == 1 then prop.PrimaryPart = q end
+    end
+    face.Parent = prop
+    prop.Parent = workspace
+    return prop
+end
+local prop, prop_primary = make_prop(false), make_prop(true)
+local prop_parts = prop:GetChildren()
+
 c.empty_loop = function(n) for i = 1, n do end end
 c.arith = function(n) local s = 0 for i = 1, n do s = s + i * 0.5 - (i % 7) end sink = s end
 c.table_array = function(n) local t = table.create(256, 0) local s = 0 for i = 1, n do t[i % 256 + 1] = i s += t[(i * 7) % 256 + 1] end sink = s end
@@ -223,6 +260,24 @@ c.bulk_move_to_10 = function(n) for i = 1, n do workspace:BulkMoveTo(bmt_10_part
 c.bulk_move_to_1000 = function(n) for i = 1, n do workspace:BulkMoveTo(bmt_1000_parts, i % 2 == 0 and bmt_1000_a or bmt_1000_b) end end
 c.bulk_move_to_1000_cf_only = function(n) for i = 1, n do workspace:BulkMoveTo(bmt_1000_parts, i % 2 == 0 and bmt_1000_a or bmt_1000_b, Enum.BulkMoveMode.FireCFrameChanged) end end
 c.bulk_move_to_1000_loop = function(n) for i = 1, n do local cfs = i % 2 == 0 and bmt_1000_a or bmt_1000_b for j = 1, 1000 do bmt_1000_parts[j].CFrame = cfs[j] end end end
+-- Models scripts pose every frame (held props, platforms): 24 parts among as many
+-- attachments and effects, a model inside, moved somewhere else each time.
+c.pivot_to_prop = function(n) for i = 1, n do prop:PivotTo(away[i % 2 + 1]) end end
+c.pivot_to_prop_primary = function(n) for i = 1, n do prop_primary:PivotTo(away[i % 2 + 1]) end end
+c.get_pivot_moved_prop = function(n) local x for i = 1, n do prop_parts[2].CFrame = away[i % 2 + 1] x = prop:GetPivot() end sink = x end
+c.get_bounding_box_prop = function(n) local x for i = 1, n do x = prop:GetBoundingBox() end sink = x end
+c.get_scale = function(n) local x for i = 1, n do x = prop:GetScale() end sink = x end
+c.set_cframe_moved = function(n) for i = 1, n do p.CFrame = away[i % 2 + 1] end end
+c.get_assembly_velocity = function(n) local x for i = 1, n do x = p.AssemblyLinearVelocity end sink = x end
+c.find_first_child_miss = function(n) local x for i = 1, n do x = m:FindFirstChild("Nothing") end sink = x end
+c.find_first_child_which_is_a = function(n) local x for i = 1, n do x = m:FindFirstChildWhichIsA("Humanoid") end sink = x end
+c.get_attribute_miss = function(n) local x for i = 1, n do x = p:GetAttribute("Nothing") end sink = x end
+c.get_server_time_now = function(n) local x for i = 1, n do x = workspace:GetServerTimeNow() end sink = x end
+c.get_players = function(n) local x for i = 1, n do x = game.Players:GetPlayers() end sink = x end
+c.raycast_hit = function(n) local x for i = 1, n do x = workspace:Raycast(ray_from[i % 64 + 1], ray_down, ray_params) end sink = x end
+c.raycast_miss = function(n) local x for i = 1, n do x = workspace:Raycast(ray_from[i % 64 + 1], -ray_down, ray_params) end sink = x end
+c.raycast_after_moving_24 = function(n) local x for i = 1, n do prop:PivotTo(away[i % 2 + 1]) x = workspace:Raycast(ray_from[i % 64 + 1], ray_down, ray_params) end sink = x end
+c.parts_in_box = function(n) local x for i = 1, n do x = workspace:GetPartBoundsInBox(CFrame.new(ray_from[i % 64 + 1] * Vector3.new(1, 0, 1)), Vector3.new(40, 40, 40)) end sink = x end
 c.get_service = function(n) local x for i = 1, n do x = game:GetService("RunService") end sink = x end
 c.instance_new_destroy = function(n) for i = 1, n do Instance.new("Folder"):Destroy() end end
 c.bindable_fire_10 = function(n) for i = 1, n do be:Fire(i) end end
@@ -322,6 +377,17 @@ const SCHED: &[(&str, &str, u64)] = &[
         for _ = 1, 10 do p:GetPropertyChangedSignal("Transparency"):Connect(function() s += 1 end) end
         local t = 0 return {frame = function() t = 0.5 - t p.Transparency = t end}"#,
         10,
+    ),
+    (
+        // A streamed or cloned subtree of 100 instances under listeners that
+        // look each new instance over.
+        "descendant_added_100_x40",
+        r#"local f = Instance.new("Folder")
+        for _ = 1, 100 do Instance.new("Part").Parent = f end
+        local s = 0
+        for _ = 1, 40 do workspace.DescendantAdded:Connect(function(x) if x:IsA("ProximityPrompt") then s += 1 end end) end
+        return {frame = function() f.Parent = nil f.Parent = workspace end}"#,
+        4000,
     ),
     (
         "task_defer_closure_x100",
@@ -465,6 +531,10 @@ fn luau_bench() {
         }
         let rt = fresh();
         load(&rt, &format!("{SETUP} return {{}}"));
+        if name.starts_with("renderstepped") {
+            // (only a client's scripts may connect it)
+            crate::runtime::world(&rt.lua).unwrap().side = crate::runtime::Side::Client;
+        }
         let t = load(&rt, setup);
         let frame: Option<Function> = t.get("frame").ok();
         let rs = rt.lua.load("return game:GetService('RunService')").call::<Value>(()).unwrap();

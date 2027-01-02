@@ -22,7 +22,7 @@
 //! editor reads everything through `snapshot()`.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use rustudio_core::time::{Duration, Instant};
@@ -226,7 +226,8 @@ impl EntryKind {
     }
 }
 
-type Name = u32;
+/// An interned text (`Names`), good for the process's life.
+pub(crate) type Name = u32;
 
 #[derive(Default)]
 struct Names {
@@ -244,6 +245,23 @@ impl Names {
         self.list.push(a.clone());
         self.index.insert(a, n);
         n
+    }
+
+    /// A chunk's display name (`chunk_display`), and whether it is the
+    /// engine's. Chunk names repeat: the bytes are looked up before a display
+    /// string is built.
+    fn chunk(&mut self, src: &[u8]) -> (Name, bool) {
+        let Ok(raw) = std::str::from_utf8(src) else {
+            let (path, engine) = chunk_display(src);
+            return (self.get(&path), engine);
+        };
+        if let Some(&n) = self.index.get(raw) {
+            return (n, raw.starts_with("=rustudio."));
+        }
+        let (path, engine) = chunk_display(src);
+        let n = self.get(&path);
+        self.index.insert(Arc::from(raw), n);
+        (n, engine)
     }
 
     fn str(&self, n: Name) -> Arc<str> {
@@ -414,8 +432,6 @@ pub(crate) struct VmProf {
     slot: Arc<VmSlot>,
     /// Script ref → its interned path.
     script_names: HashMap<rbx_dom_weak::types::Ref, Name>,
-    /// Thread pointer → script name, for threads the memory map doesn't know.
-    thread_names: HashMap<usize, Option<Name>>,
     /// The scripts this VM's last heap poll reported: the next poll zeroes
     /// only those (another VM of the same kind owns the other rows).
     heap_names: Vec<Name>,
@@ -442,7 +458,7 @@ pub(crate) fn attach(lua: &mlua::Lua, callbacks: *mut ffi::lua_Callbacks) {
         last_heap: Mutex::new(None),
     });
     slots().push(slot.clone());
-    lua.set_app_data(VmProf { slot, script_names: HashMap::new(), thread_names: HashMap::new(), heap_names: Vec::new() });
+    lua.set_app_data(VmProf { slot, script_names: HashMap::default(), heap_names: Vec::new() });
     init_from_env();
     static EXT: std::sync::Once = std::sync::Once::new();
     // Saved captures (.rsprof / Chrome trace) carry the script profile.
@@ -602,15 +618,13 @@ fn thread_script(lua: &mlua::Lua, th: &mlua::Thread) -> Option<Name> {
             return Some(n);
         }
     }
-    if let Some(n) = lua.app_data_ref::<VmProf>().and_then(|p| p.thread_names.get(&ptr).copied()) {
-        return n;
-    }
     // Not created for a script (coroutine.create, engine globals): the chunk
     // of the thread's outermost function.
-    let mut src: Option<Vec<u8>> = None;
+    // (Read each time: a later thread can be at the same address.)
+    let mut name = None;
     let _ = unsafe {
-        lua.exec_raw::<()>(th.clone(), |state| {
-            let t = ffi::lua_tothread(state, -1);
+        lua.exec_raw::<()>(th.clone(), |l| {
+            let t = ffi::lua_tothread(l, -1);
             if t.is_null() {
                 return;
             }
@@ -624,21 +638,11 @@ fn thread_script(lua: &mlua::Lua, th: &mlua::Thread) -> Option<Name> {
                 0
             };
             if ok != 0 && !ar.source.is_null() {
-                src = Some(std::ffi::CStr::from_ptr(ar.source).to_bytes().to_vec());
+                name = Some(state().names.chunk(std::ffi::CStr::from_ptr(ar.source).to_bytes()).0);
             }
         })
     };
-    let n = src.map(|b| {
-        let (path, _) = chunk_display(&b);
-        state().names.get(&path)
-    });
-    if let Some(mut p) = lua.app_data_mut::<VmProf>() {
-        if p.thread_names.len() > 4096 {
-            p.thread_names.clear();
-        }
-        p.thread_names.insert(ptr, n);
-    }
-    n
+    name
 }
 
 // ------------------------------------------------------------------ resumes
@@ -662,14 +666,36 @@ pub fn with_entry<R>(
         return f();
     }
     let (h, e) = labels();
-    let (h, e) = {
-        let mut s = state();
-        (h.map_or(NONE, |h| s.names.get(&h)), e.map_or(NONE, |e| s.names.get(&e)))
-    };
-    let prev = ENTRY.replace((kind, h, e));
+    let mut s = state();
+    let names = (h.map_or(NONE, |h| s.names.get(&h)), e.map_or(NONE, |e| s.names.get(&e)));
+    drop(s);
+    with_entry_names(kind, names, f)
+}
+
+fn with_entry_names<R>(kind: EntryKind, (handler, event): (Name, Name), f: impl FnOnce() -> R) -> R {
+    let prev = ENTRY.replace((kind, handler, event));
     let r = f();
     ENTRY.set(prev);
     r
+}
+
+/// `with_entry` for a connection's handler: its labels are made at its first
+/// run and kept with it (`kept`).
+pub(crate) fn with_handler_entry<R>(
+    kept: &Cell<Option<(Name, Name)>>,
+    labels: impl FnOnce() -> (String, String),
+    f: impl FnOnce() -> R,
+) -> R {
+    if !live_stats() {
+        return f();
+    }
+    let names = kept.get().unwrap_or_else(|| {
+        let (h, e) = labels();
+        let mut s = state();
+        (s.names.get(&h), s.names.get(&e))
+    });
+    kept.set(Some(names));
+    with_entry_names(EntryKind::Event, names, f)
 }
 
 thread_local! {
@@ -990,22 +1016,7 @@ mod sampler {
         let (script_n, engine) = match script {
             Some(n) => (n, false),
             None if c => (s.names.get("[C]"), false),
-            None => {
-                // Chunk names repeat: look the bytes up before building a
-                // display string.
-                let raw = std::str::from_utf8(src).unwrap_or("");
-                match s.names.index.get(raw).copied() {
-                    Some(n) => (n, raw.starts_with("=rustudio.")),
-                    None => {
-                        let (disp, engine) = chunk_display(src);
-                        let d = s.names.get(&disp);
-                        // Remember raw → display too.
-                        let a: Arc<str> = Arc::from(raw);
-                        s.names.index.insert(a, d);
-                        (d, engine)
-                    }
-                }
-            }
+            None => s.names.chunk(src),
         };
         let name_n = match std::str::from_utf8(name) {
             Ok(n) => s.names.get(n),
@@ -1019,7 +1030,7 @@ mod sampler {
             return f;
         }
         let id = s.funcs.len() as u32;
-        s.funcs.push(Func { script: script_n, name: name_n, line, native, engine, c, lines: HashMap::new() });
+        s.funcs.push(Func { script: script_n, name: name_n, line, native, engine, c, lines: HashMap::default() });
         s.func_index.insert((script_n, name_n, line), id);
         id
     }
@@ -1102,6 +1113,8 @@ pub(crate) mod exact {
         nodes: Vec<LNode>,
         roots: HashMap<(VmKind, Name), u32>,
         funcs: HashMap<(usize, usize), u32>,
+        /// `lua_rs_protosfreed` when `funcs` was filled.
+        protos_freed: u32,
         dirty: Vec<u32>,
         pending_root: Option<u32>,
     }
@@ -1343,6 +1356,12 @@ pub(crate) mod exact {
         } else {
             (key as usize, 0)
         };
+        // (a function compiled since can be at a freed one's address)
+        let freed = ffi::lua_rs_protosfreed();
+        if l.protos_freed != freed {
+            l.protos_freed = freed;
+            l.funcs.clear();
+        }
         if let Some(&f) = l.funcs.get(&k) {
             return f;
         }
@@ -1626,9 +1645,9 @@ pub fn snapshot() -> Snapshot {
         let g = state();
         let t0 = Instant::now();
         let copy = State {
-            names: Names { list: g.names.list.clone(), index: HashMap::new() },
+            names: Names { list: g.names.list.clone(), index: HashMap::default() },
             funcs: g.funcs.clone(),
-            func_index: HashMap::new(),
+            func_index: HashMap::default(),
             nodes: g.nodes.clone(),
             roots: g.roots.clone(),
             scripts: g.scripts.clone(),
@@ -1723,7 +1742,7 @@ fn snapshot_of(s: &State) -> Snapshot {
         xt: f64,
         max: f64,
     }
-    let mut func_acc: HashMap<(VmKind, u32), FAcc> = HashMap::new();
+    let mut func_acc: HashMap<(VmKind, u32), FAcc> = HashMap::default();
     struct G {
         func: u32,
         first_child: u32,
@@ -1754,7 +1773,7 @@ fn snapshot_of(s: &State) -> Snapshot {
         for ((vm, script), root, _) in roots {
             let scale = scale_of(vm, script, root);
             let mut stack = vec![(root, None::<u32>, 0u32)];
-            let mut on_path: HashMap<u32, u32> = HashMap::new();
+            let mut on_path: HashMap<u32, u32> = HashMap::default();
             let mut path: Vec<u32> = Vec::new();
             while let Some((node, parent, depth)) = stack.pop() {
                 while path.len() > depth as usize {

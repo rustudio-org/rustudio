@@ -6,6 +6,8 @@
 #include "lmem.h"
 #include "lgc.h"
 
+#include <atomic>
+
 LUAU_FASTINTVARIABLE(LuauInlineHitsThreshold, 32)
 
 Proto* luaF_newproto(lua_State* L)
@@ -171,8 +173,19 @@ void luaF_closeupval(lua_State* L, UpVal* uv, bool dead)
     luaC_upvalclosed(L, uv);
 }
 
+// rustudio: how many function prototypes were freed so far, in every VM: a
+// profiler that names functions by Proto address asks it whether an address
+// can have come to hold another one.
+static std::atomic<unsigned> protos_freed{0};
+
+unsigned lua_rs_protosfreed()
+{
+    return protos_freed.load(std::memory_order_relaxed);
+}
+
 void luaF_freeproto(lua_State* L, Proto* f, lua_Page* page)
 {
+    protos_freed.fetch_add(1, std::memory_order_relaxed);
     luaM_freearray(L, f->code, f->sizecode, Instruction, f->memcat);
     luaM_freearray(L, f->p, f->sizep, Proto*, f->memcat);
     luaM_freearray(L, f->k, f->sizek, TValue, f->memcat);

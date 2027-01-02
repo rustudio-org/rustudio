@@ -88,6 +88,13 @@ rustudio's threads keep the host globals as their `LUA_GLOBALSINDEX`
 (engine code reads them through it), so the script-visible environment
 lives in `rs_thread_envs` instead.
 
+## lua_rs_protosfreed (2027-01-01)
+
+`luau/VM/include/lua.h`, `luau/VM/src/lfunc.cpp`: how many function
+prototypes were freed so far, in every VM. The script profiler's exact mode
+names a function once per Proto address; a changed count tells it that an
+address can hold another function now.
+
 ## Earlier patches
 
 Also marked `rustudio:`: `lua_setcfunctionname` (a C closure's debug

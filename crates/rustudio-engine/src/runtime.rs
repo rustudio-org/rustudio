@@ -1769,6 +1769,8 @@ struct Handler {
     /// (runtime_signals::kept_thread). Boxed (once) as each run takes it out
     /// and puts it back: a pointer moves without stalling on its own stores.
     kept: std::cell::Cell<Option<Box<ThreadAnchor>>>,
+    /// Its function and event in the script profiler.
+    profiled: std::cell::Cell<Option<(crate::script_profiler::Name, crate::script_profiler::Name)>>,
 }
 
 impl Conn {
@@ -15717,6 +15719,7 @@ impl Runtime {
                         func: s.anchors.function(lua, f)?,
                         env: env.map(|e| s.anchors.table(lua, e)).transpose()?,
                         kept: Default::default(),
+                        profiled: Default::default(),
                     });
                     s.next_id += 1;
                     let id = s.next_id;
@@ -17562,16 +17565,24 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 security::set_script(lua, th, Some(r));
             });
         match started {
-            Ok(th) if rustudio_core::bench::lua_prof_on() => rustudio_core::bench::lua_timed(
-                th.to_pointer() as usize,
-                || format!("(start) {}", world(lua).map(|w| w.full_name(r)).unwrap_or_default()),
-                || resume(lua, &th, vec![]),
-            ),
-            Ok(th) => crate::script_profiler::with_entry(
-                crate::script_profiler::EntryKind::Start,
-                || (Some("(main chunk)".into()), None),
-                || resume(lua, &th, vec![]),
-            ),
+            Ok(th) => {
+                let run = || {
+                    crate::script_profiler::with_entry(
+                        crate::script_profiler::EntryKind::Start,
+                        || (Some("(main chunk)".into()), None),
+                        || resume(lua, &th, vec![]),
+                    )
+                };
+                if rustudio_core::bench::lua_prof_on() {
+                    rustudio_core::bench::lua_timed(
+                        start_key(r),
+                        || format!("(start) {}", world(lua).map(|w| w.full_name(r)).unwrap_or_default()),
+                        run,
+                    )
+                } else {
+                    run()
+                }
+            }
             // A script that does not compile: its message alone, no stack
             // and no ScriptContext.Error (REE script_starts "log
             // MessageError <path>.E3T3:2: Expected identifier ...").
@@ -19581,6 +19592,14 @@ fn name_key(name: &str) -> usize {
     h.finish() as usize
 }
 
+/// A bench key for a script's start.
+fn start_key(script: Ref) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    ("start", script).hash(&mut h);
+    h.finish() as usize
+}
+
 /// "Chunk:line" where a function is defined (bench labels).
 fn function_label(f: &Function) -> String {
     let i = f.info();
@@ -19595,23 +19614,22 @@ fn function_label(f: &Function) -> String {
 /// first frame outside rustudio's own chunks (wait / task.wait). A thread
 /// not started yet (a signal's handler, a spawned function) has no frames:
 /// it is named by the function waiting on its stack, where it is defined.
-fn thread_label(lua: &Lua, th: &Thread) -> String {
-    let Ok(info) = lua
-        .globals()
-        .get::<Table>("debug")
-        .and_then(|d| d.get::<Function>("info"))
-    else {
-        return "(resume) ?".to_string();
-    };
+fn thread_label(th: &Thread) -> String {
+    let l = th.state();
     for level in 1..6 {
-        match info.call::<(Option<String>, Option<i64>)>((th.clone(), level, "sl")) {
-            Ok((Some(src), line))
-                if !src.trim_start_matches('=').starts_with("rustudio.") && !src.starts_with('[') =>
-            {
-                return format!("(resume) {}:{}", src.trim_start_matches('='), line.unwrap_or(0));
+        // SAFETY: the thread's state is alive while `th` is; getinfo only
+        // reads, and the chunk's name is read before anything runs.
+        let at = unsafe {
+            let mut ar: mlua::ffi::lua_Debug = std::mem::zeroed();
+            if mlua::ffi::lua_getinfo(l, level, c"sl".as_ptr(), &mut ar) == 0 || ar.short_src.is_null() {
+                break;
             }
-            Ok((Some(_), _)) => continue,
-            _ => break,
+            let src = std::ffi::CStr::from_ptr(ar.short_src).to_string_lossy();
+            let src = src.trim_start_matches('=');
+            (!src.starts_with("rustudio.") && !src.starts_with('[')).then(|| format!("(resume) {src}:{}", ar.currentline))
+        };
+        if let Some(at) = at {
+            return at;
         }
     }
     unstarted_label(th).unwrap_or_else(|| "(resume) ?".to_string())
@@ -19644,14 +19662,32 @@ thread_local! {
     static CORE_RESUMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A CoreScript thread runs until this drops: `lua_core`, counted once when
+/// one resumes another.
+struct CoreScope(Option<rustudio_core::bench::Scope>);
+
+impl CoreScope {
+    fn enter() -> Self {
+        CoreScope((!CORE_RESUMING.replace(true)).then(|| rustudio_core::bench::scope("lua_core")))
+    }
+}
+
+impl Drop for CoreScope {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            CORE_RESUMING.set(false);
+        }
+    }
+}
+
 /// `resume`, timed per thread while a bench runs. A new thread is labelled
 /// before it runs: once resumed it may have finished, and a finished
 /// thread's stack names nothing ("(resume) ?").
 fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if rustudio_core::bench::lua_prof_on() && th.status() == ThreadStatus::Resumable {
         let key = th.to_pointer() as usize;
-        let pre = (!rustudio_core::bench::lua_seen(key)).then(|| thread_label(lua, th));
-        rustudio_core::bench::lua_timed(key, || pre.filter(|l| l != "(resume) ?").unwrap_or_else(|| thread_label(lua, th)), || resume(lua, th, args))
+        let pre = (!rustudio_core::bench::lua_seen(key)).then(|| thread_label(th));
+        rustudio_core::bench::lua_timed(key, || pre.filter(|l| l != "(resume) ?").unwrap_or_else(|| thread_label(th)), || resume(lua, th, args))
     } else {
         resume(lua, th, args)
     }
@@ -19928,7 +19964,7 @@ pub(crate) unsafe fn connect_signal_fast(
     let Ok(keep) = anchors(lua) else { return false };
     let Ok(env) = env.map(|e| keep.table(lua, e)).transpose() else { return false };
     // SAFETY: `l` is the running thread, its argument 2 a function.
-    let handler = std::rc::Rc::new(Handler { func: unsafe { keep.keep_at(l, 2) }, env, kept: Default::default() });
+    let handler = std::rc::Rc::new(Handler { func: unsafe { keep.keep_at(l, 2) }, env, kept: Default::default(), profiled: Default::default() });
     let key = (r, uname);
     let id = unsafe {
         Lua::rs_fast_app_mut::<SLOT_SIGNALS, Signals, _>(l, |s| {
@@ -20109,11 +20145,8 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         args
     };
     let outermost = begin_budget(lua);
-    let hitch = rustudio_core::bench::hitch_on().then(Instant::now);
-    let label = hitch.map(|_| thread_label(lua, th));
-    if hitch.is_some() && outermost {
-        rustudio_core::bench::hitch_api_take();
-    }
+    let label = rustudio_core::bench::hitch_on().then(|| thread_label(th));
+    let hitch = label.as_ref().map(|_| hitch_begin(outermost));
     unsafe {
         lua.with_app_data_mut::<ProfileDepth, _>(|p| {
             if !p.0.is_empty() {
@@ -20122,106 +20155,97 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         });
     }
     let prof = crate::script_profiler::begin_resume(lua, th);
-    let core = (rustudio_core::bench::lua_prof_on() && security::of(th) == security::CORE && !CORE_RESUMING.replace(true))
-        .then(|| rustudio_core::bench::scope("lua_core"));
-    let r: mlua::Result<()> = if hitch.is_none() && prof.is_none() {
-        let st = unsafe {
-            lua.exec_raw_lua(|raw| {
-                let cur = raw.state();
-                let nargs = args.len() as std::ffi::c_int;
-                if nargs > 0 {
-                    ffi::luaL_checkstack(co, nargs + 2, std::ptr::null());
-                    for v in &args {
-                        match v {
-                            Value::Nil => ffi::lua_pushnil(co),
-                            Value::Boolean(b) => ffi::lua_pushboolean(co, *b as _),
-                            Value::Integer(i) => ffi::lua_pushnumber(co, *i as f64),
-                            Value::Number(x) => ffi::lua_pushnumber(co, *x),
-                            Value::Vector(vec) => ffi::lua_pushvector(co, vec.x(), vec.y(), vec.z()),
-                            other => {
-                                let _ = raw.push_value(other);
-                                ffi::lua_xmove(cur, co, 1);
-                            }
+    let core = (rustudio_core::bench::lua_prof_on() && security::of(th) == security::CORE).then(CoreScope::enter);
+    let st = unsafe {
+        lua.exec_raw_lua(|raw| {
+            let cur = raw.state();
+            let nargs = args.len() as std::ffi::c_int;
+            if nargs > 0 {
+                ffi::luaL_checkstack(co, nargs + 2, std::ptr::null());
+                for v in &args {
+                    match v {
+                        Value::Nil => ffi::lua_pushnil(co),
+                        Value::Boolean(b) => ffi::lua_pushboolean(co, *b as _),
+                        Value::Integer(i) => ffi::lua_pushnumber(co, *i as f64),
+                        Value::Number(x) => ffi::lua_pushnumber(co, *x),
+                        Value::Vector(vec) => ffi::lua_pushvector(co, vec.x(), vec.y(), vec.z()),
+                        other => {
+                            let _ = raw.push_value(other);
+                            ffi::lua_xmove(cur, co, 1);
                         }
                     }
-                }
-                let mut nres: std::ffi::c_int = 0;
-                let st = ffi::lua_resume(co, cur, nargs, &mut nres);
-                if ended_for_awaiter(raw, co, st, !spawned) {
-                    return ffi::LUA_YIELD;
-                }
-                if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
-                    ffi::lua_settop(co, 0);
-                }
-                st
-            })
-        };
-        if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
-            Ok(())
-        } else {
-            Err(unsafe {
-                lua.exec_raw_lua(|raw| {
-                    let ty = ffi::lua_type(co, -1);
-                    if matches!(ty, ffi::LUA_TSTRING | ffi::LUA_TNUMBER | ffi::LUA_TUSERDATA) {
-                        let err = raw.rs_pop_error(co, st);
-                        if ty == ffi::LUA_TUSERDATA && matches!(&err, mlua::Error::RuntimeError(m) if m.starts_with("(error object is a ")) {
-                            mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
-                        } else {
-                            err
-                        }
-                    } else {
-                        ffi::lua_pop(co, 1);
-                        mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
-                    }
-                })
-            })
-        }
-    } else {
-        match th.resume::<MultiValue>(MultiValue::from_vec(args)) {
-            Ok(_) if !AWAITING.get() || th.status() == ThreadStatus::Resumable => Ok(()),
-            r => {
-                let outcome = match &r {
-                    Ok(vals) => std::iter::once(Value::Boolean(true)).chain(vals.iter().cloned()).collect(),
-                    Err(e) => vec![Value::Boolean(false), lua.create_string(describe_error(e)).map_or(Value::Nil, Value::String)],
-                };
-                match take_awaiter(lua, vm_key(lua), th.to_pointer() as usize) {
-                    Some(awaiter) => {
-                        if let Some(mut a) = lua.app_data_mut::<Awaits>() {
-                            a.ended.push((awaiter, outcome));
-                        }
-                        Ok(())
-                    }
-                    None => r.map(|_| ()),
                 }
             }
-        }
+            let mut nres: std::ffi::c_int = 0;
+            let st = ffi::lua_resume(co, cur, nargs, &mut nres);
+            if ended_for_awaiter(raw, co, st, !spawned) {
+                return ffi::LUA_YIELD;
+            }
+            if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+                ffi::lua_settop(co, 0);
+            }
+            st
+        })
+    };
+    let r: mlua::Result<()> = if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+        Ok(())
+    } else {
+        Err(unsafe {
+            lua.exec_raw_lua(|raw| {
+                let ty = ffi::lua_type(co, -1);
+                if matches!(ty, ffi::LUA_TSTRING | ffi::LUA_TNUMBER | ffi::LUA_TUSERDATA) {
+                    let err = raw.rs_pop_error(co, st);
+                    if ty == ffi::LUA_TUSERDATA && matches!(&err, mlua::Error::RuntimeError(m) if m.starts_with("(error object is a ")) {
+                        mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
+                    } else {
+                        err
+                    }
+                } else {
+                    ffi::lua_pop(co, 1);
+                    mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
+                }
+            })
+        })
     };
     hand_on_ends(lua);
-    if core.is_some() {
-        CORE_RESUMING.set(false);
-    }
     drop(core);
     if let Some(p) = prof {
         crate::script_profiler::end_resume(p, th.status() != ThreadStatus::Resumable);
     }
-    if let (Some(t0), Some(l)) = (hitch, label) {
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if ms > 10.0 {
-            let after = thread_label(lua, th);
+    if let (Some(t0), Some(label)) = (hitch, label) {
+        hitch_end(t0, outermost, || {
             let err = r.as_ref().err().map(|e| describe_error(e)).unwrap_or_default();
-            eprintln!("HITCH resume {ms:.1} ms {l} / after {after} {err:.200}");
-            if outermost && ms > 300.0 {
-                for (k, t, n) in rustudio_core::bench::hitch_api_take().into_iter().take(12) {
-                    eprintln!("HITCH   {t:.1} ms {n}x {k}");
-                }
-            }
-        }
+            format!("{label} / after {} {err:.200}", thread_label(th))
+        });
     }
     if outermost {
         end_budget(lua);
     }
     if let Err(e) = r {
         report_frames(lua, &e, thread_frames(lua, th));
+    }
+}
+
+/// RUSTUDIO_HITCH: a resume begins (`outermost`: no other is running).
+fn hitch_begin(outermost: bool) -> Instant {
+    if outermost {
+        rustudio_core::bench::hitch_api_clear();
+    }
+    Instant::now()
+}
+
+/// RUSTUDIO_HITCH: the resume begun at `t0` is over; prints it, and the
+/// engine calls inside, if it was long.
+fn hitch_end(t0: Instant, outermost: bool, label: impl FnOnce() -> String) {
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if ms <= 10.0 {
+        return;
+    }
+    eprintln!("HITCH resume {ms:.1} ms {}", label());
+    if outermost && ms > 300.0 {
+        for (k, t, n) in rustudio_core::bench::hitch_api_take().into_iter().take(12) {
+            eprintln!("HITCH   {t:.1} ms {n}x {k}");
+        }
     }
 }
 

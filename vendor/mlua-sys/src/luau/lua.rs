@@ -545,6 +545,8 @@ unsafe extern "C-unwind" {
     pub fn lua_rs_callname(L: *mut lua_State, level: c_int) -> *const c_char;
     /// rustudio (script profiler, exact mode): the single-step call/return hook.
     pub fn lua_rs_setcallhook(hook: Option<lua_RsCallHook>);
+    /// rustudio (script profiler, exact mode): the Protos freed so far.
+    pub fn lua_rs_protosfreed() -> std::ffi::c_uint;
     pub fn lua_getinfo(L: *mut lua_State, level: c_int, what: *const c_char, ar: *mut lua_Debug) -> c_int;
     pub fn lua_getargument(L: *mut lua_State, level: c_int, n: c_int) -> c_int;
     pub fn lua_getlocal(L: *mut lua_State, level: c_int, n: c_int) -> *const c_char;

@@ -229,6 +229,13 @@ FindPartOnRayWithIgnoreList", "index Position") with their call counts.
 `RUSTUDIO_HITCH=1` prints every Lua resume over 10 ms (with the engine
 calls inside one over 300 ms) and every engine call over 5 ms, to find
 hitches.
+Measuring has a price where scripts make thousands of calls a frame: the
+hitch log times and counts each engine call (about 60 ns on a laptop), and
+`RUSTUDIO_SCRIPT_PROFILE` times each resumption. `RUSTUDIO_BENCH_LUA=0`
+leaves the `lua` and `api` tables out of a bench, and with neither of the
+others set a script-heavy bench costs what a session does. Calls the bridge
+answers directly (plain property reads, `IsA`, `FindFirstChild`, …) are in
+the `api` table only with the hitch log on.
 `RUSTUDIO_BENCH_SLOW=MS` prints `BENCH_SLOW <end> <ms> <work ms>` for each
 measured frame of MS or more, `<end>` in CLOCK_MONOTONIC seconds, so samples
 from `perf record -k CLOCK_MONOTONIC` can be matched to the slow frames.

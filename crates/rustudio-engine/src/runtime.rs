@@ -764,6 +764,9 @@ side {
     pub humanoid_states: HashMap<Ref, &'static str>,
     /// The players' Humanoids whose Died has fired for this side's scripts.
     pub died_told: HashSet<Ref>,
+    /// The players' Humanoids that sit without a seat (a script set Sit), of
+    /// which this side's scripts got Seated(true, nil).
+    pub seated_without_seat: HashSet<Ref>,
     /// Humanoid:SetStateEnabled(state, false) per Humanoid (state names).
     pub states_disabled: HashMap<Ref, HashSet<String>>,
     /// PhysicsService collision groups: one table per Play session, shared
@@ -2757,6 +2760,7 @@ impl World {
             reset_button: Default::default(),
             humanoid_states: HashMap::new(),
             died_told: HashSet::new(),
+            seated_without_seat: HashSet::new(),
             states_disabled: HashMap::new(),
             groups: rustudio_core::collision_groups::shared(),
             avatar: None,
@@ -18629,6 +18633,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.velocities.remove(x);
                 w.humanoid_states.remove(x);
                 w.died_told.remove(x);
+                w.seated_without_seat.remove(x);
                 w.states_disabled.remove(x);
                 w.desc_rig.remove(x);
                 w.listening.remove(x);

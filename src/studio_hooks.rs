@@ -85,7 +85,8 @@ impl GameHost for StudioGameHost<'_> {
             let _ = completion.set(Ok(value));
             return;
         }
-        if self.harness.run.ends_on_end_test() {
+        // (a run an agent drives goes on: it reads the Output, or plays again)
+        if self.harness.run.ends_on_end_test() && !self.harness.mcp_child {
             self.harness.run.end_value = Some(value);
         } else {
             rustudio_engine::runtime::domains::testing::report_test_run(&value, log);
@@ -134,7 +135,7 @@ impl Editor {
             // Asset delivery answers for the place being played.
             rustudio_account::session::set_place_context(place);
         }
-        let live_ids = self.live_team_create_ids();
+        let live_ids = self.live_team_create_ids().filter(|&(_, place)| teleport.is_none_or(|to| to == place));
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         // Mobile UI only ever renders a single full-bleed viewport (`mobile_ui.rs`),
         // so enabling multi-window Play there only duplicates Server + Client
@@ -300,6 +301,7 @@ impl Editor {
         #[cfg(target_arch = "wasm32")]
         let device_guest = false;
         self.with_game_host(|game, host| game.stop_play(host));
+        self.scripts.follow_document(&self.game.doc);
         self.sync_play_tools();
         self.flush_pending_asset_retries_for_play();
         self.weld_place = None;

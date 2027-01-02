@@ -3594,7 +3594,7 @@ impl Editor {
         let snap = self.game_settings.snapshot.clone().unwrap();
         let mut open_url: Option<&'static str> = None;
 
-        if !snap.communication.user_avatar_chat_enabled {
+        if snap.communication.user_settings_loaded && !snap.communication.user_avatar_chat_enabled {
             Self::draw_warning_banner(
                 ui,
                 "Your Roblox account does not currently have Avatar Chat / Voice enabled (`voice/v1/settings`).",

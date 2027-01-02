@@ -132,6 +132,67 @@ fn public_asset_location(a: &ureq::Agent, asset_id: u64) -> std::result::Result<
     public_asset_location_v2(a, asset_id)
 }
 
+/// An asset's newest version, as asset delivery names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewestAsset {
+    /// None when the answer doesn't say.
+    pub version: Option<u64>,
+    /// Where its file is.
+    pub location: String,
+}
+
+/// Asks asset delivery for an asset's newest version, without its file: one
+/// small request, with the session if there is one. (Its v1 endpoint: the
+/// redirect says which version it leads to, and see [`PUBLIC_ASSET_V1_URL`]
+/// for how many it allows.)
+pub fn newest_asset(session: Option<&Session>, asset_id: u64, timeout: std::time::Duration) -> std::result::Result<NewestAsset, AssetDownloadError> {
+    let newest = newest_asset_at(PUBLIC_ASSET_V1_URL, session, asset_id, timeout);
+    // (an outdated cookie, as in `Session::download_asset_typed`)
+    if let (Some(s), Err(AssetDownloadError::Refused(e))) = (session, &newest) {
+        if e.0.contains("Authentication required") && s.refresh_cookie().unwrap_or(false) {
+            return newest_asset_at(PUBLIC_ASSET_V1_URL, session, asset_id, timeout);
+        }
+    }
+    newest
+}
+
+fn newest_asset_at(
+    v1: &str,
+    session: Option<&Session>,
+    asset_id: u64,
+    timeout: std::time::Duration,
+) -> std::result::Result<NewestAsset, AssetDownloadError> {
+    let url = format!("{v1}?id={asset_id}");
+    let mut r = match session {
+        Some(s) => s.get_bytes_response_within(&url, true, Some(timeout))?,
+        None => agent()
+            .get(&url)
+            .config()
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+            .map_err(Error::from)?,
+    };
+    if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset version", &r) {
+        return Err(error);
+    }
+    let header = |name: &str| r.headers().get(name).and_then(|v| v.to_str().ok());
+    if let Some(location) = header("location").filter(|l| r.status().is_redirection() && session::asset_cdn_url(l)) {
+        return Ok(NewestAsset {
+            version: header("roblox-assetversionnumber").and_then(|v| v.parse().ok()),
+            location: location.to_string(),
+        });
+    }
+    let status = r.status().as_u16();
+    let text = r.body_mut().read_to_string().unwrap_or_default();
+    Err(match refusal(&text) {
+        Some(why) => AssetDownloadError::Refused(Error(format!("asset {asset_id}: asset version: {why}"))),
+        None => Error(format!("asset {asset_id}: asset version: HTTP {status}")).into(),
+    })
+}
+
 /// The message of a JSON `errors` answer (`{"errors":[{"code":11,"message":"…"}]}`).
 fn refusal(text: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -299,6 +360,35 @@ mod asset_tests {
         assert_eq!(refusal(r#"{"errors":[{"code":0,"message":""}]}"#), None);
         assert_eq!(refusal("<html>"), None);
         assert_eq!(refusal(r#"{"locations":[]}"#), None);
+    }
+
+    #[test]
+    fn the_newest_version_is_asked_for_without_its_file() {
+        use crate::mock::{MockReply, MockServer};
+        let server = MockServer::start(std::sync::Arc::new(|r| match r.path.as_str() {
+            "/?id=7" => MockReply::json(302, "")
+                .with_header("Location", "https://fts.rbxcdn.com/v2/abc?token=1")
+                .with_header("roblox-assetversionnumber", "12"),
+            "/?id=8" => MockReply::json(302, "").with_header("Location", "https://www.roblox.com/login"),
+            "/?id=9" => MockReply::json(429, ""),
+            _ => MockReply::json(401, r#"{"errors":[{"code":11,"message":"Authentication required to access Asset."}]}"#),
+        }))
+        .unwrap();
+        let session = Session::unchecked(
+            Cookie::new("mock-session").unwrap(),
+            session::Profile { id: 1, name: "Mock".into(), display_name: "Mock".into() },
+        );
+        let base = format!("{}/", server.base);
+        let ask = |session: Option<&Session>, id| newest_asset_at(&base, session, id, std::time::Duration::from_secs(5));
+        for session in [None, Some(&session)] {
+            let newest = NewestAsset { version: Some(12), location: "https://fts.rbxcdn.com/v2/abc?token=1".into() };
+            assert_eq!(ask(session, 7).unwrap(), newest);
+            assert!(matches!(ask(session, 8), Err(AssetDownloadError::Other(_))));
+            assert!(matches!(ask(session, 9), Err(AssetDownloadError::Transient { status: 429, .. })));
+            assert!(matches!(ask(session, 10), Err(AssetDownloadError::Refused(e)) if e.0.contains("Authentication required")));
+        }
+        let cookies: Vec<bool> = server.requests().iter().map(|r| r.header("cookie").is_some()).collect();
+        assert_eq!(cookies, [false, false, false, false, true, true, true, true]);
     }
 
     #[test]
@@ -679,8 +769,9 @@ impl Client {
 
     /// Creates a personal or group experience and returns its universe
     /// ID and start place ID.
-    /// A configuration error after creation includes both IDs.
-    pub fn create_experience(&self, name: &str, description: &str, group: Option<u64>) -> Result<(u64, u64)> {
+    /// The third value says why its name could not be set: the experience
+    /// exists then, and only its name is missing.
+    pub fn create_experience(&self, name: &str, description: &str, group: Option<u64>) -> Result<(u64, u64, Option<String>)> {
         crate::cloud::create_experience(
             &self.session,
             &crate::Endpoints::default(),
@@ -691,8 +782,8 @@ impl Client {
     }
 
     /// Adds a place to an experience this account can edit and returns its ID.
-    /// A configuration error after creation includes the new place ID.
-    pub fn create_place(&self, universe: u64, name: &str) -> Result<u64> {
+    /// The second value says why its name could not be set.
+    pub fn create_place(&self, universe: u64, name: &str) -> Result<(u64, Option<String>)> {
         crate::cloud::create_place(&self.session, &crate::Endpoints::default(), universe, name)
     }
 

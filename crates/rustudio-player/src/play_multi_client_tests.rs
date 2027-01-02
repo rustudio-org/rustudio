@@ -1,7 +1,9 @@
 //! End-to-end multi-client ("Server & Clients") integration tests covering
 //! both classic Play and Server Authority (`Workspace.AuthorityMode = Server`).
 
+use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::InstanceBuilder;
+use rustudio_core::doc::Document;
 use rustudio_engine::runtime::Side;
 
 use crate::game::Game;
@@ -2758,6 +2760,18 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
     let ctx = egui::Context::default();
     let started = rustudio_core::sim_clock::now();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let win = &mut game.play.as_mut().unwrap().client_windows[0];
+    win.mouse_behavior = 1;
+    win.grab_use_confined = true;
+    ctx.run_ui(egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::PointerMoved(screen.center())],
+        ..Default::default()
+    }, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+        });
+    }).textures_delta.clear();
     let raw_focused = egui::RawInput {
         focused: true,
         screen_rect: Some(screen),
@@ -2778,6 +2792,7 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
     out.textures_delta.clear();
     assert!(game.play.as_ref().unwrap().client_windows[0].phys.iter().any(|k| k == egui::Key::W));
     assert!(game.play.as_ref().unwrap().client_windows[0].pending_keyboard.is_some());
+    assert!(game.client_main_grab.is_some());
 
     let raw_unfocused = egui::RawInput {
         focused: false,
@@ -2791,8 +2806,353 @@ fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
         });
     });
     out.textures_delta.clear();
+    let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None))));
+    assert!(!cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CursorPosition(_))));
+    assert!(game.client_main_grab.is_none() && game.client_main_cursor_hidden.is_none());
     let win0 = &game.play.as_ref().unwrap().client_windows[0];
     assert!(win0.phys.iter().next().is_none(), "unfocused window must release physical keys");
     assert!(win0.pending_keyboard.is_none(), "unfocused window must clear pending keyboard");
+
+    // A redraw may contain both focus edges. Keep new keys for both docked
+    // (pre-captured) and popped clients, but never apply the old grab's motion.
+    let press = |key| egui::Event::Key {
+        key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+    };
+    for pre_capture in [true, false] {
+        game.frame_no += 1;
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(screen.center()), press(egui::Key::W)],
+            ..Default::default()
+        }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, false);
+            });
+        }).textures_delta.clear();
+        let win = &mut game.play.as_mut().unwrap().client_windows[0];
+        assert!(win.game_grab.is_some() && win.phys.down(egui::Key::W));
+        assert!(win.world_mouse.event(2, true, true));
+        game.frame_no += 1;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                press(egui::Key::A),
+                egui::Event::WindowFocused(false),
+                egui::Event::WindowFocused(true),
+                egui::Event::PointerMoved(screen.center()),
+                egui::Event::MouseMoved(egui::vec2(24.0, 8.0)),
+                press(egui::Key::D),
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            if pre_capture {
+                game.pre_capture_focused_client_input(&ctx);
+                let win = &game.play.as_ref().unwrap().client_windows[0];
+                assert!(!win.phys.down(egui::Key::W) && win.phys.down(egui::Key::D));
+                assert!(!win.world_mouse.is_held(2));
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+            });
+        });
+        out.textures_delta.clear();
+        let win = &game.play.as_ref().unwrap().client_windows[0];
+        assert!(!win.phys.down(egui::Key::W) && win.phys.down(egui::Key::D));
+        assert_eq!(win.pending_key_taps, [(egui::Key::D, false)]);
+        assert!(!win.world_mouse.is_held(2));
+        assert_eq!(win.pending_mouse_delta, glam::Vec2::ZERO);
+        assert!(win.game_grab.is_none());
+    }
     game.stop_play_now(&mut ());
+}
+
+/// A part "Target" and a folder "Box", played with two clients, in this
+/// thread or on threads of their own.
+fn playing_target(on_threads: bool) -> Game {
+    let mut game = Game::new(None);
+    game.default_player_scripts = false;
+    game.keep_game_settings = false;
+    let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+    game.doc.set_prop_live(players, "CharacterAutoLoads".into(), Variant::Bool(false));
+    let ws = game.doc.workspace().unwrap();
+    game.doc.insert(ws, InstanceBuilder::new("Folder").with_name("Box"));
+    game.doc.insert(ws, InstanceBuilder::new("Part").with_name("Target").with_property("Anchored", true));
+    if on_threads {
+        game.start_play_multi_threaded(2, &mut (), false, None);
+    } else {
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_multi_joined(2);
+    }
+    holds(&mut game, "the clients join", &[0, 1], "workspace:FindFirstChild('Target') and workspace:FindFirstChild('Box')");
+    game.show_play_target(Side::Server, 0, &mut ());
+    holds(&mut game, "the server is shown", &[], "true");
+    game
+}
+
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn a_frame(game: &mut Game) {
+    game.frame_no += 1;
+    tick(game, 1);
+    if game.has_play_worker() {
+        game.drain_play_clients_for_render(None);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `code` comes to hold on the server and in these clients.
+#[track_caller]
+fn holds(game: &mut Game, what: &str, clients: &[usize], code: &str) {
+    let chunk = format!("assert({code})");
+    let end = std::time::Instant::now() + PATIENCE;
+    loop {
+        let server = game.run_luau(Side::Server, &chunk).is_none();
+        let missing: Vec<_> = clients.iter().filter(|&&idx| game.run_luau_client(idx, &chunk).is_some()).collect();
+        if server && missing.is_empty() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "{what}: {code}: on the server {server}, not in clients {missing:?}"
+        );
+        a_frame(game);
+    }
+}
+
+type Edit = (&'static str, fn(&mut Document, Ref, Ref), &'static str, &'static str);
+
+/// What a person can do to Target and undo: how, and what then holds, and
+/// what held before.
+const EDITS: [Edit; 11] = [
+    ("a property without a stored value", |d, t, _| set(d, t, "Locked", Variant::Bool(true)),
+        "workspace.Target.Locked", "not workspace.Target.Locked"),
+    ("a number without a stored value", |d, t, _| set(d, t, "Transparency", Variant::Float32(0.5)),
+        "workspace.Target.Transparency == 0.5", "workspace.Target.Transparency == 0"),
+    ("a stored property", |d, t, _| set(d, t, "Anchored", Variant::Bool(false)),
+        "not workspace.Target.Anchored", "workspace.Target.Anchored"),
+    ("the color", |d, t, _| set(d, t, "Color", Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(255, 0, 0))),
+        "workspace.Target.Color == Color3.new(1, 0, 0)", "workspace.Target.Color ~= Color3.new(1, 0, 0)"),
+    ("an attribute", |d, t, _| {
+        let mut a = rbx_dom_weak::types::Attributes::new();
+        a.insert("Coins".into(), Variant::Float64(3.0));
+        set(d, t, "Attributes", Variant::Attributes(a));
+    }, "workspace.Target:GetAttribute('Coins') == 3", "workspace.Target:GetAttribute('Coins') == nil"),
+    ("a tag", |d, t, _| {
+        let mut tags = rbx_dom_weak::types::Tags::new();
+        tags.push("Hot");
+        set(d, t, "Tags", Variant::Tags(tags));
+    }, "workspace.Target:HasTag('Hot') and #game.CollectionService:GetTagged('Hot') == 1",
+        "not workspace.Target:HasTag('Hot') and #game.CollectionService:GetTagged('Hot') == 0"),
+    ("the name", |d, t, _| d.rename(t, "Renamed"),
+        "workspace:FindFirstChild('Renamed') and not workspace:FindFirstChild('Target')",
+        "workspace:FindFirstChild('Target') and not workspace:FindFirstChild('Renamed')"),
+    ("creating", |d, t, _| { d.insert(t, InstanceBuilder::new("Fire")); },
+        "workspace.Target:FindFirstChild('Fire')", "not workspace.Target:FindFirstChild('Fire')"),
+    ("deleting", |d, t, _| { d.remove(&[t]); },
+        "not workspace:FindFirstChild('Target')", "workspace:FindFirstChild('Target')"),
+    ("reparenting", |d, t, b| { d.reparent(&[t], b); },
+        "workspace.Box:FindFirstChild('Target')", "workspace:FindFirstChild('Target')"),
+    ("grouping", |d, t, _| { d.group(&[t]); },
+        "workspace.Model:FindFirstChild('Target')", "workspace:FindFirstChild('Target') and not workspace:FindFirstChild('Model')"),
+];
+
+fn set(d: &mut Document, r: Ref, name: &str, v: Variant) {
+    d.set_props("Edit", vec![(r, name.into(), v)], None);
+}
+
+/// The person's edits of the server, undone and redone, reach every client.
+#[test]
+fn undo_and_redo_on_the_server_reach_every_client() {
+    for on_threads in [false, true] {
+        for (what, edit, after, before) in EDITS {
+            let mut game = playing_target(on_threads);
+            let ws = game.doc.workspace().unwrap();
+            let named = |name| game.doc.find_named(ws, name).unwrap();
+            let (target, a_box) = (named("Target"), named("Box"));
+            let what = |how: &str| format!("{what}, on threads {on_threads}: {how}");
+            edit(&mut game.doc, target, a_box);
+            holds(&mut game, &what("done"), &[0, 1], after);
+            for _ in 0..2 {
+                assert!(game.doc.undo().is_some(), "{}", what("undo"));
+                holds(&mut game, &what("undone"), &[0, 1], before);
+                assert!(game.doc.redo().is_some(), "{}", what("redo"));
+                holds(&mut game, &what("redone"), &[0, 1], after);
+            }
+            game.stop_play(&mut ());
+        }
+    }
+}
+
+/// Those of a client's view stay with that client.
+#[test]
+fn undo_and_redo_in_a_clients_view_stay_there() {
+    for on_threads in [false, true] {
+        for (what, edit, after, before) in EDITS {
+            let mut game = playing_target(on_threads);
+            game.show_play_target(Side::Client, 0, &mut ());
+            let shown = |g: &Game| Some((g.doc.find_named(g.doc.workspace()?, "Target")?, g.doc.find_named(g.doc.workspace()?, "Box")?));
+            let end = std::time::Instant::now() + PATIENCE;
+            while game.play.as_ref().unwrap().showing != Side::Client || shown(&game).is_none() {
+                assert!(std::time::Instant::now() < end, "the client's view");
+                a_frame(&mut game);
+            }
+            let (target, a_box) = shown(&game).unwrap();
+            edit(&mut game.doc, target, a_box);
+            for (how, code) in [("done", after), ("undone", before), ("redone", after)] {
+                match how {
+                    "undone" => assert!(game.doc.undo().is_some()),
+                    "redone" => assert!(game.doc.redo().is_some()),
+                    _ => {}
+                }
+                let what = format!("{what}, on threads {on_threads}: {how}");
+                let sees = |g: &mut Game, code: &str| g.run_luau_client(0, &format!("assert({code})")).is_none();
+                let end = std::time::Instant::now() + PATIENCE;
+                while !sees(&mut game, code) {
+                    assert!(std::time::Instant::now() < end, "{what} in the client: {code}");
+                    a_frame(&mut game);
+                }
+                for _ in 0..3 {
+                    a_frame(&mut game);
+                }
+                holds(&mut game, &format!("{what}, elsewhere"), &[1], before);
+            }
+            game.stop_play(&mut ());
+        }
+    }
+}
+
+/// Notes in `_G.log` what a game hears of its purchases, on either side.
+pub(super) const SHOP: &str = r#"
+    _G.log = {}
+    local market, players = game:GetService("MarketplaceService"), game:GetService("Players")
+    market.PromptProductPurchaseFinished:Connect(function(user, id, bought)
+        table.insert(_G.log, `product {players:GetPlayerByUserId(user).Name} {id} {bought}`)
+    end)
+    market.PromptGamePassPurchaseFinished:Connect(function(player, id, bought)
+        table.insert(_G.log, `pass {player.Name} {id} {bought}`)
+    end)
+    if game:GetService("RunService"):IsServer() then
+        market.ProcessReceipt = function(receipt)
+            local name = players:GetPlayerByUserId(receipt.PlayerId).Name
+            assert(receipt.CurrencyType == Enum.CurrencyType.Robux and receipt.PlaceIdWherePurchased == game.PlaceId)
+            assert(#receipt.PurchaseId == 32 and not receipt.PurchaseId:find("%X"))
+            table.insert(_G.log, `receipt {name} {receipt.ProductId} for {receipt.CurrencySpent}`)
+            return Enum.ProductPurchaseDecision.PurchaseGranted
+        end
+    end
+"#;
+
+/// Reads `SHOP`'s log and empties it.
+pub(super) const SHOP_LOG: &str = "local said = table.concat(_G.log, ', ') table.clear(_G.log) error(`<{said}>`, 0)";
+
+pub(super) fn shop_log(said: Option<String>) -> String {
+    let said = said.unwrap_or_default();
+    said.split_once('<').and_then(|(_, s)| s.rsplit_once('>')).map_or_else(|| format!("no log: {said}"), |(s, _)| s.into())
+}
+
+/// Stands in for what a prompt and the server ask the web about an item.
+pub(super) fn stock_shop(rt: &rustudio_engine::runtime::Runtime) {
+    let stock = "__rs_lua_methods.GetProductInfoAsync = function(_, id) return { Name = `item {id}`, PriceInRobux = 5 } end
+        __rs_lua_methods.UserOwnsGamePassAsync = function() return false end";
+    rt.lua.load(stock).exec().unwrap();
+}
+
+/// Presses a button of the client's open prompt; false: there is none.
+pub(super) fn press_prompt(rt: &rustudio_engine::runtime::Runtime, button: &str) -> bool {
+    let Some(button) = rt.world_mut().and_then(|w| {
+        let d = w.d();
+        d.find_named(d.find_named(d.dom.root_ref(), "PurchasePrompt")?, button)
+    }) else {
+        return false;
+    };
+    rt.fire(button, "Activated", vec![]);
+    rt.dispatch();
+    true
+}
+
+/// A prompt is its player's alone, whether the server or a LocalScript opens
+/// it. As observed in Studio 0.751: paying runs the server's ProcessReceipt,
+/// closing it fires Finished on that client and on the server, and a prompt
+/// asked for while one is open is dropped.
+#[test]
+fn a_prompt_is_answered_for_its_player_whoever_opens_it() {
+    for clients in [1, 2] {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_multi_joined(clients);
+        tick(&mut game, 12);
+        let on_client = |game: &mut Game, idx: usize, button: Option<&str>| {
+            game.server_front();
+            game.swap_client(idx);
+            let pressed = game.with_side(Side::Client, |rt, _, _| match button {
+                Some(button) => press_prompt(rt, button),
+                None => {
+                    stock_shop(rt);
+                    true
+                }
+            });
+            game.shown_front();
+            tick(game, 4);
+            pressed.unwrap()
+        };
+        game.with_side(Side::Server, |rt, _, _| stock_shop(rt)).unwrap();
+        assert_eq!(game.run_luau(Side::Server, SHOP), None);
+        for idx in 0..clients {
+            on_client(&mut game, idx, None);
+            assert_eq!(game.run_luau_client(idx, SHOP), None);
+        }
+        let logs = |game: &mut Game| {
+            let mut logs = vec![shop_log(game.run_luau(Side::Server, SHOP_LOG))];
+            logs.extend((0..clients).map(|idx| shop_log(game.run_luau_client(idx, SHOP_LOG))));
+            logs
+        };
+        let buyer = clients - 1;
+        let name = eval_server(&mut game, &format!("game.Players:GetPlayers()[{clients}].Name"));
+        let expect = |server: &str, client: &str| {
+            let mut logs = vec![String::new(); clients + 1];
+            logs[0] = server.replace("NAME", &name);
+            logs[clients] = client.replace("NAME", &name);
+            logs
+        };
+        for by_server in [false, true] {
+            let mut open = |game: &mut Game, what: &str| {
+                let code = format!("game:GetService('MarketplaceService'):{what}");
+                let said = if by_server {
+                    game.run_luau(Side::Server, &code.replace("PLAYER", &format!("game.Players:GetPlayers()[{clients}]")))
+                } else {
+                    game.run_luau_client(buyer, &code.replace("PLAYER", "game.Players.LocalPlayer"))
+                };
+                assert_eq!(said, None);
+                tick(game, 4);
+            };
+            let what = format!("{clients} clients, by the server: {by_server}");
+            open(&mut game, "PromptProductPurchase(PLAYER, 42)");
+            open(&mut game, "PromptProductPurchase(PLAYER, 43)");
+            assert_eq!(logs(&mut game), expect("", ""), "{what}: nothing yet");
+            assert!(on_client(&mut game, buyer, Some("Buy")), "{what}");
+            assert_eq!(logs(&mut game), expect("receipt NAME 42 for 0", ""), "{what}: paid");
+            assert!(on_client(&mut game, buyer, Some("Cancel")), "{what}: OK");
+            assert_eq!(logs(&mut game), expect("product NAME 42 true", "product NAME 42 true"), "{what}: closed");
+            for idx in 0..clients {
+                assert!(!on_client(&mut game, idx, Some("Buy")), "{what}: no prompt is left on client {idx}");
+            }
+
+            open(&mut game, "PromptProductPurchase(PLAYER, 44)");
+            assert!(on_client(&mut game, buyer, Some("Cancel")), "{what}");
+            assert_eq!(logs(&mut game), expect("product NAME 44 false", "product NAME 44 false"), "{what}: cancelled");
+
+            let pass = if by_server { 8 } else { 7 };
+            open(&mut game, &format!("PromptGamePassPurchase(PLAYER, {pass})"));
+            assert!(on_client(&mut game, buyer, Some("Buy")) && on_client(&mut game, buyer, Some("Cancel")), "{what}");
+            let bought = format!("pass NAME {pass} true");
+            assert_eq!(logs(&mut game), expect(&bought, &bought), "{what}: a pass");
+            // (a test player owns no pass on the web, so not UserOwnsGamePassAsync)
+            let user = eval_server(&mut game, &format!("game.Players:GetPlayers()[{clients}].UserId"));
+            let owns = format!("return __ws_owned('GamePass', {user}, {pass}) == true");
+            let owns = game.with_side(Side::Server, |rt, _, _| rt.lua.load(owns).eval::<bool>().unwrap());
+            assert_eq!(owns, Some(true), "{what}: the server knows the pass");
+        }
+    }
 }

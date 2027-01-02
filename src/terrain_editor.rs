@@ -296,9 +296,13 @@ pub struct TerrainEditor {
     /// Inclusive voxel bounds dirtied mid-stroke so Team Create streams `0x8d`
     /// chunks continuously at 20 Hz while dragging (matching Roblox Studio).
     pub live_dirty_box: Option<([i32; 3], [i32; 3])>,
+    /// The ribbon tool while a terrain tool is picked (picking another ends it).
+    ribbon_tool: Option<crate::app::Tool>,
     /// True while persisted settings were updated in memory (e.g. mid-slider drag
     /// or `B`-resize) and still need to be flushed to disk on release.
     settings_dirty: bool,
+    /// Whether the desktop panel was open last frame (closing it ends the tool).
+    panel_seen: bool,
 }
 
 const SETTINGS_KEY: &str = "terrain_editor";
@@ -481,7 +485,9 @@ impl Default for TerrainEditor {
             gen_job: None,
             gen_progress: None,
             live_dirty_box: None,
+            ribbon_tool: None,
             settings_dirty: false,
+            panel_seen: false,
         }
     }
 }
@@ -587,6 +593,11 @@ impl TerrainEditor {
         self.stroke.is_some() || self.region_drag.is_some()
     }
 
+    /// Whether a terrain region was copied.
+    pub(crate) fn has_clipboard(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
     /// Clears the active tool, brush stroke, region drag, and hover state
     /// (used when closing the mobile Terrain drawer or starting Play).
     pub fn clear_active_tool(&mut self) {
@@ -643,6 +654,36 @@ impl Editor {
         );
     }
 
+    /// Whether Copy, Cut, Paste, Duplicate and Delete are about the terrain
+    /// box: a region tool is picked in an open Terrain Editor and nothing else
+    /// has been selected since (picking the tool or dragging the box empties
+    /// the selection, so what was selected last wins). The Terrain itself, which
+    /// undo may select, can't be copied or deleted: the box keeps the actions.
+    /// An estimate, not checked against Studio.
+    pub(crate) fn terrain_region_owns_edit(&self) -> bool {
+        let terrain = self.terrain_ref();
+        self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
+            && self.terrain_ed.tool.is_some_and(Tool::is_region)
+            && !self.terrain_panel_closed()
+            && self.terrain_editing_allowed()
+            && self.game.doc.selection.iter().all(|r| Some(*r) == terrain)
+    }
+
+    /// The desktop panel was open and no longer is. (The phone's drawer isn't
+    /// this panel and ends its tool itself.)
+    fn terrain_panel_closed(&self) -> bool {
+        self.terrain_ed.panel_seen && !self.ui.panels_open.contains("Terrain Editor")
+    }
+
+    /// Closing the Terrain Editor ends its tool, as closing a plugin's window
+    /// does in Studio (an estimate, not checked against Studio).
+    fn end_tool_of_closed_panel(&mut self) {
+        if self.terrain_panel_closed() {
+            self.terrain_ed.clear_active_tool();
+        }
+        self.terrain_ed.panel_seen = self.ui.panels_open.contains("Terrain Editor");
+    }
+
     fn terrain_editing_allowed(&self) -> bool {
         self.game.play.is_none() && self.game.doc.kind == rustudio_core::doc::DocKind::Place
     }
@@ -670,6 +711,36 @@ impl Editor {
         }
         // Valid SmoothGrid header is 2 bytes (version, chunk_exp); chunks follow.
         bytes.len() > 2
+    }
+
+    /// A picked terrain tool has the 3D view's left button to itself: no part
+    /// is picked, dragged or boxed, and the selected parts show no handles, as
+    /// while a plugin holds the mouse (`Plugin:Activate(true)`). The phone's UI
+    /// keeps the finger for the camera.
+    pub(crate) fn terrain_tool_owns_view(&self) -> bool {
+        self.terrain_ed.tool.is_some()
+            && self.terrain_editing_allowed()
+            && self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
+            && !cfg!(any(target_os = "android", target_os = "ios"))
+            && !rustudio_core::rustudio_settings::mobile_ui()
+    }
+
+    /// Picking a ribbon tool (Select, Move, …) ends the terrain tool, as it
+    /// deactivates a plugin. Clicking the ribbon tool that was already on
+    /// switches it off: here it goes back to that tool instead.
+    fn end_tool_for_ribbon_tool(&mut self) {
+        let now = self.tool;
+        let before = self.terrain_ed.ribbon_tool.replace(now);
+        if !self.terrain_tool_owns_view() {
+            self.terrain_ed.ribbon_tool = None;
+        } else if let Some(before) = before.filter(|b| *b != now) {
+            self.terrain_ed.clear_active_tool();
+            self.terrain_ed.ribbon_tool = None;
+            // (an activated plugin switches the ribbon tool off too, and keeps it off)
+            if now == crate::app::Tool::None && self.plugins.active_plugin().is_none() {
+                self.tool = before;
+            }
+        }
     }
 
     /// The Terrain Editor panel.
@@ -740,6 +811,9 @@ impl Editor {
             self.terrain_ed.stroke = None;
             if self.terrain_ed.tool.is_some_and(Tool::uses_selection) {
                 self.ensure_selection();
+            }
+            if self.terrain_ed.tool.is_some_and(Tool::is_region) {
+                self.select(Vec::new());
             }
         }
         // A box typed in: Transform carries the terrain with it.
@@ -954,12 +1028,14 @@ impl Editor {
         pointer: Option<Pos2>,
         painter: &egui::Painter,
     ) -> bool {
+        self.end_tool_of_closed_panel();
         if self.poll_terrain_job(false) {
             // No edits while a Generate runs: it would overwrite them.
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
             self.terrain_ed.hover = None;
             return false;
         }
+        self.end_tool_for_ribbon_tool();
         let allowed = self.terrain_editing_allowed();
         let tool = match self.terrain_ed.tool {
             Some(t) if allowed => t,
@@ -1896,8 +1972,9 @@ impl Editor {
             "paste" => {
                 // Studio pastes where it was copied, then hands over to
                 // Transform to place it (RegionSelect.paste).
+                // No terrain copied: Paste is about instances.
                 let Some((content, at)) = self.terrain_ed.clipboard.clone() else {
-                    return true;
+                    return false;
                 };
                 let base = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
                 self.terrain_ed.selection = Some(at);
@@ -2250,6 +2327,9 @@ impl Editor {
                     _ => None,
                 };
                 if let Some(d) = drag {
+                    if tool.is_region() {
+                        self.select(Vec::new());
+                    }
                     if d.handle.is_none() {
                         self.terrain_ed.selection = Some(d.start);
                         self.terrain_ed.lift = None;
@@ -2259,7 +2339,8 @@ impl Editor {
             }
         }
         let Some(mut drag) = self.terrain_ed.region_drag.take() else {
-            return pointer.is_some_and(|p| rect.contains(p)) && hovered.is_some();
+            let owns = self.terrain_tool_owns_view() && !ctx.input(|i| i.any_touches());
+            return pointer.is_some_and(|p| rect.contains(p)) && (hovered.is_some() || owns);
         };
         // Held: the box follows the mouse in whole voxels.
         let mut turn_k = 0;
@@ -2371,6 +2452,197 @@ fn convex_hull(mut pts: Vec<Pos2>) -> Vec<Pos2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An editor with a Part and two voxels of terrain in the region box, the
+    /// Terrain Editor open and Select picked in it (#188).
+    fn region_editor(ctx: &egui::Context) -> (crate::app::RustudioApp, Ref) {
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("Tower"));
+        let mut grid = Voxels::empty();
+        region::set_box(&mut grid, [0; 3], [2, 1, 1], 1);
+        ed.commit_terrain("Seed", &grid);
+        ed.terrain_ed.selection = Some(RegionBox { lo: [0; 3], size: [2, 1, 1] });
+        ed.terrain_ed.tool = Some(Tool::Select);
+        ed.terrain_ed.panel_seen = true;
+        ed.ui.panels_open.insert("Terrain Editor");
+        ed.game.doc.selection.clear();
+        (app, part)
+    }
+
+    fn towers(ed: &Editor) -> usize {
+        ed.game.doc.dom.descendants().filter(|i| i.name == "Tower").count()
+    }
+
+    #[test]
+    fn edit_actions_go_to_the_part_selected_after_a_region_tool() {
+        let ctx = egui::Context::default();
+        // By run_action (shortcuts) and by ui_action (the menus).
+        for menu in [false, true] {
+            let (mut app, part) = region_editor(&ctx);
+            let ed = &mut app.ed;
+            let act = |ed: &mut Editor, a: &str| if menu { ed.ui_action(&ctx, a) } else { ed.run_action(a) };
+            ed.select(vec![part]);
+            act(ed, "duplicate");
+            assert_eq!(towers(ed), 2, "Duplicate, menu {menu}");
+            act(ed, "delete");
+            assert_eq!(towers(ed), 1, "Delete, menu {menu}");
+            ed.select(vec![part]);
+            ed.clipboard = None;
+            act(ed, "copy");
+            assert!(ed.clipboard.is_some() && !ed.terrain_ed.has_clipboard(), "Copy, menu {menu}");
+            ed.select(vec![part]);
+            act(ed, "cut");
+            assert_eq!(towers(ed), 0, "Cut, menu {menu}");
+            assert_eq!(ed.terrain_voxels().count(), 2, "the terrain is untouched");
+            assert_eq!(ed.terrain_ed.tool, Some(Tool::Select));
+        }
+    }
+
+    #[test]
+    fn edit_actions_go_to_the_region_when_no_part_is_selected() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        ed.run_action("copy");
+        assert!(ed.terrain_ed.has_clipboard() && ed.clipboard.is_none());
+        ed.run_action("delete");
+        assert_eq!((ed.terrain_voxels().count(), towers(ed)), (0, 1));
+        // Undo may select the Terrain: still the region's.
+        ed.select(vec![ed.terrain_ref().unwrap()]);
+        ed.run_action("paste");
+        assert_eq!(ed.terrain_voxels().count(), 2);
+    }
+
+    #[test]
+    fn copying_a_part_leaves_no_terrain_note_on_the_system_clipboard() {
+        let ctx = egui::Context::default();
+        let (mut app, part) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        let copied_text = |ed: &mut Editor| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| ed.note_os_clipboard(&ctx));
+            out.textures_delta.clear();
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+        };
+        ed.run_action("copy");
+        assert_eq!(copied_text(ed).as_deref(), Some("rustudio: terrain region copied"));
+        ed.select(vec![part]);
+        ed.run_action("copy");
+        assert_eq!(copied_text(ed).as_deref(), Some("rustudio: 1 object(s) copied"));
+    }
+
+    #[test]
+    fn the_menus_offer_a_region_only_what_it_can_do() {
+        let ctx = egui::Context::default();
+        let (mut app, part) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        let on = |ed: &Editor, a: &str| ed.action_state(a).0;
+        const EDITS: [&str; 4] = ["copy", "cut", "duplicate", "delete"];
+        for a in EDITS {
+            assert!(on(ed, a), "{a} with a region");
+        }
+        for a in ["group", "ungroup", "rename", "lock", "anchor", "paste", "paste_into"] {
+            assert!(!on(ed, a), "{a} with only a region");
+        }
+        // Each does it, through the same check.
+        ed.ui_action(&ctx, "copy");
+        assert!(ed.terrain_ed.has_clipboard() && on(ed, "paste"));
+        ed.ui_action(&ctx, "delete");
+        assert_eq!(ed.terrain_voxels().count(), 0);
+        ed.ui_action(&ctx, "paste");
+        assert_eq!(ed.terrain_voxels().count(), 2);
+        ed.ui_action(&ctx, "cut");
+        assert_eq!(ed.terrain_voxels().count(), 0);
+        // Neither a region nor a part; then a part and no region.
+        ed.terrain_ed.tool = None;
+        for a in EDITS {
+            assert!(!on(ed, a), "{a} with nothing");
+        }
+        ed.select(vec![part]);
+        for a in EDITS {
+            assert!(on(ed, a), "{a} with a part");
+        }
+        assert_eq!(towers(ed), 1);
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_the_region_when_no_part_is_selected() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let raw = egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key { key: egui::Key::D, physical_key: None, pressed: true, repeat: false, modifiers },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            ed.shortcuts(ui.ctx());
+        });
+        out.textures_delta.clear();
+        // A copy is lifted in place, for Transform to move.
+        assert_eq!(ed.terrain_ed.tool, Some(Tool::Transform));
+        assert!(ed.terrain_ed.lift.is_some());
+        assert_eq!(towers(ed), 1);
+    }
+
+    #[test]
+    fn closing_the_terrain_editor_ends_its_tool() {
+        let ctx = egui::Context::default();
+        let (mut app, part) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        ed.ui.panels_open.remove("Terrain Editor");
+        // At once, before the 3D view is drawn again.
+        ed.select(vec![part]);
+        ed.run_action("delete");
+        assert_eq!(towers(ed), 0);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| ed.viewport_ui(ui));
+        out.textures_delta.clear();
+        assert_eq!(ed.terrain_ed.tool, None);
+    }
+
+    #[test]
+    fn picking_a_region_tool_leaves_no_part_selected() {
+        let ctx = egui::Context::default();
+        let (mut app, part) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        ed.terrain_ed.tab = 1;
+        ed.terrain_ed.tool = None;
+        ed.select(vec![part]);
+        let frame = |ed: &mut Editor, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| ed.terrain_editor_ui(ui));
+            out.textures_delta.clear();
+            out
+        };
+        frame(ed, vec![]);
+        let pos = frame(ed, vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Fill" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap();
+        for pressed in [true, false] {
+            frame(ed, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(ed.terrain_ed.tool, Some(Tool::Fill));
+        assert!(ed.game.doc.selection.is_empty());
+    }
 
     #[test]
     fn terrain_decoration_checkbox_changes_published_snapshot_and_undoes() {

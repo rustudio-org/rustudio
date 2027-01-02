@@ -117,7 +117,7 @@ fn empty_view(img: &image::RgbImage) -> (bool, f64, f64) {
 impl SelfTest {
     fn fid_done(&mut self, passed: bool, detail: String) {
         self.steps.push(Step {
-            step: "fidelity-place_a",
+            step: super::FIDELITY,
             passed,
             detail,
         });

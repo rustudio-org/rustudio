@@ -355,7 +355,7 @@ fn encode_trimmed_unskinned(m: &rustudio_core::mesh::MeshData, keep: &[usize]) -
 /// hidden faces, preserving bones, bone names, vertex colors, per-corner bone
 /// envelopes (direct bone indices with 0 subsets), optional FACS rig, and the
 /// zero-area bounds-preserving triangle.
-fn encode_trimmed_skinned(
+pub(crate) fn encode_trimmed_skinned(
     m: &rustudio_core::mesh::MeshData,
     sk: &rustudio_core::mesh::Skin,
     keep: &[usize],

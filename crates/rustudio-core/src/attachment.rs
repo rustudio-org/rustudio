@@ -2,7 +2,7 @@
 //! A Bone's own Transform appears only in its transformed frame.
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
-use rbx_dom_weak::ustr;
+use rbx_dom_weak::{ustr, WeakDom};
 use crate::{doc::{self, Document}, math::Xform};
 
 fn identity() -> Xform { Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY } }
@@ -192,6 +192,36 @@ pub fn parent(d: &Document, r: Ref, transformed: bool) -> Option<Xform> {
 }
 pub fn world(d: &Document, r: Ref, transformed: bool) -> Option<Xform> {
     Some(compose(parent(d, r, true)?, local(d, r, transformed)))
+}
+
+/// The Attachment called `name` on a part, directly or under its Bones (the
+/// nearest first), with its frame in the part's space, the Bones at rest: a
+/// weld made from it outlives the pose an animation has the Bones in.
+/// (Estimate: how Studio welds to an animated Bone was not measured.)
+pub fn on_part(dom: &WeakDom, part: Ref, name: &str) -> Option<(Ref, Xform)> {
+    let mut level = vec![(part, identity())];
+    while !level.is_empty() {
+        let mut bones = Vec::new();
+        for (holder, at) in level {
+            for &c in dom.get_by_ref(holder)?.children() {
+                let Some(i) = dom.get_by_ref(c) else { continue };
+                if i.class != "Attachment" && i.class != "Bone" {
+                    continue;
+                }
+                let own = match i.properties.get(&ustr("CFrame")) {
+                    Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+                    _ => identity(),
+                };
+                if i.class == "Bone" {
+                    bones.push((c, compose(at, own)));
+                } else if i.name == name {
+                    return Some((c, compose(at, own)));
+                }
+            }
+        }
+        level = bones;
+    }
+    None
 }
 
 /// Resolves an Attachment or Bone (including nested Attachments/Bones) to its

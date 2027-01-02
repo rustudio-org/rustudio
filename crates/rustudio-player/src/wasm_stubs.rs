@@ -72,7 +72,7 @@ pub mod gamepad {
 
     #[cfg(target_arch = "wasm32")]
     impl GamepadSnapshot {
-        fn from_engine(raw: rustudio_engine::audio::wasm_gamepad::GamepadSnapshot) -> Self {
+        fn from_engine(raw: rustudio_engine::wasm_gamepad::GamepadSnapshot) -> Self {
             Self {
                 index: raw.index,
                 connected: raw.connected,
@@ -184,7 +184,7 @@ pub mod gamepad {
         pub fn poll(&mut self, active: bool) -> Frame {
             #[cfg(target_arch = "wasm32")]
             let snapshots: Vec<GamepadSnapshot> =
-                rustudio_engine::audio::wasm_gamepad::poll_gamepads()
+                rustudio_engine::wasm_gamepad::poll_gamepads()
                     .into_iter()
                     .map(GamepadSnapshot::from_engine)
                     .collect();
@@ -590,9 +590,10 @@ pub mod play_worker {
         pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
         pub(crate) backpack_on: bool,
         pub(crate) emotes_on: bool,
-        pub(crate) hotbar: Vec<(String, String, bool)>,
+        pub(crate) hotbar: Vec<rustudio_engine::gui::HotbarSlot>,
         pub(crate) status: String,
         pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
+        pub(crate) reset_off: bool,
         pub(crate) sim_steps: Option<u64>,
     }
 

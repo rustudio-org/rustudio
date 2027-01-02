@@ -32,15 +32,26 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
 /** Separate application panel so NativeActivity's input queue can't swallow WebView taps. */
 final class BrowserPanel {
     private final Activity activity;
+    private final AtomicReference<String> latestQueuedFrame = new AtomicReference<>(null);
+    private final AtomicBoolean updateScheduled = new AtomicBoolean(false);
+    private final ConcurrentLinkedQueue<String> queuedCommands = new ConcurrentLinkedQueue<>();
     private FrameLayout container;
     private WebView page;
     private WebView popup;
     private LayoutParams layout;
     private boolean addedToWindow;
     private boolean visible;
+    private boolean activityPaused;
+    private boolean webViewPaused;
+    private int lastRectX;
+    private int lastRectY;
     private String lastUrl;
     private String pendingFrame;
     private boolean mainFrameFailed;
@@ -90,6 +101,53 @@ final class BrowserPanel {
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(webView, true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true);
+        }
+    }
+
+    private boolean isHostImeDesired() {
+        return (activity instanceof RustudioActivity)
+                && ((RustudioActivity) activity).isImeDesired();
+    }
+
+    private static String extractCommand(String frame) {
+        if (frame == null || frame.isEmpty() || frame.contains("\"command\":\"\"")) {
+            return null;
+        }
+        try {
+            String cmd = new JSONObject(frame).optString("command", "");
+            return cmd.isEmpty() ? null : cmd;
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    /** Coalesce high-frequency Rust frame updates to at most one pending UI-thread drain. */
+    void enqueueUpdate(String frame) {
+        String safeFrame = frame != null ? frame : "";
+        String prev = latestQueuedFrame.getAndSet(safeFrame);
+        if (prev != null && !prev.isEmpty()) {
+            String prevCmd = extractCommand(prev);
+            if (prevCmd != null) {
+                queuedCommands.add(prevCmd);
+            }
+        }
+        if (updateScheduled.compareAndSet(false, true)) {
+            activity.runOnUiThread(this::drainQueuedUpdate);
+        }
+    }
+
+    private void drainQueuedUpdate() {
+        updateScheduled.set(false);
+        String frame = latestQueuedFrame.getAndSet(null);
+        if (frame == null) {
+            return;
+        }
+        update(frame);
+        if (latestQueuedFrame.get() != null && updateScheduled.compareAndSet(false, true)) {
+            activity.runOnUiThread(this::drainQueuedUpdate);
+        }
     }
 
     private void closePopup() {
@@ -276,7 +334,8 @@ final class BrowserPanel {
 
     private void focus(boolean active, WebView target) {
         if (container == null || layout == null || !addedToWindow || !visible) return;
-        if (active == ((layout.flags & LayoutParams.FLAG_NOT_FOCUSABLE) == 0)) return;
+        boolean currentlyFocusable = (layout.flags & LayoutParams.FLAG_NOT_FOCUSABLE) == 0;
+        if (active == currentlyFocusable) return;
         if (active) {
             layout.flags &= ~LayoutParams.FLAG_NOT_FOCUSABLE;
             try {
@@ -287,7 +346,11 @@ final class BrowserPanel {
             }
         } else {
             layout.flags |= LayoutParams.FLAG_NOT_FOCUSABLE;
-            hideSoftInput();
+            // Don't dismiss Rustudio's own soft keyboard when the user tapped out
+            // of the WebView into an egui text field (e.g. URL bar or script editor).
+            if (!isHostImeDesired()) {
+                hideSoftInput();
+            }
             if (target != null) target.clearFocus();
             try {
                 activity.getWindowManager().updateViewLayout(container, layout);
@@ -344,55 +407,48 @@ final class BrowserPanel {
                 }
             }
             boolean wasHidden = !visible;
+            int prevX = layout.x;
+            int prevY = layout.y;
+            int prevW = layout.width;
+            int prevH = layout.height;
+            int prevFlags = layout.flags;
+            int prevVisibility = container.getVisibility();
+
             layout.flags &= ~LayoutParams.FLAG_NOT_TOUCHABLE;
             int[] origin = new int[2];
             decorView.getLocationOnScreen(origin);
-            layout.x = origin[0] + rect.getInt(0);
-            layout.y = origin[1] + rect.getInt(1);
+            lastRectX = rect.getInt(0);
+            lastRectY = rect.getInt(1);
+            layout.x = origin[0] + lastRectX;
+            layout.y = origin[1] + lastRectY;
             layout.width = rect.getInt(2);
             layout.height = rect.getInt(3);
-            container.setVisibility(View.VISIBLE);
+            if (prevVisibility != View.VISIBLE) {
+                container.setVisibility(View.VISIBLE);
+            }
             if (needAdd) {
                 windows.addView(container, layout);
                 addedToWindow = true;
-            } else {
+            } else if (wasHidden
+                    || prevVisibility != View.VISIBLE
+                    || layout.x != prevX
+                    || layout.y != prevY
+                    || layout.width != prevW
+                    || layout.height != prevH
+                    || layout.flags != prevFlags) {
                 windows.updateViewLayout(container, layout);
             }
             visible = true;
-            if (needAdd || wasHidden) {
+            if (webViewPaused && !activityPaused) {
                 page.onResume();
+                if (popup != null) popup.onResume();
+                webViewPaused = false;
             }
-            switch (command) {
-                case "back":
-                    if (popup != null) {
-                        if (popup.canGoBack()) popup.goBack();
-                        else closePopup();
-                    } else if (page.canGoBack()) {
-                        page.goBack();
-                    }
-                    break;
-                case "forward": if (page.canGoForward()) page.goForward(); break;
-                case "stop":
-                    page.stopLoading();
-                    String current = page.getUrl();
-                    String host = current != null ? Uri.parse(current).getHost() : null;
-                    status = (host != null && !host.isEmpty()) ? host : "Stopped";
-                    break;
-                case "reload":
-                    String cur = page.getUrl();
-                    if ((cur == null || !allowed(Uri.parse(cur))) && lastUrl != null) {
-                        page.loadUrl(lastUrl);
-                    } else {
-                        page.reload();
-                    }
-                    break;
-                default:
-                    if (allowed(Uri.parse(command))) {
-                        closePopup();
-                        lastUrl = command;
-                        page.loadUrl(command);
-                    }
+            String queuedCmd;
+            while ((queuedCmd = queuedCommands.poll()) != null) {
+                executeCommand(queuedCmd);
             }
+            executeCommand(command);
         } catch (JSONException | RuntimeException e) {
             // A missing or disabled system WebView must not crash the editor.
             destroy();
@@ -400,41 +456,119 @@ final class BrowserPanel {
         }
     }
 
+    private void executeCommand(String command) {
+        if (page == null || command == null || command.isEmpty()) return;
+        switch (command) {
+            case "back":
+                if (popup != null) {
+                    if (popup.canGoBack()) popup.goBack();
+                    else closePopup();
+                } else if (page.canGoBack()) {
+                    page.goBack();
+                }
+                break;
+            case "forward": if (page.canGoForward()) page.goForward(); break;
+            case "stop":
+                page.stopLoading();
+                String current = page.getUrl();
+                String host = current != null ? Uri.parse(current).getHost() : null;
+                status = (host != null && !host.isEmpty()) ? host : "Stopped";
+                break;
+            case "reload":
+                String cur = page.getUrl();
+                if ((cur == null || !allowed(Uri.parse(cur))) && lastUrl != null) {
+                    page.loadUrl(lastUrl);
+                } else {
+                    page.reload();
+                }
+                break;
+            default:
+                if (allowed(Uri.parse(command))) {
+                    closePopup();
+                    lastUrl = command;
+                    page.loadUrl(command);
+                }
+        }
+    }
+
+    void onConfigurationChanged() {
+        if (activity.isDestroyed() || activity.isFinishing()) return;
+        if (!addedToWindow || !visible || container == null || layout == null) return;
+        Window window = activity.getWindow();
+        View decorView = window != null ? window.getDecorView() : null;
+        if (decorView == null) return;
+        int[] origin = new int[2];
+        decorView.getLocationOnScreen(origin);
+        int newX = origin[0] + lastRectX;
+        int newY = origin[1] + lastRectY;
+        if (newX != layout.x || newY != layout.y) {
+            layout.x = newX;
+            layout.y = newY;
+            try {
+                activity.getWindowManager().updateViewLayout(container, layout);
+            } catch (RuntimeException ignored) {}
+        }
+    }
+
     void onPause() {
-        if (page != null && addedToWindow && visible) {
+        activityPaused = true;
+        if (page != null) {
             focus(false, popup != null ? popup : page);
-            page.onPause();
-            if (popup != null) popup.onPause();
+            if (!webViewPaused) {
+                page.onPause();
+                if (popup != null) popup.onPause();
+                webViewPaused = true;
+            }
         }
     }
 
     void onResume() {
-        if (page != null && addedToWindow && visible) {
+        activityPaused = false;
+        if (page != null && webViewPaused) {
             page.onResume();
             if (popup != null) popup.onResume();
+            webViewPaused = false;
         }
     }
 
     private void hide() {
         if (!addedToWindow || container == null || layout == null) return;
-        closePopup();
-        hideSoftInput();
+        int hiddenMask = LayoutParams.FLAG_NOT_FOCUSABLE | LayoutParams.FLAG_NOT_TOUCHABLE;
+        boolean alreadyHidden = !visible
+                && container.getVisibility() == View.GONE
+                && (layout.flags & hiddenMask) == hiddenMask;
+        if (alreadyHidden) return;
+        // Preserve any active OAuth/SSO popup inside `container` while an egui
+        // modal (such as "Authorize MCP Client") temporarily covers the browser.
+        if (!isHostImeDesired()) {
+            hideSoftInput();
+        }
+        if (popup != null) {
+            popup.clearFocus();
+        }
         if (page != null) {
             page.clearFocus();
-            page.onPause();
         }
         visible = false;
+        int prevFlags = layout.flags;
+        int prevVisibility = container.getVisibility();
         container.setVisibility(View.GONE);
-        layout.flags |= LayoutParams.FLAG_NOT_FOCUSABLE | LayoutParams.FLAG_NOT_TOUCHABLE;
-        try {
-            activity.getWindowManager().updateViewLayout(container, layout);
-        } catch (RuntimeException ignored) {}
+        layout.flags |= hiddenMask;
+        if (prevVisibility != View.GONE || layout.flags != prevFlags) {
+            try {
+                activity.getWindowManager().updateViewLayout(container, layout);
+            } catch (RuntimeException ignored) {}
+        }
     }
 
     void destroy() {
+        latestQueuedFrame.set(null);
+        queuedCommands.clear();
         pendingFrame = null;
         closePopup();
-        hideSoftInput();
+        if (!isHostImeDesired()) {
+            hideSoftInput();
+        }
         if (addedToWindow && container != null) {
             try {
                 activity.getWindowManager().removeViewImmediate(container);
@@ -442,6 +576,7 @@ final class BrowserPanel {
             addedToWindow = false;
         }
         visible = false;
+        webViewPaused = false;
         layout = null;
         if (page != null) {
             page.onPause();

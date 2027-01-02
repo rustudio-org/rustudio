@@ -67,6 +67,13 @@ pub(crate) fn invalid_surface_parent(doc: &Document, class: &str, parent: Ref) -
         })
 }
 
+/// Whether any of these instances is a package's link or has one inside it.
+pub(crate) fn has_package_link(doc: &Document, refs: &[Ref]) -> bool {
+    refs.iter()
+        .flat_map(|&r| doc.subtree(r))
+        .any(|r| doc.dom.get_by_ref(r).is_some_and(|i| i.class == "PackageLink"))
+}
+
 /// Plans one frame's journal marks. `allocate` hands out new instance
 /// referents in this session's namespace.
 pub fn plan(
@@ -867,6 +874,7 @@ pub(crate) fn write_live_terrain(
             _ => false,
         };
     let mut boxes = Vec::new();
+    rustudio_core::terrain::load_custom_materials(inst);
     let applied = collect_live_terrain_boxes(lods, chunks, &mut boxes);
     if applied == 0 {
         return 0;
@@ -898,14 +906,15 @@ pub(crate) fn collect_live_terrain_boxes(
     chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
     out: &mut Vec<([i32; 3], [i32; 3], (u8, u8, u16))>,
 ) -> usize {
-    use rustudio_core::terrain::{material_name, WATER};
+    use rustudio_core::terrain::WATER;
     use rustudio_net::replicator::TerrainRun;
 
     let mut applied = 0;
     for mut chunk in chunks {
         let authoritative = chunk.runs.is_empty() || matches!(chunk.mode, None | Some(2));
+        // Every valid 6-bit slot is kept, known or not: a skipped chunk is a hole in the ground.
         let selected = (authoritative || lods.get(&chunk.origin).is_none_or(|lod| chunk.lod <= *lod))
-            && chunk.runs.iter().all(|run| material_name(run.material) != "Unknown");
+            && chunk.runs.iter().all(|run| run.material < 64);
         if !selected {
             continue;
         }
@@ -1511,6 +1520,25 @@ mod tests {
         let plan = live.plan();
         assert!(plan.ops.is_empty(), "{:?}", plan.ops);
         assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+    }
+
+    /// Cut refuses packages in a live session because of this. The server's
+    /// copy has no link.
+    #[test]
+    fn a_copied_package_is_created_without_its_link() {
+        let (mut live, [server, a, ..]) = Live::new();
+        let link = Variant::Content(rbx_types::Content::from_uri("rbxassetid://9111823334"));
+        let package = InstanceBuilder::new("Model").with_name("Package").with_child(
+            InstanceBuilder::new("PackageLink").with_name("PackageLink").with_property("PackageContent", link),
+        );
+        let package = live.doc.dom.insert(server, package);
+        assert!(has_package_link(&live.doc, &[a, package]));
+        assert!(!has_package_link(&live.doc, &[a]));
+        live.start();
+        assert_eq!(live.doc.duplicate(&[package]).len(), 1);
+        let plan = live.plan();
+        assert_eq!(kinds(&plan), ["create String(\"Package\")"]);
+        assert!(plan.unsynced.iter().any(|(_, m)| m.contains("PackageLink is not creatable")), "{:?}", plan.unsynced);
     }
 
     #[test]

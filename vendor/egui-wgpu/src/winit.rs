@@ -285,9 +285,7 @@ impl Painter {
                 log::warn!(
                     "Surface::configure failed ({first_err}); waiting for GPU idle before retry"
                 );
-                let _ = render_state
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely());
+                poll_device_for_surface_op(&render_state.device);
                 if let Some(err) = try_configure(&surface_state.surface) {
                     log::warn!("Surface::configure retry failed ({err}); scheduling surface recreate");
                     surface_state.needs_recreate = true;
@@ -362,9 +360,7 @@ impl Painter {
         self.msaa_texture_view.remove(&viewport_id);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(render_state) = self.render_state.as_ref() {
-            let _ = render_state
-                .device
-                .poll(wgpu::PollType::wait_indefinitely());
+            poll_device_for_surface_op(&render_state.device);
         }
         drop(old_state);
 
@@ -600,9 +596,7 @@ impl Painter {
             crate::prewarm::before_paint();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(render_state) = self.render_state.as_ref() {
-                let _ = render_state
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely());
+                poll_device_for_surface_op(&render_state.device);
             }
             if viewport_id == ViewportId::ROOT {
                 log::warn!("No root window - clearing all surfaces");
@@ -1108,16 +1102,19 @@ impl Painter {
             return vsync_sec;
         }
 
-        if surface_state.width == 0 || surface_state.height == 0 {
-            let size = window.inner_size();
-            if size.width > 0 && size.height > 0 {
+        // rustudio: Reconcile swapchain dimensions against `window.inner_size()`
+        // so a missed or early resize event (e.g. Android landscape rotation)
+        // never leaves the swapchain stuck at stale portrait/landscape bounds.
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            if surface_state.width != size.width || surface_state.height != size.height {
                 surface_state.width = size.width;
                 surface_state.height = size.height;
                 surface_state.needs_reconfigure = true;
-            } else {
-                self.context.request_repaint_of(viewport_id);
-                return vsync_sec;
             }
+        } else if surface_state.width == 0 || surface_state.height == 0 {
+            self.context.request_repaint_of(viewport_id);
+            return vsync_sec;
         }
 
         let mut encoder =
@@ -1478,9 +1475,7 @@ impl Painter {
             crate::prewarm::before_paint();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(render_state) = self.render_state.as_ref() {
-                let _ = render_state
-                    .device
-                    .poll(wgpu::PollType::wait_indefinitely());
+                poll_device_for_surface_op(&render_state.device);
             }
         }
         self.surfaces.retain(|id, _| active_viewports.contains(id));
@@ -1493,6 +1488,20 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_device_for_surface_op(device: &wgpu::Device) {
+    #[cfg(target_os = "android")]
+    let poll_type = wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(std::time::Duration::from_millis(750)),
+    };
+    #[cfg(not(target_os = "android"))]
+    let poll_type = wgpu::PollType::wait_indefinitely();
+    if let Err(err) = device.poll(poll_type) {
+        log::warn!("wgpu device.poll during surface op returned: {err:?}");
     }
 }
 

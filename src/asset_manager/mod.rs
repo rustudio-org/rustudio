@@ -530,7 +530,8 @@ pub enum Msg {
         universe_id: u64,
         name: String,
         open_after: bool,
-        result: Result<u64, String>,
+        /// The new place, and why it could not be named.
+        result: Result<(u64, Option<String>), String>,
     },
     PlaceRenamed {
         universe_id: u64,
@@ -1497,7 +1498,7 @@ impl AssetManager {
                 }
                 Msg::PlaceCreated { universe_id, name, open_after, result } => {
                     match result {
-                        Ok(place_id) => {
+                        Ok((place_id, warning)) => {
                             self.place_dialog = None;
                             if self.places.universe_id == universe_id {
                                 let is_start = self.places.root_place_id == Some(place_id)
@@ -1513,7 +1514,10 @@ impl AssetManager {
                                 self.anchor = Some(place_id);
                             }
                             self.ensure_places(universe_id, true);
-                            self.log.push((false, format!("Created sub-place \"{name}\" (Place ID {place_id})")));
+                            match warning {
+                                Some(why) => self.log.push((true, format!("{why}. Rename it from its menu; don't create it again."))),
+                                None => self.log.push((false, format!("Created sub-place \"{name}\" (Place ID {place_id})"))),
+                            }
                             if open_after {
                                 self.actions.push(Action::OpenPlace(place_id));
                             }
@@ -1522,9 +1526,6 @@ impl AssetManager {
                             if let Some(PlaceDialog::Create { submitting, error, .. }) = &mut self.place_dialog {
                                 *submitting = false;
                                 *error = Some(err.clone());
-                            }
-                            if err.contains("was created in experience") {
-                                self.ensure_places(universe_id, true);
                             }
                             self.log.push((true, format!("Failed to create place \"{name}\": {err}")));
                         }
@@ -2461,7 +2462,7 @@ mod tests {
             universe_id: 42,
             name: "Dungeon".into(),
             open_after: true,
-            result: Ok(200),
+            result: Ok((200, None)),
         });
         assert!(am.poll());
         assert!(am.place_dialog.is_none());
@@ -2470,6 +2471,27 @@ mod tests {
         assert_eq!(sub.name, "Dungeon");
         assert!(!sub.is_start_place);
         assert!(am.actions.iter().any(|a| matches!(a, Action::OpenPlace(200))));
+
+        // Created without its name: the dialog closes too, or its button
+        // would create a second place.
+        am.place_dialog = Some(PlaceDialog::Create {
+            universe_id: 42,
+            name: "Bad name".into(),
+            open_after: false,
+            submitting: true,
+            error: None,
+            focus_requested: true,
+        });
+        let _ = am.pool.tx.send(Msg::PlaceCreated {
+            universe_id: 42,
+            name: "Bad name".into(),
+            open_after: false,
+            result: Ok((201, Some("Place 201 was created, but its name was refused".into()))),
+        });
+        assert!(am.poll());
+        assert!(am.place_dialog.is_none());
+        assert!(am.places.places.iter().any(|p| p.id == 201));
+        assert!(am.log.iter().any(|(bad, line)| *bad && line.contains("its name was refused")));
 
         // Successful rename updates cached entry and emits PlaceRenamed.
         am.place_dialog = Some(PlaceDialog::Rename {

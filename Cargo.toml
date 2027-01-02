@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
-version = "0.11.4"
+version = "0.11.5"
 
 [package]
 name = "rustudio"
@@ -40,7 +40,7 @@ rbx_reflection_database = "3"
 rbx_reflection = "7"
 rbx_types = "3"
 glam = { version = "0.30", features = ["bytemuck", "serde"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif"] }
 flate2 = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -173,9 +173,14 @@ rustls = { path = "vendor/rustls" }
 # through the environment the chunk is loaded with, as Roblox's do.
 luau0-src = { path = "vendor/luau0-src" }
 mlua-sys = { path = "vendor/mlua-sys" }
-# parry3d 0.31.1 with one change (shape/convex_polyhedron.rs,
-# local_support_feature_toward): a hull face of more than 4 corners gives the
+# parry3d 0.31.1 with changes marked rustudio. shape/convex_polyhedron.rs,
+# local_support_feature_toward: a hull face of more than 4 corners gives the
 # 4 around the contact, not its first 4 (stones rocking on union ground).
+# query/ray/ray_support_map.rs: a ray on a hull is tested against the hull's
+# triangles, not by GJK, which hit past its edges with a normal of its own.
+# query/contact_manifolds: compounds leave out pieces whose boxes, in the
+# other shape's space, are too far away, and manifolds move instead of being
+# copied (parts of many pieces).
 parry3d = { path = "vendor/parry3d" }
 # mlua 0.12.2 + Lua::with_current_state (src/state.rs, marked rustudio):
 # the direct Instance bridge (runtime_routes.rs) calls Rust from raw C
@@ -186,10 +191,14 @@ parry3d = { path = "vendor/parry3d" }
 # userdata_copy_of: typed property writes (runtime_routes.rs). AppData keeps
 # its 8 most recent entries in front of the map (types/app_data.rs).
 # Compiler::set_memo (chunk.rs): the same source compiles once for every VM.
+# Chunks load as text unless marked as binary, Table::rs_ref_index, and app
+# data fixed while it is borrowed (PATCHES.md).
 mlua = { path = "vendor/mlua" }
 # egui 0.36.2 patched (text_selection/, scroll_area.rs): double/
 # triple click select on the press, not the release, like Studio. Its
 # widget_text.rs fills epaint's TextFormat::outline (below).
+# Context::take_font_image_delta (context.rs): a world GUI drawn before the
+# pass ends uploads the pass's new glyphs itself.
 egui = { path = "vendor/egui" }
 # egui-wgpu 0.36.2 + a Mailbox request that falls back to Fifo when the
 # surface lists no mailbox (src/winit.rs, marked rustudio): the editor's
@@ -220,6 +229,8 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 # every section. rustudio puts Roblox's advance arithmetic there
 # (gui_walk.rs text_advance); without the hook a job keeps epaint's own
 # advances, and egui's UI text never sets it.
+# TextureManager::set_uploaded (textures.rs): notes a texture change that the
+# caller uploads itself (egui's take_font_image_delta).
 epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.
@@ -235,7 +246,11 @@ rbx_binary = { path = "vendor/rbx_binary" }
 # rustudio): the Studio solver port (the default; src/solver) runs
 # rapier's collision detection alone and needs its contact recycling to cost
 # what the narrow phase costs inside rapier's own pipeline
-# ( "The switch").
+# ( "The switch"). Colliders that their groups keep apart still sense each
+# other (Collider::only_senses), for Touched, and NarrowPhase::min_overlap says
+# how deep an overlap counts. Pairs are shared out among threads by their
+# number of manifolds, and once two parts overlap, pieces that are only near
+# are left out.
 rapier3d = { path = "vendor/rapier3d" }
 # winit 0.30.13 patched (src/platform_impl/android/mod.rs, keycodes.rs, marked
 # rustudio): emit WindowEvent::MouseWheel / CursorMoved / MouseInput for

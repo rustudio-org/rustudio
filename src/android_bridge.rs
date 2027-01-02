@@ -933,8 +933,10 @@ pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
             );
             rustudio_core::android_ffi::show_keyboard();
         }
-        // Keep draining `ImeBridgeView` commits promptly even on static screens (e.g. Start Page).
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        // `RustudioActivity` wakes the event loop directly via
+        // `nativeImeEventsDirty` -> `android_ffi::set_input_wake_callback`,
+        // so we do not spin at 30 Hz polling `imeQueue` while idle with the
+        // soft keyboard open.
     } else if st.shown {
         st.just_shown_now = false;
         if !st.logged_focus_drop {
@@ -1275,16 +1277,12 @@ pub fn share_text(title: &str, text: &str) -> bool {
     false
 }
 
+/// Opens a web address on a phone or in the browser (on a desktop, links go
+/// through egui: src/links.rs), after `platform::open_url`'s checks.
 pub fn open_url(url: &str) {
-    #[cfg(target_os = "ios")]
-    rustudio_core::ios_ffi::open_url(url);
-    #[cfg(target_os = "android")]
-    rustudio_core::android_ffi::open_url(url);
-    #[cfg(target_arch = "wasm32")]
-    {
-        if let Some(win) = web_sys::window() {
-            let _ = win.open_with_url_and_target(url, "_blank");
-        }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    if let Err(e) = rustudio_core::platform::open_url(url) {
+        log::warn!("not opening {url:?}: {e}");
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {

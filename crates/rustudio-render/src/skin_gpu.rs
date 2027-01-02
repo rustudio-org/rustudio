@@ -118,7 +118,8 @@ struct Job {
     params: wgpu::Buffer,
     bind: wgpu::BindGroup,
     bones: u32,
-    verts: u32,
+    /// The mesh whose vertices it deforms.
+    src: Arc<Source>,
     /// The mesh slot (Renderer::meshes index without built-ins) it writes.
     slot: u32,
     /// The vertex buffer the bind group writes into (to notice a reslot).
@@ -232,6 +233,22 @@ impl SkinGpu {
         s
     }
 
+    /// Whether `slot` was made from the mesh `key`. Another mesh can have as
+    /// many corners and still share its vertices differently.
+    pub fn made_from(&self, slot: u32, key: &str) -> bool {
+        // (without compute no slot has a job)
+        self.pipeline.is_none()
+            || self.jobs.get(&slot).zip(self.sources.get(key)).is_some_and(|(j, s)| Arc::ptr_eq(&j.src, s))
+    }
+
+    /// Forgets the mesh `key`, whose bytes changed. A slot made from it is
+    /// made again when its part is next drawn.
+    pub fn forget(&mut self, key: &str) {
+        let decal_prefix = format!("{key}|decal");
+        let suffix = format!("|{key}");
+        self.sources.retain(|k, _| k != key && !k.starts_with(&decal_prefix) && !k.ends_with(&suffix));
+    }
+
     /// Queues `slot`'s vertices to be rewritten from `req` this frame.
     /// `vbuf` is the slot's vertex buffer (made with STORAGE usage).
     pub fn queue(
@@ -249,7 +266,7 @@ impl SkinGpu {
         let stale = self
             .jobs
             .get(&slot)
-            .is_none_or(|j| j.bones != bones || j.verts != src.verts || j.vbuf_id != vbuf_id || j.slot != slot);
+            .is_none_or(|j| j.bones != bones || !Arc::ptr_eq(&j.src, &src) || j.vbuf_id != vbuf_id || j.slot != slot);
         if stale {
             let palette = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("skin palette"),
@@ -273,7 +290,7 @@ impl SkinGpu {
                     wgpu::BindGroupEntry { binding: 3, resource: vbuf.as_entire_binding() },
                 ],
             });
-            self.jobs.insert(slot, Job { palette, params, bind, bones, verts: src.verts, slot, vbuf_id });
+            self.jobs.insert(slot, Job { palette, params, bind, bones, src: src.clone(), slot, vbuf_id });
         }
         let job = &self.jobs[&slot];
         let rows: Vec<[f32; 4]> = req
@@ -333,7 +350,7 @@ impl SkinGpu {
         self.due.clear();
     }
 
-    /// Records this frame's dispatches.
+    /// Records the dispatches queued since the last call.
     pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(pipeline) = self.pipeline.as_ref().filter(|_| !self.due.is_empty()) else {
             self.due.clear();
@@ -344,7 +361,7 @@ impl SkinGpu {
         for slot in self.due.drain(..) {
             if let Some(j) = self.jobs.get(&slot) {
                 pass.set_bind_group(0, &j.bind, &[]);
-                pass.dispatch_workgroups(j.verts.div_ceil(64), 1, 1);
+                pass.dispatch_workgroups(j.src.verts.div_ceil(64), 1, 1);
             }
         }
     }
@@ -354,7 +371,7 @@ impl SkinGpu {
     }
 }
 
-/// Deduplicates corners with identical (pos, normal, uv, color, weights, bones)
+/// Deduplicates corners with identical (pos, normal, uv, color, weights, bones, plane)
 /// so skinned parts allocate and deform unique vertices instead of 3x–5x
 /// bloated triangle soup. Returns `(unique_corner_indices, Some(indices))` when
 /// indexing saves at least 25% of vertices, else `((0..n), None)`.
@@ -364,7 +381,7 @@ fn deduplicate_skin_corners(base: &crate::skin::Base) -> (Vec<u32>, Option<Vec<u
         return ((0..n as u32).collect(), None);
     }
     let max_unique = n - n.div_ceil(4);
-    let mut map: rustc_hash::FxHashMap<[u32; 18], u32> = rustc_hash::FxHashMap::default();
+    let mut map: rustc_hash::FxHashMap<[u32; 19], u32> = rustc_hash::FxHashMap::default();
     map.reserve(n / 2);
     let mut unique: Vec<u32> = Vec::with_capacity(n / 2);
     let mut indices: Vec<u32> = Vec::with_capacity(n);
@@ -383,6 +400,7 @@ fn deduplicate_skin_corners(base: &crate::skin::Base) -> (Vec<u32>, Option<Vec<u
             ws[0].to_bits(), ws[1].to_bits(), ws[2].to_bits(), ws[3].to_bits(),
             (bs[0] as u32) | ((bs[1] as u32) << 16),
             (bs[2] as u32) | ((bs[3] as u32) << 16),
+            base.planes.get(i).copied().unwrap_or(0) as u32,
         ];
         let slot = match map.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => *e.get(),

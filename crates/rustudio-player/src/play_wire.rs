@@ -5,7 +5,9 @@ use super::*;
 use rbx_dom_weak::{Ustr, WeakDom};
 use rustudio_core::doc::{Mark, Marks, Reader};
 use rustudio_core::{terrain::Voxels, terrain_store};
+use rustudio_engine::runtime::domains::media::playback;
 use rustudio_engine::runtime::{domains::players_chat::Outgoing as ChatLine, RemoteMsg, Xfer};
+use rustudio_engine::voice_stream::Packet as VoicePacket;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -229,6 +231,11 @@ pub(in crate::play) enum GuestAction {
     Chat(String),
     /// A line or command for the server's chat (TextChannel:SendAsync).
     TextChat(ChatLine),
+    /// 20 ms of the player's speech, sent unreliably. It doesn't say whose:
+    /// it is the player's whose connection this is.
+    Voice(VoicePacket),
+    /// The player's microphone went on or off.
+    VoiceActive(bool),
     Idled(f64),
     ResetCharacter,
     GuiButton {
@@ -304,6 +311,9 @@ pub(super) struct Update {
     /// Chat lines delivered to this guest's player, with their senders' UserIds.
     #[serde(default)]
     pub chat: Vec<(i64, ChatLine)>,
+    /// What other players (by Player) say to this guest's.
+    #[serde(default)]
+    pub voice: Vec<(Ref, VoicePacket)>,
 }
 
 impl Update {
@@ -331,6 +341,7 @@ impl Update {
             char_impulses: Vec::new(),
             kicked: None,
             chat: Vec::new(),
+            voice: Vec::new(),
         }
     }
 
@@ -351,6 +362,7 @@ impl Update {
             && self.char_impulses.is_empty()
             && self.kicked.is_none()
             && self.chat.is_empty()
+            && self.voice.is_empty()
     }
 }
 
@@ -392,6 +404,9 @@ pub(super) enum Change {
         Vec<[i32; 3]>,
         #[serde(serialize_with = "blob")] Vec<u8>,
     ),
+    /// In-process only: the replica and guest can share immutable property storage.
+    #[serde(skip)]
+    LocalCreate(Ref, Ref, Ustr, String, rbx_dom_weak::PropMap),
 }
 
 fn blob<S: serde::Serializer>(v: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
@@ -452,6 +467,7 @@ pub(super) fn decode_within<T: serde::de::DeserializeOwned>(data: &[u8], limit: 
 
 #[derive(Default)]
 pub(super) struct Publisher {
+    local: bool,
     // Child -> parent at the last publication. Only a tree edit needs
     // membership checks. Ordinary physics ticks touch changed properties.
     parents: HashMap<Ref, Ref>,
@@ -462,6 +478,10 @@ pub(super) struct Publisher {
 }
 
 impl Publisher {
+    pub fn new(local: bool) -> Self {
+        Self { local, ..Self::default() }
+    }
+
     fn property(&mut self, d: &Document, r: Ref, key: Ustr, incremental: bool) -> Option<Change> {
         let i = d.dom.get_by_ref(r)?;
         if key == "SmoothGrid" {
@@ -509,19 +529,22 @@ impl Publisher {
             }
             self.children.entry(i.parent()).or_default().insert(r);
         }
-        if old.is_none() || resync {
-            let props = self.snapshot_props(d, r);
-            if old.is_none() {
+        if old.is_none() {
+            // These properties need the filtering or conversion in `property`
+            // even when no bytes cross a socket.
+            if self.local && !["Source", "SmoothGrid", "Name"].iter().any(|key| i.properties.contains_key(&ustr(key))) {
+                out.push(Change::LocalCreate(r, i.parent(), i.class, i.name.clone(), i.properties.clone()));
+            } else {
                 out.push(Change::Create {
                     id: r,
                     parent: i.parent(),
                     class: i.class.to_string(),
                     name: i.name.clone(),
-                    props,
+                    props: self.snapshot_props(d, r),
                 });
-            } else {
-                out.push(Change::Refresh(r, i.name.clone(), props));
             }
+        } else if resync {
+            out.push(Change::Refresh(r, i.name.clone(), self.snapshot_props(d, r)));
         }
     }
 
@@ -764,9 +787,11 @@ impl Publisher {
 }
 
 /// The replicated events carried across the Play wire (`Change::Event`):
-/// Sound transport events and a server script's `Player.Character` write
-/// marker (`Runtime::apply_sound_event`).
-const PLAY_EVENTS: [&str; 5] = ["Played", "Paused", "Resumed", "Stopped", "CharacterWrite"];
+/// Sound transport events, a server script's `Player.Character` write
+/// marker (`Runtime::apply_sound_event`) and its AudioPlayer Play and Stop
+/// (`Runtime::apply_playback`).
+const PLAY_EVENTS: [&str; 7] =
+    ["Played", "Paused", "Resumed", "Stopped", "CharacterWrite", playback::PLAY, playback::STOP];
 
 /// Puts a publication's replicated events after the instances it makes or moves
 /// and before its property writes, so a guest's Sound fires `Played` before
@@ -779,7 +804,7 @@ pub(super) fn insert_events(changes: &mut Vec<Change>, events: Vec<(Ref, &'stati
     }
     let at = changes
         .iter()
-        .position(|c| !matches!(c, Change::Create { .. } | Change::Parent(..) | Change::Refresh(..)))
+        .position(|c| !matches!(c, Change::Create { .. } | Change::LocalCreate(..) | Change::Parent(..) | Change::Refresh(..)))
         .unwrap_or(changes.len());
     changes.splice(at..at, events.into_iter().map(|(r, name)| Change::Event(r, name.to_string())));
 }
@@ -1034,24 +1059,26 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
     let mut sound_candidates = Vec::new();
     let mut ops = Vec::with_capacity(changes.len());
     for change in changes {
+        if let Change::Create { id, parent, .. } | Change::LocalCreate(id, parent, ..) = &change {
+            if id.is_none() || d.dom.get_by_ref(*id).is_some() || d.dom.get_by_ref(*parent).is_none() {
+                return Err("Invalid Play creation".into());
+            }
+        }
+        let mut create = |id: Ref, parent, is_sound, instance| {
+            d.dom.insert(parent, instance);
+            d.mark_tree(id);
+            ops.push(RepOp::Parent(id));
+            if is_sound {
+                sound_candidates.push(id);
+            }
+        };
         match change {
-            Change::Create {
-                id,
-                parent,
-                class,
-                name,
-                props,
-            } => {
-                if id.is_none() || d.dom.get_by_ref(id).is_some() || d.dom.get_by_ref(parent).is_none() {
-                    return Err("Invalid Play creation".into());
-                }
-                let is_sound = class == "Sound";
-                d.dom.insert(parent, builder(id, class, name, props));
-                d.mark_tree(id);
-                ops.push(RepOp::Parent(id));
-                if is_sound {
-                    sound_candidates.push(id);
-                }
+            Change::Create { id, parent, class, name, props } => {
+                create(id, parent, class == "Sound", builder(id, class, name, props));
+            }
+            Change::LocalCreate(id, parent, class, name, props) => {
+                let instance = InstanceBuilder::empty().with_referent(id).with_class(class).with_name(name).with_prop_map(props);
+                create(id, parent, class == "Sound", instance);
             }
             Change::Refresh(id, name, props) => {
                 terrain.forget(id);
@@ -1494,6 +1521,25 @@ mod tests {
             .contains_key(&ustr("Source")));
         assert_eq!(mirror.prop(client, "Source"), Some(Variant::String("print(1)".into())));
         assert_eq!(mirror.prop(p, "MaterialData"), Some(bytes));
+    }
+
+    #[test]
+    fn local_streamed_properties_are_isolated_and_server_sources_stay_private() {
+        let mut host = scene();
+        let mut publisher = Publisher::new(true);
+        publisher.seed(&mut host);
+        let mut guest = Document::from_play_dom(host.dom.clone(), "guest".into());
+        let part = host.dom.insert(host.dom.root_ref(), InstanceBuilder::new("Part").with_property("Anchored", true));
+        let script = host.dom.insert(part, InstanceBuilder::new("Script").with_property("Source", "private"));
+        host.mark_tree(part);
+        let changes = publisher.changes(&mut host);
+        host.set_prop_live(part, ustr("Anchored"), Variant::Bool(false));
+        apply(&mut guest, changes, &mut TerrainMirror::default()).unwrap();
+        assert_eq!(guest.prop(part, "Anchored"), Some(Variant::Bool(true)));
+        assert_eq!(guest.dom.get_by_ref(script).unwrap().parent(), part);
+        assert!(!guest.dom.get_by_ref(script).unwrap().properties.contains_key(&ustr("Source")));
+        guest.set_prop_live(part, ustr("Transparency"), Variant::Float32(0.75));
+        assert!(!host.dom.get_by_ref(part).unwrap().properties.contains_key(&ustr("Transparency")));
     }
 
     #[test]

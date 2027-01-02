@@ -223,9 +223,14 @@ fn page_frame(ctx: &Context, (layer, rect): (LayerId, Rect)) -> Option<[i32; 4]>
     if rect.width() < 48.0 || rect.height() < 24.0 {
         return None;
     }
+    // Ignore the transient touch text-editing action bar tooltip so focusing the
+    // URL bar does not hide the WebView behind it.
+    let touch_text_action_bar =
+        LayerId::new(egui::Order::Tooltip, Id::new("rustudio_touch_text_action_bar"));
     let covered = ctx.memory(|m| {
         m.layer_ids().skip_while(|l| *l != layer).skip(1).any(|l| {
-            m.areas().is_visible(&l)
+            l != touch_text_action_bar
+                && m.areas().visible_this_frame(&l)
                 && m.areas().is_interactable(l)
                 && m.area_rect(l.id).is_some_and(|r| {
                     let r = ctx.layer_transform_to_global(l).map_or(r, |t| t * r);
@@ -449,6 +454,113 @@ mod tests {
         assert!(
             tab.last_frame.is_some(),
             "Browser must stay visible when Panels Dock and eye toggle exist"
+        );
+    }
+
+    #[test]
+    fn browser_stays_visible_when_expanded_with_virtual_keyboard_enabled() {
+        native::NAVIGATIONS.with(|log| log.borrow_mut().clear());
+        use super::super::MobileDrawer;
+        use crate::app::{Harness, RustudioApp};
+        let _mode =
+            rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+        let ctx = Context::default();
+        let mut harness = Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        app.ed.mobile_ui.virtual_keyboard.enabled = true;
+        app.ed.mobile_ui.open_drawer = Some(MobileDrawer::Browser);
+        app.ed.mobile_ui.browser_fullscreen = false;
+        app.ed.mobile_ui.anims.drawer = 1.0;
+
+        let portrait = egui::vec2(390., 844.);
+        // Render non-expanded portrait frames so mobile_virtual_keyboard_bar is visible in Order::Tooltip.
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, portrait)),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.ed.mobile_editor_ui(ui, &ctx);
+                    finish_frame(&ctx);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            ctx.data(|d| d.get_temp::<Tab>(id())).unwrap().last_frame.is_some(),
+            "Browser should be visible before expanding"
+        );
+
+        // Expand Browser (simulating fullscreen or soft keyboard open) and assert it stays visible
+        // on the VERY FIRST frame so Android never hides the WebView or dismisses the soft keyboard.
+        app.ed.mobile_ui.browser_fullscreen = true;
+        for frame_idx in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, portrait)),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.ed.mobile_editor_ui(ui, &ctx);
+                    finish_frame(&ctx);
+                },
+            );
+            out.textures_delta.clear();
+            let tab = ctx.data(|d| d.get_temp::<Tab>(id())).unwrap();
+            assert!(
+                tab.last_frame.is_some(),
+                "Browser must stay visible on frame {frame_idx} when expanded with Virtual Keyboard enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_stays_visible_when_touch_text_action_bar_overlaps_page() {
+        native::NAVIGATIONS.with(|log| log.borrow_mut().clear());
+        let ctx = Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(390., 600.));
+
+        let run_with_overlay = |overlay: Option<Id>| {
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        show(ui);
+                        if let Some(overlay_id) = overlay {
+                            egui::Area::new(overlay_id)
+                                .order(egui::Order::Tooltip)
+                                .fixed_pos(egui::pos2(20.0, 60.0))
+                                .show(&ctx, |ui| {
+                                    let _ = ui.button("Paste");
+                                });
+                        }
+                        finish_frame(&ctx);
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            ctx.data(|d| d.get_temp::<Tab>(id())).unwrap()
+        };
+
+        // Transient touch text action bar overlapping the top of the page must not hide the WebView.
+        let tab_with_action_bar = run_with_overlay(Some(Id::new("rustudio_touch_text_action_bar")));
+        assert!(
+            tab_with_action_bar.last_frame.is_some(),
+            "Browser must stay visible when rustudio_touch_text_action_bar overlaps page rect"
+        );
+
+        // Other interactable tooltip overlays intersecting the page must still hide the WebView.
+        let tab_with_other_overlay = run_with_overlay(Some(Id::new("other_blocking_tooltip")));
+        assert!(
+            tab_with_other_overlay.last_frame.is_none(),
+            "Non-action-bar overlapping tooltip must still hide Browser"
         );
     }
 }

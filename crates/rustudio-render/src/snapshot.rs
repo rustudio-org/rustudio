@@ -65,6 +65,14 @@ pub struct SnapshotReceiver {
     applied: Option<(u64, u64, u64)>,
 }
 
+impl SnapshotReceiver {
+    /// Whether `doc` is this receiver's copy of the DataModel `source` (its
+    /// id). The same DataModel published whole again keeps its referents.
+    pub fn shows(&self, source: u64, doc: &Document) -> bool {
+        self.applied.is_some_and(|(applied, _, id)| applied == source && id == doc.id)
+    }
+}
+
 /// A delta's predecessor was not applied. Request a replacement from the
 /// source and keep drawing the last complete publication in the meantime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,10 +221,7 @@ impl RenderSnapshot {
         let _scope = rustudio_core::bench::scope("render_snapshot_apply");
         let replaced = match self.body {
             Body::Replace { mirror, rekey } => {
-                // (the same DataModel published whole again keeps its referents)
-                let same = receiver
-                    .applied
-                    .is_some_and(|(source, _, id)| source == self.source_document_id && id == doc.id);
+                let same = receiver.shows(self.source_document_id, doc);
                 let old = std::mem::replace(doc, *mirror);
                 if same {
                     doc.selection = old.selection.iter().copied().filter(|&r| doc.exists(r)).collect();

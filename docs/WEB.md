@@ -51,6 +51,23 @@ can evict that storage. Save work to a local file. The worker does not back up
 projects, cache account responses or download additional Roblox assets for
 offline use. Cloud saves, sign-in and Team Create require a connection.
 
+## Sound
+
+Sounds and the Audio API (AudioPlayer, effects, AudioDeviceOutput and so on)
+play once the page has had a click, tap or key press, as browsers require.
+Until then they run silently and are heard from where they are. In a hidden tab
+the game and its sound both pause. Ogg, MP3, WAV and FLAC play in every
+browser, Safari included.
+
+A plain Sound is played by the browser itself. A Sound with effects and the
+Audio API are rendered on the page's thread, so a very long frame can leave a
+gap in them. On a site served over plain `http` from another machine they play
+without an AudioWorklet, which browsers keep for secure pages. The microphone,
+voice chat and speech services are not available in the browser.
+
+`node scripts/web-audio-e2e.mjs DIR` checks this in a headless browser against
+the build in `dist/`; the script's header says what it needs.
+
 ## Sign-in Modes
 
 The Account popover adapts automatically based on where Rustudio Web is hosted:

@@ -1511,6 +1511,7 @@ private final class RustudioIosBridge: NSObject {
     private var pendingInputEvents: [String] = []
     private var inputWakeCb: (@convention(c) () -> Void)?
     private var thermalCb: (@convention(c) (Int32, Bool) -> Void)?
+    private var exportCb: (@convention(c) (UnsafePointer<CChar>, Int32, UnsafePointer<CChar>?) -> Void)?
     private var lastMemoryWarning: Date?
     private var pendingMemoryWarningTrim: Bool = false
     private var pendingOpenPaths: [String] = []
@@ -1686,10 +1687,69 @@ private final class RustudioIosBridge: NSObject {
         }
     }
 
+    /// Active microphone capture leases: only while > 0 does the session record
+    /// (iOS shows its orange dot for a recording session).
+    private var recordingCount = 0
+    private var isAskingMicPermission = false
+    private let audioSessionLock = NSLock()
+
     private func configureAudioSession() {
+        audioSessionLock.lock()
+        defer { audioSessionLock.unlock() }
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        lock.lock()
+        let isRecording = self.recordingCount > 0
+        lock.unlock()
+        if isRecording {
+            try? session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth]
+            )
+        } else {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
         try? session.setActive(true)
+    }
+
+    /// 0 while the system asks, 1 granted, 2 refused.
+    func useMicrophone(_ on: Bool) -> Int32 {
+        let session = AVAudioSession.sharedInstance()
+        if on {
+            switch session.recordPermission {
+            case .granted:
+                break
+            case .denied:
+                return 2
+            default:
+                lock.lock()
+                let shouldAsk = !isAskingMicPermission
+                isAskingMicPermission = true
+                lock.unlock()
+                if shouldAsk {
+                    session.requestRecordPermission { [weak self] _ in
+                        guard let self = self else { return }
+                        self.lock.lock()
+                        self.isAskingMicPermission = false
+                        self.lock.unlock()
+                    }
+                }
+                return 0
+            }
+        }
+        lock.lock()
+        let wasRecording = recordingCount > 0
+        if on {
+            recordingCount += 1
+        } else if recordingCount > 0 {
+            recordingCount -= 1
+        }
+        let isChanged = wasRecording != (recordingCount > 0)
+        lock.unlock()
+        if isChanged {
+            configureAudioSession()
+        }
+        return 1
     }
 
     private func installObservers() {
@@ -1953,6 +2013,29 @@ private final class RustudioIosBridge: NSObject {
         let cb = inputWakeCb
         lock.unlock()
         cb?()
+    }
+
+    func setExportCallback(_ cb: (@convention(c) (UnsafePointer<CChar>, Int32, UnsafePointer<CChar>?) -> Void)?) {
+        lock.lock()
+        exportCb = cb
+        lock.unlock()
+    }
+
+    /// Removes an export's staging folder and tells the editor how the export
+    /// ended: only then is a place saved. The folder's name is the export's id.
+    private func finishExport(stageDir: URL, outcome: ExportOutcome, detail: String? = nil) {
+        try? FileManager.default.removeItem(at: stageDir)
+        lock.lock()
+        let cb = exportCb
+        lock.unlock()
+        guard let cb else { return }
+        stageDir.lastPathComponent.withCString { id in
+            if let detail {
+                detail.withCString { cb(id, outcome.rawValue, $0) }
+            } else {
+                cb(id, outcome.rawValue, nil)
+            }
+        }
     }
 
     func setThermalCallback(_ cb: (@convention(c) (Int32, Bool) -> Void)?) {
@@ -2425,6 +2508,10 @@ private final class RustudioIosBridge: NSObject {
         if !pointerHooksInstalled, let root = win.rootViewController?.view {
             pointerHooksInstalled = true
             let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHoverGesture(_:)))
+            // Only accept indirect pointer hover (Magic Keyboard trackpad /
+            // Bluetooth mouse), NOT Apple Pencil hover (`UITouch.TouchType.pencil`),
+            // which would otherwise emit `PM:` and latch `virtual_mouse_active()`.
+            hover.allowedTouchTypes = [UITouch.TouchType.indirectPointer.rawValue as NSNumber]
             root.addGestureRecognizer(hover)
 
             let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(handleScrollGesture(_:)))
@@ -2813,8 +2900,28 @@ private final class RustudioIosBridge: NSObject {
     func attachWindowScene(_ windowScene: UIWindowScene, delegate: RustudioSceneDelegate) {
         // If winit already created a window before `willConnectTo`, bind it to
         // the newly connected scene so it renders instead of staying invisible.
-        if delegate.window == nil,
-           let existing = windowScene.windows.first(where: { NSStringFromClass(type(of: $0)) == "WinitUIWindow" }) {
+        guard delegate.window == nil else { return }
+        let isWinitWindow: (UIWindow) -> Bool = {
+            NSStringFromClass(type(of: $0)) == "WinitUIWindow"
+        }
+        var existing = windowScene.windows.first(where: isWinitWindow)
+        if existing == nil {
+            // An orphan `WinitUIWindow` created via `initWithFrame:` before
+            // `connectedScenes` had the scene has `windowScene == nil` and is
+            // absent from `windowScene.windows`. Query `UIApplication.windows`
+            // dynamically to avoid SDK deprecation diagnostics.
+            let sel = Selector(("windows"))
+            if UIApplication.shared.responds(to: sel),
+               let appWindows = UIApplication.shared.perform(sel)?.takeUnretainedValue() as? [UIWindow]
+            {
+                existing = appWindows.first(where: { isWinitWindow($0) && $0.windowScene == nil })
+                    ?? appWindows.first(where: isWinitWindow)
+            }
+        }
+        if let existing {
+            if existing.windowScene !== windowScene {
+                existing.windowScene = windowScene
+            }
             delegate.window = existing
             existing.makeKeyAndVisible()
         }
@@ -3325,7 +3432,7 @@ private final class RustudioIosBridge: NSObject {
 
     private func watchAndPresentExportPicker(stageDir: URL, expectedName: String) {
         let expectedStem = (expectedName as NSString).deletingPathExtension
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
             let deadline = Date().addingTimeInterval(300.0)
             var prevSignature: String?
@@ -3387,10 +3494,6 @@ private final class RustudioIosBridge: NSObject {
                     if stablePolls >= 2 {
                         let urls = ready.map { $0.url }
                         DispatchQueue.main.async {
-                            guard let self else {
-                                try? FileManager.default.removeItem(at: stageDir)
-                                return
-                            }
                             self.presentExportPicker(urls: urls, stageDir: stageDir, attempt: 0)
                         }
                         return
@@ -3401,7 +3504,7 @@ private final class RustudioIosBridge: NSObject {
                 }
             }
 
-            try? fm.removeItem(at: stageDir)
+            self.finishExport(stageDir: stageDir, outcome: .nothingStaged)
         }
     }
 
@@ -3422,16 +3525,17 @@ private final class RustudioIosBridge: NSObject {
                     self?.presentExportPicker(urls: urls, stageDir: stageDir, attempt: attempt + 1)
                 }
             } else {
-                try? FileManager.default.removeItem(at: stageDir)
+                finishExport(stageDir: stageDir, outcome: .failed, detail: "the Files picker could not be opened")
             }
             return
         }
 
         let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
         picker.shouldShowFileExtensions = true
-        let coord = DocumentPickerCoordinator { [weak self] _ in
-            self?.activeExportPickerDelegate = nil
-            try? FileManager.default.removeItem(at: stageDir)
+        // UIKit hands back the copies' URLs once they are made, none on Cancel.
+        let coord = DocumentPickerCoordinator { copies in
+            self.activeExportPickerDelegate = nil
+            self.finishExport(stageDir: stageDir, outcome: copies.isEmpty ? .cancelled : .written)
         }
         self.activeExportPickerDelegate = coord
         picker.delegate = coord
@@ -3464,6 +3568,14 @@ private final class RustudioIosBridge: NSObject {
         }
         return out
     }
+}
+
+/// How a staged export ended: `ExportOutcome::from_native` (export_outcome.rs).
+private enum ExportOutcome: Int32 {
+    case written = 0
+    case cancelled = 1
+    case failed = 2
+    case nothingStaged = 3
 }
 
 private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
@@ -3569,6 +3681,11 @@ public func rustudio_ios_set_orientation(_ mode: UInt8) {
 @_cdecl("rustudio_ios_haptic")
 public func rustudio_ios_haptic(_ kind: UInt8) {
     RustudioIosBridge.shared.haptic(kind: kind)
+}
+
+@_cdecl("rustudio_ios_use_microphone")
+public func rustudio_ios_use_microphone(_ on: Bool) -> Int32 {
+    RustudioIosBridge.shared.useMicrophone(on)
 }
 
 @_cdecl("rustudio_ios_clipboard_set")
@@ -3768,6 +3885,13 @@ public func rustudio_ios_set_objc_exception_cb(
     _ cb: (@convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void)?
 ) {
     RustudioIosBridge.shared.setObjcExceptionCallback(cb)
+}
+
+@_cdecl("rustudio_ios_set_export_cb")
+public func rustudio_ios_set_export_cb(
+    _ cb: (@convention(c) (UnsafePointer<CChar>, Int32, UnsafePointer<CChar>?) -> Void)?
+) {
+    RustudioIosBridge.shared.setExportCallback(cb)
 }
 
 @_cdecl("rustudio_ios_set_thermal_cb")

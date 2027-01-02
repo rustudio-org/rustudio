@@ -1,5 +1,7 @@
 //! Audio engine for Roblox `Sound` instances, built on rodio (symphonia decoders: Ogg Vorbis,
-//! MP3, WAV, FLAC; output through cpal/ALSA, which PipeWire serves).
+//! MP3, WAV, FLAC; output through cpal/ALSA, which PipeWire serves). In the browser this is
+//! the mixer and the decoders only: `audio_web.rs` gives it an output and is what the rest
+//! of the program sees as `audio`.
 //!
 //! Every sound is keyed by a caller-chosen `u64` (normally the Sound instance's id). Each key
 //! owns one rodio `Player` connected to a shared mixer. The output device is opened lazily on
@@ -16,14 +18,20 @@
 //! small slack so it does not cut off audio that is still buffered).
 #![allow(dead_code)] // parts of the API are not wired into the app yet
 
-use crate::audio_dsp::{self as dsp, Control, LimiterState, MasterOut, Process, Resample, Settings};
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::audio_graph::{graph_channels, GraphFeed};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use crate::audio_graph::TEST_CHANNELS;
+use crate::audio_dsp::{self as dsp, Control, MasterOut, Process, Resample, Settings};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use rodio::mixer::Mixer;
 use rodio::source::SeekError;
@@ -39,7 +47,8 @@ const MAX_SPEED: f32 = 100.0;
 
 /// Maximum source duration (seconds) eligible for the decoded-PCM short-sound cache.
 /// Long BGM tracks stay on the streaming decoder path.
-const PCM_CACHE_MAX_SECS: f64 = 10.0;
+const PCM_CACHE_MAX_SECS: f64 =
+    if cfg!(target_arch = "wasm32") { rustudio_core::mech::AUDIO_WEB_SHORT_SOUND_S } else { 10.0 };
 /// Maximum decoded stereo f32 PCM size per cached sound (~4 MiB ≈ 10.9 s at 48 kHz stereo).
 const PCM_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 /// Total decoded-PCM cache memory budget across all cached short sounds (48 MiB).
@@ -100,12 +109,17 @@ fn decoder(bytes: &Arc<Vec<u8>>) -> Result<Dec, String> {
     if bytes.is_empty() {
         return Err("cannot decode sound: the data is empty".into());
     }
-    Decoder::builder()
-        .with_data(Cursor::new(Bytes(bytes.clone())))
-        .with_byte_len(bytes.len() as u64)
-        .with_gapless(true)
-        .build()
-        .map_err(|e| {
+    // (a decoder that panics on a malformed file fails this sound only)
+    rustudio_core::crash::recoverable(|| {
+        Decoder::builder()
+            .with_data(Cursor::new(Bytes(bytes.clone())))
+            .with_byte_len(bytes.len() as u64)
+            .with_gapless(true)
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .unwrap_or_else(|_| Err("the decoder failed on malformed data".to_string()))
+    .map_err(|e| {
             format!(
                 "cannot decode sound ({} bytes, looks like {}): {e}",
                 bytes.len(),
@@ -759,16 +773,27 @@ impl<S: Source> Source for Primed<S> {
     }
 }
 
+/// What the device thread says: a device opened, or there is none (for now).
+pub(crate) type DeviceNews = Result<Mixer, String>;
+
 enum Output {
     /// RUSTUDIO_NO_AUDIO or a test: silent forever.
     Disabled,
     Unopened,
     Opening {
-        rx: Receiver<Result<Mixer, String>>,
+        rx: Receiver<DeviceNews>,
         waited: bool,
     },
-    Ready(Mixer),
-    Failed(String),
+    /// `rx`: the device thread goes on watching it (none for a capture).
+    Ready {
+        mixer: Mixer,
+        rx: Option<Receiver<DeviceNews>>,
+    },
+    /// No device; `rx` hears of one that comes later.
+    Failed {
+        why: String,
+        rx: Option<Receiver<DeviceNews>>,
+    },
 }
 
 struct Sound {
@@ -918,7 +943,7 @@ pub fn set_studio_main(v: f32) {
 
 /// What every sound's own volume is multiplied by: 0 when muted, else the
 /// master volume times Studio's Main Volume.
-fn out_gain() -> f32 {
+pub(crate) fn out_gain() -> f32 {
     if muted() {
         0.0
     } else {
@@ -966,6 +991,7 @@ impl Drop for Audio {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for Audio {
     fn default() -> Self {
         Self::new()
@@ -974,6 +1000,7 @@ impl Default for Audio {
 
 impl Audio {
     /// Never blocks or panics: the device is opened on the first `play()`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Audio {
         let off = std::env::var_os("RUSTUDIO_NO_AUDIO").is_some_and(|v| !v.is_empty() && v != "0");
         let mut a = Audio::silent();
@@ -984,7 +1011,7 @@ impl Audio {
             );
             let (tx, rx) = mpsc::channel();
             a.hold = Some(tx);
-            a.out = Output::Ready(m);
+            a.out = Output::Ready { mixer: m, rx: None };
             a.limit_output = false;
             a.capture_thread = Some(std::thread::spawn(move || {
                 if let Err(e) = crate::audio_capture::run(path.into(), source, rx) {
@@ -1029,8 +1056,24 @@ impl Audio {
     #[cfg(test)]
     fn with_mixer(mixer: Mixer) -> Audio {
         let mut a = Audio::silent();
-        a.out = Output::Ready(mixer);
+        a.out = Output::Ready { mixer, rx: None };
         a
+    }
+
+    /// Plays into `mixer` from now on; whoever holds its source pulls it.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_output(&mut self, mixer: Mixer) {
+        self.out = Output::Ready { mixer, rx: None };
+    }
+
+    /// `secs` went by that nobody pulled samples for (the browser stopped the
+    /// page): the sounds' clocks leave it out, as their audio did.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn hold(&mut self, secs: f64) {
+        let gap = Duration::from_secs_f64(secs);
+        for s in self.sounds.values_mut() {
+            s.anchor += gap;
+        }
     }
 
     /// The post-bus master mixer feeding the output sink through `MasterOut`.
@@ -1056,132 +1099,108 @@ impl Audio {
     /// False when audio is disabled or the device failed to open. Before the first `play()`
     /// the device has not been tried yet, so this is optimistic.
     pub fn available(&self) -> bool {
-        !matches!(self.out, Output::Disabled | Output::Failed(_))
+        !matches!(self.out, Output::Disabled | Output::Failed { .. })
     }
 
     /// Why output is unavailable, if it failed to open.
     pub fn output_error(&self) -> Option<&str> {
         match &self.out {
-            Output::Failed(e) => Some(e),
+            Output::Failed { why, .. } => Some(why),
             _ => None,
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_open(&mut self) -> Output {
+        Output::Disabled
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_open(&mut self) -> Output {
         let (tx, rx) = mpsc::channel();
-        #[cfg(target_os = "android")]
-        {
-            // Android's legacy AAudio backend (`AudioStreamLegacy`) can abort with
-            // `__cxa_pure_virtual` in `AudioTrackThread` when `AAudioStream_close`
-            // races an active callback on Play/Stop or place teardown. Keep one
-            // process-wide output sink alive for the lifetime of the app; dropping
-            // an `Audio` instance still drops all its `Player`s and buses cleanly.
-            static ANDROID_SINK: OnceLock<Mutex<Option<Mixer>>> = OnceLock::new();
-            if let Some(mixer) = ANDROID_SINK
-                .get()
-                .and_then(|m| m.lock().ok())
-                .and_then(|g| g.clone())
-            {
-                return Output::Ready(mixer);
+        let (hold, held) = mpsc::channel::<()>();
+        match crate::audio_output::spawn_mixer(tx, held) {
+            Ok(Some(mixer)) => Output::Ready { mixer, rx: None },
+            Ok(None) => {
+                self.hold = Some(hold);
+                Output::Opening { rx, waited: false }
             }
-            let spawned = std::thread::Builder::new()
-                .name("rustudio-audio".into())
-                .spawn(move || {
-                    let slot = ANDROID_SINK.get_or_init(|| Mutex::new(None));
-                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(res) = guard.as_ref() {
-                        let _ = tx.send(Ok(res.clone()));
-                        return;
-                    }
-                    match rodio::DeviceSinkBuilder::open_default_sink() {
-                        Ok(mut sink) => {
-                            sink.log_on_drop(false);
-                            let mixer = sink.mixer().clone();
-                            *guard = Some(mixer.clone());
-                            drop(guard);
-                            let _ = tx.send(Ok(mixer));
-                            // Park the thread forever so `sink` (and its AAudio stream)
-                            // stays alive for the process lifetime.
-                            loop {
-                                std::thread::park();
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("no audio output device: {e}");
-                            // A later Play session can retry after a transient device failure.
-                            drop(guard);
-                            let _ = tx.send(Err(msg));
-                        }
-                    }
-                });
-            return match spawned {
-                Ok(_) => Output::Opening { rx, waited: false },
-                Err(e) => Output::Failed(format!("cannot start audio thread: {e}")),
-            };
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let (hold_tx, hold_rx) = mpsc::channel::<()>();
-            let spawned = std::thread::Builder::new()
-                .name("rustudio-audio".into())
-                .spawn(move || {
-                    match rodio::DeviceSinkBuilder::open_default_sink() {
-                        Ok(mut sink) => {
-                            sink.log_on_drop(false);
-                            if tx.send(Ok(sink.mixer().clone())).is_ok() {
-                                let _ = hold_rx.recv(); // returns when `Audio` is dropped
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(format!("no audio output device: {e}")));
-                        }
-                    }
-                });
-            match spawned {
-                Ok(_) => {
-                    self.hold = Some(hold_tx);
-                    Output::Opening { rx, waited: false }
-                }
-                Err(e) => Output::Failed(format!("cannot start audio thread: {e}")),
-            }
+            Err(why) => Output::Failed { why, rx: None },
         }
     }
 
     /// The device mixer if it is (or becomes) ready; `None` means time the sound silently.
     fn mixer(&mut self) -> Option<Mixer> {
-        loop {
-            let next = match &mut self.out {
-                Output::Disabled | Output::Failed(_) => return None,
-                Output::Ready(m) => return Some(m.clone()),
-                Output::Unopened => self.spawn_open(),
-                Output::Opening { rx, waited } => {
-                    let got = if *waited {
-                        match rx.try_recv() {
-                            Ok(r) => r,
-                            Err(TryRecvError::Empty) => return None,
-                            Err(TryRecvError::Disconnected) => Err("audio thread exited".into()),
-                        }
-                    } else {
-                        *waited = true;
-                        match rx.recv_timeout(OPEN_WAIT) {
-                            Ok(r) => r,
-                            Err(RecvTimeoutError::Timeout) => return None,
-                            Err(RecvTimeoutError::Disconnected) => {
-                                Err("audio thread exited".into())
-                            }
-                        }
-                    };
-                    match got {
-                        Ok(m) => Output::Ready(m),
-                        Err(e) => {
-                            eprintln!("rustudio: {e}; sounds will be silent");
-                            self.hold = None;
-                            Output::Failed(e)
-                        }
-                    }
-                }
+        if matches!(self.out, Output::Unopened) {
+            self.out = self.spawn_open();
+        }
+        if let Output::Opening { rx, waited } = &mut self.out {
+            let got = if std::mem::replace(waited, true) {
+                rx.try_recv().map_err(|e| matches!(e, TryRecvError::Empty))
+            } else {
+                rx.recv_timeout(OPEN_WAIT).map_err(|e| matches!(e, RecvTimeoutError::Timeout))
             };
-            self.out = next;
+            self.device_news(match got {
+                Ok(news) => Ok(Some(news)),
+                Err(true) => Ok(None),
+                Err(false) => Err("audio thread exited".into()),
+            });
+        }
+        match &self.out {
+            Output::Ready { mixer, .. } => Some(mixer.clone()),
+            _ => None,
+        }
+    }
+
+    /// Takes what the device thread said (`Ok(None)`: nothing).
+    fn device_news(&mut self, news: Result<Option<DeviceNews>, String>) {
+        let rx = |out: &mut Output| match std::mem::replace(out, Output::Disabled) {
+            Output::Opening { rx, .. } => Some(rx),
+            Output::Ready { rx, .. } | Output::Failed { rx, .. } => rx,
+            _ => None,
+        };
+        match news {
+            Ok(None) => {}
+            Ok(Some(Ok(mixer))) => self.out = Output::Ready { mixer, rx: rx(&mut self.out) },
+            Ok(Some(Err(why))) => {
+                eprintln!("rustudio: {why}; sounds are silent until there is one");
+                self.detach();
+                self.out = Output::Failed { why, rx: rx(&mut self.out) };
+            }
+            Err(why) => {
+                self.detach();
+                self.hold = None;
+                self.out = Output::Failed { why, rx: None };
+            }
+        }
+    }
+
+    /// Follows the device once a frame: a lost one leaves the sounds running
+    /// on their clocks, and a new one picks them up where they are.
+    fn follow_device(&mut self) {
+        while let Output::Ready { rx: Some(rx), .. } | Output::Failed { rx: Some(rx), .. } = &self.out {
+            match rx.try_recv() {
+                Ok(news) => self.device_news(Ok(Some(news))),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.device_news(Err("audio thread exited".into())),
+            }
+        }
+    }
+
+    /// Takes every sound off a device that is gone.
+    fn detach(&mut self) {
+        let now = rustudio_core::sim_clock::now();
+        self.master = None;
+        for bus in self.buses.drain() {
+            bus.1.stop.store(true, Ordering::Relaxed);
+        }
+        for route in self.routes.values_mut() {
+            // (`configure` makes its bus again and moves the sound there)
+            route.0 = 0;
+        }
+        for s in self.sounds.values_mut() {
+            s.rebase(now);
+            (s.player, s.ctl, s.speed_ctl) = (None, None, None);
         }
     }
 
@@ -1309,7 +1328,10 @@ impl Audio {
                 Some(d) => d,
                 None => decoder(&bytes)?,
             };
-            if let Some(d) = dec.total_duration() {
+            if let Some(frames) = ogg_vorbis_frames(&bytes) {
+                let rate = dec.sample_rate().get().max(1) as f64;
+                let _ = len.secs.set(frames as f64 / rate);
+            } else if let Some(d) = dec.total_duration() {
                 let _ = len.secs.set(d.as_secs_f64());
             }
             // The same stream (decoder, seek, loop wrapper, resampler, effects)
@@ -1360,6 +1382,7 @@ impl Audio {
                     (None, None, None)
                 }
                 Some(mixer) => {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if len.secs.get().is_none() && !len.scanning.swap(true, Ordering::AcqRel) {
                         let (cell, data) = (len.clone(), bytes.clone());
                         let _ = std::thread::Builder::new()
@@ -1671,6 +1694,7 @@ impl Audio {
     /// Keys of sounds that reached their end (not looped) since the last call, for
     /// Sound.Ended. Finished sounds are dropped, so they read as stopped afterwards.
     pub fn poll_finished(&mut self) -> Vec<u64> {
+        self.follow_device();
         let now = rustudio_core::sim_clock::now();
         let mut done: Vec<u64> = self
             .sounds
@@ -1685,7 +1709,7 @@ impl Audio {
         }
         // A slow device may have missed OPEN_WAIT. Rejoin the live timeline
         // when it opens, including when another sound picked up the mixer.
-        if matches!(self.out, Output::Opening { waited: true, .. } | Output::Ready(_))
+        if matches!(self.out, Output::Opening { waited: true, .. } | Output::Ready { .. })
             && self.sounds.values().any(|s| s.player.is_none())
             && self.mixer().is_some()
         {
@@ -2055,6 +2079,63 @@ pub(crate) mod tests {
         assert!(out.by_ref().take(2048).any(|v| v.abs() > 0.001));
     }
 
+    /// A compressor with a SideChain turns its sound down by how loud the
+    /// other one is, whatever its own level, and lets go when that stops.
+    #[test]
+    fn audio_side_chain_ducks_under_another_sound() {
+        let (mixer, mut out) = rodio::mixer::mixer(ChannelCount::new(2).unwrap(), SampleRate::new(dsp::RATE).unwrap());
+        let mut a = Audio::with_mixer(mixer);
+        let sound = |meter: u64, pan: f32, effects| Settings { pan: Some(pan), meter: Some(meter), effects, gain: 1.0 };
+        let duck = dsp::Effect {
+            id: 1,
+            kind: "CompressorSoundEffect".into(),
+            p: vec![-40.0, 40.0, 0.01, 0.01, 0.0],
+            side: Some(7702),
+        };
+        // The music on the left, the voice on the right.
+        for (key, effects, pan) in [(7701, vec![duck], -1.0), (7702, vec![], 1.0)] {
+            a.configure(key, vec![], sound(key, pan, effects));
+            let secs = if key == 7702 { 0.5 } else { 3.0 };
+            a.play(key, wav(secs, 8000), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        }
+        let mut left = |secs: f64| -> f32 {
+            let block: Vec<f32> = out.by_ref().take((secs * 48000.0) as usize * 2).collect();
+            block.chunks(2).skip(block.len() / 4).map(|f| f[0].abs()).fold(0.0, f32::max)
+        };
+        let ducked = left(0.4);
+        left(0.4);
+        let free = left(0.4);
+        assert!(free > 0.02 && ducked < free * 0.2, "{ducked} while the voice plays, {free} after");
+    }
+
+    /// An unplugged device leaves the sounds running silently, and the next
+    /// one plays them from where they are, through their group again.
+    #[test]
+    fn audio_moves_to_the_next_device() {
+        let speakers = || rodio::mixer::mixer(ChannelCount::new(2).unwrap(), SampleRate::new(dsp::RATE).unwrap());
+        let loud = |out: &mut rodio::mixer::MixerSource| out.by_ref().take(4096).any(|v| v.abs() > 0.001);
+        let (tx, rx) = mpsc::channel();
+        let mut a = Audio::silent();
+        a.out = Output::Opening { rx, waited: true };
+        let (first, mut first_out) = speakers();
+        tx.send(Ok(first)).unwrap();
+        a.play(1, wav(2.0, 8000), 0.5, 1.0, true, 0.5, Region::default()).unwrap();
+        let group = |gain: f32| vec![(7, Settings { gain, ..Default::default() })];
+        a.configure(1, group(1.0), Settings::default());
+        assert!(loud(&mut first_out));
+        tx.send(Err("unplugged".into())).unwrap();
+        assert!(a.poll_finished().is_empty());
+        assert!(a.sounds[&1].player.is_none() && a.is_playing(1) && !a.available());
+        let (next, mut next_out) = speakers();
+        tx.send(Ok(next)).unwrap();
+        assert!(a.poll_finished().is_empty());
+        a.configure(1, group(1.0), Settings::default());
+        assert!(a.position(1) >= 0.5 && loud(&mut next_out));
+        a.configure(1, group(0.0), Settings::default());
+        next_out.by_ref().take(9600).for_each(drop);
+        assert!(!loud(&mut next_out), "its group still turns it down");
+    }
+
     #[test]
     fn audio_device_path_with_test_mixer() {
         let rate = 8000u32;
@@ -2315,8 +2396,7 @@ pub(crate) mod tests {
             Settings {
                 gain: 1.0,
                 pan: Some(0.0),
-                effects: vec![],
-            },
+                effects: vec![], meter: None },
         );
         a.play(2, wav(0.5, dsp::RATE), 1.0, 1.0, false, 0.0, Region::default())
             .unwrap();
@@ -2363,11 +2443,9 @@ pub(crate) mod tests {
                 effects: vec![dsp::Effect {
                     id: 99,
                     kind: "ReverbSoundEffect".into(),
-                    p: vec![2.0, 1.0, 1.0, -6.0, 0.0],
-                }],
-            },
+                    p: vec![2.0, 1.0, 1.0, -6.0, 0.0], side: None }], meter: None },
         );
-        let grp = (20, Settings { gain: 0.5, pan: None, effects: vec![] });
+        let grp = (20, Settings { gain: 0.5, pan: None, effects: vec![], meter: None });
         a.configure(7, vec![amb, grp.clone()], Settings::default());
         assert_eq!(a.buses[&20].parent, 10);
         // Disable AmbientReverb: group 20 reparents to master (0) and unused reverb bus 10 is retired.
@@ -2579,21 +2657,58 @@ pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
 
 /// Decodes a whole asset (Ogg / MP3 / WAV / FLAC) to planar f32.
 pub fn decode_pcm(bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
-    let dec = decoder(bytes)?;
-    let ch = dec.channels().get() as usize;
-    let rate = dec.sample_rate().get();
-    let mut chans = vec![Vec::new(); ch.max(1)];
-    for (i, s) in dec.enumerate() {
-        chans[i % ch.max(1)].push(s);
+    // (a decoder that panics on a malformed file fails this sound only)
+    rustudio_core::crash::recoverable(|| {
+        let mut d = PcmDecode::new(bytes)?;
+        while !d.advance(usize::MAX) {}
+        Ok(d.finish())
+    })
+    .unwrap_or_else(|_| Err("cannot decode sound: the decoder failed on malformed data".into()))
+}
+
+/// `decode_pcm` a slice at a time: the browser has no thread to do it on.
+pub struct PcmDecode {
+    dec: Dec,
+    rate: u32,
+    chans: Vec<Vec<f32>>,
+    /// Where an Ogg Vorbis stream ends, in frames.
+    end: Option<usize>,
+}
+
+impl PcmDecode {
+    pub fn new(bytes: &Arc<Vec<u8>>) -> Result<PcmDecode, String> {
+        let dec = decoder(bytes)?;
+        let rate = dec.sample_rate().get();
+        let end = ogg_vorbis_frames(bytes);
+        // What the headers say, but no more than an 8 kbit/s file of this
+        // size holds: they can claim anything.
+        let frames = end
+            .or_else(|| dec.total_duration().map(|d| (d.as_secs_f64() * rate as f64).ceil() as usize))
+            .unwrap_or(0)
+            .min(bytes.len().saturating_mul(64));
+        let chans = (0..dec.channels().get()).map(|_| Vec::with_capacity(frames)).collect();
+        Ok(PcmDecode { dec, rate, chans, end })
     }
-    let mut n = chans.iter().map(|c| c.len()).min().unwrap_or(0);
-    if let Some(end) = ogg_vorbis_frames(bytes) {
-        n = n.min(end);
+
+    /// Decodes up to `frames` more frames; true once there are no more.
+    pub fn advance(&mut self, frames: usize) -> bool {
+        for _ in 0..frames {
+            for c in &mut self.chans {
+                let Some(s) = self.dec.next() else { return true };
+                c.push(s);
+            }
+        }
+        false
     }
-    for c in chans.iter_mut() {
-        c.truncate(n);
+
+    pub fn finish(mut self) -> Pcm {
+        let n = self.chans.iter().map(|c| c.len()).min().unwrap_or(0);
+        let n = self.end.map_or(n, |end| n.min(end));
+        for c in &mut self.chans {
+            c.truncate(n);
+        }
+        Pcm { rate: self.rate, chans: self.chans }
     }
-    Ok(Pcm { rate, chans })
 }
 
 /// Ogg Vorbis: the last page's granule position is the stream's length in
@@ -2621,31 +2736,6 @@ fn ogg_vorbis_frames(b: &[u8]) -> Option<usize> {
     None
 }
 
-/// AudioDeviceOutput's device: the Audio* graph's interleaved stereo 48 kHz
-/// blocks, played on the default device (opened on first use from a helper
-/// thread) or, with RUSTUDIO_GRAPH_CAPTURE=path.wav, written to a float WAV
-/// by a thread that pulls them in real time like a device (silent; for
-/// parity captures). Never opened with RUSTUDIO_NO_AUDIO and no capture.
-/// Muted / master volume apply as for Sounds.
-///
-/// The graph runs on the device's clock, as Studio's mixer thread does: each
-/// game frame asks [`graph_demand`] how much to render (the queue is kept
-/// [`GRAPH_LATENCY`] ahead of the device), so slow or uneven frames neither
-/// starve the device (dropouts and clicks every period) nor slow the sound
-/// down. Time the device played as silence while the game stalled is
-/// rendered and dropped, so a sound resumes where Studio's would be.
-struct GraphDevice {
-    q: Mutex<std::collections::VecDeque<f32>>,
-    /// Samples the device took from an empty queue since the last demand.
-    starved: AtomicU64,
-    /// The game has fed the queue since it opened (startup silence isn't a stall).
-    fed: AtomicBool,
-    /// True once the output device (or capture thread) is actively draining `q`.
-    ready: AtomicBool,
-    /// (last demand, recent peak frame time).
-    last: Mutex<(Option<Instant>, f64)>,
-}
-
 /// How far ahead of the device the graph renders: at least FMOD's default
 /// mixer buffer (4 × 1024 frames at 48 kHz, 85 ms; Roblox's mixer is FMOD),
 /// so an ordinary hitch (equipping spawns a viewmodel: ~90 ms frames) plays
@@ -2654,138 +2744,20 @@ struct GraphDevice {
 /// peak decays over about a second, so the render-ahead (and with it when
 /// Ended fires) stays steady through ordinary jitter.
 pub const GRAPH_LATENCY: f64 = 4.0 * 1024.0 / 48000.0;
-const GRAPH_LATENCY_CAP: f64 = 0.2;
+pub(crate) const GRAPH_LATENCY_CAP: f64 = 0.2;
 /// The longest stall made up for by rendering and dropping (and the queue's
 /// bound when the device stalls).
-const GRAPH_LATENCY_MAX: f64 = 0.25;
-
-fn graph_device() -> Option<&'static Arc<GraphDevice>> {
-    static DEV: OnceLock<Option<Arc<GraphDevice>>> = OnceLock::new();
-    DEV.get_or_init(|| {
-        let capture = std::env::var_os("RUSTUDIO_GRAPH_CAPTURE").filter(|v| !v.is_empty());
-        let off = std::env::var_os("RUSTUDIO_NO_AUDIO").is_some_and(|v| !v.is_empty() && v != "0");
-        // Unit tests never open the speakers.
-        if (off || cfg!(test)) && capture.is_none() {
-            return None;
-        }
-        let dev = Arc::new(GraphDevice {
-            q: Mutex::new(std::collections::VecDeque::new()),
-            starved: AtomicU64::new(0),
-            fed: AtomicBool::new(false),
-            ready: AtomicBool::new(false),
-            last: Mutex::new((None, 0.0)),
-        });
-        let src = GraphSource {
-            dev: dev.clone(),
-            buf: Vec::new(),
-            at: 0,
-            limit: capture.is_none(),
-            limiter: LimiterState::new(),
-            frames: 0,
-            cur_gain: 1.0,
-            step_gain: 0.0,
-            ramp_left: 0,
-            initialized: false,
-            right: None,
-        };
-        let ok = match capture {
-            Some(path) => {
-                let (tx, rx) = mpsc::channel::<()>();
-                // The sender lives as long as the process: the capture runs until exit
-                // and the WAV header is rewritten every second.
-                std::mem::forget(tx);
-                dev.ready.store(true, Ordering::Release);
-                std::thread::Builder::new()
-                    .name("rustudio-graph-capture".into())
-                    .spawn(move || {
-                        if let Err(e) = crate::audio_capture::run(path.into(), src, rx) {
-                            eprintln!("graph capture: {e}");
-                        }
-                    })
-                    .is_ok()
-            }
-            None => {
-                let (open_tx, open_rx) = mpsc::channel::<Result<(), String>>();
-                let dev_ready = dev.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("rustudio-graph-audio".into())
-                    .spawn(move || match rodio::DeviceSinkBuilder::open_default_sink() {
-                        Ok(mut sink) => {
-                            sink.log_on_drop(false);
-                            sink.mixer().add(src);
-                            dev_ready.ready.store(true, Ordering::Release);
-                            let _ = open_tx.send(Ok(()));
-                            // The sink lives as long as the process.
-                            loop {
-                                std::thread::park();
-                            }
-                        }
-                        Err(e) => {
-                            let _ = open_tx.send(Err(format!("no graph audio output device: {e}")));
-                        }
-                    })
-                    .is_ok();
-                if !spawned {
-                    false
-                } else {
-                    match open_rx.recv_timeout(OPEN_WAIT) {
-                        Ok(Ok(())) => true,
-                        Ok(Err(e)) => {
-                            eprintln!("rustudio: {e}; Audio* graph will step silently");
-                            false
-                        }
-                        // Slow device: let graph_demand() fall back to game time until ready.
-                        Err(RecvTimeoutError::Timeout) => true,
-                        Err(RecvTimeoutError::Disconnected) => false,
-                    }
-                }
-            }
-        };
-        ok.then_some(dev)
-    })
-    .as_ref()
-}
-
-/// How many frames the graph renders this game frame for the device:
-/// `(drop, keep)`: render `drop + keep` frames, discard the first `drop`
-/// (the device already played that time as silence during a stall) and queue
-/// the rest. `None` without a device: the caller renders by game time.
-pub fn graph_demand() -> Option<(usize, usize)> {
-    let dev = graph_device()?;
-    if !dev.ready.load(Ordering::Acquire) {
-        return None;
-    }
-    let now = Instant::now();
-    let (frame, peak) = {
-        let mut last = dev.last.lock().ok()?;
-        let f = last.0.map_or(0.0, |l| now.duration_since(l).as_secs_f64());
-        last.1 = graph_peak(last.1, f);
-        last.0 = Some(now);
-        (f, last.1)
-    };
-    let queued = dev.q.lock().ok()?.len() / 2;
-    let starved = dev.starved.swap(0, Ordering::Relaxed) as usize / 2;
-    let fill = graph_fill(queued, starved, dev.fed.load(Ordering::Relaxed), frame, peak);
-    if fill.0 > 0 && std::env::var_os("RUSTUDIO_GRAPH_CAPTURE").is_some() {
-        // Parity captures: say where a gap comes from (a game-thread stall).
-        eprintln!(
-            "graph audio: the game stalled {:.0} ms; {:.1} ms the device played as silence were dropped",
-            frame * 1000.0,
-            fill.0 as f64 / dsp::RATE as f64 * 1000.0
-        );
-    }
-    Some(fill)
-}
+pub(crate) const GRAPH_LATENCY_MAX: f64 = 0.25;
 
 /// The recent peak frame time: jumps to a longer frame, decays ~2 %/frame.
-fn graph_peak(peak: f64, frame: f64) -> f64 {
+pub(crate) fn graph_peak(peak: f64, frame: f64) -> f64 {
     (peak * 0.98).max(frame.min(1.0))
 }
 
-/// [`graph_demand`]'s arithmetic: `queued` frames waiting, `starved` frames
+/// [`GraphFeed::demand`]'s arithmetic: `queued` frames waiting, `starved` frames
 /// the device played from an empty queue, `frame` seconds since the last
 /// call, `peak` the recent peak frame time ([`graph_peak`]).
-fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -> (usize, usize) {
+pub(crate) fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -> (usize, usize) {
     let target = (1.5 * peak).clamp(GRAPH_LATENCY, GRAPH_LATENCY_CAP);
     let target = (target * dsp::RATE as f64) as usize;
     // A gap over a second is a new session (or a paused one), not a stall.
@@ -2795,113 +2767,6 @@ fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -
         0
     };
     (drop, target.saturating_sub(queued))
-}
-
-/// Queues interleaved stereo for the device (see [`graph_demand`]).
-pub fn graph_output(stereo: &[f32]) {
-    let Some(dev) = graph_device() else { return };
-    if !dev.ready.load(Ordering::Acquire) {
-        return;
-    }
-    dev.fed.store(true, Ordering::Relaxed);
-    if let Ok(mut q) = dev.q.lock() {
-        q.extend(stereo.iter().copied());
-        // A stalled device must not grow it without bound.
-        let max = (GRAPH_LATENCY_MAX * 2.0 * dsp::RATE as f64) as usize * 2;
-        let extra = q.len().saturating_sub(max);
-        if extra > 0 {
-            q.drain(..extra);
-        }
-    }
-}
-
-struct GraphSource {
-    dev: Arc<GraphDevice>,
-    /// Samples taken from the queue in one lock (the device pulls per sample).
-    buf: Vec<f32>,
-    at: usize,
-    limit: bool,
-    limiter: LimiterState,
-    frames: u32,
-    cur_gain: f32,
-    step_gain: f32,
-    ramp_left: u32,
-    initialized: bool,
-    right: Option<f32>,
-}
-
-impl GraphSource {
-    #[inline]
-    fn next_raw_frame(&mut self) -> [f32; 2] {
-        if self.at + 1 >= self.buf.len() {
-            self.buf.clear();
-            self.at = 0;
-            if let Ok(mut q) = self.dev.q.lock() {
-                let n = q.len().min(256) & !1;
-                self.buf.extend(q.drain(..n));
-            }
-            if self.buf.len() < 2 {
-                // Starved: a stereo frame of silence.
-                self.dev.starved.fetch_add(2, Ordering::Relaxed);
-                self.buf.clear();
-                self.buf.extend([0.0, 0.0]);
-            }
-        }
-        let l = self.buf[self.at];
-        let r = self.buf[self.at + 1];
-        self.at += 2;
-        [l, r]
-    }
-}
-
-impl Iterator for GraphSource {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        if let Some(r) = self.right.take() {
-            return Some(r);
-        }
-        const BLOCK: u32 = 128;
-        if self.frames % BLOCK == 0 {
-            let g = out_gain();
-            let target = if g.is_finite() { g.max(0.0) } else { 0.0 };
-            if !self.initialized {
-                self.initialized = true;
-                self.cur_gain = target;
-                self.step_gain = 0.0;
-                self.ramp_left = 0;
-            } else {
-                self.step_gain = (target - self.cur_gain) / BLOCK as f32;
-                self.ramp_left = BLOCK;
-            }
-        }
-        let raw = self.next_raw_frame();
-        if self.ramp_left > 0 {
-            self.cur_gain += self.step_gain;
-            self.ramp_left -= 1;
-        }
-        let mut x = [raw[0] * self.cur_gain, raw[1] * self.cur_gain];
-        if self.limit {
-            x = self.limiter.process_frame(x);
-        }
-        self.frames = self.frames.wrapping_add(1);
-        self.right = Some(x[1]);
-        Some(x[0])
-    }
-}
-
-impl Source for GraphSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(2).unwrap()
-    }
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(48000).unwrap()
-    }
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
 }
 
 #[cfg(test)]

@@ -1285,6 +1285,7 @@ impl Editor {
                         self.ui_action(ui.ctx(), action);
                     }
                 }
+                self.mobile_ui_toggle_button(ui);
             } else if self.ui.space.compact && ui.available_width() < 350.0 {
                 let button = top_icon(ui, "adjustments-horizontal", theme::text(), true).on_hover_text("Device controls");
                 egui::Popup::menu(&button).show(|ui| {
@@ -1364,6 +1365,21 @@ impl Editor {
         self.paint_ribbon_tabs_studio(ui, row1_rect, slot_left, slot_right);
     }
 
+    fn mobile_ui_toggle_button(&mut self, ui: &mut egui::Ui) {
+        let mob_on = rustudio_core::rustudio_settings::mobile_ui();
+        let resp = top_icon(
+            ui,
+            "device-tablet",
+            if mob_on { theme::accent() } else { theme::text() },
+            true,
+        )
+        .on_hover_text("Toggle Touch / Mobile Studio UI");
+        self.ui_rects.insert("test.mobile_ui", resp.rect);
+        if resp.clicked() {
+            rustudio_core::rustudio_settings::set_mobile_ui(!mob_on);
+        }
+    }
+
     fn device_controls(&mut self, ui: &mut egui::Ui) {
         // Device Simulator (Test > Device Simulator; greyed during Play).
         let (en, on) = self.action_state("device_simulator");
@@ -1373,18 +1389,7 @@ impl Editor {
         if en && resp.clicked() {
             self.run_action("device_simulator");
         }
-        let mob_on = rustudio_core::rustudio_settings::mobile_ui();
-        if top_icon(
-            ui,
-            "device-tablet",
-            if mob_on { theme::accent() } else { theme::text() },
-            true,
-        )
-        .on_hover_text("Toggle Touch / Mobile Studio UI")
-        .clicked()
-        {
-            rustudio_core::rustudio_settings::set_mobile_ui(!mob_on);
-        }
+        self.mobile_ui_toggle_button(ui);
         let fly_on = rustudio_core::rustudio_settings::desktop_fly_pad();
         let fly_resp = top_icon(
             ui,
@@ -3391,5 +3396,65 @@ mod tests {
             ed.ui.studio_import.open,
             "clicking ribbon '+' must open the Import Roblox Studio Settings dialog"
         );
+    }
+
+    #[test]
+    fn touch_device_desktop_ribbon_shows_mobile_ui_toggle_button() {
+        let _mode =
+            rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(true));
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+
+        for width in [360.0_f32, 844.0_f32] {
+            ed.ui_rects.clear();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::top(egui::Id::new(("testbar_touch_mobile_toggle", width as u32)))
+                    .show(ui, |ui| {
+                        ed.studio_top_row(ui);
+                    });
+            });
+            out.textures_delta.clear();
+
+            let undo = ed
+                .ui_rects
+                .get("test.undo")
+                .copied()
+                .expect("touch Desktop top row must render Undo");
+            let redo = ed
+                .ui_rects
+                .get("test.redo")
+                .copied()
+                .expect("touch Desktop top row must render Redo");
+            let toggle = ed
+                .ui_rects
+                .get("test.mobile_ui")
+                .copied()
+                .expect("touch Desktop top row must render Mobile UI toggle button");
+            assert!(toggle.is_positive(), "toggle rect must be positive at width {width}");
+            assert!(
+                toggle.min.x >= redo.max.x && redo.min.x >= undo.max.x,
+                "Mobile UI toggle must sit alongside Undo/Redo without overlap at width {width}"
+            );
+            assert!(
+                toggle.max.x <= width,
+                "Mobile UI toggle must stay inside screen bounds at width {width}"
+            );
+        }
     }
 }

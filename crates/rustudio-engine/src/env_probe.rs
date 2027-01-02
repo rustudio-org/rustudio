@@ -306,37 +306,43 @@ pub fn world_ray(d: &rustudio_core::doc::Document, scene: &rustudio_render::scen
         let mesh_class = class == "MeshPart" || rustudio_core::doc::is_a(&class, "PartOperation");
         let t = if mesh_class {
             let fidelity = rustudio_physics::physics_mesh::fidelity(d, sp.r);
-            let pieces = match rustudio_physics::physics_mesh::of_part_id(d, sp.r) {
-                Some((rustudio_physics::physics_mesh::Geometry::Pieces(_), id)) if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => Some(id),
+            let pieces = match rustudio_physics::physics_mesh::of_part(d, sp.r) {
+                Some(rustudio_physics::physics_mesh::Geometry::Pieces(p)) if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => Some(p),
                 _ => None,
             };
-            if let Some(id) = pieces {
+            if let Some(p) = pieces {
                 let initial = rustudio_render::scene::vec3_of(d.prop(sp.r, "InitialSize"))
                     .or_else(|| rustudio_render::scene::vec3_of(d.prop(sp.r, "MeshSize")))
                     .filter(|v| v.max_element() > 0.0)
                     .unwrap_or(size);
                 let scale = rustudio_physics::physics_mesh::scale(initial, size);
-                if ray.hit_obb(&xf, size).is_none() {
-                    return cur_max_t;
+                // (the pieces' own box: they needn't be centred on the part)
+                if let Some((lo, hi)) = p.bounds() {
+                    let around = rustudio_core::math::Xform { pos: xf.apply((lo + hi) * 0.5 * scale), rot: xf.rot };
+                    if ray.hit_obb(&around, (hi - lo) * scale).is_none() {
+                        return cur_max_t;
+                    }
                 }
-                rustudio_physics::physics_mesh::pieces(id).and_then(|p| rustudio_physics::physics_mesh::ray(&p, &xf, scale, o, dir, len)).map(|h| h.0)
+                rustudio_physics::physics_mesh::ray(&p, &xf, scale, o, dir, len).map(|h| h.0)
             } else {
                 let id = if class == "MeshPart" {
                     rustudio_render::scene::content_string(d.prop(sp.r, "MeshId"))
                 } else {
                     rustudio_core::mesh::union_mesh(d, sp.r).map(|m| m.id)
                 };
-                let gxf = match &id {
-                    Some(id) => rustudio_core::math::Xform { pos: xf.pos + xf.rot * (rustudio_core::mesh_bvh::union_offset(id) * size), rot: xf.rot },
-                    None => xf,
-                };
-                if fidelity == Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
+                let id = id.filter(|i| !i.is_empty());
+                let boxed = fidelity == Some(rustudio_physics::physics_mesh::FIDELITY_BOX);
+                // (the triangles before the offset: a mesh's place is known from them)
+                let bvh = id.as_deref().filter(|_| !boxed).and_then(rustudio_core::mesh_bvh::for_mesh);
+                let offset = id.as_deref().map_or(Vec3::ZERO, |id| rustudio_core::mesh_bvh::collider_offset(id, boxed));
+                let gxf = rustudio_core::math::Xform { pos: xf.pos + xf.rot * (offset * size), rot: xf.rot };
+                if boxed {
                     ray.enter_obb(&gxf, size)
                 } else {
                     if ray.hit_obb(&gxf, size).is_none() {
                         return cur_max_t;
                     }
-                    match id.as_deref().filter(|i| !i.is_empty()).and_then(rustudio_core::mesh_bvh::for_mesh) {
+                    match bvh {
                         Some(bvh) => {
                             let inv = gxf.rot.transpose();
                             let s = size.max(Vec3::splat(1e-4));
@@ -427,5 +433,29 @@ mod tests {
         }
         assert_eq!(tasks, capture_tasks());
         assert!(swapped);
+    }
+
+    /// Collision pieces that sit wholly beside their part's Size box.
+    #[test]
+    fn world_ray_meets_pieces_off_their_part() {
+        use rbx_dom_weak::{types::Vector3, InstanceBuilder};
+        let mut d = rustudio_core::doc::Document::new_place();
+        let ws = d.workspace().unwrap();
+        let size = Vec3::new(2.0, 1.0, 1.0);
+        let at = rustudio_core::math::Xform { pos: Vec3::new(40.0, 20.0, 0.0), rot: glam::Mat3::IDENTITY };
+        let part = d.insert(ws, InstanceBuilder::new("MeshPart")
+            .with_property("InitialSize", Vector3::new(size.x, size.y, size.z))
+            .with_property("Size", Vector3::new(size.x, size.y, size.z))
+            .with_property("CFrame", at.to_cframe()));
+        let config = rustudio_physics::physics_mesh::box_config(Vec3::new(3.0, 0.0, -0.5), Vec3::new(5.0, 1.0, 0.5), size);
+        for (k, v) in config.dom_properties() {
+            d.set_prop_live(part, k, v);
+        }
+        let mut scene = rustudio_render::scene::Scene::default();
+        scene.sync(&mut d);
+        scene.update_draw_bounds(part, Vec3::new(4.0, 0.5, 0.0), size);
+        let down = |x: f32| world_ray(&d, &scene, at.apply(Vec3::new(x, 6.0, 0.0)), Vec3::NEG_Y, 6.0);
+        assert!(down(4.0).is_some_and(|t| (t - 5.0).abs() < 1e-3), "{:?}", down(4.0));
+        assert_eq!(down(0.0), None);
     }
 }

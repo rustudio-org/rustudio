@@ -529,7 +529,7 @@ pub(crate) fn execute_tool(ed: &mut Editor, ctx: &egui::Context, name: &str, arg
             // Full Rustudio MCP passthrough for BYOK providers (40+ desktop / 24+ web tools).
             if crate::mcp::tools::find(other).is_some() {
                 let is_screenshot = other == "screenshot";
-                match ed.mcp_call(ctx, other, args) {
+                match ed.agent_call(ctx, other, args) {
                     Step::Done(r) => {
                         let (content, is_error) = mcp_result_to_content(r, is_screenshot);
                         ToolExec::Done { content, is_error }
@@ -732,7 +732,7 @@ fn exec_inspect_instance(ed: &mut Editor, ctx: &egui::Context, args: &J) -> Tool
         .strip_prefix("game.")
         .or_else(|| path.strip_prefix("DataModel."))
         .unwrap_or(path);
-    match ed.mcp_call(ctx, "get_properties", &json!({ "path": clean })) {
+    match ed.agent_call(ctx, "get_properties", &json!({ "path": clean })) {
         Step::Done(r) => {
             // Also append immediate children summary like Roblox's InspectInstanceTool
             if !r.is_error {
@@ -803,7 +803,7 @@ fn exec_script_read(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec 
             mcp_args["end_line"] = e.clone();
         }
     }
-    match ed.mcp_call(ctx, "get_source", &mcp_args) {
+    match ed.agent_call(ctx, "get_source", &mcp_args) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -861,7 +861,7 @@ fn exec_script_grep(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec 
     let Some(query) = str_arg(args, &["query", "pattern"]) else {
         return ToolExec::err("Error: missing required 'query' argument.");
     };
-    match ed.mcp_call(ctx, "grep_scripts", &json!({ "pattern": query, "limit": 200 })) {
+    match ed.agent_call(ctx, "grep_scripts", &json!({ "pattern": query, "limit": 200 })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -1036,7 +1036,7 @@ fn exec_luau(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
         _ => "edit",
     };
     let timeout = args.get("timeout").and_then(|v| v.as_f64()).unwrap_or(15.0);
-    match ed.mcp_call(ctx, "run_luau", &json!({ "code": code, "target": target, "timeout": timeout })) {
+    match ed.agent_call(ctx, "run_luau", &json!({ "code": code, "target": target, "timeout": timeout })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -1051,7 +1051,7 @@ fn exec_luau(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
 
 fn exec_console_output(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100);
-    match ed.mcp_call(ctx, "read_output", &json!({ "limit": limit })) {
+    match ed.agent_call(ctx, "read_output", &json!({ "limit": limit })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -1072,14 +1072,14 @@ fn exec_start_stop_play(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolE
         .unwrap_or_else(|| !matches!(mode_str.as_deref(), Some("stop")));
 
     let step = if !is_start || mode_str.as_deref() == Some("stop") {
-        ed.mcp_call(ctx, "stop", &json!({}))
+        ed.agent_call(ctx, "stop", &json!({}))
     } else {
         let play_mode = if mode_str.as_deref() == Some("run") {
             "run"
         } else {
             "play"
         };
-        ed.mcp_call(ctx, "play", &json!({ "mode": play_mode }))
+        ed.agent_call(ctx, "play", &json!({ "mode": play_mode }))
     };
     match step {
         Step::Done(r) => ToolExec::Done {
@@ -1095,7 +1095,7 @@ fn exec_start_stop_play(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolE
 }
 
 fn exec_screen_capture(ed: &mut Editor, ctx: &egui::Context) -> ToolExec {
-    match ed.mcp_call(ctx, "screenshot", &json!({})) {
+    match ed.agent_call(ctx, "screenshot", &json!({})) {
         Step::Done(r) => {
             let (content, is_error) = mcp_result_to_content(r, true);
             ToolExec::Done { content, is_error }

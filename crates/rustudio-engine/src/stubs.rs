@@ -295,10 +295,10 @@ fn stub_line((class, member): (&str, &str)) -> String {
 fn with_session<R>(lua: &Lua, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
     let groups = std::sync::Arc::downgrade(&world(lua).ok()?.groups);
     let mut all = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|s| s.groups.strong_count() > 0);
     let at = match all.iter().position(|s| s.groups.ptr_eq(&groups)) {
         Some(i) => i,
         None => {
-            all.retain(|s| s.groups.strong_count() > 0);
             all.push(Session {
                 groups,
                 said: Default::default(),
@@ -413,6 +413,9 @@ pub(crate) fn note_event(lua: &Lua, r: Ref, name: &str) {
 /// A script wrote the property `key` of `r`, which has no effect: said when
 /// its value is now another than the default.
 pub(super) fn note_write(lua: &Lua, r: Ref, class: &str, key: &str, route: &routes::Route) {
+    if security::current(lua) != security::GAME {
+        return;
+    }
     let Some(m) = dead(class, key, false) else { return };
     if said(lua, m) || !game_script(lua) {
         return;

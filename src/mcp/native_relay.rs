@@ -8,7 +8,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::VecDeque;
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,7 +16,7 @@ use std::thread;
 use rustudio_core::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::Message;
+use tungstenite::{Message, WebSocket};
 
 use super::server::{handle_message, ClientInfo, Job, ReplySink, ToolResult};
 
@@ -127,8 +127,135 @@ fn sid_prefix(sid: &str) -> &str {
     sid.get(..6).unwrap_or("hidden")
 }
 
+/// Parses `(host, port)` from a `ws://` or `wss://` URL (supporting IPv6 literals).
+fn parse_ws_host_port(ws_url: &str) -> Result<(String, u16), String> {
+    let (default_port, rest) = if let Some(r) = ws_url.strip_prefix("wss://") {
+        (443u16, r)
+    } else if let Some(r) = ws_url.strip_prefix("ws://") {
+        (80u16, r)
+    } else {
+        return Err(format!("unsupported WebSocket URL scheme: {ws_url}"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return Err(format!("missing host in WebSocket URL: {ws_url}"));
+    }
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((host, after)) = bracketed.split_once(']') else {
+            return Err(format!("unclosed IPv6 literal in WebSocket URL: {ws_url}"));
+        };
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| format!("invalid port in WebSocket URL: {ws_url}"))?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return Err(format!("invalid host/port in WebSocket URL: {ws_url}"));
+        };
+        Ok((host.to_string(), port))
+    } else if let Some((host, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| format!("invalid port in WebSocket URL: {ws_url}"))?;
+        Ok((host.to_string(), port))
+    } else {
+        Ok((host_port.to_string(), default_port))
+    }
+}
+
+/// Interleaves IPv4 and IPv6 addresses (IPv4 first) so a broken mobile IPv6
+/// route cannot stall connection setup behind a 75s kernel SYN timeout while
+/// IPv6-only NAT64 networks still work immediately.
+fn order_socket_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv4() {
+            v4.push(addr);
+        } else {
+            v6.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    let mut i4 = v4.into_iter();
+    let mut i6 = v6.into_iter();
+    loop {
+        match (i4.next(), i6.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Connects to `ws_url` with bounded TCP connect and TLS/HTTP upgrade timeouts
+/// so mobile carriers or stalled proxies never strand `relay_worker` forever
+/// in `WebState::Connecting`.
+fn connect_ws_with_timeout(
+    ws_url: &str,
+    total_timeout: Duration,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let (host, port) = parse_ws_host_port(ws_url)?;
+    let resolved = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS lookup failed for {host}:{port}: {e}"))?;
+    let addrs = order_socket_addrs(resolved);
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for {host}:{port}"));
+    }
+
+    let deadline = Instant::now() + total_timeout;
+    let mut last_err = None;
+    let mut connected = None;
+    let per_addr_cap = (total_timeout / 2).max(Duration::from_millis(250)).min(Duration::from_secs(4));
+    for addr in addrs {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let step = rem.min(per_addr_cap);
+        match TcpStream::connect_timeout(&addr, step) {
+            Ok(tcp) => {
+                connected = Some(tcp);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(format!("{addr}: {e}"));
+            }
+        }
+    }
+
+    let tcp = match connected {
+        Some(t) => t,
+        None => {
+            return Err(last_err.unwrap_or_else(|| format!("connect timed out for {host}:{port}")));
+        }
+    };
+    let rem = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(200));
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(rem));
+    let _ = tcp.set_write_timeout(Some(rem));
+    tungstenite::client_tls(ws_url, tcp)
+        .map(|(ws, _)| ws)
+        .map_err(|e| format!("WebSocket handshake failed: {e}"))
+}
+
+fn is_retryable_relay_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("session id is already in use")
+        || lower.contains("already registered")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("try again")
+}
+
 #[derive(Clone, Copy)]
 struct KeepaliveConfig {
+    connect_timeout: Duration,
     ping_interval: Duration,
     ping_timeout: Duration,
     resume_probe_timeout: Duration,
@@ -137,6 +264,7 @@ struct KeepaliveConfig {
 impl Default for KeepaliveConfig {
     fn default() -> Self {
         Self {
+            connect_timeout: Duration::from_secs(10),
             ping_interval: Duration::from_secs(25),
             ping_timeout: Duration::from_secs(10),
             resume_probe_timeout: Duration::from_secs(4),
@@ -166,9 +294,9 @@ fn relay_worker(
         }
         log::info!(target: "rustudio::mcp", "relay connecting (sid={sid_tag}, attempt={attempt})");
 
-        let conn = tungstenite::connect(&ws_url);
+        let conn = connect_ws_with_timeout(&ws_url, keepalive.connect_timeout);
         let mut ws = match conn {
-            Ok((mut ws, _)) => {
+            Ok(mut ws) => {
                 configure_stream(ws.get_mut());
                 let reg = {
                     let st = shared.lock().unwrap();
@@ -325,10 +453,15 @@ fn relay_worker(
                         }
                     }
                     if !registered {
-                        match shared.lock().unwrap().state {
+                        let st = shared.lock().unwrap();
+                        match &st.state {
                             WebState::Connected => registered = true,
                             WebState::Error(_) => break 'connected,
-                            _ => {}
+                            WebState::Reconnecting { reason, .. } => {
+                                disconnect_reason = reason.clone();
+                                break 'connected;
+                            }
+                            WebState::Connecting => {}
                         }
                     }
                 }
@@ -562,7 +695,18 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
                 "relay error (sid={}): {message}",
                 sid_prefix(&st.session_id)
             );
-            st.state = WebState::Error(message);
+            if is_retryable_relay_error(&message) {
+                // Transient races (such as rotating the token while a stale
+                // socket is still tearing down on the relay) must retry with
+                // backoff rather than parking the relay thread permanently.
+                *attempt = attempt.saturating_add(1);
+                st.state = WebState::Reconnecting {
+                    attempt: *attempt,
+                    reason: message,
+                };
+            } else {
+                st.state = WebState::Error(message);
+            }
             st.repaint();
             None
         }
@@ -663,21 +807,26 @@ impl WebTransport {
 
     /// Updates token / require_token / place info and syncs to the relay.
     pub fn sync_settings(&mut self, token: &str, require_token: bool, info: &J, ctx: &egui::Context) {
-        let changed = {
+        let (changed, was_error) = {
             let mut st = self.shared.lock().unwrap();
             st.ctx = Some(ctx.clone());
             let changed = st.token != token || st.require_token != require_token || st.info != *info;
+            let was_error = matches!(st.state, WebState::Error(_));
             st.token = token.to_string();
             st.require_token = require_token;
             st.info = info.clone();
-            changed
+            (changed, was_error)
         };
         if changed {
-            let _ = self.tx.send(OutMsg::SyncSettings {
-                token: token.to_string(),
-                require_token,
-                info: info.clone(),
-            });
+            if was_error {
+                let _ = self.tx.send(OutMsg::ReconnectNow);
+            } else {
+                let _ = self.tx.send(OutMsg::SyncSettings {
+                    token: token.to_string(),
+                    require_token,
+                    info: info.clone(),
+                });
+            }
         }
     }
 
@@ -1094,6 +1243,7 @@ mod tests {
             json!({"title": "Baseplate"}),
             ctx,
             KeepaliveConfig {
+                connect_timeout: Duration::from_secs(5),
                 ping_interval: Duration::from_secs(30),
                 ping_timeout: Duration::from_secs(5),
                 resume_probe_timeout: Duration::from_millis(180),
@@ -1111,6 +1261,113 @@ mod tests {
         }
         assert_eq!(t.state(), WebState::Connected);
         assert_eq!(t.clients()[0].name, "Recovered");
+        drop(t);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_ws_host_port_and_order_socket_addrs_prefer_ipv4_interleaved() {
+        assert_eq!(
+            parse_ws_host_port("wss://web.rustudio.org/__mcp_ws").unwrap(),
+            ("web.rustudio.org".into(), 443)
+        );
+        assert_eq!(
+            parse_ws_host_port("ws://127.0.0.1:8080/ws").unwrap(),
+            ("127.0.0.1".into(), 8080)
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://[::1]:9443/__mcp_ws").unwrap(),
+            ("::1".into(), 9443)
+        );
+        let v6a: SocketAddr = "[::1]:443".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v4a: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        let ordered = order_socket_addrs([v6a, v6b, v4a]);
+        assert_eq!(ordered, vec![v4a, v6a, v6b]);
+    }
+
+    #[test]
+    fn stalled_handshake_respects_connect_timeout() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_thread = thread::spawn(move || {
+            // Accept TCP connection and stay silent so HTTP upgrade stalls.
+            let _hold = listener.accept();
+            thread::sleep(Duration::from_millis(700));
+        });
+        let start = Instant::now();
+        let res = connect_ws_with_timeout(
+            &format!("ws://{addr}/__mcp_ws"),
+            Duration::from_millis(250),
+        );
+        assert!(res.is_err(), "silent peer must time out instead of hanging");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "connect timeout took too long: {:?}",
+            start.elapsed()
+        );
+        let _ = accept_thread.join();
+    }
+
+    #[test]
+    fn session_in_use_error_retries_instead_of_parking_permanently() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/__mcp_ws");
+
+        let server = thread::spawn(move || {
+            // Connection 1: reject with transient "Session id is already in use".
+            let (sock1, _) = listener.accept().unwrap();
+            sock1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws1 = tungstenite::accept(sock1).unwrap();
+            let _ = ws1.read();
+            let _ = ws1.send(Message::Text(
+                json!({ "type": "error", "message": "Session id is already in use" })
+                    .to_string()
+                    .into(),
+            ));
+            let _ = ws1.close(None);
+
+            // Connection 2: accept and register cleanly.
+            let (sock2, _) = listener.accept().unwrap();
+            sock2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws2 = tungstenite::accept(sock2).unwrap();
+            let _ = ws2.read();
+            let _ = ws2.send(Message::Text(
+                json!({
+                    "type": "registered",
+                    "session": "retrysess123",
+                    "mcp_url": "https://web.rustudio.org/__mcp/retrysess123"
+                })
+                .to_string()
+                .into(),
+            ));
+            let _ = ws2.read();
+        });
+
+        let ctx = egui::Context::default();
+        let t = WebTransport::start_with_config(
+            ws_url,
+            "retrysess123".into(),
+            "tok_secret_123456".into(),
+            true,
+            json!({ "title": "Baseplate" }),
+            ctx,
+            KeepaliveConfig {
+                connect_timeout: Duration::from_secs(3),
+                ping_interval: Duration::from_secs(30),
+                ping_timeout: Duration::from_secs(5),
+                resume_probe_timeout: Duration::from_secs(2),
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && t.state() != WebState::Connected {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(t.state(), WebState::Connected);
         drop(t);
         server.join().unwrap();
     }

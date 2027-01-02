@@ -1026,6 +1026,31 @@ impl CodeAssistManager {
         w.tx.send(WorkerCmd::Request { script_ref, req }).is_ok()
     }
 
+    /// Like [`Self::poll_events`], for a manager that serves a single text
+    /// field with no script behind it (the Command Bar).
+    pub fn poll_single(&mut self, text: &str, state: &mut BufferState) -> Vec<String> {
+        let mut logs = Vec::new();
+        let Some(w) = &self.worker else {
+            return logs;
+        };
+        while let Ok(ev) = w.rx.try_recv() {
+            match ev {
+                WorkerEvt::StreamConnected(ok) => self.stream_connected = ok,
+                WorkerEvt::StreamPacket { packet } => {
+                    if self.request_owners.contains_key(&packet.request_id) {
+                        apply_stream_packet(state, text, packet);
+                    }
+                }
+                WorkerEvt::HttpDone { request_id, outcome, .. } => {
+                    if let Some(msg) = apply_http_outcome(state, text, &request_id, outcome) {
+                        logs.push(msg);
+                    }
+                }
+            }
+        }
+        logs
+    }
+
     /// Drains worker events and updates matching script buffers. Returns any user-facing output error messages.
     pub fn poll_events(&mut self, bufs: &mut HashMap<Ref, super::ScriptBuf>) -> Vec<String> {
         let mut logs = Vec::new();

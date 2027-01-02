@@ -137,6 +137,8 @@ const CALL_TIMEOUT_MS = 10 * 60 * 1000; // 10 min max per call
 const SSE_UPGRADE_AFTER_MS = 1500;
 const SSE_KEEPALIVE_MS = 8000;
 const WS_PING_INTERVAL_MS = 20_000;
+const WS_CLOSE_DESTROY_MS = 1000;
+const WS_REGISTER_TIMEOUT_MS = 15_000;
 const RECONNECT_GRACE_MS = 2500;
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const ACCESS_TOKEN_TTL_SEC = 3600;
@@ -144,9 +146,9 @@ const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 const MCP_ENDPOINT_RE = /^\/__mcp\/([a-zA-Z0-9_-]{8,64})(?:\/mcp)?\/?$/;
 const SESSION_IDLE_EVICT_MS = 15 * 60 * 1000;
-const MAX_SESSIONS_DEFAULT = 2000;
+const MAX_SESSIONS_DEFAULT = 4000;
 const MAX_WS_PER_IP_DEFAULT = 16;
-const MAX_OAUTH_CLIENTS = 1000;
+const MAX_OAUTH_CLIENTS = 4000;
 const MAX_PENDING_AUTHS_DEFAULT = 2000;
 const MAX_PENDING_AUTHS_PER_SESSION_DEFAULT = 10;
 const MAX_ACCESS_TOKENS_PER_CLIENT = 2;
@@ -366,7 +368,15 @@ function encodeWsFrame(opcode, payloadBuf) {
 
 function rejectUpgrade(socket, status, reasonText, body = reasonText) {
   // Rejected upgrades never get a WsConn to handle a peer reset.
+  socket.allowHalfOpen = false;
   socket.on("error", () => socket.destroy());
+  const killTimer = setTimeout(() => {
+    try {
+      if (!socket.destroyed) socket.destroy();
+    } catch {}
+  }, WS_CLOSE_DESTROY_MS);
+  if (typeof killTimer.unref === "function") killTimer.unref();
+  socket.once("close", () => clearTimeout(killTimer));
   socket.end(
     `HTTP/1.1 ${status} ${reasonText}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
   );
@@ -379,14 +389,20 @@ class WsConn {
     this.socket = socket;
     this.handlers = handlers;
     this.closed = false;
+    this._destroyTimer = null;
     this.buf = EMPTY_BUFFER;
     this.partial = null;
     this.fragOpcode = 0;
     this.fragChunks = [];
     this.fragBytes = 0;
 
+    // http.Server sets allowHalfOpen = true on accepted sockets; disable it
+    // on upgraded WebSockets so peer FINs close immediately instead of sitting
+    // in CLOSE-WAIT / leaking FDs.
+    socket.allowHalfOpen = false;
     socket.setNoDelay(true);
     socket.on("data", (chunk) => this._onData(chunk));
+    socket.on("end", () => this._onClose());
     socket.on("close", () => this._onClose());
     socket.on("error", () => this._onClose());
   }
@@ -423,6 +439,15 @@ class WsConn {
       payload.writeUInt16BE(code, 0);
       rbuf.copy(payload, 2);
       this.socket.end(encodeWsFrame(0x8, payload));
+      if (!this.socket.destroyed) {
+        this._destroyTimer = setTimeout(() => {
+          this._destroyTimer = null;
+          try {
+            if (!this.socket.destroyed) this.socket.destroy();
+          } catch {}
+        }, WS_CLOSE_DESTROY_MS);
+        if (typeof this._destroyTimer.unref === "function") this._destroyTimer.unref();
+      }
     } catch {
       try {
         this.socket.destroy();
@@ -432,6 +457,15 @@ class WsConn {
   }
 
   _onClose() {
+    if (this._destroyTimer) {
+      clearTimeout(this._destroyTimer);
+      this._destroyTimer = null;
+    }
+    if (!this.socket.destroyed) {
+      try {
+        this.socket.destroy();
+      } catch {}
+    }
     if (this.closed) return;
     this.closed = true;
     this.buf = EMPTY_BUFFER;
@@ -611,6 +645,7 @@ export function createMcpRelay(opts = {}) {
 
   const rawStateFile = opts.stateFile !== undefined ? opts.stateFile : process.env.MCP_STATE_FILE;
   const stateFile = typeof rawStateFile === "string" && rawStateFile.trim() ? rawStateFile.trim() : null;
+  const logPresence = String(opts.logPresence ?? process.env.MCP_LOG_PRESENCE ?? "1") !== "0";
   const logRelay = (msg) => console.log(`[mcp-relay ${new Date().toISOString()}] ${msg}`);
   const sidShort = (sid) => String(sid || "").slice(0, 6);
   const redactPath = (p) => String(p || "").replace(/(\/__mcp\/)([a-zA-Z0-9_-]{8,64})/g, (_, pre, sid) => `${pre}${sidShort(sid)}…`);
@@ -618,6 +653,13 @@ export function createMcpRelay(opts = {}) {
 
   /** @type {Map<string, any>} sessionId -> TabSession */
   const sessions = new Map();
+  let activeTabCount = 0;
+  function setSessionWs(session, conn) {
+    if (Boolean(session.ws) !== Boolean(conn)) {
+      activeTabCount += conn ? 1 : -1;
+    }
+    session.ws = conn;
+  }
   /** @type {Map<string, any>} clientId -> { client_id, client_name, redirect_uris, created_at } */
   const oauthClients = new Map();
   /** @type {Map<string, any>} authId -> pending browser consent */
@@ -628,6 +670,37 @@ export function createMcpRelay(opts = {}) {
   const accessTokens = new Map();
   /** @type {Map<string, any>} refreshToken -> { sessionId, clientId, clientName, expiresAt } */
   const refreshTokens = new Map();
+
+  // Per-session token indexes keep OAuth lookups/revocations/evictions O(grants per session)
+  // instead of scanning all tokens on every reconnect, ping sweep, and state save.
+  /** @type {Map<string, Set<string>>} */
+  const authCodesBySession = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const accessTokensBySession = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const refreshTokensBySession = new Map();
+
+  function addIndexedToken(map, bySession, key, rec) {
+    map.set(key, rec);
+    let set = bySession.get(rec.sessionId);
+    if (!set) {
+      set = new Set();
+      bySession.set(rec.sessionId, set);
+    }
+    set.add(key);
+  }
+
+  function deleteIndexedToken(map, bySession, key) {
+    const rec = map.get(key);
+    if (!rec) return false;
+    map.delete(key);
+    const set = bySession.get(rec.sessionId);
+    if (set) {
+      set.delete(key);
+      if (set.size === 0) bySession.delete(rec.sessionId);
+    }
+    return true;
+  }
 
   let relayClosed = false;
   let saveTimer = null;
@@ -642,14 +715,26 @@ export function createMcpRelay(opts = {}) {
    * backgrounding Rustudio Web/mobile doesn't force OAuth reauthentication.
    */
   function hasActiveOAuthGrants(sessionId, now = Date.now()) {
-    for (const v of refreshTokens.values()) {
-      if (v.sessionId === sessionId && v.expiresAt > now) return true;
+    const rtKeys = refreshTokensBySession.get(sessionId);
+    if (rtKeys) {
+      for (const k of rtKeys) {
+        const v = refreshTokens.get(k);
+        if (v && v.expiresAt > now) return true;
+      }
     }
-    for (const v of accessTokens.values()) {
-      if (v.sessionId === sessionId && v.expiresAt > now) return true;
+    const atKeys = accessTokensBySession.get(sessionId);
+    if (atKeys) {
+      for (const k of atKeys) {
+        const v = accessTokens.get(k);
+        if (v && v.expiresAt > now) return true;
+      }
     }
-    for (const v of authCodes.values()) {
-      if (v.sessionId === sessionId && v.expiresAt > now) return true;
+    const codeKeys = authCodesBySession.get(sessionId);
+    if (codeKeys) {
+      for (const k of codeKeys) {
+        const v = authCodes.get(k);
+        if (v && v.expiresAt > now) return true;
+      }
     }
     return false;
   }
@@ -876,7 +961,7 @@ export function createMcpRelay(opts = {}) {
           rec.expiresAt > now &&
           sessions.has(rec.sessionId)
         ) {
-          authCodes.set(code, rec);
+          addIndexedToken(authCodes, authCodesBySession, code, rec);
         }
       }
     }
@@ -891,7 +976,7 @@ export function createMcpRelay(opts = {}) {
           rec.expiresAt > now &&
           sessions.has(rec.sessionId)
         ) {
-          accessTokens.set(tok, rec);
+          addIndexedToken(accessTokens, accessTokensBySession, tok, rec);
         }
       }
     }
@@ -906,7 +991,7 @@ export function createMcpRelay(opts = {}) {
           rec.expiresAt > now &&
           sessions.has(rec.sessionId)
         ) {
-          refreshTokens.set(tok, rec);
+          addIndexedToken(refreshTokens, refreshTokensBySession, tok, rec);
         }
       }
     }
@@ -956,9 +1041,15 @@ export function createMcpRelay(opts = {}) {
     }
     const oauthList = [];
     const seen = new Set();
-    for (const store of [accessTokens, refreshTokens]) {
-      for (const t of store.values()) {
-        if (t.sessionId === session.id && t.expiresAt > now && !seen.has(t.clientId)) {
+    for (const [store, bySession] of [
+      [accessTokens, accessTokensBySession],
+      [refreshTokens, refreshTokensBySession],
+    ]) {
+      const keys = bySession.get(session.id);
+      if (!keys) continue;
+      for (const k of keys) {
+        const t = store.get(k);
+        if (t && t.expiresAt > now && !seen.has(t.clientId)) {
           seen.add(t.clientId);
           oauthList.push({ client_id: t.clientId, name: t.clientName });
         }
@@ -968,35 +1059,48 @@ export function createMcpRelay(opts = {}) {
   }
 
   function revokeSessionTokens(sessionId, clientId = null) {
-    for (const [k, v] of accessTokens) {
-      if (v.sessionId === sessionId && (!clientId || v.clientId === clientId)) {
-        accessTokens.delete(k);
+    const atKeys = accessTokensBySession.get(sessionId);
+    if (atKeys) {
+      for (const k of [...atKeys]) {
+        const v = accessTokens.get(k);
+        if (v && (!clientId || v.clientId === clientId)) {
+          deleteIndexedToken(accessTokens, accessTokensBySession, k);
+        }
       }
     }
-    for (const [k, v] of refreshTokens) {
-      if (v.sessionId === sessionId && (!clientId || v.clientId === clientId)) {
-        refreshTokens.delete(k);
+    const rtKeys = refreshTokensBySession.get(sessionId);
+    if (rtKeys) {
+      for (const k of [...rtKeys]) {
+        const v = refreshTokens.get(k);
+        if (v && (!clientId || v.clientId === clientId)) {
+          deleteIndexedToken(refreshTokens, refreshTokensBySession, k);
+        }
       }
     }
   }
 
   function mintAccessToken(sessionId, clientId, clientName, now = Date.now()) {
     const matching = [];
-    for (const [k, v] of accessTokens) {
-      if (v.sessionId === sessionId && v.clientId === clientId) {
-        if (v.expiresAt <= now) {
-          accessTokens.delete(k);
-        } else {
-          matching.push(k);
+    const atKeys = accessTokensBySession.get(sessionId);
+    if (atKeys) {
+      for (const k of [...atKeys]) {
+        const v = accessTokens.get(k);
+        if (!v) continue;
+        if (v.clientId === clientId) {
+          if (v.expiresAt <= now) {
+            deleteIndexedToken(accessTokens, accessTokensBySession, k);
+          } else {
+            matching.push(k);
+          }
         }
       }
     }
     while (matching.length >= MAX_ACCESS_TOKENS_PER_CLIENT) {
       const oldest = matching.shift();
-      accessTokens.delete(oldest);
+      deleteIndexedToken(accessTokens, accessTokensBySession, oldest);
     }
     const access = `rsw_at_${randomHex(24)}`;
-    accessTokens.set(access, {
+    addIndexedToken(accessTokens, accessTokensBySession, access, {
       sessionId,
       clientId,
       clientName,
@@ -1087,19 +1191,19 @@ export function createMcpRelay(opts = {}) {
     let changed = false;
     for (const [k, v] of authCodes) {
       if (v.expiresAt < now) {
-        authCodes.delete(k);
+        deleteIndexedToken(authCodes, authCodesBySession, k);
         changed = true;
       }
     }
     for (const [k, v] of accessTokens) {
       if (v.expiresAt < now) {
-        accessTokens.delete(k);
+        deleteIndexedToken(accessTokens, accessTokensBySession, k);
         changed = true;
       }
     }
     for (const [k, v] of refreshTokens) {
       if (v.expiresAt < now) {
-        refreshTokens.delete(k);
+        deleteIndexedToken(refreshTokens, refreshTokensBySession, k);
         changed = true;
       }
     }
@@ -1117,7 +1221,7 @@ export function createMcpRelay(opts = {}) {
         changed = true;
       }
     }
-    if (changed) scheduleSave();
+    if (changed) schedulePresenceSave();
   }, pingIntervalMs);
   if (typeof pingInterval.unref === "function") pingInterval.unref();
 
@@ -1166,17 +1270,30 @@ export function createMcpRelay(opts = {}) {
       else wsConnsByIp.set(clientIp, n);
     };
 
+    if (socket.destroyed) {
+      releaseIp();
+      return true;
+    }
+
     const accept = crypto.createHash("sha1").update(String(key).trim() + WS_MAGIC).digest("base64");
     socket.write(
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
     );
 
     let boundSession = null;
+    let registerTimer = null;
+    const clearRegisterTimer = () => {
+      if (registerTimer) {
+        clearTimeout(registerTimer);
+        registerTimer = null;
+      }
+    };
     const conn = new WsConn(socket, {
       onMessage(msg) {
         if (!msg || typeof msg !== "object") return;
         const type = msg.type;
         if (type === "register") {
+          clearRegisterTimer();
           const sid = String(msg.session || "").trim();
           const token = typeof msg.token === "string" ? msg.token : "";
           if (!SESSION_ID_RE.test(sid)) {
@@ -1226,7 +1343,7 @@ export function createMcpRelay(opts = {}) {
               s.ws.close(1000, "Replaced by newer connection");
             } catch {}
           }
-          s.ws = conn;
+          setSessionWs(s, conn);
           s.token = token;
           if (token) s.ownerToken = token;
           s.requireToken = msg.require_token !== false;
@@ -1242,7 +1359,9 @@ export function createMcpRelay(opts = {}) {
             session: sid,
             mcp_url: `${origin}/__mcp/${sid}`,
           });
-          logRelay(`register sid=${sidShort(sid)} ip=${clientIp} active=${[...sessions.values()].filter((x) => x.ws).length}`);
+          if (logPresence) {
+            logRelay(`register sid=${sidShort(sid)} ip=${clientIp} active=${activeTabCount}`);
+          }
           // Wake any calls waiting briefly for reconnect (e.g. iOS Safari tab resume)
           for (const w of s.reconnectWaiters.splice(0)) {
             w.resolve(true);
@@ -1309,12 +1428,15 @@ export function createMcpRelay(opts = {}) {
         }
       },
       onClose() {
+        clearRegisterTimer();
         releaseIp();
         if (boundSession && boundSession.ws === conn) {
           const aborted = boundSession.pendingCalls.size;
-          boundSession.ws = null;
+          setSessionWs(boundSession, null);
           boundSession.disconnectedAt = Date.now();
-          logRelay(`close sid=${sidShort(boundSession.id)} abortedCalls=${aborted} active=${[...sessions.values()].filter((x) => x.ws).length}`);
+          if (logPresence || aborted > 0) {
+            logRelay(`close sid=${sidShort(boundSession.id)} abortedCalls=${aborted} active=${activeTabCount}`);
+          }
           for (const [id, pending] of boundSession.pendingCalls) {
             clearTimeout(pending.timer);
             pending.reject(
@@ -1330,6 +1452,15 @@ export function createMcpRelay(opts = {}) {
     });
     // Handlers refer to conn, so dispatch pipelined bytes only after construction.
     if (head?.length) conn._onData(head);
+    if (!boundSession && !conn.closed) {
+      registerTimer = setTimeout(() => {
+        registerTimer = null;
+        if (!boundSession && !conn.closed) {
+          conn.close(1008, "Registration timeout");
+        }
+      }, WS_REGISTER_TIMEOUT_MS);
+      if (typeof registerTimer.unref === "function") registerTimer.unref();
+    }
 
     return true;
   }
@@ -1392,7 +1523,7 @@ export function createMcpRelay(opts = {}) {
       throw new Error("Invalid redirect_uri");
     }
     const code = randomHex(24);
-    authCodes.set(code, {
+    addIndexedToken(authCodes, authCodesBySession, code, {
       sessionId: pa.sessionId,
       clientId: pa.clientId,
       clientName: pa.clientName,
@@ -1601,8 +1732,20 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         record.client_secret_expires_at = 0;
       }
       if (oauthClients.size >= MAX_OAUTH_CLIENTS) {
-        const oldest = oauthClients.keys().next().value;
-        if (oldest) oauthClients.delete(oldest);
+        // Prefer evicting an OAuth client that has no active tokens before falling back to oldest.
+        const activeClientIds = new Set();
+        const now = Date.now();
+        for (const t of refreshTokens.values()) if (t.expiresAt > now) activeClientIds.add(t.clientId);
+        for (const t of accessTokens.values()) if (t.expiresAt > now) activeClientIds.add(t.clientId);
+        let victim = null;
+        for (const cid of oauthClients.keys()) {
+          if (!activeClientIds.has(cid)) {
+            victim = cid;
+            break;
+          }
+        }
+        if (!victim) victim = oauthClients.keys().next().value;
+        if (victim) oauthClients.delete(victim);
       }
       oauthClients.set(clientId, record);
       scheduleSave();
@@ -1849,7 +1992,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         const verifier = params.get("code_verifier") || "";
         const redirectUri = params.get("redirect_uri") || "";
         const rec = authCodes.get(code);
-        authCodes.delete(code); // single-use
+        deleteIndexedToken(authCodes, authCodesBySession, code); // single-use
         if (!rec || rec.expiresAt < Date.now()) {
           authFailLimiter.hit(clientIp);
           logRelay(`oauth-token grant=authorization_code -> 400 invalid_grant auth=${authMode} ua=${shortUa(req)}`);
@@ -1880,7 +2023,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         const now = Date.now();
         const access = mintAccessToken(rec.sessionId, rec.clientId, rec.clientName, now);
         const refresh = `rsw_rt_${randomHex(24)}`;
-        refreshTokens.set(refresh, {
+        addIndexedToken(refreshTokens, refreshTokensBySession, refresh, {
           sessionId: rec.sessionId,
           clientId: rec.clientId,
           clientName: rec.clientName,
@@ -1905,7 +2048,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         const rec = refreshTokens.get(rt);
         if (!rec || rec.expiresAt < Date.now()) {
           authFailLimiter.hit(clientIp);
-          if (refreshTokens.delete(rt)) scheduleSave();
+          if (deleteIndexedToken(refreshTokens, refreshTokensBySession, rt)) scheduleSave();
           logRelay(`oauth-token grant=refresh_token -> 400 invalid_grant auth=${authMode} ua=${shortUa(req)}`);
           sendJson(req, res, 400, { error: "invalid_grant", error_description: "Refresh token expired or revoked" });
           return true;
@@ -1964,7 +2107,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
 
     // Health / status check
     if ((req.method === "GET" || req.method === "HEAD") && pathname === "/__mcp_health") {
-      sendJson(req, res, 200, { ok: true, active_tabs: [...sessions.values()].filter((s) => Boolean(s.ws)).length });
+      sendJson(req, res, 200, { ok: true, active_tabs: activeTabCount });
       return true;
     }
 
@@ -2191,6 +2334,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
       if (s.ws) s.ws.close(1001, "Server shutting down");
     }
     sessions.clear();
+    activeTabCount = 0;
   }
 
   return { handleHttp, serveHttp, handleUpgrade, close, flushStateSync, _sessions: sessions };

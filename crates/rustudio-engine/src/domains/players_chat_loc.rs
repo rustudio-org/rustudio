@@ -1991,7 +1991,7 @@ mod tests {
 
     #[test]
     fn format_matches_studio() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let named = lua.create_table().unwrap();
         named.set("name", "Bob").unwrap();
         assert_eq!(format(&lua, "Hola {name}", &Value::Table(named.clone())).unwrap(), "Hola Bob");

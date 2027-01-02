@@ -53,14 +53,15 @@ declare_class!(
         #[method(drawRect:)]
         fn draw_rect(&self, rect: CGRect) {
             let mtm = MainThreadMarker::new().unwrap();
-            let window = self.window().unwrap();
-            app_state::handle_nonuser_event(
-                mtm,
-                EventWrapper::StaticEvent(Event::WindowEvent {
-                    window_id: RootWindowId(window.id()),
-                    event: WindowEvent::RedrawRequested,
-                }),
-            );
+            if let Some(window) = self.window() {
+                app_state::handle_nonuser_event(
+                    mtm,
+                    EventWrapper::StaticEvent(Event::WindowEvent {
+                        window_id: RootWindowId(window.id()),
+                        event: WindowEvent::RedrawRequested,
+                    }),
+                );
+            }
             let _: () = unsafe { msg_send![super(self), drawRect: rect] };
         }
 
@@ -69,7 +70,7 @@ declare_class!(
             let mtm = MainThreadMarker::new().unwrap();
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
 
-            let window = self.window().unwrap();
+            let Some(window) = self.window() else { return; };
             let window_bounds = window.bounds();
             let screen = window.screen();
             let screen_space = screen.coordinateSpace();
@@ -172,7 +173,7 @@ declare_class!(
 
         #[method(pinchGesture:)]
         fn pinch_gesture(&self, recognizer: &UIPinchGestureRecognizer) {
-            let window = self.window().unwrap();
+            let Some(window) = self.window() else { return; };
 
             let (phase, delta) = match recognizer.state() {
                 UIGestureRecognizerState::Began => {
@@ -210,7 +211,7 @@ declare_class!(
 
         #[method(doubleTapGesture:)]
         fn double_tap_gesture(&self, recognizer: &UITapGestureRecognizer) {
-            let window = self.window().unwrap();
+            let Some(window) = self.window() else { return; };
 
             if recognizer.state() == UIGestureRecognizerState::Ended {
                 let gesture_event = EventWrapper::StaticEvent(Event::WindowEvent {
@@ -227,7 +228,7 @@ declare_class!(
 
         #[method(rotationGesture:)]
         fn rotation_gesture(&self, recognizer: &UIRotationGestureRecognizer) {
-            let window = self.window().unwrap();
+            let Some(window) = self.window() else { return; };
 
             let (phase, delta) = match recognizer.state() {
                 UIGestureRecognizerState::Began => {
@@ -270,7 +271,7 @@ declare_class!(
 
         #[method(panGesture:)]
         fn pan_gesture(&self, recognizer: &UIPanGestureRecognizer) {
-            let window = self.window().unwrap();
+            let Some(window) = self.window() else { return; };
 
             let translation = recognizer.translationInView(Some(self));
 
@@ -478,7 +479,7 @@ impl WinitView {
     }
 
     fn handle_touches(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
-        let window = self.window().unwrap();
+        let Some(window) = self.window() else { return; };
         let mut touch_events = Vec::new();
         let os_supports_force = app_state::os_capabilities().force_touch;
         // iOS 13.4+ UIEvent.buttonMask (bit 0 = Primary/Left, bit 1 = Secondary/Right).
@@ -488,8 +489,22 @@ impl WinitView {
                 (raw as usize & 0b11) as u8
             })
             .unwrap_or(0);
+        // On iOS/iPadOS `touchesEnded:`, `UIEvent.buttonMask` may still report
+        // the ending button bit; check `allTouches` for any still-active
+        // indirect-pointer touch so mouse buttons never latch stuck down.
+        let has_active_indirect_touch = event
+            .and_then(|ev| unsafe { ev.allTouches() })
+            .is_some_and(|all| {
+                all.iter().any(|t| {
+                    t.r#type().0 == 3
+                        && matches!(
+                            t.phase(),
+                            UITouchPhase::Began | UITouchPhase::Moved | UITouchPhase::Stationary
+                        )
+                })
+            });
         for touch in touches {
-            let logical_location = touch.locationInView(None);
+            let logical_location = touch.locationInView(Some(self));
             let touch_type = touch.r#type();
             let phase = touch.phase();
             let phase = match phase {
@@ -539,7 +554,15 @@ impl WinitView {
                             prev
                         }
                     }
-                    TouchPhase::Ended => event_button_mask,
+                    TouchPhase::Ended => {
+                        if !has_active_indirect_touch {
+                            0
+                        } else if event_button_mask == prev {
+                            prev & !1
+                        } else {
+                            event_button_mask
+                        }
+                    }
                     TouchPhase::Cancelled => 0,
                 };
                 self.ivars().mouse_buttons.set(next);
@@ -607,7 +630,7 @@ impl WinitView {
     }
 
     fn handle_insert_text(&self, text: &NSString) {
-        let window = self.window().unwrap();
+        let Some(window) = self.window() else { return; };
         let window_id = RootWindowId(window.id());
         let mtm = MainThreadMarker::new().unwrap();
         // send individual events for each character
@@ -645,7 +668,7 @@ impl WinitView {
     }
 
     fn handle_delete_backward(&self) {
-        let window = self.window().unwrap();
+        let Some(window) = self.window() else { return; };
         let window_id = RootWindowId(window.id());
         let mtm = MainThreadMarker::new().unwrap();
         app_state::handle_nonuser_events(

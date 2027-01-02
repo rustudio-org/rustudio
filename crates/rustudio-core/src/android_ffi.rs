@@ -67,6 +67,20 @@ static HAS_HARDWARE_KEYBOARD: AtomicBool = AtomicBool::new(false);
 static HARDWARE_KEYBOARD_CHECKED: AtomicBool = AtomicBool::new(false);
 static HAS_CLIPBOARD_TEXT: AtomicBool = AtomicBool::new(false);
 static DISPLAY_REFRESH_HZ_BITS: AtomicU32 = AtomicU32::new(60.0_f32.to_bits());
+static INPUT_WAKE_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Registers a callback invoked whenever Android delivers IME commits, input
+/// blur, or window/IME inset changes so the winit event loop wakes immediately
+/// without 30 Hz repaint polling.
+pub fn set_input_wake_callback(cb: impl Fn() + Send + Sync + 'static) {
+    let _ = INPUT_WAKE_CB.set(Box::new(cb));
+}
+
+fn wake_input() {
+    if let Some(cb) = INPUT_WAKE_CB.get() {
+        cb();
+    }
+}
 
 /// Initializes (or re-initializes on Activity recreation) the Android runtime
 /// bridge from `android_main`.
@@ -410,21 +424,41 @@ pub fn on_window_metrics(l: f32, t: f32, r: f32, b: f32, ime_h: f32) {
     SAFE_INSETS_DP_BITS[2].store(r.max(0.0).to_bits(), Ordering::Relaxed);
     SAFE_INSETS_DP_BITS[3].store(b.max(0.0).to_bits(), Ordering::Relaxed);
     IME_HEIGHT_DP_BITS.store(ime_h.max(0.0).to_bits(), Ordering::Relaxed);
+    wake_input();
 }
 
 /// Called from `RustudioActivity` via JNI when the OS soft keyboard closes externally.
 pub fn on_input_blurred() {
     INPUT_BLURRED.store(true, Ordering::Release);
+    wake_input();
 }
 
 /// Called from `RustudioActivity` via JNI when an IME event is enqueued.
 pub fn on_ime_events_dirty() {
     HAS_IME_EVENTS.store(true, Ordering::Release);
+    wake_input();
 }
 
 /// Called from `RustudioActivity` via JNI when an incoming `ACTION_VIEW` file arrives.
 pub fn on_pending_open_dirty() {
     HAS_PENDING_OPEN.store(true, Ordering::Release);
+}
+
+/// Called from `RustudioActivity` via JNI when the copy of a staged export to
+/// the place the person chose ends (see [`crate::export_outcome`]).
+///
+/// # Safety
+/// `env` must be the calling thread's `JNIEnv`, and `id` and `detail` its local
+/// `jstring` references (or null).
+pub unsafe fn on_export_outcome(env: *mut c_void, id: *mut c_void, code: i32, detail: *mut c_void) {
+    if env.is_null() {
+        return;
+    }
+    let env = env as *mut JNIEnv;
+    let (id, detail) = unsafe { (take_jstring(env, id as jstring), take_jstring(env, detail as jstring)) };
+    if let Some(id) = id {
+        crate::export_outcome::report(id, crate::export_outcome::ExportOutcome::from_native(code, detail));
+    }
 }
 
 /// Called from `RustudioActivity` via JNI when hardware keyboard state changes.
@@ -556,6 +590,11 @@ pub fn set_orientation(mode: u8) {
 
 pub fn haptic(kind: u8) {
     call_void_int("performHaptic", kind as i32);
+}
+
+/// RECORD_AUDIO: 0 while the system asks (this starts it), 1 granted, 2 refused.
+pub fn microphone_permission() -> i32 {
+    call_int("microphonePermission")
 }
 
 pub fn clipboard_set(text: &str) {

@@ -339,7 +339,7 @@ impl Editor {
                         self.push_log(Level::Error, err.to_string());
                     }
                 }
-                self.game.doc.commit_pending_script_changes("Command Bar");
+                self.game.doc.commit_command_changes("Command Bar");
             }
             Ok(Ok(None)) => {
                 // Command yielded (e.g. task.wait); poll it on subsequent frames.
@@ -379,7 +379,7 @@ impl Editor {
                         }
                     }
                     if side.is_none() && !self.game.is_playing() {
-                        self.game.doc.commit_pending_script_changes("Command Bar");
+                        self.game.doc.commit_command_changes("Command Bar");
                     }
                 }
                 None => self.command_evals.push((side, id)),
@@ -394,11 +394,15 @@ impl Editor {
         let is_playing = self.game.is_playing();
         let play_side = self.native_play_side_label();
         let interactive = self.harness.plain();
+        let mut assist_logs: Vec<String> = Vec::new();
         for hosted in self.plugins.native_mut().loaded_mut() {
             if !hosted.meta.has_bottom_bar {
                 continue;
             }
             let mut r = Vec::new();
+            if let Some(bar) = hosted.plugin.as_any_mut().downcast_mut::<crate::command_bar::CommandBarPlugin>() {
+                bar.set_account(self.game.account.active_id(), self.game.account.shared_client());
+            }
             let mut ctx = NativeHostCtx {
                 doc: &mut self.game.doc,
                 cam: &mut self.game.cam,
@@ -408,12 +412,18 @@ impl Editor {
                 requests: &mut r,
             };
             hosted.plugin.render_bottom_bar(ui, &mut ctx);
+            if let Some(bar) = hosted.plugin.as_any_mut().downcast_mut::<crate::command_bar::CommandBarPlugin>() {
+                assist_logs.extend(bar.take_assist_logs());
+            }
             if !r.is_empty() {
                 all_reqs.push((hosted.meta.id.to_string(), r));
             }
         }
         for (pid, r) in all_reqs {
             self.apply_native_plugin_requests(Some(&pid), r);
+        }
+        for msg in assist_logs {
+            self.warn(msg);
         }
     }
 
@@ -526,10 +536,12 @@ impl Editor {
         self.game.doc.clear_all_visual_poses();
     }
 
-    /// Temporarily restores the Animation Editor's active rig to its pre-edit
-    /// rest pose while `f` runs (e.g. saving/encoding the place), then re-applies
-    /// the current animation frame so editing continues uninterrupted.
+    /// Finishes the collision data and temporarily restores the Animation
+    /// Editor's active rig to its pre-edit rest pose while `f` runs (e.g.
+    /// saving/encoding the place), then re-applies the current animation frame
+    /// so editing continues uninterrupted.
     pub(crate) fn with_restored_anim_pose<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.settle_collision_data(true);
         let mut had_active_rig = false;
         let mut had_bee_rig = false;
         if let Some(hosted) = self

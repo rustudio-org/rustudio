@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use core_foundation::base::{CFIndex, CFRelease};
 use core_foundation::runloop::{
-    kCFRunLoopAfterWaiting, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
-    kCFRunLoopExit, CFRunLoopActivity, CFRunLoopAddObserver, CFRunLoopAddSource, CFRunLoopGetMain,
+    kCFRunLoopAfterWaiting, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes, kCFRunLoopExit,
+    CFRunLoopActivity, CFRunLoopAddObserver, CFRunLoopAddSource, CFRunLoopGetMain,
     CFRunLoopObserverCreate, CFRunLoopObserverRef, CFRunLoopSourceContext, CFRunLoopSourceCreate,
     CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
 };
@@ -551,6 +551,9 @@ fn setup_control_flow_observers() {
 
         let main_loop = CFRunLoopGetMain();
 
+        // rustudio: Register on `kCFRunLoopCommonModes` (matching `EventLoopProxy`
+        // and `EventLoopWaker`) so UIScene lifecycle notifications and UIKit
+        // tracking/modal runloop modes keep `AppState` synchronized.
         let begin_observer = CFRunLoopObserverCreate(
             ptr::null_mut(),
             kCFRunLoopAfterWaiting,
@@ -559,7 +562,7 @@ fn setup_control_flow_observers() {
             control_flow_begin_handler,
             ptr::null_mut(),
         );
-        CFRunLoopAddObserver(main_loop, begin_observer, kCFRunLoopDefaultMode);
+        CFRunLoopAddObserver(main_loop, begin_observer, kCFRunLoopCommonModes);
 
         let main_end_observer = CFRunLoopObserverCreate(
             ptr::null_mut(),
@@ -569,7 +572,7 @@ fn setup_control_flow_observers() {
             control_flow_main_end_handler,
             ptr::null_mut(),
         );
-        CFRunLoopAddObserver(main_loop, main_end_observer, kCFRunLoopDefaultMode);
+        CFRunLoopAddObserver(main_loop, main_end_observer, kCFRunLoopCommonModes);
 
         let end_observer = CFRunLoopObserverCreate(
             ptr::null_mut(),
@@ -579,6 +582,6 @@ fn setup_control_flow_observers() {
             control_flow_end_handler,
             ptr::null_mut(),
         );
-        CFRunLoopAddObserver(main_loop, end_observer, kCFRunLoopDefaultMode);
+        CFRunLoopAddObserver(main_loop, end_observer, kCFRunLoopCommonModes);
     }
 }

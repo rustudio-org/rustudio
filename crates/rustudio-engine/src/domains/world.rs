@@ -72,6 +72,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("JoinToOutsiders", "Workspace"),
     ("UnjoinFromOutsiders", "Workspace"),
     ("PGSIsEnabled", "Workspace"),
+    ("CalculateJumpHeight", "Workspace"),
+    ("CalculateJumpPower", "Workspace"),
+    ("CalculateJumpDistance", "Workspace"),
     // Collision groups (WorldRoot & PhysicsService)
     ("RegisterCollisionGroup", "WorldRoot"),
     ("UnregisterCollisionGroup", "WorldRoot"),

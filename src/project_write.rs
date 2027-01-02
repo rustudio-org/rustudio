@@ -336,14 +336,8 @@ impl ProjectState {
     /// .data.json): merged into what's there, keys kept in their order.
     fn write_data_prop(&mut self, doc: &Document, r: Ref, class: &str, prop: &str, data: &Path) {
         let value = doc.prop(r, prop);
-        let mut json: serde_json::Value = std::fs::read(data)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        let obj = match json.as_object_mut() {
-            Some(o) => o,
-            None => return,
-        };
+        let Some(mut json) = self.data_json(data) else { return };
+        let Some(obj) = json.as_object_mut() else { return };
         let (key, val) = match prop {
             "Attributes" | "Tags" => (prop.to_ascii_lowercase(), value.as_ref().and_then(|v| attr_or_tags(v))),
             _ => ("properties".to_string(), None),
@@ -374,6 +368,27 @@ impl ProjectState {
         let text = serde_json::to_string_pretty(&json).unwrap_or_default() + "\n";
         let old = std::fs::read(data).unwrap_or_default();
         self.write(data, with_endings(&text, crlf(&old)));
+    }
+
+    /// A data file's object, to merge an edit into: empty when there is no
+    /// file yet. None (with a warning) for one that can't be read as a JSON
+    /// object, which writing would replace with the edited key alone.
+    fn data_json(&mut self, data: &Path) -> Option<serde_json::Value> {
+        let read = match std::fs::read(data) {
+            Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Some(serde_json::json!({})),
+            Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
+                .map_err(|e| e.to_string())
+                .and_then(|v| if v.is_object() { Ok(v) } else { Err("not a JSON object".to_string()) }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(serde_json::json!({})),
+            Err(e) => Err(e.to_string()),
+        };
+        match read {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.warnings.push(format!("{}: not written, so its contents aren't lost: {e}", data.display()));
+                None
+            }
+        }
     }
 
     /// A project-file node's `$properties` (Place B keeps whole scripts there).
@@ -438,12 +453,7 @@ impl ProjectState {
             with_endings(&(serde_json::to_string_pretty(&j).unwrap_or_default() + "\n"), crlf(&old))
         } else {
             let mut out = Vec::new();
-            let ok = if name.ends_with(".rbxmx") {
-                rbx_xml::to_writer_default(&mut out, &doc.dom, &[root]).is_ok()
-            } else {
-                rustudio_core::doc::binary_to_writer(&mut out, &doc.dom, &[root]).is_ok()
-            };
-            if !ok {
+            if doc::synced_model_to_writer(&doc.dom, root, name.ends_with(".rbxmx"), &mut out).is_err() {
                 return;
             }
             out
@@ -619,10 +629,7 @@ impl ProjectState {
     }
 
     fn write_original_name(&mut self, data: &Path, name: &str) {
-        let mut json: serde_json::Value = std::fs::read(data)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
+        let Some(mut json) = self.data_json(data) else { return };
         if let Some(o) = json.as_object_mut() {
             o.insert("originalName".into(), serde_json::json!(name));
         }
@@ -842,4 +849,84 @@ fn to_json_like(v: &serde_json::Value, old: &[u8]) -> Vec<u8> {
         s.push('\n');
     }
     with_endings(&s, crlf(old))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Any edit inside a synced `.rbxmx` rewrites the whole file: it keeps the
+    /// properties and classes newer than the reflection database.
+    #[test]
+    fn an_edit_in_a_synced_xml_model_keeps_what_the_database_does_not_know() {
+        let dir = std::env::temp_dir().join(format!("rustudio-test-rbxmx-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Fx":{"$path":"src"}}}}"#,
+        )
+        .unwrap();
+        // ParticleEmitter.WarpEnabled is in the API dump, not in the database.
+        let model = r#"<roblox version="4"><Item class="ParticleEmitter" referent="A"><Properties>
+            <string name="Name">Fire</string><bool name="WarpEnabled">true</bool>
+            <float name="Drag">1</float></Properties>
+            <Item class="NotYetKnown" referent="B"><Properties>
+            <string name="Name">Later</string><int name="Count">7</int></Properties></Item></Item></roblox>"#;
+        let file = dir.join("src/Fire.rbxmx");
+        std::fs::write(&file, model).unwrap();
+        let (mut doc, mut st) = crate::project_sync::open(&dir.join("default.project.json")).unwrap();
+        let fire = doc.dom.descendants().find(|i| i.class == "ParticleEmitter").unwrap().referent();
+        doc.set_props("Drag", vec![(fire, rbx_dom_weak::ustr("Drag"), Variant::Float32(3.0))], None);
+        st.write_back(&mut doc);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(text.contains(r#"<float name="Drag">3</float>"#), "{text}");
+        assert!(text.contains(r#"<bool name="WarpEnabled">true</bool>"#), "{text}");
+        assert!(text.contains(r#"<int name="Count">7</int>"#), "{text}");
+    }
+
+    /// Instances with `Archivable` off are in the file only: an edit beside
+    /// them, or on them, leaves them there.
+    #[test]
+    fn an_edit_in_a_synced_model_keeps_what_is_not_archivable() {
+        for (ext, model) in ["rbxm", "rbxmx"].into_iter().flat_map(|e| ["Folder", "Hidden"].map(|m| (e, m))) {
+            let dir = std::env::temp_dir().join(format!("rustudio-test-arch-{ext}-{model}-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("default.project.json"),
+                r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Fx":{"$path":"src"}}}}"#,
+            )
+            .unwrap();
+            let off = Variant::Bool(false);
+            let mut root = rbx_dom_weak::InstanceBuilder::new("Folder").with_name(model);
+            if model == "Hidden" {
+                root = root.with_property("Archivable", off.clone());
+            }
+            let dom = rbx_dom_weak::WeakDom::new(
+                root.with_child(rbx_dom_weak::InstanceBuilder::new("Part").with_name("Seen"))
+                    .with_child(rbx_dom_weak::InstanceBuilder::new("Part").with_name("Cache").with_property("Archivable", off)),
+            );
+            let mut bytes = Vec::new();
+            if ext == "rbxm" {
+                rbx_binary::to_writer(&mut bytes, &dom, &[dom.root_ref()]).unwrap();
+            } else {
+                rbx_xml::to_writer_default(&mut bytes, &dom, &[dom.root_ref()]).unwrap();
+            }
+            let file = dir.join(format!("src/Kept.{ext}"));
+            std::fs::write(&file, bytes).unwrap();
+
+            let project = dir.join("default.project.json");
+            let (mut doc, mut st) = crate::project_sync::open(&project).unwrap();
+            let seen = doc.dom.descendants().find(|i| i.name == "Seen").unwrap().referent();
+            let clear = rbx_dom_weak::ustr("Transparency");
+            doc.set_props("Transparency", vec![(seen, clear, Variant::Float32(0.5))], None);
+            st.write_back(&mut doc);
+
+            let (doc, _) = crate::project_sync::open(&project).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let of = |name: &str| doc.dom.descendants().find(|i| i.name == name);
+            assert_eq!(of("Seen").unwrap().properties.get(&clear), Some(&Variant::Float32(0.5)), "{ext} {model}");
+            assert!(of("Cache").is_some(), "{ext} {model}: the instance with Archivable off is gone");
+        }
+    }
 }

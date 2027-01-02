@@ -1377,3 +1377,61 @@ test("WsConn releases multi-MB slab on small trailing bytes and clears buffers o
     relay.close();
   }
 });
+
+test("WsConn disables allowHalfOpen and destroys socket on peer FIN (end) so FDs never leak", () => {
+  const relay = createMcpRelay();
+  const socket = new EventEmitter();
+  socket.allowHalfOpen = true;
+  socket.destroyed = false;
+  let destroyedCalls = 0;
+  socket.setNoDelay = socket.write = socket.end = () => {};
+  socket.destroy = () => {
+    destroyedCalls += 1;
+    socket.destroyed = true;
+  };
+  try {
+    const req = { url: "/__mcp_ws", headers: { upgrade: "websocket", "sec-websocket-key": "test" } };
+    relay.handleUpgrade(req, socket, Buffer.alloc(0));
+    assert.equal(socket.allowHalfOpen, false, "should disable allowHalfOpen on upgraded socket");
+    socket.emit("end");
+    assert.equal(destroyedCalls, 1, "peer FIN (end) must destroy socket instead of sitting in CLOSE-WAIT");
+  } finally {
+    relay.close();
+  }
+});
+
+test("WsConn.close() force-destroys half-open sockets that never reply with FIN", async () => {
+  const relay = createMcpRelay();
+  const socket = new EventEmitter();
+  socket.allowHalfOpen = true;
+  socket.destroyed = false;
+  let endCalls = 0;
+  let destroyCalls = 0;
+  socket.setNoDelay = socket.write = () => {};
+  socket.end = () => {
+    endCalls += 1;
+  };
+  socket.destroy = () => {
+    destroyCalls += 1;
+    socket.destroyed = true;
+  };
+  const frame = (obj) => {
+    const raw = Buffer.from(JSON.stringify(obj));
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const header = Buffer.from([0x81, 0x80 | raw.length]);
+    for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i % 4];
+    return Buffer.concat([header, mask, raw]);
+  };
+  try {
+    const req = { url: "/__mcp_ws", headers: { upgrade: "websocket", "sec-websocket-key": "test" } };
+    relay.handleUpgrade(req, socket, frame({ type: "register", session: "leaktest1234", token: "tok" }));
+    const session = relay._sessions.get("leaktest1234");
+    session.ws.close(1000, "Replaced");
+    assert.equal(endCalls, 1);
+    assert.equal(session.ws, null);
+    await new Promise((r) => setTimeout(r, 1150));
+    assert.equal(destroyCalls, 1, "linger timer must destroy socket if peer never sends FIN");
+  } finally {
+    relay.close();
+  }
+});

@@ -183,6 +183,7 @@ pub fn material(m: u8, use2022: bool) -> Option<&'static Material> {
         16, // Rubber: Asphalt
     ];
     let t = if use2022 { &tables().v2022 } else { &tables().pre2022 };
+    let m = crate::terrain::base_slot(m);
     t.get(m as usize).or_else(|| {
         let s = *STAND_IN.get((m as usize).checked_sub(t.len())?)?;
         t.get(s as usize)

@@ -539,15 +539,44 @@ pub(super) fn process_pair(
             break 'emit_events;
         }
 
+        // (rustudio) Pieces near each other only tell that a pair is about to touch. Once some
+        // pieces of a compound overlap the other shape, the ones that don't aren't looked at.
+        // Bodies that don't turn (characters) read the near points too.
+        let turns = |rb: Option<&crate::dynamics::RigidBody>| {
+            rb.is_none_or(|rb| !rb.is_rotation_locked().iter().all(|locked| *locked))
+        };
+        use crate::geometry::ShapeType;
+        let compound = |co: &crate::geometry::Collider| co.shape.shape_type() == ShapeType::Compound;
+        let surface = |co: &crate::geometry::Collider| {
+            matches!(co.shape.shape_type(), ShapeType::TriMesh | ShapeType::HeightField)
+        };
+        let overlaps = |manifolds: &[crate::geometry::ContactManifold]| {
+            manifolds.iter().any(|m| m.points.iter().any(|p| p.dist < contact_skin_sum))
+        };
+        let of_pieces = skip_unmoved
+            && active_hooks.is_empty()
+            && (compound(co1) || compound(co2))
+            && !(surface(co1) || surface(co2) || soft_surface_pair)
+            && turns(rb1)
+            && turns(rb2);
+        let touching = of_pieces && overlaps(&rigid.manifolds);
+        let mut detect = |prediction: Real| {
+            let _ = query_dispatcher.contact_manifolds(
+                &pos12,
+                &*co1.shape,
+                &*co2.shape,
+                prediction,
+                &mut rigid.manifolds,
+                &mut rigid.workspace,
+            );
+            overlaps(&rigid.manifolds)
+        };
+
         // Rigid-vs-rigid and soft-vs-rigid collisions.
-        let _ = query_dispatcher.contact_manifolds(
-            &pos12,
-            &*co1.shape,
-            &*co2.shape,
-            effective_prediction_distance,
-            &mut rigid.manifolds,
-            &mut rigid.workspace,
-        );
+        let near = effective_prediction_distance * 0.1;
+        if !touching || !detect(near) {
+            detect(effective_prediction_distance);
+        }
 
         // `rigid` borrows `pair`: the poses are noted after this block.
         refreshed = true;
@@ -656,6 +685,7 @@ pub(super) fn process_pair(
             &mut rigid.manifolds
         };
 
+        let mut active = false;
         for manifold in solver_manifolds {
             let world_pos1 = manifold.subshape_pos1().prepend_to(&co1.pos);
             let world_pos2 = manifold.subshape_pos2().prepend_to(&co2.pos);
@@ -668,6 +698,11 @@ pub(super) fn process_pair(
             manifold.data.relative_dominance =
                 dominance1.effective_group(&rb_type1) - dominance2.effective_group(&rb_type2);
             manifold.data.normal = world_pos1.rotation * manifold.local_n1;
+            // (rustudio) The external solver reads the points. One solver contact marks the
+            // pair as active.
+            if of_pieces && active {
+                continue;
+            }
 
             // Generate solver contacts.
             #[allow(unused_mut)] // Mut not needed in 2D.
@@ -753,6 +788,8 @@ pub(super) fn process_pair(
                     manifold.data.solver_contacts.push(solver_contact);
                 }
             }
+
+            active |= !manifold.data.solver_contacts.is_empty();
 
             // Apply the user-defined contact modification.
             if active_hooks.contains(ActiveHooks::MODIFY_SOLVER_CONTACTS) {

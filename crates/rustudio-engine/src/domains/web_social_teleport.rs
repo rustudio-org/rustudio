@@ -75,6 +75,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 /// Studio 0.748's play-testing teleports (measured in Studio, 2026-11-21):
 /// only a server's TeleportAsync to a place of the same experience works; the
 /// deprecated calls report and return, a client's fail with TeleportInitFailed.
+/// Roblox doesn't support test teleports in Server & Clients (devforum.roblox.com/
+/// t/4977640/31): a test player there, whose UserId is negative, stays.
 pub const SOURCE: &str = r#"
 local ctx=...;local module={methods={}}
 local function is_client()return game:GetService('RunService'):IsClient()end
@@ -105,17 +107,22 @@ local function player_arg(player)
     return player
 end
 local CLIENT_ONLY='Only teleports sent by the server are supported during play testing'
+local NO_CONTEXT='Cannot Teleport in the current Studio context.'
+local function is_test_player(player)return player.UserId<0 end
 -- A client's legacy teleport: the call returns, then OnTeleport(Failed),
--- TeleportInitFailed and two Output errors.
+-- TeleportInitFailed and two Output errors. Server & Clients has another
+-- reason (its text and result: devforum.roblox.com/t/4977640/28; the rest of
+-- it is not compared with Studio).
 local function client_fail(service,player,id,data,instance,access)
+    local reason=is_test_player(player) and NO_CONTEXT or CLIENT_ONLY
     local options=Instance.new('TeleportOptions')
     if data~=nil then options:SetTeleportData(data)end
     options.ServerInstanceId=instance or '';options.ReservedServerAccessCode=access or ''
     local function run()
         ctx.fire(player,'OnTeleport',Enum.TeleportState.Failed,id,'')
-        ctx.report('raiseTeleportInitFailedEvent: Teleport failed because '..CLIENT_ONLY..' (Failure)')
-        ctx.fire(service,'TeleportInitFailed',player,Enum.TeleportResult.Failure,CLIENT_ONLY,id,options)
-        ctx.report(CLIENT_ONLY)
+        ctx.report('raiseTeleportInitFailedEvent: Teleport failed because '..reason..' (Failure)')
+        ctx.fire(service,'TeleportInitFailed',player,Enum.TeleportResult.Failure,reason,id,options)
+        ctx.report(reason)
     end
     if ctx.test then run() else task.spawn(function()task.wait();run()end)end
 end
@@ -123,10 +130,14 @@ local function legacy(service,id,player,data,instance,access)
     if is_client() then return client_fail(service,player,id,data,instance,access)end
     ctx.report('TeleportService:Only TeleportAsync is supported during play testing.')
 end
-function module.receive(_,sender,verb,player,id)
-    if verb~='started' or not is_client() then return end
+function module.receive(_,sender,verb,player,id,json,instance,access)
+    if (verb~='started' and verb~='refused') or not is_client() then return end
     local p=game:GetService('Players').LocalPlayer
     if player~=p then return end
+    if verb=='refused' then
+        local data=json and game:GetService('HttpService'):JSONDecode(json)
+        return client_fail(game:GetService('TeleportService'),p,id,data,instance,access)
+    end
     ctx.fire(p,'OnTeleport',Enum.TeleportState.RequestedFromServer,id,'')
     ctx.fire(p,'OnTeleport',Enum.TeleportState.InProgress,id,'')
 end
@@ -180,10 +191,27 @@ local function players_arg(players)
     end
     return players
 end
+-- (devforum.roblox.com/t/4977640/28: TeleportAsync with two test players)
+local function no_test_players(players)
+    for _,p in players do
+        if is_test_player(p) then error("TeleportPartyAsync error: Doesn't support a guest.",0)end
+    end
+end
 module.methods.TeleportPartyAsync=function(service,id,players,data,gui)
     if is_client() then error('TeleportPartyAsync must be called from a Server',0)end
     id=place(id);players_arg(players)
+    no_test_players(players)
     error('TeleportPartyAsync error: The player['..players[1].UserId..'] with wrong session.',0)
+end
+-- What TeleportAsync returns for a reserved server (nil for others).
+local function reserved(options)
+    if options and options.ReservedServerAccessCode~='' then return ctx.result(options.ReservedServerAccessCode)end
+    if options and options.ShouldReserveServer then return ctx.result(game:GetService('HttpService'):GenerateGUID(false))end
+    return nil
+end
+local function data_json(options)
+    local data=options and options:GetTeleportData()
+    return data~=nil and game:GetService('HttpService'):JSONEncode(data) or nil
 end
 module.methods.TeleportAsync=function(service,id,players,options)
     if is_client() then error('TeleportUnknown must be called from a Server',0)end
@@ -216,7 +244,16 @@ module.methods.TeleportAsync=function(service,id,players,options)
     if id<=0 then error('Invalid placeId.',0)end
     players_arg(players)
     if wrong_options then error('Unable to cast value to Object',0)end
+    if #players>1 then no_test_players(players)end
     if not coroutine.isyieldable() then error('thread is not yieldable',0)end
+    -- Alone, the call returns and the teleport fails on the player's client
+    -- (that it returns, and before any other check, is not compared with
+    -- Studio).
+    if is_test_player(players[1]) then
+        __ws_send(service,'__teleport','refused',players[1],id,data_json(options),
+            options and options.ServerInstanceId,options and options.ReservedServerAccessCode)
+        return reserved(options)
+    end
     if ctx.busy() then error('All players in teleport request are already in progress or throttled.',0)end
     -- (an unpublished place has no experience: every place is another one's)
     if game.GameId==0 then error('Teleports to places of other experiences are not supported during play testing.',0)end
@@ -230,11 +267,8 @@ module.methods.TeleportAsync=function(service,id,players,options)
     if universe~=game.GameId then error('Teleports to places of other experiences are not supported during play testing.',0)end
     -- (the forum post: Studio's test servers have no owner, so VIP teleports fail)
     if options and options.VipServerId~='' then error('Teleports to VIP servers are not supported during play testing.',0)end
-    local data=options and options:GetTeleportData()
-    local json=data~=nil and game:GetService('HttpService'):JSONEncode(data) or nil
-    local result
-    if options and options.ReservedServerAccessCode~='' then result=ctx.result(options.ReservedServerAccessCode)
-    elseif options and options.ShouldReserveServer then result=ctx.result(game:GetService('HttpService'):GenerateGUID(false))end
+    local json=data_json(options)
+    local result=reserved(options)
     local users={};for _,p in players do table.insert(users,p.UserId)end
     if not ctx.request(id,universe,json,result~=nil,users) then error('All players in teleport request are already in progress or throttled.',0)end
     if ctx.peer() then for _,p in players do __ws_send(service,'__teleport','started',p,id)end end
@@ -247,7 +281,7 @@ mod tests {
     use super::*;
     #[test]
     fn reserve_aliases_yield_two_native_strings_and_propagate_errors() -> mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local client=false;local ready=false;local count=0;local failure
 local http={JSONDecode=function()return {ReservedServerAccessCode='access',ReservedServerGameCode='private'}end}
@@ -269,10 +303,10 @@ end)()
     /// failure line, TeleportInitFailed (with the options) and the error line.
     #[test]
     fn client_legacy_teleport_fails_after_returning() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
-local log={};local p={};local service={};p.IsA=function()return true end
+local log={};local p={UserId=42};local service={};p.IsA=function()return true end
 local original_typeof=typeof;typeof=function(x)if x==p then return 'Instance'end;return original_typeof(x)end
 local options;Instance={new=function(class)assert(class=='TeleportOptions');options={SetTeleportData=function(self,data)self.data=table.clone(data)end};return options end}
 Enum={TeleportResult={Failure='Failure'},TeleportState={Failed='Failed'}}
@@ -352,6 +386,44 @@ end))
 assert(ok, err_msg)
 "#).exec()?;
         assert!(crate::play_teleport::take_request().expect("access-code request").reserved);
+        rt.leave();
+        Ok(())
+    }
+
+    /// The test players of Server & Clients don't teleport: a group's call
+    /// fails, and nothing is asked of the Play loop. What isn't a player is
+    /// still Studio's own error, before that.
+    #[test]
+    fn test_players_do_not_teleport() -> mlua::Result<()> {
+        let _g=crate::play_teleport::TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        crate::play_teleport::clear_request();
+        let (rt,player)=server_with_player(9)?;
+        let q=rt.world_mut().map(|mut w| {
+            let d=w.dm();
+            let players=d.dom.get_by_ref(player).expect("Player1").parent();
+            d.dom.insert(players,rbx_dom_weak::InstanceBuilder::new("Player").with_name("Player2")
+                .with_property("UserId",Variant::Int64(-2)))
+        }).expect("world");
+        rt.lua.globals().set("q",inst_value(&rt.lua,q)?)?;
+        rt.lua.load(r#"
+local ok, err_msg = coroutine.resume(coroutine.create(function()
+local TS=game:GetService('TeleportService')
+local function err(f)local ok,e=pcall(f);assert(not ok);return e end
+local GUEST="TeleportPartyAsync error: Doesn't support a guest."
+local reserve=Instance.new('TeleportOptions');reserve.ShouldReserveServer=true
+for _,players in {{p,q},{q,p}} do
+ assert(err(function()TS:TeleportAsync(111,players)end)==GUEST)
+ assert(err(function()TS:TeleportAsync(111,players,reserve)end)==GUEST)
+ assert(err(function()TS:TeleportPartyAsync(111,players)end)==GUEST)
+end
+assert(err(function()TS:TeleportAsync(111,{q,workspace})end)=='Invalid player for teleport. The invalid instance name is Workspace.')
+assert(err(function()TS:TeleportAsync(0,{p,q})end)=='Invalid placeId.')
+assert(TS:TeleportAsync(111,{q})==nil)
+assert(#TS:TeleportAsync(111,{q},reserve).ReservedServerAccessCode==36)
+end))
+assert(ok, err_msg)
+"#).exec()?;
+        assert!(crate::play_teleport::take_request().is_none());
         rt.leave();
         Ok(())
     }

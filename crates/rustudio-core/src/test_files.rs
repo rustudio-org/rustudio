@@ -88,6 +88,37 @@ pub extern "C" fn isolate() {
     unsafe { atexit(remove_home) };
 }
 
+/// Runs the calling test, `test` by its full name, again in a process of its
+/// own, for what a process sets once (Luau's flags). True in that process,
+/// where the test goes on; false in the first one, after it passed there.
+pub fn own_process(test: &str) -> bool {
+    const TEST: &str = "RUSTUDIO_TEST_OWN_PROCESS";
+    if std::env::var_os(TEST).is_some_and(|v| v == test) {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(TEST, test)
+        .env_remove(REAL_FILES)
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{test} failed in its own process ({}):\n{text}", out.status);
+    assert!(text.contains("1 passed"), "{test} did not run in its own process:\n{text}");
+    false
+}
+
+/// Turns a beta feature on as the user's saved choice does, in the test's own
+/// home. The app reads the choices once, so this goes before all else in a
+/// process of the test's own ([`own_process`]).
+pub fn turn_on_beta(feature: &crate::beta::Feature) {
+    assert!(home().is_some(), "the user's own choices stay as they are");
+    let dir = crate::paths::config().join("rustudio");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("beta_features.json"), format!(r#"{{"features":{{"{}":true}}}}"#, feature.id)).unwrap();
+    assert!(crate::beta::enabled(feature), "the choices were read before");
+}
+
 /// Says that the running test leaves something out because this run has no
 /// `needs`. (Straight to stderr: the harness shows what a test prints only
 /// when it fails.)

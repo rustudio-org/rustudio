@@ -73,6 +73,7 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Camera Zoom to Mouse Position"),
     ("Studio", "PluginsDir"),
     ("Studio", "ReloadLocalPluginsOnChange"),
+    ("Studio", "Allow Local Plugins To Create Assets"),
     ("Studio", "Theme"),
     ("Studio", "Auto-Recovery Enabled"),
     ("Studio", "Auto-Recovery Interval (Minutes)"),
@@ -1023,6 +1024,10 @@ impl Dialog {
         q.is_empty()
             || (o.key == "hide_ai_features" && ["assistant", "code assist", "ai generator"]
                 .iter().any(|name| name.contains(&q)))
+            || (o.key == "script_bottom_toolbar"
+                && ["bottom bar", "keyboard bar", "snippet bar", "touch buttons", "quick bar"]
+                    .iter()
+                    .any(|name| name.contains(&q)))
             || (o.key == "resolution" && "quality preset".contains(&q))
             || (o.key == "rotation_lock" && "screen orientation".contains(&q))
             || o.cat.to_lowercase().contains(&q)
@@ -2051,6 +2056,9 @@ impl Dialog {
             if o.key == "debug_logging" {
                 self.debug_logging_extras(ui, w);
             }
+            if o.key == "speech_to_text" && !locked {
+                speech_places(ui, w);
+            }
         }
     }
 
@@ -2239,6 +2247,37 @@ fn elide_text(ui: &egui::Ui, text: &str, font: &FontId, color: Color32, max_w: f
     }
     let end = if lo == boundaries.len() { text.len() } else { boundaries[lo] };
     (format!("{}{ellipsis}", text[..end].trim_end()), true)
+}
+
+/// The answers places got to "may this place send sound to Roblox?".
+fn speech_places(ui: &mut egui::Ui, w: f32) {
+    use rustudio_core::speech;
+    let places = speech::place_answers();
+    if places.is_empty() {
+        return;
+    }
+    egui::Frame::new()
+        .fill(c::row())
+        .inner_margin(egui::Margin { left: 22, right: 10, top: 6, bottom: 8 })
+        .show(ui, |ui| {
+            ui.set_width((w - 32.0).max(160.0));
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            for (key, name, allowed) in places {
+                ui.push_id(&key, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut on = allowed;
+                        if ui.checkbox(&mut on, "Allowed").changed() {
+                            speech::set_place_answer(&key, &name, Some(on));
+                        }
+                        if ui.small_button("Forget").on_hover_text("The place asks again").clicked() {
+                            speech::set_place_answer(&key, &name, None);
+                        }
+                        let clean = speech::shown_name(&name);
+                        ui.add(egui::Label::new(&clean).truncate()).on_hover_text(&key);
+                    });
+                });
+            }
+        });
 }
 
 fn setting_checkbox(row: Rect, col: f32) -> Rect {
@@ -2855,6 +2894,18 @@ mod tests {
                 "virtual_mouse_sensitivity",
             ]
         );
+    }
+
+    #[test]
+    fn search_finds_script_bottom_toolbar_option() {
+        for query in ["bottom bar", "toolbar", "buttons", "keyboard"] {
+            let mut dlg = Dialog::default();
+            dlg.search = query.to_string();
+            let found = rustudio_core::rustudio_settings::OPTS
+                .iter()
+                .any(|o| o.key == "script_bottom_toolbar" && dlg.matches_opt(o));
+            assert!(found, "expected query {query:?} to match script_bottom_toolbar");
+        }
     }
 
     #[test]

@@ -646,6 +646,27 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// Starts the error of a request that reached Roblox but got no usable
+/// answer: what it asked for may be done.
+pub(crate) const NO_ANSWER: &str = "No answer from Roblox";
+
+/// Tells a request that never left this computer from one whose answer is
+/// missing.
+fn send_error(e: ureq::Error) -> Error {
+    use std::io::ErrorKind::{AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkDown, NetworkUnreachable};
+    use ureq::{Error as E, Timeout};
+    let never_left = match &e {
+        E::HostNotFound | E::ConnectionFailed | E::ConnectProxyFailed(_) | E::InvalidProxyUrl | E::BadUri(_) => true,
+        E::Timeout(at) => matches!(at, Timeout::Resolve | Timeout::Connect),
+        E::Io(e) => {
+            matches!(e.kind(), AddrNotAvailable | ConnectionRefused | HostUnreachable | NetworkDown | NetworkUnreachable)
+                || e.to_string().contains("lookup address")
+        }
+        _ => false,
+    };
+    Error(format!("{} ({e})", if never_left { "Could not reach Roblox" } else { NO_ANSWER }))
+}
+
 /// A reply body read as text (bounded), with its status.
 fn text_of(mut r: ureq::http::Response<ureq::Body>) -> Result<(u16, String)> {
     let status = r.status().as_u16();
@@ -706,16 +727,23 @@ fn is_loopback_http_url(url: &str) -> bool {
         })
 }
 
-fn asset_cdn_url(location: &str) -> bool {
+/// Where asset delivery may send a download: Roblox's CDN (`*.rbxcdn.com`), or
+/// `contentdelivery.roblox.com`, which it names instead for some files.
+pub(crate) fn asset_cdn_url(location: &str) -> bool {
     let Ok(uri) = location.parse::<ureq::http::Uri>() else { return false };
     let Some(authority) = uri.authority() else { return false };
     // Check the whole authority, not just host(): no userinfo, escaped
     // labels or ports other than the HTTPS default.
     let authority = authority.as_str();
     let host = authority.strip_suffix(":443").unwrap_or(authority);
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("contentdelivery.roblox.com") {
+        return true;
+    }
     let mut labels = host.rsplit('.');
-    uri.scheme_str() == Some("https")
-        && labels.next().is_some_and(|s| s.eq_ignore_ascii_case("com"))
+    labels.next().is_some_and(|s| s.eq_ignore_ascii_case("com"))
         && labels.next().is_some_and(|s| s.eq_ignore_ascii_case("rbxcdn"))
         && labels.all(|s| {
             !s.is_empty() && !s.starts_with('-') && !s.ends_with('-')
@@ -939,7 +967,7 @@ impl Session {
         self.apply_rotated_cookie(new);
     }
 
-    fn apply_rotated_cookie(&self, new: Cookie) {
+    pub(crate) fn apply_rotated_cookie(&self, new: Cookie) {
         // Hold this through persistence: a later downloader rotation must not
         // reach storage before this generation and then be overwritten by it.
         let mut held = self.cookie.lock().unwrap_or_else(|e| e.into_inner());
@@ -1017,12 +1045,16 @@ impl Session {
         Self::download_with(&url, asset_cdn_url, get)
     }
 
+    /// Whether the cookie may go to `url`: a Roblox host over HTTPS, or the
+    /// local mock server for a session that has no real one.
+    pub(crate) fn may_reach(&self, url: &str) -> bool {
+        is_roblox_https_url(url) || (!self.persist && is_loopback_http_url(url))
+    }
+
     /// Auto Setup can return a GLB directly or a signed storage URL.
     /// Only the original API request receives the account's credentials.
     pub fn fetch_auto_setup_result(&self, url: &str) -> Result<(u16, Vec<u8>)> {
-        let allowed_initial =
-            is_roblox_https_url(url) || (!self.persist && is_loopback_http_url(url));
-        if !allowed_initial {
+        if !self.may_reach(url) {
             return Err(Error::new("invalid auto setup result url"));
         }
         Self::download_with(url, auto_setup_url, |url, auth| self.get_bytes_response(url, auth))
@@ -1039,10 +1071,15 @@ impl Session {
             if redirects == 5 {
                 return Err(Error::new("too many asset redirects"));
             }
-            let location = response.headers().get("location")
-                .and_then(|v| v.to_str().ok())
-                .filter(|url| allowed(url))
-                .ok_or_else(|| Error::new("invalid asset redirect"))?;
+            let location = response.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default();
+            if !allowed(location) {
+                // (the host alone: the rest of a signed URL is a credential)
+                let host = location.parse::<ureq::http::Uri>().ok().and_then(|u| u.host().map(str::to_owned));
+                return Err(Error(match host {
+                    Some(host) => format!("invalid asset redirect to {host}"),
+                    None => "invalid asset redirect".into(),
+                }));
+            }
             response = get(location, false)?;
             redirects += 1;
         }
@@ -1061,7 +1098,19 @@ impl Session {
         url: &str,
         with_cookie: bool,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.get_bytes_response_within(url, with_cookie, None)
+    }
+
+    pub(crate) fn get_bytes_response_within(
+        &self,
+        url: &str,
+        with_cookie: bool,
+        timeout: Option<Duration>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut req = self.agent.get(url).header("Accept-Encoding", "gzip");
+        if timeout.is_some() {
+            req = req.config().timeout_global(timeout).build();
+        }
         if with_cookie {
             req = req.header("Cookie", &self.held().header());
             let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
@@ -1291,6 +1340,20 @@ impl Session {
         body: &[u8],
         timeout: Option<Duration>,
     ) -> Result<(u16, String)> {
+        let (status, _, text) = self.send_csrf_with_retry_after(method, url, content_type, body, timeout)?;
+        Ok((status, text))
+    }
+
+    /// The same, with the seconds of the reply's `Retry-After` between the
+    /// status and the text.
+    pub(crate) fn send_csrf_with_retry_after(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<(u16, Option<u64>, String)> {
         let started = Instant::now();
         for _ in 0..=CSRF_MAX_RETRIES {
             let token = self.csrf.lock().ok().and_then(|g| g.clone());
@@ -1310,10 +1373,11 @@ impl Session {
                 }
                 req = self.agent.configure_request(req).timeout_global(Some(remaining)).build();
             }
-            let r = self.agent.run(req)?;
+            let r = self.agent.run(req).map_err(send_error)?;
             self.apply_rotation(&r);
             let fresh = r.headers().get("x-csrf-token").and_then(|v| v.to_str().ok()).map(str::to_string);
-            let (status, text) = text_of(r)?;
+            let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
+            let (status, text) = text_of(r).map_err(|e| Error(format!("{NO_ANSWER} ({e})")))?;
             match fresh {
                 Some(t) if status == 403 && !t.is_empty() && token.as_deref() != Some(t.as_str()) => {
                     if let Ok(mut g) = self.csrf.lock() {
@@ -1321,7 +1385,7 @@ impl Session {
                     }
                     continue;
                 }
-                _ => return Ok((status, text)),
+                _ => return Ok((status, retry_after, text)),
             }
         }
         Err(Error::new("Roblox kept refusing the CSRF token"))
@@ -1374,8 +1438,14 @@ impl Session {
     /// a session that has not talked to a rotating endpoint since the value
     /// went stale.
     pub fn refresh_cookie(&self) -> Result<bool> {
+        self.refresh_cookie_at(AUTHENTICATED_URL)
+    }
+
+    /// [`Session::refresh_cookie`] through the hosts of [`crate::Endpoints`]
+    /// (a mock server in tests).
+    pub(crate) fn refresh_cookie_at(&self, identity_url: &str) -> Result<bool> {
         let before = self.held();
-        let (status, _) = self.get(AUTHENTICATED_URL)?;
+        let (status, _) = self.get(identity_url)?;
         Ok(status == 200 && self.held().0 != before.0)
     }
 
@@ -2186,6 +2256,47 @@ mod rotation {
         }
     }
 
+    /// Asset delivery sends a download to the CDN or to
+    /// contentdelivery.roblox.com, which may pass it on to the CDN.
+    #[test]
+    fn asset_versions_download_at_once_from_either_content_host() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            let to = |url: String| MockReply::json(302, "").with_header("Location", &url);
+            let (host, path) = req.path[1..].split_once('/').unwrap();
+            match (host, path) {
+                ("assetdelivery.roblox.com", path) => {
+                    let id: u64 = path.split(['=', '&']).nth(1).unwrap().parse().unwrap();
+                    to(match id % 3 {
+                        0 => format!("https://fts.rbxcdn.com/v2/{id}?token=a~b*"),
+                        1 => format!("https://contentdelivery.roblox.com/v1/bytes/{id}?token=a~b*"),
+                        _ => format!("https://contentdelivery.roblox.com/v1/moved/{id}"),
+                    })
+                }
+                ("contentdelivery.roblox.com", path) if path.starts_with("v1/moved/") => {
+                    to(format!("https://c0.rbxcdn.com/{}", path.rsplit('/').next().unwrap()))
+                }
+                (_, path) => MockReply::json(200, path.split('?').next().unwrap().rsplit('/').next().unwrap()),
+            }
+        })).unwrap();
+        let s = Session::unchecked(Cookie::new("test-value").unwrap(), mock(""));
+        let start = std::sync::Barrier::new(9);
+        std::thread::scope(|scope| {
+            for id in 1..=9u64 {
+                let (s, start, server) = (s.downloader(), &start, &server);
+                scope.spawn(move || {
+                    start.wait();
+                    let reply = Session::asset_version_with(id, 0, |url, auth| {
+                        s.get_bytes_response(&url.replace("https://", &format!("{}/", server.base)), auth)
+                    });
+                    assert_eq!(reply.unwrap(), (200, id.to_string().into_bytes()));
+                });
+            }
+        });
+        for request in server.requests() {
+            assert_eq!(request.header("cookie").is_some(), request.path.starts_with("/assetdelivery"), "{}", request.path);
+        }
+    }
+
     #[test]
     fn asset_version_rejects_untrusted_redirects_before_fetching() {
         for location in [
@@ -2193,6 +2304,8 @@ mod rotation {
             "https://tr.rbxcdn.com:444/", "https://bad@tr.rbxcdn.com/",
             "https://tr.rbxcdn.com@evil.example/", "https://tr.rbxcdn.com.evil.example/",
             "https://evilrbxcdn.com/", "https://auth.roblox.com/", "https://localhost/",
+            "http://contentdelivery.roblox.com/", "https://contentdelivery.roblox.com:444/",
+            "https://contentdelivery.roblox.com.evil.example/", "https://x.contentdelivery.roblox.com/",
         ] {
             let mut calls = 0;
             let reply = Session::asset_version_with(42, 0, |_, _| {

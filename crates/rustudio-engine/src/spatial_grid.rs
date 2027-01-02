@@ -560,6 +560,10 @@ impl WorldGrid {
 #[derive(Default)]
 pub struct SpatialGrid {
     doc_id: u64,
+    /// Sequence cursor into `Document`'s filtered spatial journal.
+    journal_pos: u64,
+    /// `Document::tree_revision` when this grid was last synced.
+    synced_tree_rev: u64,
     serial_seq: u64,
     named_seq: u64,
     part_serial: FxHashMap<Ref, u64>,
@@ -608,9 +612,12 @@ fn is_off(d: &Document, r: Ref) -> bool {
     !col && !touch
 }
 
+/// The world box a part is filed under: the one queries test, which sits
+/// around the mesh when that isn't centred on the part, not at the CFrame.
 fn part_filed_box(d: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
-    let xf: Xform = rustudio_render::scene::xform_of(d, r)?;
+    let class = d.class_of(r)?;
     let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
+    let xf: Xform = crate::runtime::ext::geometry_box(d, r, &class, rustudio_render::scene::xform_of(d, r)?, size);
     let own = size.abs() * 0.5 + Vec3::splat(MARGIN);
     let m = xf.rot;
     let half = m.x_axis.abs() * own.x + m.y_axis.abs() * own.y + m.z_axis.abs() * own.z;
@@ -873,6 +880,10 @@ impl SpatialGrid {
         if self.worlds.contains_key(&root) {
             return;
         }
+        if self.worlds.is_empty() {
+            self.journal_pos = d.enable_spatial_journal();
+            self.synced_tree_rev = d.tree_revision;
+        }
         let mut wg = WorldGrid::default();
         let mut parts = Vec::new();
         if let Some(inst) = d.dom.get_by_ref(root) {
@@ -940,13 +951,661 @@ impl SpatialGrid {
 
     /// Queue a single entering part for the next query or physics step.
     fn queue_part(&mut self, lua: &Lua, d: &Document, root: Ref, part: Ref) {
-        let hint = lua.app_data_ref::<crate::runtime::Cache>().and_then(|c| c.slot_of(part));
+        self.queue_part_opt(Some(lua), d, root, part);
+    }
+
+    fn queue_part_opt(&mut self, lua: Option<&Lua>, d: &Document, root: Ref, part: Ref) {
+        let hint = lua.and_then(|l| l.app_data_ref::<crate::runtime::Cache>().and_then(|c| c.slot_of(part)));
         self.ensure_serial(part, hint);
         self.holder.insert(part, root);
         let wg = self.worlds.get_mut(&root).expect("entering an initialized grid");
         let uid = wg.alloc_unit(vec![part], part, u32::from(is_anchored(d, part)));
         wg.unit_of.insert(part, uid);
         wg.set_place(uid, Place::Waits, true);
+    }
+
+    fn remove_world(&mut self, root: Ref) {
+        if let Some(wg) = self.worlds.remove(&root) {
+            for p in wg.unit_of.keys() {
+                if self.holder.get(p) == Some(&root) {
+                    self.holder.remove(p);
+                }
+                if let Some(pl) = self.part_links.remove(p) {
+                    for (j, _) in pl {
+                        self.unregister_link(j);
+                    }
+                }
+            }
+        }
+        let stale_links: Vec<Ref> = self
+            .active_links
+            .iter()
+            .filter_map(|(&j, &(wr, _, _))| (wr == root).then_some(j))
+            .collect();
+        for j in stale_links {
+            self.unregister_link(j);
+        }
+    }
+
+    fn rebuild_all_worlds(&mut self, d: &Document) {
+        let roots: Vec<Ref> = self
+            .worlds
+            .keys()
+            .copied()
+            .filter(|&r| d.exists(r) && (d.workspace() == Some(r) || d.is_ancestor(d.dom.root_ref(), r)))
+            .collect();
+        self.worlds.clear();
+        self.holder.clear();
+        self.active_links.clear();
+        self.part_links.clear();
+        self.journal_pos = d.enable_spatial_journal();
+        self.synced_tree_rev = d.tree_revision;
+        for root in roots {
+            self.ensure_world(d, root);
+        }
+    }
+
+    fn sync_joint_link(&mut self, d: &Document, joint: Ref) {
+        let old_link = self.active_links.get(&joint).copied();
+        let new_link = active_rigid_link(d, joint);
+        if old_link == new_link {
+            return;
+        }
+        if let Some((owr, op0, op1)) = old_link {
+            self.unregister_link(joint);
+            if self.worlds.contains_key(&owr) && !self.pair_linked(op0, op1) {
+                let ua = self.worlds.get(&owr).and_then(|wg| wg.unit_of.get(&op0).copied());
+                let ub = self.worlds.get(&owr).and_then(|wg| wg.unit_of.get(&op1).copied());
+                if let (Some(ua), Some(ub)) = (ua, ub) {
+                    if ua == ub {
+                        let old_r = self.root_of_unit(d, owr, ua).unwrap_or(op0);
+                        self.split_unit(d, owr, ua, old_r, &[op0, op1], false);
+                    }
+                }
+            }
+        }
+        if let Some((nwr, np0, np1)) = new_link {
+            if self.worlds.contains_key(&nwr)
+                && self.holder.get(&np0) == Some(&nwr)
+                && self.holder.get(&np1) == Some(&nwr)
+            {
+                self.register_link(joint, nwr, np0, np1);
+                self.join_parts(d, nwr, np0, np1);
+            }
+        }
+    }
+
+    fn remove_from_world(&mut self, d: &Document, oroot: Ref, moved_parts: &[Ref], moved_joints: &[Ref]) {
+        if !self.worlds.contains_key(&oroot) {
+            return;
+        }
+        let leaving_set: FxHashSet<Ref> = moved_parts.iter().copied().collect();
+        let mut split_units: Vec<(u32, Ref, Vec<Ref>, bool)> = Vec::new();
+        // Each leaving part's neighbours, oldest named link first, read
+        // before the joints leaving with it drop their links: the piece
+        // across its oldest link keeps the unit (REE grid_assemblies H8,
+        // a hub destroyed with its welds inside it: "a,x,c,b").
+        let mut neighbors_of: FxHashMap<Ref, Vec<Ref>> = FxHashMap::default();
+        for &p in moved_parts {
+            if self.holder.get(&p) != Some(&oroot) {
+                continue;
+            }
+            if let Some(v) = self.part_links.get(&p) {
+                let mut links: Vec<(Ref, u64)> = v.iter().map(|&(j, o)| (o, self.named_at(j, p))).collect();
+                links.sort_by_key(|x| x.1);
+                neighbors_of.insert(p, links.into_iter().map(|x| x.0).collect());
+            }
+        }
+        for &j in moved_joints {
+            if let Some((jwr, p0, p1)) = self.unregister_link(j) {
+                if jwr == oroot && !leaving_set.contains(&p0) && !leaving_set.contains(&p1) {
+                    if let Some(uid) = self.worlds.get(&oroot).and_then(|wg| wg.unit_of.get(&p0).copied()) {
+                        if self.worlds.get(&oroot).and_then(|wg| wg.unit_of.get(&p1).copied()) == Some(uid)
+                            && !self.pair_linked(p0, p1)
+                        {
+                            let old_r = self.root_of_unit(d, oroot, uid).unwrap_or(p0);
+                            split_units.push((uid, old_r, vec![p0, p1], false));
+                        }
+                    }
+                }
+            }
+        }
+        for &p in moved_parts {
+            if self.holder.get(&p) != Some(&oroot) {
+                continue;
+            }
+            let links: Vec<Ref> = self
+                .part_links
+                .get(&p)
+                .map(|v| v.iter().map(|&(j, _)| j).collect())
+                .unwrap_or_default();
+            let neighbors = neighbors_of.remove(&p).unwrap_or_default();
+            for j in links {
+                self.unregister_link(j);
+            }
+            let Some(uid) = self.worlds.get(&oroot).and_then(|wg| wg.unit_of.get(&p).copied()) else {
+                self.holder.remove(&p);
+                continue;
+            };
+            let all_leaving = self.worlds[&oroot].units[uid as usize]
+                .as_ref()
+                .is_some_and(|u| u.parts.iter().all(|mp| leaving_set.contains(mp)));
+            if all_leaving {
+                let gone: Vec<Ref> = self.worlds[&oroot].units[uid as usize]
+                    .as_ref()
+                    .map(|u| u.parts.clone())
+                    .unwrap_or_default();
+                if let Some(wg) = self.worlds.get_mut(&oroot) {
+                    wg.take_unit(uid);
+                    wg.free_unit(uid);
+                    for &gp in &gone {
+                        wg.unit_of.remove(&gp);
+                    }
+                }
+                for gp in gone {
+                    self.holder.remove(&gp);
+                    if let Some(pl) = self.part_links.remove(&gp) {
+                        for (j, _) in pl {
+                            self.unregister_link(j);
+                        }
+                    }
+                }
+            } else {
+                let old_r = self.root_of_unit(d, oroot, uid).unwrap_or(p);
+                if let Some(wg) = self.worlds.get_mut(&oroot) {
+                    wg.unit_of.remove(&p);
+                    if let Some(u) = wg.units[uid as usize].as_mut() {
+                        if let Some(pos) = u.parts.iter().position(|&x| x == p) {
+                            u.parts.swap_remove(pos);
+                        }
+                        u.anchored = u.parts.iter().filter(|&&mp| is_anchored(d, mp)).count() as u32;
+                        if u.root == p {
+                            u.root_stale = true;
+                        }
+                        u.unsorted = true;
+                    }
+                }
+                self.holder.remove(&p);
+                if let Some(entry) = split_units.iter_mut().find(|x| x.0 == uid) {
+                    entry.2.extend(neighbors);
+                    entry.3 = true;
+                } else {
+                    split_units.push((uid, old_r, neighbors, true));
+                }
+            }
+        }
+        for (uid, old_r, seeds, lost) in split_units {
+            self.split_unit(d, oroot, uid, old_r, &seeds, lost);
+        }
+    }
+
+    fn enter_into_world(
+        &mut self,
+        lua: Option<&Lua>,
+        d: &Document,
+        nroot: Ref,
+        moved_parts: &[Ref],
+        walked_joints: &[(Ref, usize)],
+        moved_joints: &[Ref],
+    ) {
+        if moved_parts.is_empty() && moved_joints.is_empty() {
+            return;
+        }
+        self.ensure_world(d, nroot);
+        let mut newly_active: Vec<(Ref, Ref, Ref)> = Vec::new();
+        let mut seen_j: FxHashSet<Ref> = FxHashSet::default();
+        for &j in moved_joints {
+            if seen_j.insert(j) {
+                if let Some((jwr, p0, p1)) = active_rigid_link(d, j) {
+                    if jwr == nroot && !self.active_links.contains_key(&j) {
+                        newly_active.push((j, p0, p1));
+                    }
+                }
+            }
+        }
+        if !moved_parts.is_empty() {
+            world_part::with_graph(d, |g| {
+                for &p in moved_parts {
+                    for j in g.joints_of(p) {
+                        if seen_j.insert(j) {
+                            if let Some((jwr, p0, p1)) = active_rigid_link(d, j) {
+                                if jwr == nroot && !self.active_links.contains_key(&j) {
+                                    newly_active.push((j, p0, p1));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        // A joint walked in the moved subtree comes in at its place in the
+        // walk; any other is in already.
+        let link_of: FxHashMap<Ref, (Ref, Ref)> =
+            newly_active.iter().map(|&(j, p0, p1)| (j, (p0, p1))).collect();
+        let walked_at: FxHashMap<Ref, usize> = walked_joints.iter().copied().collect();
+        let mut next_joint = 0;
+        for (i, &p) in moved_parts.iter().enumerate() {
+            while let Some(&(j, at)) = walked_joints.get(next_joint) {
+                if at > i {
+                    break;
+                }
+                next_joint += 1;
+                if let Some(&(p0, p1)) = link_of.get(&j) {
+                    self.enter_link(d, nroot, j, p0, p1);
+                }
+            }
+            if self.holder.get(&p) == Some(&nroot) {
+                continue;
+            }
+            self.queue_part_opt(lua, d, nroot, p);
+            let mut ready_links: Vec<(u64, Ref, Ref, Ref)> = Vec::new();
+            for &(j, p0, p1) in &newly_active {
+                if self.active_links.contains_key(&j) || walked_at.get(&j).is_some_and(|&at| at > i) {
+                    continue;
+                }
+                if (p0 == p || p1 == p)
+                    && self.holder.get(&p0) == Some(&nroot)
+                    && self.holder.get(&p1) == Some(&nroot)
+                {
+                    let named = self.named_at(j, p);
+                    ready_links.push((named, j, p0, p1));
+                }
+            }
+            ready_links.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, j, p0, p1) in ready_links {
+                self.register_link(j, nroot, p0, p1);
+                self.join_parts(d, nroot, p0, p1);
+            }
+        }
+        for &(j, _) in &walked_joints[next_joint..] {
+            if let Some(&(p0, p1)) = link_of.get(&j) {
+                self.enter_link(d, nroot, j, p0, p1);
+            }
+        }
+        for (j, p0, p1) in newly_active {
+            self.enter_link(d, nroot, j, p0, p1);
+        }
+    }
+
+    fn apply_part_prop(
+        &mut self,
+        d: &Document,
+        r: Ref,
+        name: &str,
+        defer_bounds: Option<&mut FxHashSet<(Ref, u32)>>,
+    ) {
+        if !matches!(
+            name,
+            "CFrame"
+                | "Position"
+                | "Orientation"
+                | "Rotation"
+                | "Size"
+                | "PhysicalConfigData"
+                | "MeshId"
+                | "InitialSize"
+                | "CollisionFidelity"
+                | "Anchored"
+                | "CanCollide"
+                | "CanTouch"
+                | "Massless"
+                | "RootPriority"
+                | "Name"
+        ) {
+            return;
+        }
+        let Some(&root) = self.holder.get(&r) else { return };
+        let Some(uid) = self.worlds.get(&root).and_then(|wg| wg.unit_of.get(&r).copied()) else {
+            return;
+        };
+        let (several, place) = match self.worlds.get(&root).and_then(|wg| wg.units[uid as usize].as_ref()) {
+            Some(u) => (u.parts.len() > 1, u.place),
+            None => return,
+        };
+
+        match name {
+            "Anchored" => {
+                let now = is_anchored(d, r);
+                let old_anc = self.worlds[&root].units[uid as usize].as_ref().map_or(0, |u| u.anchored);
+                let new_anc = {
+                    let parts = &self.worlds[&root].units[uid as usize].as_ref().unwrap().parts;
+                    parts.iter().filter(|&&p| is_anchored(d, p)).count() as u32
+                };
+                if let Some(u) = self.worlds.get_mut(&root).and_then(|wg| wg.units[uid as usize].as_mut()) {
+                    u.anchored = new_anc;
+                    if now && old_anc == 0 {
+                        u.root = r;
+                        u.root_stale = false;
+                        u.unsorted = true;
+                    } else if !now && u.root == r {
+                        u.root_stale = true;
+                        u.unsorted = true;
+                    }
+                }
+                let new_list = if new_anc > 0 { ANCHORED } else { UNANCHORED };
+                if let Place::Filed(f) = place {
+                    if f.list != new_list {
+                        self.ready_unit(d, root, uid);
+                        let parts = self.worlds[&root].units[uid as usize].as_ref().unwrap().parts.clone();
+                        let np = unit_place(d, &parts);
+                        if let Some(wg) = self.worlds.get_mut(&root) {
+                            wg.set_place(uid, np, false);
+                        }
+                    }
+                }
+                if several || self.part_links.contains_key(&r) {
+                    self.regroup_parts(d, root, &[r]);
+                }
+            }
+            "Massless" | "RootPriority" | "Name" => {
+                if several {
+                    if let Some(wg) = self.worlds.get_mut(&root) {
+                        if let Some(u) = wg.units[uid as usize].as_mut() {
+                            u.root_stale = true;
+                            u.unsorted = true;
+                        }
+                        wg.requeue(uid);
+                    }
+                }
+            }
+            "Size" if several => {
+                if let Some(wg) = self.worlds.get_mut(&root) {
+                    if let Some(u) = wg.units[uid as usize].as_mut() {
+                        u.root_stale = true;
+                        u.unsorted = true;
+                    }
+                    wg.requeue(uid);
+                }
+            }
+            _ => {
+                if place != Place::Waits {
+                    if let Some(dirty) = defer_bounds {
+                        dirty.insert((root, uid));
+                    } else {
+                        let np = if !several {
+                            unit_place(d, &[r])
+                        } else {
+                            let parts = self.worlds[&root].units[uid as usize].as_ref().unwrap().parts.clone();
+                            unit_place(d, &parts)
+                        };
+                        if let Some(wg) = self.worlds.get_mut(&root) {
+                            wg.set_place(uid, np, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_tree(&mut self, lua: Option<&Lua>, d: &Document, r: Ref, need_prune_dead: &mut bool) {
+        let Some(inst) = d.dom.get_by_ref(r) else {
+            // `r` is no longer in `d.dom`: either moved to undo limbo or hard-destroyed.
+            if !d.in_limbo(r) {
+                *need_prune_dead = true;
+            }
+            let refs = d.subtree(r);
+            let mut by_world: FxHashMap<Ref, (Vec<Ref>, Vec<Ref>)> = FxHashMap::default();
+            for x in refs {
+                if self.worlds.contains_key(&x) {
+                    self.remove_world(x);
+                }
+                if let Some(&oroot) = self.holder.get(&x) {
+                    by_world.entry(oroot).or_default().0.push(x);
+                }
+                if let Some(&(owr, _, _)) = self.active_links.get(&x) {
+                    by_world.entry(owr).or_default().1.push(x);
+                }
+            }
+            for (oroot, (parts, joints)) in by_world {
+                self.remove_from_world(d, oroot, &parts, &joints);
+            }
+            return;
+        };
+
+        let class = inst.class.as_str();
+        if class == "WorldModel" {
+            if self.worlds.contains_key(&r) && !d.is_ancestor(d.dom.root_ref(), r) {
+                self.remove_world(r);
+            }
+            return;
+        }
+
+        // Fast path for a leaf instance (no children).
+        if inst.children().is_empty() {
+            if is_base_part(class) {
+                let old_root = self.holder.get(&r).copied();
+                let new_root = world_root_of(d, r).filter(|wr| self.worlds.contains_key(wr));
+                if old_root == new_root {
+                    return;
+                }
+                if let Some(oroot) = old_root {
+                    let removed_fast = !self.part_links.contains_key(&r)
+                        && self.worlds.get_mut(&oroot).is_some_and(|wg| {
+                            if let Some(&uid) = wg.unit_of.get(&r) {
+                                if wg.units[uid as usize].as_ref().is_some_and(|u| u.parts.len() == 1) {
+                                    wg.take_unit(uid);
+                                    wg.free_unit(uid);
+                                    wg.unit_of.remove(&r);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                true
+                            }
+                        });
+                    if removed_fast {
+                        self.holder.remove(&r);
+                    } else {
+                        self.remove_from_world(d, oroot, &[r], &[]);
+                    }
+                }
+                if let Some(nroot) = new_root {
+                    if !world_part::with_graph(d, |g| g.has_joints(r)) {
+                        self.queue_part_opt(lua, d, nroot, r);
+                    } else {
+                        self.enter_into_world(lua, d, nroot, &[r], &[], &[]);
+                    }
+                }
+            } else if is_rigid_joint_class(class) {
+                self.sync_joint_link(d, r);
+            }
+            return;
+        }
+
+        // Check if any tracked WorldModel left the DataModel under this moved container.
+        if self.worlds.len() > 1 || self.worlds.keys().any(|&wr| d.workspace() != Some(wr)) {
+            let dead_worlds: Vec<Ref> = self
+                .worlds
+                .keys()
+                .copied()
+                .filter(|&wr| d.workspace() != Some(wr) && (!d.exists(wr) || !d.is_ancestor(d.dom.root_ref(), wr)))
+                .collect();
+            for wr in dead_worlds {
+                self.remove_world(wr);
+            }
+        }
+
+        let mut moved_parts = Vec::new();
+        let mut walked_joints = Vec::new();
+        collect_taken_up(d, r, &mut moved_parts, &mut walked_joints);
+        let mut moved_joints = Vec::new();
+        collect_subtree_joints(d, r, &mut moved_joints);
+
+        let target_root = if class == "Workspace" {
+            Some(r)
+        } else if class == "JointsService" {
+            d.workspace()
+        } else {
+            world_root_of(d, r)
+        }
+        .filter(|wr| self.worlds.contains_key(wr));
+
+        // Leave any initialized world(s) where tracked parts or joints no longer belong.
+        let mut leaving_by_world: FxHashMap<Ref, (Vec<Ref>, Vec<Ref>)> = FxHashMap::default();
+        for &p in &moved_parts {
+            if let Some(&oroot) = self.holder.get(&p) {
+                if Some(oroot) != target_root {
+                    leaving_by_world.entry(oroot).or_default().0.push(p);
+                }
+            }
+        }
+        for &j in &moved_joints {
+            if let Some(&(owr, _, _)) = self.active_links.get(&j) {
+                let cur = active_rigid_link(d, j).filter(|(wr, _, _)| self.worlds.contains_key(wr));
+                if cur != self.active_links.get(&j).copied() {
+                    leaving_by_world.entry(owr).or_default().1.push(j);
+                }
+            }
+        }
+        for (oroot, (parts, joints)) in leaving_by_world {
+            self.remove_from_world(d, oroot, &parts, &joints);
+        }
+
+        // Enter `target_root` if any part or joint is missing from it.
+        if let Some(nroot) = target_root {
+            let needs_enter = moved_parts.iter().any(|p| self.holder.get(p) != Some(&nroot))
+                || moved_joints.iter().any(|&j| {
+                    active_rigid_link(d, j).is_some_and(|(wr, _, _)| wr == nroot)
+                        && !self.active_links.contains_key(&j)
+                });
+            if needs_enter {
+                self.enter_into_world(lua, d, nroot, &moved_parts, &walked_joints, &moved_joints);
+            }
+        }
+    }
+
+    fn prune_dead(&mut self, d: &Document) {
+        let dead_worlds: Vec<Ref> = self
+            .worlds
+            .keys()
+            .copied()
+            .filter(|&wr| !d.exists(wr) || (d.workspace() != Some(wr) && !d.is_ancestor(d.dom.root_ref(), wr)))
+            .collect();
+        for wr in dead_worlds {
+            self.remove_world(wr);
+        }
+        let mut by_world: FxHashMap<Ref, (Vec<Ref>, Vec<Ref>)> = FxHashMap::default();
+        for (&p, &oroot) in &self.holder {
+            if !d.exists(p) {
+                by_world.entry(oroot).or_default().0.push(p);
+            }
+        }
+        for (&j, &(owr, _, _)) in &self.active_links {
+            if !d.exists(j) {
+                by_world.entry(owr).or_default().1.push(j);
+            }
+        }
+        for (oroot, (parts, joints)) in by_world {
+            self.remove_from_world(d, oroot, &parts, &joints);
+        }
+    }
+
+    /// Incrementally syncs all initialized worlds from `Document`'s filtered
+    /// spatial journal. O(1) when clean; O(dirty) when non-Luau mutations
+    /// (physics, `ClientJoints::solve`, replication, direct `Document` edits)
+    /// occurred since the last sync.
+    fn sync(&mut self, lua: Option<&Lua>, d: &Document) {
+        self.reset_if_doc_changed(d.id);
+        if self.worlds.is_empty() {
+            return;
+        }
+        let end = d.spatial_journal_end();
+        if self.journal_pos == end {
+            self.synced_tree_rev = d.tree_revision;
+            return;
+        }
+        let Some(marks) = d.spatial_marks_since(self.journal_pos) else {
+            self.rebuild_all_worlds(d);
+            return;
+        };
+        let mut dirty_units = std::mem::take(&mut self.moved_assemblies);
+        dirty_units.clear();
+        let mut need_prune_dead = false;
+        for &mark in marks {
+            match mark {
+                doc::Mark::Prop(r, name) => {
+                    let s = name.as_str();
+                    if matches!(s, "Part0" | "Part1" | "Enabled" | "State")
+                        && (self.active_links.contains_key(&r)
+                            || d.class_of(r).is_some_and(|c| is_rigid_joint_class(&c)))
+                    {
+                        self.sync_joint_link(d, r);
+                        continue;
+                    }
+                    self.apply_part_prop(d, r, s, Some(&mut dirty_units));
+                }
+                doc::Mark::Tree(r) => {
+                    self.sync_tree(lua, d, r, &mut need_prune_dead);
+                }
+            }
+        }
+        if need_prune_dead {
+            self.prune_dead(d);
+        }
+        for (root, uid) in dirty_units.drain() {
+            let Some(wg) = self.worlds.get_mut(&root) else { continue };
+            let Some(u) = wg.units.get(uid as usize).and_then(|x| x.as_ref()) else { continue };
+            if u.place == Place::Waits {
+                continue;
+            }
+            let np = unit_place(d, &u.parts);
+            wg.set_place(uid, np, false);
+        }
+        self.moved_assemblies = dirty_units;
+        self.journal_pos = end;
+        self.synced_tree_rev = d.tree_revision;
+        d.note_spatial_read(end);
+    }
+
+    #[inline]
+    fn try_advance_single_prop(&mut self, d: &Document, r: Ref, name: &str) {
+        if self.worlds.is_empty() {
+            return;
+        }
+        if let Some(marks) = d.spatial_marks_since(self.journal_pos) {
+            if marks.is_empty()
+                || matches!(marks, [doc::Mark::Prop(mr, mn)] if *mr == r && mn.as_str() == name)
+            {
+                let end = d.spatial_journal_end();
+                self.journal_pos = end;
+                d.note_spatial_read(end);
+            }
+        }
+    }
+
+    #[inline]
+    fn try_advance_single_tree(&mut self, d: &Document, r: Ref) {
+        if self.worlds.is_empty() {
+            return;
+        }
+        if let Some(marks) = d.spatial_marks_since(self.journal_pos) {
+            if marks.is_empty() || matches!(marks, [doc::Mark::Tree(mr)] if *mr == r) {
+                let end = d.spatial_journal_end();
+                self.journal_pos = end;
+                self.synced_tree_rev = d.tree_revision;
+                d.note_spatial_read(end);
+            }
+        }
+    }
+
+    #[inline]
+    fn try_advance_cframe_batch(&mut self, d: &Document, refs: &[Ref]) {
+        if self.worlds.is_empty() {
+            return;
+        }
+        if let Some(marks) = d.spatial_marks_since(self.journal_pos) {
+            if marks.len() == refs.len()
+                && marks
+                    .iter()
+                    .zip(refs)
+                    .all(|(m, &r)| matches!(m, doc::Mark::Prop(mr, mn) if *mr == r && mn.as_str() == "CFrame"))
+            {
+                let end = d.spatial_journal_end();
+                self.journal_pos = end;
+                d.note_spatial_read(end);
+            }
+        }
     }
 
     fn ready_unit(&mut self, d: &Document, root: Ref, uid: u32) {
@@ -1321,6 +1980,19 @@ pub fn note_created(lua: &Lua, r: Ref) {
     }
 }
 
+/// Detached instances can be reparented, so retire ordering data only at GC.
+pub(crate) fn forget_collected(lua: &Lua, gone: &std::collections::HashSet<Ref>) {
+    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
+    for &r in gone {
+        sg.part_serial.remove(&r);
+        sg.worlds.remove(&r);
+        sg.holder.remove(&r);
+        sg.unregister_link(r);
+        sg.part_links.remove(&r);
+    }
+    sg.joint_named.retain(|(joint, part), _| !gone.contains(joint) && !gone.contains(part));
+}
+
 /// A new replicated leaf cannot have existing client links. Only an already
 /// built grid needs updating; otherwise `ensure_world` will see it in the tree.
 pub(crate) fn on_streamed_leaf(lua: &Lua, d: &Document, part: Ref) {
@@ -1330,6 +2002,7 @@ pub(crate) fn on_streamed_leaf(lua: &Lua, d: &Document, part: Ref) {
     }
     if let Some(root) = world_root_of(d, part).filter(|root| sg.worlds.contains_key(root)) {
         sg.queue_part(lua, d, root, part);
+        sg.try_advance_single_tree(d, part);
     }
 }
 
@@ -1395,11 +2068,13 @@ pub fn on_reparent(
                     if sg.holder.get(&r) != Some(&nroot) {
                         sg.queue_part(lua, d, nroot, r);
                     }
+                    sg.try_advance_single_tree(d, r);
                     return;
                 }
                 // Part has incident joints in the graph; fall through for the
                 // entering half only (old_root already removed above).
             } else {
+                sg.try_advance_single_tree(d, r);
                 return;
             }
         }
@@ -1413,186 +2088,15 @@ pub fn on_reparent(
 
     // 1. Handle parts & joints LEAVING `old_root`.
     if let Some(oroot) = old_root {
-        if sg.worlds.contains_key(&oroot) {
-            let leaving_set: FxHashSet<Ref> = moved_parts.iter().copied().collect();
-            let mut split_units: Vec<(u32, Ref, Vec<Ref>, bool)> = Vec::new();
-            // Each leaving part's neighbours, oldest named link first, read
-            // before the joints leaving with it drop their links: the piece
-            // across its oldest link keeps the unit (REE grid_assemblies H8,
-            // a hub destroyed with its welds inside it: "a,x,c,b").
-            let mut neighbors_of: FxHashMap<Ref, Vec<Ref>> = FxHashMap::default();
-            for &p in &moved_parts {
-                if sg.holder.get(&p) != Some(&oroot) {
-                    continue;
-                }
-                if let Some(v) = sg.part_links.get(&p) {
-                    let mut links: Vec<(Ref, u64)> = v.iter().map(|&(j, o)| (o, sg.named_at(j, p))).collect();
-                    links.sort_by_key(|x| x.1);
-                    neighbors_of.insert(p, links.into_iter().map(|x| x.0).collect());
-                }
-            }
-            for &j in &moved_joints {
-                if let Some((jwr, p0, p1)) = sg.unregister_link(j) {
-                    if jwr == oroot && !leaving_set.contains(&p0) && !leaving_set.contains(&p1) {
-                        if let Some(uid) = sg.worlds.get(&oroot).and_then(|wg| wg.unit_of.get(&p0).copied()) {
-                            if sg.worlds.get(&oroot).and_then(|wg| wg.unit_of.get(&p1).copied()) == Some(uid)
-                                && !sg.pair_linked(p0, p1)
-                            {
-                                let old_r = sg.root_of_unit(d, oroot, uid).unwrap_or(p0);
-                                split_units.push((uid, old_r, vec![p0, p1], false));
-                            }
-                        }
-                    }
-                }
-            }
-            for &p in &moved_parts {
-                if sg.holder.get(&p) != Some(&oroot) {
-                    continue;
-                }
-                let links: Vec<Ref> = sg.part_links.get(&p).map(|v| v.iter().map(|&(j, _)| j).collect()).unwrap_or_default();
-                let neighbors = neighbors_of.remove(&p).unwrap_or_default();
-                for j in links {
-                    sg.unregister_link(j);
-                }
-                let Some(uid) = sg.worlds.get(&oroot).and_then(|wg| wg.unit_of.get(&p).copied()) else {
-                    sg.holder.remove(&p);
-                    continue;
-                };
-                let all_leaving = sg.worlds[&oroot].units[uid as usize]
-                    .as_ref()
-                    .is_some_and(|u| u.parts.iter().all(|mp| leaving_set.contains(mp)));
-                if all_leaving {
-                    let gone: Vec<Ref> = sg.worlds[&oroot].units[uid as usize]
-                        .as_ref()
-                        .map(|u| u.parts.clone())
-                        .unwrap_or_default();
-                    if let Some(wg) = sg.worlds.get_mut(&oroot) {
-                        wg.take_unit(uid);
-                        wg.free_unit(uid);
-                        for &gp in &gone {
-                            wg.unit_of.remove(&gp);
-                        }
-                    }
-                    for gp in gone {
-                        sg.holder.remove(&gp);
-                        if let Some(pl) = sg.part_links.remove(&gp) {
-                            for (j, _) in pl {
-                                sg.unregister_link(j);
-                            }
-                        }
-                    }
-                } else {
-                    let old_r = sg.root_of_unit(d, oroot, uid).unwrap_or(p);
-                    let was_anc = is_anchored(d, p);
-                    if let Some(wg) = sg.worlds.get_mut(&oroot) {
-                        wg.unit_of.remove(&p);
-                        if let Some(u) = wg.units[uid as usize].as_mut() {
-                            if let Some(pos) = u.parts.iter().position(|&x| x == p) {
-                                u.parts.swap_remove(pos);
-                            }
-                            if was_anc {
-                                u.anchored = u.anchored.saturating_sub(1);
-                            }
-                            if u.root == p {
-                                u.root_stale = true;
-                            }
-                            u.unsorted = true;
-                        }
-                    }
-                    sg.holder.remove(&p);
-                    if let Some(entry) = split_units.iter_mut().find(|x| x.0 == uid) {
-                        entry.2.extend(neighbors);
-                        entry.3 = true;
-                    } else {
-                        split_units.push((uid, old_r, neighbors, true));
-                    }
-                }
-            }
-            for (uid, old_r, seeds, lost) in split_units {
-                sg.split_unit(d, oroot, uid, old_r, &seeds, lost);
-            }
-        }
+        sg.remove_from_world(d, oroot, &moved_parts, &moved_joints);
     }
 
     // 2. Handle parts & joints ENTERING `new_root`.
     if let Some(nroot) = new_root {
-        if !moved_parts.is_empty() || !moved_joints.is_empty() {
-            sg.ensure_world(d, nroot);
-            let mut newly_active: Vec<(Ref, Ref, Ref)> = Vec::new();
-            let mut seen_j: FxHashSet<Ref> = FxHashSet::default();
-            for &j in &moved_joints {
-                if seen_j.insert(j) {
-                    if let Some((jwr, p0, p1)) = active_rigid_link(d, j) {
-                        if jwr == nroot && !sg.active_links.contains_key(&j) {
-                            newly_active.push((j, p0, p1));
-                        }
-                    }
-                }
-            }
-            if !moved_parts.is_empty() {
-                world_part::with_graph(d, |g| {
-                    for &p in &moved_parts {
-                        for j in g.joints_of(p) {
-                            if seen_j.insert(j) {
-                                if let Some((jwr, p0, p1)) = active_rigid_link(d, j) {
-                                    if jwr == nroot && !sg.active_links.contains_key(&j) {
-                                        newly_active.push((j, p0, p1));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            // A joint walked in the moved subtree comes in at its place in the
-            // walk; any other is in already.
-            let link_of: FxHashMap<Ref, (Ref, Ref)> =
-                newly_active.iter().map(|&(j, p0, p1)| (j, (p0, p1))).collect();
-            let walked_at: FxHashMap<Ref, usize> = walked_joints.iter().copied().collect();
-            let mut next_joint = 0;
-            for (i, &p) in moved_parts.iter().enumerate() {
-                while let Some(&(j, at)) = walked_joints.get(next_joint) {
-                    if at > i {
-                        break;
-                    }
-                    next_joint += 1;
-                    if let Some(&(p0, p1)) = link_of.get(&j) {
-                        sg.enter_link(d, nroot, j, p0, p1);
-                    }
-                }
-                if sg.holder.get(&p) == Some(&nroot) {
-                    continue;
-                }
-                sg.queue_part(lua, d, nroot, p);
-                let mut ready_links: Vec<(u64, Ref, Ref, Ref)> = Vec::new();
-                for &(j, p0, p1) in &newly_active {
-                    if sg.active_links.contains_key(&j) || walked_at.get(&j).is_some_and(|&at| at > i) {
-                        continue;
-                    }
-                    if (p0 == p || p1 == p)
-                        && sg.holder.get(&p0) == Some(&nroot)
-                        && sg.holder.get(&p1) == Some(&nroot)
-                    {
-                        let named = sg.named_at(j, p);
-                        ready_links.push((named, j, p0, p1));
-                    }
-                }
-                ready_links.sort_by(|a, b| b.0.cmp(&a.0));
-                for (_, j, p0, p1) in ready_links {
-                    sg.register_link(j, nroot, p0, p1);
-                    sg.join_parts(d, nroot, p0, p1);
-                }
-            }
-            for &(j, _) in &walked_joints[next_joint..] {
-                if let Some(&(p0, p1)) = link_of.get(&j) {
-                    sg.enter_link(d, nroot, j, p0, p1);
-                }
-            }
-            for (j, p0, p1) in newly_active {
-                sg.enter_link(d, nroot, j, p0, p1);
-            }
-        }
+        sg.enter_into_world(Some(lua), d, nroot, &moved_parts, &walked_joints, &moved_joints);
     }
+
+    sg.try_advance_single_tree(d, r);
 }
 
 /// Called from `store_prop_in_world` right AFTER storing `key` (and posing joints).
@@ -1603,7 +2107,7 @@ pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
     let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
     sg.reset_if_doc_changed(d.id);
 
-    if matches!(name, "Part0" | "Part1" | "Enabled") {
+    if matches!(name, "Part0" | "Part1" | "Enabled" | "State") {
         if d.class_of(r).is_some_and(|c| is_rigid_joint_class(&c)) {
             if matches!(name, "Part0" | "Part1") {
                 if let Some(Variant::Ref(target)) = d.prop(r, name) {
@@ -1612,117 +2116,14 @@ pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
                     }
                 }
             }
-            let old_link = sg.active_links.get(&r).copied();
-            let new_link = active_rigid_link(d, r);
-            if old_link == new_link {
-                return;
-            }
-            if let Some((owr, op0, op1)) = old_link {
-                sg.unregister_link(r);
-                if sg.worlds.contains_key(&owr) && !sg.pair_linked(op0, op1) {
-                    let ua = sg.worlds.get(&owr).and_then(|wg| wg.unit_of.get(&op0).copied());
-                    let ub = sg.worlds.get(&owr).and_then(|wg| wg.unit_of.get(&op1).copied());
-                    if let (Some(ua), Some(ub)) = (ua, ub) {
-                        if ua == ub {
-                            let old_r = sg.root_of_unit(d, owr, ua).unwrap_or(op0);
-                            sg.split_unit(d, owr, ua, old_r, &[op0, op1], false);
-                        }
-                    }
-                }
-            }
-            if let Some((nwr, np0, np1)) = new_link {
-                if sg.worlds.contains_key(&nwr) {
-                    sg.register_link(r, nwr, np0, np1);
-                    sg.join_parts(d, nwr, np0, np1);
-                }
-            }
+            sg.sync_joint_link(d, r);
+            sg.try_advance_single_prop(d, r, name);
             return;
         }
     }
 
-    if !matches!(
-        name,
-        "CFrame" | "Position" | "Orientation" | "Rotation" | "Size" | "Anchored" | "CanCollide" | "CanTouch" | "Massless" | "RootPriority" | "Name"
-    ) {
-        return;
-    }
-    let Some(&root) = sg.holder.get(&r) else { return };
-    let Some(uid) = sg.worlds.get(&root).and_then(|wg| wg.unit_of.get(&r).copied()) else {
-        return;
-    };
-    let (several, place) = match sg.worlds.get(&root).and_then(|wg| wg.units[uid as usize].as_ref()) {
-        Some(u) => (u.parts.len() > 1, u.place),
-        None => return,
-    };
-
-    match name {
-        "Anchored" => {
-            let now = is_anchored(d, r);
-            let old_anc = sg.worlds[&root].units[uid as usize].as_ref().map_or(0, |u| u.anchored);
-            let new_anc = {
-                let parts = &sg.worlds[&root].units[uid as usize].as_ref().unwrap().parts;
-                parts.iter().filter(|&&p| is_anchored(d, p)).count() as u32
-            };
-            if let Some(u) = sg.worlds.get_mut(&root).and_then(|wg| wg.units[uid as usize].as_mut()) {
-                u.anchored = new_anc;
-                if now && old_anc == 0 {
-                    u.root = r;
-                    u.root_stale = false;
-                    u.unsorted = true;
-                } else if !now && u.root == r {
-                    u.root_stale = true;
-                    u.unsorted = true;
-                }
-            }
-            let new_list = if new_anc > 0 { ANCHORED } else { UNANCHORED };
-            if let Place::Filed(f) = place {
-                if f.list != new_list {
-                    sg.ready_unit(d, root, uid);
-                    let parts = sg.worlds[&root].units[uid as usize].as_ref().unwrap().parts.clone();
-                    let np = unit_place(d, &parts);
-                    if let Some(wg) = sg.worlds.get_mut(&root) {
-                        wg.set_place(uid, np, false);
-                    }
-                }
-            }
-            if several || sg.part_links.contains_key(&r) {
-                sg.regroup_parts(d, root, &[r]);
-            }
-        }
-        "Massless" | "RootPriority" | "Name" => {
-            if several {
-                if let Some(wg) = sg.worlds.get_mut(&root) {
-                    if let Some(u) = wg.units[uid as usize].as_mut() {
-                        u.root_stale = true;
-                        u.unsorted = true;
-                    }
-                    wg.requeue(uid);
-                }
-            }
-        }
-        "Size" if several => {
-            if let Some(wg) = sg.worlds.get_mut(&root) {
-                if let Some(u) = wg.units[uid as usize].as_mut() {
-                    u.root_stale = true;
-                    u.unsorted = true;
-                }
-                wg.requeue(uid);
-            }
-        }
-        _ => {
-            if place != Place::Waits {
-                let np = if !several {
-                    unit_place(d, &[r])
-                } else {
-                    let parts = sg.worlds[&root].units[uid as usize].as_ref().unwrap().parts.clone();
-                    unit_place(d, &parts)
-                };
-                if let Some(wg) = sg.worlds.get_mut(&root) {
-                    wg.set_place(uid, np, false);
-                }
-            }
-        }
-    }
+    sg.apply_part_prop(d, r, name, None);
+    sg.try_advance_single_prop(d, r, name);
 }
 
 /// Batched version of `on_prop_written(..., "CFrame")` for `WorldRoot:BulkMoveTo`.
@@ -1755,6 +2156,7 @@ pub fn on_cframes_written_batch(lua: &Lua, d: &Document, refs: &[Ref]) {
         let np = unit_place(d, &u.parts);
         wg.set_place(uid, np, false);
     }
+    sg.try_advance_cframe_batch(d, refs);
 }
 
 /// Clamps a query box `(center, half_extent)` to `center +- QUERY_CLAMP` on each axis.
@@ -1785,6 +2187,7 @@ pub fn walk_box_parts(
     let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else {
         return false;
     };
+    sg.sync(Some(lua), d);
     sg.ensure_world(d, root);
     sg.take_in(d, root);
     let mut unit_ids = std::mem::take(&mut sg.scratch_units);
@@ -1832,8 +2235,11 @@ pub fn walk_box_parts(
 /// mouse_index "target across, a frame later true").
 pub fn take_in_all(lua: &Lua, d: &Document) {
     let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
-    if sg.doc_id != d.id {
+    if sg.doc_id != d.id || sg.worlds.is_empty() {
         return;
+    }
+    if sg.synced_tree_rev != d.tree_revision {
+        sg.sync(Some(lua), d);
     }
     for wg in sg.worlds.values_mut() {
         wg.grid.settle_top();
@@ -1850,10 +2256,11 @@ pub fn take_in_all(lua: &Lua, d: &Document) {
 /// Whether `part` waits in `root`'s grid to be taken in (false when the grid
 /// is not built or does not hold it).
 pub fn is_waiting(lua: &Lua, d: &Document, root: Ref, part: Ref) -> bool {
-    let Some(sg) = lua.app_data_ref::<SpatialGrid>() else { return false };
-    if sg.doc_id != d.id {
+    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return false };
+    if sg.doc_id != d.id || sg.worlds.is_empty() {
         return false;
     }
+    sg.sync(Some(lua), d);
     let Some(wg) = sg.worlds.get(&root) else { return false };
     wg.unit_of
         .get(&part)
@@ -1863,10 +2270,11 @@ pub fn is_waiting(lua: &Lua, d: &Document, root: Ref, part: Ref) -> bool {
 
 /// The grid level `part`'s unit is filed at in `root`'s grid.
 pub fn filed_level(lua: &Lua, d: &Document, root: Ref, part: Ref) -> Option<u8> {
-    let sg = lua.app_data_ref::<SpatialGrid>()?;
-    if sg.doc_id != d.id {
+    let mut sg = lua.app_data_mut::<SpatialGrid>()?;
+    if sg.doc_id != d.id || sg.worlds.is_empty() {
         return None;
     }
+    sg.sync(Some(lua), d);
     let wg = sg.worlds.get(&root)?;
     match wg.units.get(*wg.unit_of.get(&part)? as usize)?.as_ref()?.place {
         Place::Filed(f) => Some(f.level),
@@ -1877,10 +2285,11 @@ pub fn filed_level(lua: &Lua, d: &Document, root: Ref, part: Ref) -> Option<u8> 
 /// Calls `f` with each part `root`'s grid has filed (not those waiting),
 /// taking nothing in.
 pub fn for_filed_parts(lua: &Lua, d: &Document, root: Ref, mut f: impl FnMut(Ref)) {
-    let Some(sg) = lua.app_data_ref::<SpatialGrid>() else { return };
-    if sg.doc_id != d.id {
+    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
+    if sg.doc_id != d.id || sg.worlds.is_empty() {
         return;
     }
+    sg.sync(Some(lua), d);
     let Some(wg) = sg.worlds.get(&root) else { return };
     for u in wg.units.iter().flatten() {
         if u.place != Place::Waits {
@@ -1894,7 +2303,56 @@ pub fn for_filed_parts(lua: &Lua, d: &Document, root: Ref, mut f: impl FnMut(Ref
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{RunMode, Runtime, World};
+    use crate::runtime::{world, RunMode, Runtime, World};
+    use rbx_dom_weak::types::{CFrame, Vector3};
+    use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    fn cf_at(x: f32, y: f32, z: f32) -> Variant {
+        Variant::CFrame(CFrame::new(Vector3::new(x, y, z), CFrame::identity().orientation))
+    }
+
+    fn box_contains(lua: &Lua, d: &Document, root: Ref, center: Vec3, half: Vec3, target: Ref) -> bool {
+        let mut out = Vec::new();
+        assert!(walk_box_parts(lua, d, root, center - half, center + half, true, &mut out));
+        out.contains(&target)
+    }
+
+    fn make_part(name: &str, pos: Vec3, size: Vec3) -> InstanceBuilder {
+        InstanceBuilder::new("Part")
+            .with_name(name)
+            .with_property("Anchored", Variant::Bool(true))
+            .with_property("Size", Variant::Vector3(Vector3::new(size.x, size.y, size.z)))
+            .with_property("CFrame", cf_at(pos.x, pos.y, pos.z))
+    }
+
+    #[test]
+    fn collected_worlds_release_their_parts_and_joint_history() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local world = Instance.new("WorldModel")
+            local a = Instance.new("Part", world)
+            local b = Instance.new("Part", world)
+            local weld = Instance.new("WeldConstraint", a)
+            weld.Part0, weld.Part1 = a, b
+            world:GetPartBoundsInBox(CFrame.new(), Vector3.one)
+            -- Leave the detached tree intact so the weld and both endpoints die together.
+        "#).exec().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        let freed = rt.collect(&|_| false, 1000);
+        assert_eq!(freed.len(), 4);
+        let sg = rt.lua.app_data_ref::<SpatialGrid>().unwrap();
+        for r in &freed {
+            assert!(!sg.worlds.contains_key(r));
+            assert!(!sg.part_serial.contains_key(r));
+            assert!(!sg.holder.contains_key(r));
+            assert!(!sg.active_links.contains_key(r));
+            assert!(!sg.part_links.contains_key(r));
+        }
+        assert!(sg.joint_named.keys().all(|(j, p)| !freed.contains(j) && !freed.contains(p)));
+    }
 
     #[test]
     fn bulk_move_scans_welded_bounds_once_per_assembly_per_batch() {
@@ -1934,5 +2392,256 @@ mod tests {
         "#).exec().unwrap();
         let grid = rt.lua.app_data_ref::<SpatialGrid>().unwrap();
         assert_eq!(grid.batch_bounds_parts, 2 * 2 * 65);
+    }
+
+    #[test]
+    fn direct_doc_cframe_move_updates_spatial_grid_and_raycast() {
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let solo = doc.insert(ws, make_part("Solo", Vec3::new(0.0, 20.0, 0.0), Vec3::splat(4.0)));
+        let root_p = doc.insert(ws, make_part("RigRoot", Vec3::new(100.0, 20.0, 0.0), Vec3::splat(4.0)));
+        let limb = doc.insert(ws, make_part("RigLimb", Vec3::new(104.0, 20.0, 0.0), Vec3::splat(4.0)));
+        doc.insert(
+            root_p,
+            InstanceBuilder::new("WeldConstraint")
+                .with_name("Weld")
+                .with_property("Part0", Variant::Ref(root_p))
+                .with_property("Part1", Variant::Ref(limb)),
+        );
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+
+        // Warm up SpatialGrid via initial walk + raycast.
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(0.0, 20.0, 0.0), Vec3::splat(3.0), solo));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(104.0, 20.0, 0.0), Vec3::splat(3.0), limb));
+        }
+        let hit_old: Option<String> = rt
+            .lua
+            .load("local r = workspace:Raycast(Vector3.new(0, 30, 0), Vector3.new(0, -20, 0)); return r and r.Instance.Name")
+            .eval()
+            .unwrap();
+        assert_eq!(hit_old.as_deref(), Some("Solo"));
+
+        // Move `solo` via Document::set_prop_live (bypassing Luau, simulating physics).
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.dm().set_prop_live(solo, ustr("CFrame"), cf_at(200.0, 20.0, 0.0));
+        }
+        // Move the welded rig directly in dom + mark_prop (simulating Physics::publish + ClientJoints::solve).
+        {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            d.dom.get_by_ref_mut(root_p).unwrap().properties.insert(ustr("CFrame"), cf_at(300.0, 20.0, 0.0));
+            d.mark_prop(root_p, ustr("CFrame"));
+            d.dom.get_by_ref_mut(limb).unwrap().properties.insert(ustr("CFrame"), cf_at(304.0, 20.0, 0.0));
+            d.mark_prop(limb, ustr("CFrame"));
+        }
+
+        // Old cells must no longer return the moved parts; new cells must find them immediately.
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(0.0, 20.0, 0.0), Vec3::splat(3.0), solo));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(200.0, 20.0, 0.0), Vec3::splat(3.0), solo));
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(104.0, 20.0, 0.0), Vec3::splat(3.0), limb));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(304.0, 20.0, 0.0), Vec3::splat(3.0), limb));
+        }
+        let (miss_old, hit_new, hit_limb): (bool, Option<String>, Option<String>) = rt
+            .lua
+            .load(r#"
+                local old = workspace:Raycast(Vector3.new(0, 30, 0), Vector3.new(0, -20, 0))
+                local nw = workspace:Raycast(Vector3.new(200, 30, 0), Vector3.new(0, -20, 0))
+                local lm = workspace:Raycast(Vector3.new(304, 30, 0), Vector3.new(0, -20, 0))
+                return (old == nil or old.Instance.Name ~= "Solo"), (nw and nw.Instance.Name), (lm and lm.Instance.Name)
+            "#)
+            .eval()
+            .unwrap();
+        assert!(miss_old);
+        assert_eq!(hit_new.as_deref(), Some("Solo"));
+        assert_eq!(hit_limb.as_deref(), Some("RigLimb"));
+    }
+
+    #[test]
+    fn direct_doc_insert_after_ensure_world_is_found_by_walk_box_parts() {
+        let rt = Runtime::new().unwrap();
+        let doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+
+        // Build SpatialGrid for Workspace before inserting anything new.
+        {
+            let w = world(&rt.lua).unwrap();
+            let mut out = Vec::new();
+            assert!(walk_box_parts(&rt.lua, w.d(), ws, Vec3::splat(-10.0), Vec3::splat(10.0), true, &mut out));
+        }
+
+        // Insert a leaf part and a Model containing a part directly into Document.
+        let (leaf, nested) = {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            let leaf = d.insert(ws, make_part("AddedLeaf", Vec3::new(40.0, 20.0, 0.0), Vec3::splat(4.0)));
+            let model = d.insert(
+                ws,
+                InstanceBuilder::new("Model")
+                    .with_name("AddedModel")
+                    .with_child(make_part("NestedPart", Vec3::new(-40.0, 20.0, 0.0), Vec3::splat(4.0))),
+            );
+            let nested = d.dom.get_by_ref(model).unwrap().children()[0];
+            (leaf, nested)
+        };
+
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(40.0, 20.0, 0.0), Vec3::splat(3.0), leaf));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(-40.0, 20.0, 0.0), Vec3::splat(3.0), nested));
+        }
+        let (h1, h2): (Option<String>, Option<String>) = rt
+            .lua
+            .load(r#"
+                local a = workspace:Raycast(Vector3.new(40, 30, 0), Vector3.new(0, -20, 0))
+                local b = workspace:Raycast(Vector3.new(-40, 30, 0), Vector3.new(0, -20, 0))
+                return a and a.Instance.Name, b and b.Instance.Name
+            "#)
+            .eval()
+            .unwrap();
+        assert_eq!(h1.as_deref(), Some("AddedLeaf"));
+        assert_eq!(h2.as_deref(), Some("NestedPart"));
+    }
+
+    #[test]
+    fn direct_doc_remove_and_reparent_out_of_workspace_updates_spatial_grid() {
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let rep_storage = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let p_removed = doc.insert(ws, make_part("RemovedPart", Vec3::new(20.0, 20.0, 0.0), Vec3::splat(4.0)));
+        let p_moved_out = doc.insert(ws, make_part("MovedOutPart", Vec3::new(60.0, 20.0, 0.0), Vec3::splat(4.0)));
+        let model = doc.insert(
+            ws,
+            InstanceBuilder::new("Model")
+                .with_name("RemovedModel")
+                .with_child(make_part("ModelChild", Vec3::new(100.0, 20.0, 0.0), Vec3::splat(4.0))),
+        );
+        let p_model_child = doc.dom.get_by_ref(model).unwrap().children()[0];
+        let p_destroyed = doc.insert(ws, make_part("DestroyedPart", Vec3::new(140.0, 20.0, 0.0), Vec3::splat(4.0)));
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+
+        // Warm up SpatialGrid and confirm all four are present.
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(20.0, 20.0, 0.0), Vec3::splat(3.0), p_removed));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(60.0, 20.0, 0.0), Vec3::splat(3.0), p_moved_out));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(100.0, 20.0, 0.0), Vec3::splat(3.0), p_model_child));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(140.0, 20.0, 0.0), Vec3::splat(3.0), p_destroyed));
+        }
+
+        // Remove / reparent / destroy directly via Document.
+        {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            d.remove(&[p_removed]);
+            d.reparent(&[p_moved_out], rep_storage);
+            d.remove(&[model]);
+            d.dom.destroy(p_destroyed);
+            d.mark_tree(p_destroyed);
+        }
+
+        // None of the removed/reparented/destroyed parts may be returned by walk_box_parts or Raycast.
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(20.0, 20.0, 0.0), Vec3::splat(3.0), p_removed));
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(60.0, 20.0, 0.0), Vec3::splat(3.0), p_moved_out));
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(100.0, 20.0, 0.0), Vec3::splat(3.0), p_model_child));
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(140.0, 20.0, 0.0), Vec3::splat(3.0), p_destroyed));
+        }
+        let any_hit: bool = rt
+            .lua
+            .load(r#"
+                for _, x in ipairs({20, 60, 100, 140}) do
+                    local r = workspace:Raycast(Vector3.new(x, 30, 0), Vector3.new(0, -15, 0))
+                    if r ~= nil then return true end
+                end
+                return false
+            "#)
+            .eval()
+            .unwrap();
+        assert!(!any_hit);
+    }
+
+    #[test]
+    fn direct_doc_resize_updates_spatial_grid_cell_coverage() {
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.insert(ws, make_part("GrowPart", Vec3::new(0.0, 40.0, 0.0), Vec3::splat(2.0)));
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+
+        // Initially 2x2x2 at (0, 40, 0): present at origin, absent at x = 30.
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(0.0, 40.0, 0.0), Vec3::splat(1.0), part));
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(30.0, 40.0, 0.0), Vec3::splat(1.0), part));
+        }
+
+        // Grow directly via Document::set_prop_live to span [-40, +40] on X (also changes grid level).
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.dm().set_prop_live(part, ustr("Size"), Variant::Vector3(Vector3::new(80.0, 4.0, 4.0)));
+        }
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(30.0, 40.0, 0.0), Vec3::splat(1.0), part));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(-30.0, 40.0, 0.0), Vec3::splat(1.0), part));
+        }
+        let hit_wing: Option<String> = rt
+            .lua
+            .load("local r = workspace:Raycast(Vector3.new(30, 50, 0), Vector3.new(0, -20, 0)); return r and r.Instance.Name")
+            .eval()
+            .unwrap();
+        assert_eq!(hit_wing.as_deref(), Some("GrowPart"));
+
+        // Shrink back to 2x2x2: outer cells must no longer return the part.
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.dm().set_prop_live(part, ustr("Size"), Variant::Vector3(Vector3::new(2.0, 2.0, 2.0)));
+        }
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(30.0, 40.0, 0.0), Vec3::splat(1.0), part));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(0.0, 40.0, 0.0), Vec3::splat(1.0), part));
+        }
+    }
+
+    #[test]
+    fn direct_doc_mark_all_rebuilds_spatial_grid() {
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.insert(ws, make_part("ResetPart", Vec3::new(0.0, 50.0, 0.0), Vec3::splat(4.0)));
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(0.0, 50.0, 0.0), Vec3::splat(3.0), part));
+        }
+
+        // Mutate DOM without per-prop mark, then signal full reset via `mark_all()`.
+        {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            d.dom.get_by_ref_mut(part).unwrap().properties.insert(ustr("CFrame"), cf_at(250.0, 50.0, 0.0));
+            d.mark_all();
+        }
+        {
+            let w = world(&rt.lua).unwrap();
+            assert!(!box_contains(&rt.lua, w.d(), ws, Vec3::new(0.0, 50.0, 0.0), Vec3::splat(3.0), part));
+            assert!(box_contains(&rt.lua, w.d(), ws, Vec3::new(250.0, 50.0, 0.0), Vec3::splat(3.0), part));
+        }
     }
 }

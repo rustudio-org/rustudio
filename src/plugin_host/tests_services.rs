@@ -507,6 +507,43 @@ fn http_request_waits_for_the_permission_prompt() {
     assert!(has(&out, "answered false HttpError: denied by the test true"), "{out:#?}");
 }
 
+/// A local plugin creates assets only with a Studio setting, which it can't
+/// turn on by itself. (Signed out, an allowed call gets as far as the account.)
+#[test]
+fn local_plugins_create_assets_with_the_studio_setting_only() {
+    use crate::studio_settings::{set, Val};
+    const SETTING: &str = "Allow Local Plugins To Create Assets";
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    let mut ask = |name: &str| {
+        h.load(source(
+            name,
+            r#"
+            pcall(function() settings().Studio["Allow Local Plugins To Create Assets"] = true end)
+            local AS = game:GetService("AssetService")
+            local _, err = pcall(AS.CreatePlatformContentAsync, AS, Instance.new("Model"), Enum.AssetType.Model)
+            print("got", err.Code, err.Reason)
+            "#,
+        ))
+        .unwrap();
+        let end = rustudio_core::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut out = Vec::new();
+        while !out.iter().any(|l: &String| l.starts_with("got")) && rustudio_core::time::Instant::now() < end {
+            frames(&mut h, &mut doc, 1);
+            out.extend(lines(&mut h));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        out
+    };
+    let out = ask("CreateOff");
+    assert!(has(&out, "got NotAllowed SettingOff"), "{out:#?}");
+    set("Studio", SETTING, Val::Bool(true));
+    let out = ask("CreateOn");
+    set("Studio", SETTING, Val::Bool(false));
+    assert!(has(&out, "got PermissionDenied nil"), "{out:#?}");
+}
+
 #[test]
 fn editor_removal_fires_descendant_removing_in_place() {
     temp_data();

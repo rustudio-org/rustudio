@@ -1362,8 +1362,19 @@ impl TextEdit<'_> {
                 }
 
                 // rustudio patch: publish focused TextEdit geometry & text window for native
-                // iOS UIKit `UITextInput` / `UITextInteraction` text selection.
-                if interactive && let Some(cr) = state.cursor.char_range() {
+                // iOS UIKit `UITextInput` / `UITextInteraction` text selection and non-iOS
+                // touch text callout menus (`touch_text_menu`). On non-iOS platforms, skip
+                // building the snapshot when the widget suppresses `touch_text_menu` (e.g.
+                // the Script Editor on Android/desktop, which uses its own touch toolbar),
+                // avoiding per-frame full-galley glyph/UTF-16 walks on large scripts.
+                let skip_snapshot = !cfg!(target_os = "ios")
+                    && ui.ctx().data(|d| {
+                        d.get_temp::<(Id, u64)>(Id::new("rustudio_touch_text_menu_suppress"))
+                            .is_some_and(|(sup_id, f)| {
+                                sup_id == id && cur_frame_nr.saturating_sub(f) <= 1
+                            })
+                    });
+                if !skip_snapshot && interactive && let Some(cr) = state.cursor.char_range() {
                     let to_global = ui
                         .ctx()
                         .layer_transform_to_global(ui.layer_id())

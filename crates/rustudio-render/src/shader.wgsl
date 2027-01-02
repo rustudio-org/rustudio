@@ -131,10 +131,19 @@ struct Light {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+// `lights` and `mat_params` are each the only field of a struct. WebGL on
+// Windows runs on Direct3D 11 through ANGLE, which can turn a uniform block
+// holding nothing but an array of 50 or more into a buffer that takes one of
+// the 16 texture slots ANGLE keeps per stage. The part shader samples 15
+// textures, so two bare arrays are one too many. In Chromium and Firefox that
+// crashed the GPU process on the first draw. The test
+// `webgl_shaders_fit_angle_direct3d_texture_slots` in render.rs checks this.
 //#if STORAGE_LIGHTS
-@group(0) @binding(1) var<storage, read> lights: array<Light>;
+struct Lights { items: array<Light> };
+@group(0) @binding(1) var<storage, read> lights: Lights;
 //#else
-@group(0) @binding(1) var<uniform> lights: array<Light, 64>;
+struct Lights { items: array<Light, 64> };
+@group(0) @binding(1) var<uniform> lights: Lights;
 //#endif
 
 //#if FULL_BINDINGS
@@ -914,14 +923,16 @@ fn unpack_part(in: PartOut) -> PartData {
 @group(0) @binding(19) var mat_emission: texture_2d_array<f32>;
 // Studio's PartMaterialConsts per material layer (render.rs MaterialArrays,
 // mech.rs PART_MATERIAL_FULL_*): five rows per layer; see render.rs.
-// Then the 32² detiling noise and packed 128² Wang indices.
+// Then the 32² detiling noise and packed 128² Wang indices. The array is in
+// a struct for ANGLE, like `lights`.
 //#if FULL_MAT_PARAMS
 const MAT_PARAM_LAYERS: u32 = 256u;
-@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 2560>;
+struct MatParams { rows: array<vec4<f32>, 2560> };
 //#else
 const MAT_PARAM_LAYERS: u32 = 128u;
-@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 896>;
+struct MatParams { rows: array<vec4<f32>, 896> };
 //#endif
+@group(0) @binding(18) var<uniform> mat_params: MatParams;
 
 /// The detiling noise at `uv`, bilinear and wrapping like Studio's sampler.
 fn detile_noise(uv: vec2<f32>) -> f32 {
@@ -932,7 +943,7 @@ fn detile_noise(uv: vec2<f32>) -> f32 {
     for (var k = 0; k < 4; k++) {
         let c = (i + vec2<i32>(k & 1, k >> 1)) & vec2<i32>(31);
         let n = u32(c.y * 32 + c.x);
-        v[k] = mat_params[5u * MAT_PARAM_LAYERS + n / 4u][n % 4u];
+        v[k] = mat_params.rows[5u * MAT_PARAM_LAYERS + n / 4u][n % 4u];
     }
     return mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y);
 }
@@ -943,7 +954,7 @@ fn wang_uv(uv: vec2<f32>) -> vec2<f32> {
     let cell = vec2<i32>(floor(tile)) & vec2<i32>(127);
 //#if FULL_MAT_PARAMS
     let n = u32(cell.y * 128 + cell.x);
-    let packed = u32(mat_params[5u * MAT_PARAM_LAYERS + 256u + n / 16u][(n / 4u) % 4u]);
+    let packed = u32(mat_params.rows[5u * MAT_PARAM_LAYERS + 256u + n / 16u][(n / 4u) % 4u]);
     let index = (packed >> ((n % 4u) * 4u)) & 15u;
 //#else
     let h = u32(cell.x) * 374761393u + u32(cell.y) * 668265263u;
@@ -1021,15 +1032,20 @@ fn part_out(v: PartIn) -> PartOut {
     // Texture's negative V offset is an ordinary signed translation.
     let projected_mesh = (u32(v.extra.x + 0.5) & 8u) != 0u && v.extra.w == 0.0 && v.uvt.w < 0.0;
     if (projected_mesh && v.uvt.w > -2.5) {
+        // One plane per triangle. If its corners took different planes, the
+        // material would smear across it.
         // CSGMDL plane IDs: Studio. Tag zero preserves UVs.
-        // MeshParts without TextureID share the normal-selected stud projection below.
         // Loaded positions are centered and divided by decoded extent.
         // local restores studs (normalized position * current Size).
         // This branch is for resized unions and MeshParts. Unchanged
         // unions use the -3 sentinel above to preserve authored UVs.
-        let p = local;
-        let modern = v.projection.w >= 9.0;
-        let tag = u32(v.projection.w) - select(0u, 8u, modern);
+        // The plane's owner (vertex.rs): 0 CSGMDL, 1 SolidMesh, 2 mesh file,
+        // projected from the file's own positions (Studio 0.751).
+        let mesh_part = v.uvt.w < -1.5;
+        let code = u32(v.projection.w + 0.5);
+        let owner = code >> 3u;
+        let tag = select(code & 7u, 0u, (owner == 2u) != mesh_part);
+        let p = select(local, v.projection.xyz * v.size.xyz, owner == 2u);
         var uv = v.uv;
         if (tag == 1u) { uv = vec2<f32>(-p.z, -p.y); }
         else if (tag == 2u) { uv = vec2<f32>(-p.x, -p.z); }
@@ -1037,9 +1053,10 @@ fn part_out(v: PartIn) -> PartOut {
         else if (tag == 4u) { uv = vec2<f32>(p.z, -p.y); }
         else if (tag == 5u) { uv = vec2<f32>(p.x, -p.z); }
         else if (tag == 6u) { uv = vec2<f32>(-p.x, -p.y); }
-        if (v.uvt.w < -1.5 || all(v.projection.xyz == vec3<f32>(0.0))) {
+        // (a mesh file's corner can sit at zero too, and it comes with a plane)
+        if (tag == 0u && (mesh_part || all(v.projection == vec4<f32>(0.0)))) {
             // Uploaded mesh normals include the normalization extent.
-            let source_normal = select(v.normal, v.normal / max(v.projection.xyz, vec3<f32>(1e-4)), v.uvt.w < -1.5);
+            let source_normal = select(v.normal, v.normal / max(v.projection.xyz, vec3<f32>(1e-4)), mesh_part);
             let a = abs(source_normal);
             uv = vec2<f32>(p.x, -p.y);
             if (a.x >= a.y && a.x >= a.z) {
@@ -1048,7 +1065,7 @@ fn part_out(v: PartIn) -> PartOut {
                 uv = vec2<f32>(select(p.x, -p.x, v.normal.y > 0.0), -p.z);
             } else if (v.normal.z < 0.0) { uv = vec2<f32>(-p.x, -p.y); }
         }
-        uv_out = uv * v.uvt.x + select(v.uvt.yz, vec2<f32>(0.0), v.uvt.w == -2.0);
+        uv_out = uv * v.uvt.x + v.uvt.yz;
     } else if (projected_mesh) {
         // Authored CSG coordinates use the same scale and phase as resized CSG.
         uv_out = v.uv * v.uvt.x + v.uvt.yz;
@@ -1061,7 +1078,8 @@ fn part_out(v: PartIn) -> PartOut {
     let packed = extra_y & 0x7FFFFu;
     let pixelated = (extra_y >> 20u) & 1u;
     let mode = u32(v.extra.w + 0.5) & 0xFu;
-    let oblique = select(0u, 1u, v.projection.x == -99.0);
+    // (a mesh's own position can be -99 too, and it comes with a plane)
+    let oblique = select(0u, 1u, v.projection.x == -99.0 && v.projection.w == 0.0);
     let tint_on = select(0u, 1u, v.tint.w > 0.5);
     let decal_clamp = select(0u, 1u, mode == 2u && all(abs(v.uvt - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4)));
     let flags_u7 = mode | (has_vtint << 4u) | (tint_on << 5u) | (oblique << 6u);
@@ -1438,7 +1456,7 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
             continue;
         }
         let i = light_index(span, j);
-        let l = lights[i];
+        let l = lights.items[i];
         var c = local_light(l, world, n);
         if (all(c == vec3<f32>(0.0))) {
             continue;
@@ -1489,7 +1507,7 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
     for (var j = span.start; j < span.end; j++) {
         if (light_culled(span, j, world, n)) { continue; }
         let li = light_index(span, j);
-        let light = lights[li];
+        let light = lights.items[li];
         let range = light.pos_range.w;
         if (range <= 0.0) { continue; }
         let lp = light_point(light, world);
@@ -1811,6 +1829,9 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
         if (a < 0.5) {
             discard;
         }
+        if (ENC_OUT) {
+            return vec4<f32>(scene_enc(c), 1.0);
+        }
         return vec4<f32>(c, 1.0);
     }
     if (ENC_OUT) {
@@ -1828,6 +1849,18 @@ fn fs_part(in: PartOut) -> @location(0) vec4<f32> {
 fn fs_part_enc(in: PartOut) -> @location(0) vec4<f32> {
     ENC_OUT = true;
     DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
+    return part_shade(in);
+}
+
+// Opaque foliage in the main view: solid where `fs_decal_depth` wrote depth
+// (alpha >= 0.5), nothing elsewhere. Blending the texel alpha showed trunks
+// through needle canopies.
+@fragment
+fn fs_part_enc_cutout(in: PartOut) -> @location(0) vec4<f32> {
+    ENC_OUT = true;
+    DITHER_OUT = true;
+    CUTOUT_OUT = 2u;
     FRAG_XY = in.clip.xy;
     return part_shade(in);
 }
@@ -1891,7 +1924,7 @@ fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32, udx: vec2
         let emask = textureSampleGrad(emissive_tex, tex_sampler, euv, udx, udy).r;
         c += base * emask * pd.emissive;
     }
-    let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
+    let see_through_neon = CUTOUT_OUT == 0u && kind > 0.5 && kind < 1.5 && alpha < 0.999;
     var visibility = 1.0;
     if (g.fog.z > 0.5) {
         let f = fog_amount(length(in_world - g.cam_pos.xyz));
@@ -2000,12 +2033,12 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
             base = squared * in_emissive_albedo * vertex_tint;
         }
     } else if (layer >= 0 && u32(layer) < MAT_PARAM_LAYERS) {
-        let kind_params = mat_params[5u * u32(layer) + 1u];
+        let kind_params = mat_params.rows[5u * u32(layer) + 1u];
         let shader_type = u32(kind_params.z + 0.5);
         if (shader_type == 0u) {
             is_plastic = kind == 0.0;
         } else {
-            let tiling = mat_params[5u * u32(layer)].w;
+            let tiling = mat_params.rows[5u * u32(layer)].w;
             let a = textureSampleGrad(mat_albedo, low_material_sampler,
                 mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
             let tint = select(1.0, a.a, kind_params.w > 0.5 && shader_type != 10u && shader_type != 11u);
@@ -2356,11 +2389,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         var mc = vec4<f32>(0.0);
         var ms = vec4<f32>(1.0, 1.0, 1.0, 0.0);
         if (u32(layer) < MAT_PARAM_LAYERS) {
-            mp0 = mat_params[5u * u32(layer)];
-            mp1 = mat_params[5u * u32(layer) + 1u];
-            mf = mat_params[5u * u32(layer) + 2u];
-            mc = mat_params[5u * u32(layer) + 3u];
-            ms = mat_params[5u * u32(layer) + 4u];
+            mp0 = mat_params.rows[5u * u32(layer)];
+            mp1 = mat_params.rows[5u * u32(layer) + 1u];
+            mf = mat_params.rows[5u * u32(layer) + 2u];
+            mc = mat_params.rows[5u * u32(layer) + 3u];
+            ms = mat_params.rows[5u * u32(layer) + 4u];
             if (kind == 0.0 && u32(mp1.z + 0.5) == 0u) {
                 is_plastic = true;
             }
@@ -2828,7 +2861,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         c = vec3<f32>(light_grid(in_world, n));
     }
     // Premultiplied (see-through parts blend One, OneMinusSrcAlpha).
-    let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
+    let see_through_neon = CUTOUT_OUT == 0u && kind > 0.5 && kind < 1.5 && alpha < 0.999;
     // Fog (FogStart..FogEnd, FogColor); neon shader mixes Neon
     // toward the fog colour by the same visibility.
     var visibility = 1.0;
@@ -3499,7 +3532,7 @@ fn local_grass_lights(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, tip_ao: f32)
     for (var j = span.start; j < span.end; j++) {
         if (light_culled_twosided(span, j, world)) { continue; }
         let li = light_index(span, j);
-        let light = lights[li];
+        let light = lights.items[li];
         let lp = light_point(light, world);
         let to = lp - world;
         let range = light.pos_range.w;

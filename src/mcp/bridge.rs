@@ -11,19 +11,28 @@
 //! bridge each) stays on its window. With several windows open and none
 //! picked, a call is refused rather than sent to the one updated last, as
 //! two clients working at once then edited each other's places.
+//!
+//! `rustudio_start_playtest` needs no window: it plays a place file in a run
+//! of this bridge's own (child.rs), which its calls then go to.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 use serde_json::{json, Value as J};
 
 use super::server::PROTOCOL_VERSIONS;
+use super::child::{self, Run};
 use super::{sessions, settings};
 
 pub(super) struct Bridge {
     pid: Option<u64>,
     token: String,
+    /// The playtest this bridge started. Calls go to it while its pid is the
+    /// one picked.
+    run: Option<Run>,
+    /// Its pid, also once it has ended.
+    run_pid: Option<u64>,
 }
 
 fn result(id: &J, r: J) -> J {
@@ -63,10 +72,13 @@ impl Bridge {
     /// For the window `pid`, else the only one open, with the settings' token.
     pub(super) fn new(pid: Option<u64>) -> Self {
         let token = std::env::var("RUSTUDIO_MCP_TOKEN").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| settings::McpSettings::load(settings::path().as_deref()).token);
-        Bridge { pid, token }
+        Bridge { pid, token, run: None, run_pid: None }
     }
 
     fn window(&self) -> Result<J, String> {
+        if self.pid.is_some() && self.pid == self.run_pid {
+            return Err("The playtest has ended. Start another with rustudio_start_playtest, or pick a window with rustudio_use_window (without a pid: the only one open).".into());
+        }
         Self::choose(self.pid, sessions::list())
     }
 
@@ -79,7 +91,7 @@ impl Bridge {
                 .ok_or_else(|| format!("rustudio pid {pid} has no MCP on (closed, or MCP turned off); rustudio_windows lists the others"));
         }
         match list.len() {
-            0 => Err("No rustudio window has MCP on. Open rustudio and turn MCP on (the MCP button in the top bar, beside Collaborate).".into()),
+            0 => Err("No rustudio window has MCP on. Open rustudio and turn MCP on (the MCP button in the top bar, beside Collaborate), or play a place file without a window with rustudio_start_playtest.".into()),
             1 => Ok(list.into_iter().next().unwrap_or_default()),
             n => {
                 let open: Vec<String> = list.iter().map(|v| format!("{} ({})", v["pid"], v["title"].as_str().unwrap_or("?"))).collect();
@@ -91,10 +103,11 @@ impl Bridge {
     pub(super) fn call(&mut self, name: &str, args: &J) -> J {
         match name {
             "rustudio_windows" => {
-                let list = sessions::list();
-                let chosen = self.window().ok().and_then(|w| w["pid"].as_u64());
+                let run = self.run.as_ref().map(|r| json!({ "pid": r.pid(), "file": r.file }));
+                let chosen = self.run.as_ref().map(Run::pid).filter(|p| self.pid == Some(*p));
+                let chosen = chosen.or_else(|| self.window().ok()?["pid"].as_u64());
                 text(
-                    serde_json::to_string_pretty(&json!({ "windows": list, "using_pid": chosen, "how": "rustudio_use_window picks one by pid (rustudio ctl: --pid PID)" })).unwrap_or_default(),
+                    serde_json::to_string_pretty(&json!({ "windows": sessions::list(), "playtest": run, "using_pid": chosen, "how": "rustudio_use_window picks one by pid (rustudio ctl: --pid PID)" })).unwrap_or_default(),
                     false,
                 )
             }
@@ -105,14 +118,24 @@ impl Bridge {
                         self.pid = None;
                         text("No window picked: calls go to the only window open, and are refused while several are", false)
                     }
-                    Some(p) if sessions::list().iter().any(|v| v["pid"].as_u64() == Some(p)) => {
+                    Some(p) if self.run.as_ref().is_some_and(|r| r.pid() == p) || sessions::list().iter().any(|v| v["pid"].as_u64() == Some(p)) => {
                         self.pid = Some(p);
                         text(format!("Using rustudio pid {p}"), false)
                     }
                     Some(p) => text(format!("No rustudio window with pid {p} has MCP on"), true),
                 }
             }
+            "rustudio_start_playtest" => self.start_playtest(args),
             _ => {
+                if let Some(run) = self.run.as_mut().filter(|r| self.pid == Some(r.pid())) {
+                    let r = run.call(name, args);
+                    // Its pid stays picked: what the client calls next was meant
+                    // for the playtest, not for a window that happens to be open.
+                    if r.as_ref().map_or(true, |r| name == "stop" && r["isError"] != true) {
+                        self.run = None;
+                    }
+                    return r.unwrap_or_else(|e| text(e, true));
+                }
                 let w = match self.window() {
                     Ok(w) => w,
                     Err(e) => return text(e, true),
@@ -133,6 +156,26 @@ impl Bridge {
         }
     }
 
+    fn start_playtest(&mut self, args: &J) -> J {
+        let on = std::env::var("RUSTUDIO_MCP").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        if let Some(why) = child::refusal(&settings::McpSettings::load(settings::path().as_deref()), on) {
+            return text(why, true);
+        }
+        let started = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| Run::start(&exe, args));
+        match started {
+            Ok((_, r)) if r["isError"] == true => r,
+            Ok((run, mut r)) => {
+                self.pid = Some(run.pid());
+                self.run_pid = self.pid;
+                let note = format!("Playtest pid {} runs {}; calls go to it now. Its time stands still between calls: advance lets it go on, stop ends it.", run.pid(), run.file);
+                r["content"].as_array_mut().into_iter().for_each(|c| c.push(json!({ "type": "text", "text": note })));
+                self.run = Some(run);
+                r
+            }
+            Err(e) => text(e, true),
+        }
+    }
+
     fn handle(&mut self, msg: &J) -> Option<J> {
         let id = msg.get("id")?.clone();
         let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -145,13 +188,26 @@ impl Bridge {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "rustudio", "title": "Rustudio", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Drives open Rustudio windows (a native Roblox Studio) live: the place tree, properties, scripts, Luau in edit / Play, Output, screenshots, MicroProfiler & Luau script profiling, Play / Stop, place files, asset uploading and Team Create. Calls go to one window: rustudio_windows lists them, rustudio_use_window picks one (else the only one, which the client then stays on). Paths are GetFullName paths. On a live Team Create place writes reach every collaborator; script edits sync automatically in Live Scripting mode or become drafts when Collaborative Editing is enabled (team_create_commit_drafts, then team_create_wait).",
+                    "instructions": "Drives open Rustudio windows (a native Roblox Studio) live: the place tree, properties, scripts, Luau in edit / Play, Output, screenshots, MicroProfiler & Luau script profiling, Play / Stop, place files, asset uploading and Team Create. Calls go to one window: rustudio_windows lists them, rustudio_use_window picks one (else the only one, which the client then stays on). To test a place without a window, faster than real time: rustudio_start_playtest, then advance. Paths are GetFullName paths. On a live Team Create place writes reach every collaborator; script edits sync automatically in Live Scripting mode or become drafts when Collaborative Editing is enabled (team_create_commit_drafts, then team_create_wait).",
                 }))
             }
             "ping" => result(&id, json!({})),
             "tools/list" => {
                 let mut tools = super::tools::list();
                 tools.push(json!({ "name": "rustudio_windows", "description": "Lists the open rustudio windows with MCP on (pid, title, place, mode, url) and which one calls go to.", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true } }));
+                tools.push(json!({
+                    "name": "rustudio_start_playtest",
+                    "description": "Plays a place file without a window and in simulated time, as fast as the machine allows: server and client scripts, physics, GUI, input and replication all run. Needs no rustudio window. The following calls of this client go to it (run_luau, get_tree, read_output, screenshot, record_view, ...). Its time stands still between calls: `advance` lets it go on, with input, pictures and a video, and send_input or a run_luau that waits do for as long as they take. `stop` ends it, and so does the client disconnecting; starting another replaces it. The file is only read. Silent.",
+                    "inputSchema": { "type": "object", "required": ["file"], "properties": {
+                        "file": { "type": "string", "description": "The place (.rbxl / .rbxlx, absolute path)" },
+                        "mode": { "enum": ["play", "run"], "description": "play: server and client (default); run: the server alone" },
+                        "clients": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Players (default 1)" },
+                        "dt": { "type": ["string", "number"], "description": "Game seconds a step (default \"1/60\")" },
+                        "window": { "type": "string", "description": "Size of the view and its pictures (default \"1280x720\")" },
+                        "render": { "type": "boolean", "description": "false: draw nothing, with no GPU and no pictures (default true)" },
+                    } },
+                    "annotations": { "readOnlyHint": false },
+                }));
                 tools.push(json!({ "name": "rustudio_use_window", "description": "Sends the following calls to the rustudio window with this pid  Without a pick, calls go to the only window open and stay on it; with several open, pick one first.", "inputSchema": { "type": "object", "properties": { "pid": { "type": "integer" } } }, "annotations": { "readOnlyHint": true } }));
                 result(&id, json!({ "tools": tools }))
             }
@@ -168,14 +224,45 @@ impl Bridge {
     }
 }
 
+/// Ends the process when nobody reads its stdout any more: a client that was
+/// killed during a long call. Only applies when stdout is a pipe or socket so
+/// redirecting stdout to a regular file still drains queued calls cleanly.
+#[cfg(unix)]
+fn exit_with_reader() {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(libc::STDOUT_FILENO, &mut st) } != 0 {
+        return;
+    }
+    let mode = st.st_mode & libc::S_IFMT;
+    if mode != libc::S_IFIFO && mode != libc::S_IFSOCK {
+        return;
+    }
+    let mut out = libc::pollfd { fd: libc::STDOUT_FILENO, events: 0, revents: 0 };
+    // SAFETY: one pollfd, for the call alone.
+    while unsafe { libc::poll(&mut out, 1, -1) } < 0 {}
+    if out.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        std::process::exit(0);
+    }
+}
+
 /// Runs the bridge until stdin closes. `argv`: the arguments after `mcp`.
 pub fn run(argv: &[String]) -> i32 {
     let pid = argv.iter().position(|a| a == "--pid").and_then(|i| argv.get(i + 1)).and_then(|p| p.parse().ok());
     let mut b = Bridge::new(pid);
-    let stdin = std::io::stdin();
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+        // (the calls already sent are still answered)
+        drop(tx);
+        #[cfg(unix)]
+        exit_with_reader();
+    });
     let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    for line in lines {
         if line.trim().is_empty() {
             continue;
         }
@@ -211,12 +298,12 @@ mod tests {
     fn the_bridge_lists_tools_without_a_window() {
         let dir = std::env::temp_dir().join(format!("rustudio-mcp-bridge-{}", std::process::id()));
         std::env::set_var("RUSTUDIO_MCP_SESSIONS", &dir);
-        let mut b = Bridge { pid: None, token: "x".into() };
+        let mut b = Bridge { pid: None, token: "x".into(), run: None, run_pid: None };
         let init = b.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         let list = b.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(names.contains(&"run_luau") && names.contains(&"rustudio_windows"));
+        assert!(names.contains(&"run_luau") && names.contains(&"rustudio_windows") && names.contains(&"rustudio_start_playtest"));
         let call = b.handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "get_tree" } })).unwrap();
         assert_eq!(call["result"]["isError"], true);
         assert!(call["result"]["content"][0]["text"].as_str().unwrap().contains("No rustudio window has MCP on"));

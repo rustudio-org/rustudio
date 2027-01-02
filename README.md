@@ -78,7 +78,8 @@ and GUIs, without Wine.
   `rustudio/skills/<name>/SKILL.md` in your local data folder (on Linux
   `~/.local/share`) the way Studio's Assistant does (turn each on or off, or
   open the folder, from the Assistant's ⋯ menu), plus an MCP server so
-  external AI agents can read and edit an open place, run Luau, inspect
+  external AI agents can read and edit an open place (also while Play runs,
+  without touching the running game), run Luau, inspect
   bytecode, capture profiles, upload assets, press Play and send input
   (`rustudio mcp`), or `rustudio ctl` for one call from a shell.
 - **Profiler:** MicroProfiler window (`Ctrl+F6`), Pixel Path Inspector (GPU
@@ -132,6 +133,10 @@ cargo build --release
 
 - **Linux:** `./install.sh` builds and installs for your user (`--no-build`
   installs an existing `target/release/rustudio`; `--help` for more).
+- **Nix (Linux):** `nix run "github:rustudio-org/rustudio?dir=nix"` builds and
+  runs it (`nix profile add` with the same address installs it), and
+  `nix develop ./nix` in a checkout opens a shell with everything the build
+  needs.
 - **macOS:** `tools/macos/bundle.sh` builds `rustudio.app` (`--universal` for
   Apple Silicon + Intel).
 - **Android:** `tools/android/build-apk.sh` builds a signed APK using Android

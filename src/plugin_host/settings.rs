@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn nested_table_keys_preserve_dots() {
-        let lua = Lua::new();
+        let lua = rustudio_engine::runtime::new_lua();
         let v: Value = lua.load(r#"return { ["user_Plugin.rbxm"] = { ["1.2.3"] = true } }"#).eval().unwrap();
         let j = to_json(&lua, &v, 0).unwrap();
         assert_eq!(j["user_Plugin.rbxm"]["1.2.3"], Json::Bool(true));

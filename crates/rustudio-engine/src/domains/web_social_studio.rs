@@ -514,7 +514,7 @@ mod tests {
     }
     #[test]
     fn reviewable_processors_disconnect_without_losing_other_priorities() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let f = lua.load("return function()end").eval::<mlua::Function>()?;
         let first = bind_reviewable(&lua, 1, f.clone())?;
         let second = bind_reviewable(&lua, 1, f)?;
@@ -566,7 +566,7 @@ end)
     }
     #[test]
     fn native_self_view_casts() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         assert_eq!(self_view_position(&Value::Nil)?.name, "LastPosition");
         for n in 0..5 { assert_eq!(self_view_position(&Value::Integer(n))?.value, n as u32); }
         assert_eq!(self_view_position(&Value::String(lua.create_string("TopLeft")?))?.name, "TopLeft");

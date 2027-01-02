@@ -196,7 +196,15 @@ fn adornee(d: &Document, a: Ref) -> Option<(Xform, Vec3)> {
         return Some((xf, Vec3::ZERO));
     }
     if doc::is_a(&class, "BasePart") {
-        return Some((xform_of(d, ad)?, vec3_of(d.prop(ad, "Size")).unwrap_or(Vec3::ONE)));
+        let xf = xform_of(d, ad)?;
+        let size = vec3_of(d.prop(ad, "Size")).unwrap_or(Vec3::ONE);
+        // A SelectionBox goes around the part's extents, which follow a mesh
+        // that isn't centred on the part (Studio 0.751).
+        if d.class_of(a).is_some_and(|c| c == "SelectionBox") {
+            let (center, size) = crate::runtime::ext::part_extents_local(d, ad, &class, size);
+            return Some((Xform { pos: xf.apply(center), rot: xf.rot }, size));
+        }
+        return Some((xf, size));
     }
     if doc::is_a(&class, "Attachment") {
         let xf = rustudio_core::attachment::world(d, ad, true).unwrap_or(Xform {
@@ -1642,6 +1650,29 @@ mod tests {
         let mut gui = Gui::default();
         gui.adorn_roots.insert(a);
         assert!(gui.collect_depth_tested_adornments(&d, Vec3::ZERO).is_empty());
+    }
+
+    /// As observed in Studio 0.751: around the mesh, not the CFrame.
+    #[test]
+    fn selection_box_goes_around_an_off_centre_mesh() {
+        use rustudio_physics::physics_mesh::box_config;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.insert(ws, InstanceBuilder::new("MeshPart")
+            .with_property("InitialSize", RVec3::new(2.0, 1.0, 1.0))
+            .with_property("Size", RVec3::new(4.0, 1.0, 1.0)));
+        for (k, v) in box_config(Vec3::new(1.0, 0.0, -0.5), Vec3::new(3.0, 1.0, 0.5), Vec3::new(2.0, 1.0, 1.0)).dom_properties() {
+            d.set_prop_live(part, k, v);
+        }
+        let on = |d: &mut Document, class: &str| {
+            let a = d.insert(ws, InstanceBuilder::new(class).with_property("Adornee", Variant::Ref(part)));
+            adornee(d, a).unwrap()
+        };
+        let (cf, size) = on(&mut d, "SelectionBox");
+        assert!(cf.pos.abs_diff_eq(Vec3::new(4.0, 0.5, 0.0), 1e-4), "{}", cf.pos);
+        assert!(size.abs_diff_eq(Vec3::new(4.0, 1.0, 1.0), 1e-4), "{size}");
+        // An adornment with a CFrame of its own stays on the part's.
+        assert_eq!(on(&mut d, "BoxHandleAdornment").0.pos, Vec3::ZERO);
     }
 
     #[test]

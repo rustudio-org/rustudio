@@ -55,6 +55,10 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                             | ("speech.rs" | "speech_prompt.rs", '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
                         // DateTime ja-jp locale data (runtime script output, not editor UI text).
                             | ("ltypes.rs", '\u{4E00}'..='\u{9FFF}')
+                        // Web addresses that a test expects to be refused.
+                            | ("platform.rs", '\u{85}' | '\u{2028}')
+                        // What a script's key that isn't UTF-8 reads as, to match no member (never drawn).
+                            | ("dtmeta.rs", '\u{fffd}')
                         // Roblox's breakable-space class in GUI text truncation (a character test, never drawn).
                             | ("gui_walk.rs", '\u{3000}')
                     ) || (path.ends_with(Path::new("mcp").join("mod.rs"))

@@ -2913,16 +2913,11 @@ end
 
     #[test]
     fn export_values_do_not_warn_unused_and_have_hovers() {
-        struct FlagGuard(bool);
-        impl Drop for FlagGuard {
-            fn drop(&mut self) {
-                let _ = mlua::Lua::set_fflag("LuauExportValueSyntax", self.0);
-            }
+        // (the beta's Luau flags hold for the whole process)
+        if !rustudio_core::test_files::own_process("script_editor::analysis::tests::export_values_do_not_warn_unused_and_have_hovers") {
+            return;
         }
-        rustudio_engine::runtime::luau_flags();
-        let prev = rustudio_core::beta::enabled(&rustudio_core::beta::LUAU_EXPORT_CYCLIC);
-        let _ = mlua::Lua::set_fflag("LuauExportValueSyntax", true);
-        let _guard = FlagGuard(prev);
+        rustudio_core::test_files::turn_on_beta(&rustudio_core::beta::LUAU_EXPORT_CYCLIC);
 
         let src = r#"
 export const VERSION = 1

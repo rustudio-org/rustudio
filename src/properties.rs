@@ -1564,7 +1564,7 @@ impl PropertiesState {
                     for (r, collision) in item.targets {
                         if mesh_uri(doc, r).as_deref() == Some(item.uri.as_str()) {
                             let changes = mesh.part_changes(doc, r, collision);
-                            doc.amend_props("Set MeshId", r, ustr("MeshId"), changes);
+                            doc.amend_props(Some("Set MeshId"), r, ustr("MeshId"), changes);
                         } else if doc.redo_sets_mesh_uri(r, &item.uri) {
                             deferred.push((r, collision));
                         }
@@ -2084,6 +2084,7 @@ impl Editor {
                     | "AssemblyMass"
                     | "AssemblyRootPart"
                     | "AssemblyCenterOfMass"
+                    | "CenterOfMass"
                     | "Active"
                     | "CurrentAngle"
                     | "CurrentPosition"
@@ -2322,6 +2323,11 @@ impl Editor {
                 Some(Variant::Color3uint8(c)) => Some(Variant::BrickColor(nearest_brick([c.r, c.g, c.b]))),
                 _ => None,
             }),
+            // Relative to the part (AssemblyCenterOfMass is in the world).
+            "CenterOfMass" if doc::is_a(class, "BasePart") => {
+                let com = rustudio_physics::physics::part_mass(&self.game.doc, r).com;
+                Some(Variant::Vector3(rustudio_core::math::rv3(com)))
+            }
             // A part's assembly mass facts, computed across its rigidly joined
             // assembly (`Weld`, `Snap`, `Glue`, `Motor*`, `WeldConstraint`,
             // `RigidConstraint`, kinematic `AnimationConstraint`).
@@ -4852,7 +4858,7 @@ impl Editor {
                 let mut v: Vec<(String, Variant)> = a
                     .iter()
                     .filter(|(k, _)| !k.starts_with("RBX_"))
-                    .map(|(k, val)| (k.clone(), val.clone()))
+                    .map(|(k, val)| (k.clone(), as_attribute_text(val.clone())))
                     .collect();
                 v.sort_by(|a, b| a.0.cmp(&b.0));
                 v
@@ -4877,7 +4883,8 @@ impl Editor {
                         other != first
                             && match self.game.doc.prop(other, "Attributes") {
                                 Some(Variant::Attributes(oa)) => {
-                                    oa.get(k.as_str()).is_none_or(|ov| !variant_eq(&val, ov))
+                                    oa.get(k.as_str())
+                                        .is_none_or(|ov| !variant_eq(&val, &as_attribute_text(ov.clone())))
                                 }
                                 _ => true,
                             }
@@ -5403,6 +5410,11 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_in_properties(&mut self, r: Ref, name: &str, value: Variant) {
+        self.apply_prop_edits(&[r], r, vec![Edit::Prop(name.into(), value)]);
+    }
+
     fn apply_prop_edits(&mut self, sel: &[Ref], first: Ref, edits: Vec<Edit>) {
         if edits.is_empty() { return }
         // Record the actual pre-edit view for undo, including an unsaved camera.
@@ -5528,13 +5540,6 @@ impl Editor {
                     if !changes.is_empty() {
                         self.game.doc.set_props(&format!("Set {name}"), changes, None);
                     }
-                }
-                // Changing CollisionFidelity on a MeshPart also recomputes its
-                // stored CSGPHS v8 PhysicalConfigData + Unscaled* mass/inertia
-                // properties when mesh bytes are locally available (or Box).
-                Edit::Prop(name, Variant::Enum(e)) if name == "CollisionFidelity" => {
-                    let changes = collision_fidelity_prop_changes(&self.game.doc, sel, e);
-                    self.game.doc.set_props("Set CollisionFidelity", changes, None);
                 }
                 // Ticking CustomPhysicalProperties seeds each part from its
                 // material's physical properties (or resets to Default).
@@ -5773,10 +5778,11 @@ impl Editor {
         }
     }
 
-    /// Polls the Decal-to-Image lookups and the meshes that Properties edits
-    /// wait for, using the editor's background `AssetStore` without blocking
-    /// the UI thread.
+    /// Finishes edits that need more than their value: collision data, and the
+    /// Decal-to-Image lookups and meshes Properties edits wait for, using the
+    /// editor's background `AssetStore` without blocking the UI thread.
     pub(crate) fn poll_pending_decal_replaces(&mut self) {
+        self.settle_collision_data(false);
         if !self.props.pending_meshes.is_empty() {
             let keep_other_docs = self.game.play.is_some();
             let assets = &mut self.game.assets;
@@ -6511,6 +6517,18 @@ fn enum_items_for(ty: &str) -> Vec<(String, u32)> {
     Vec::new()
 }
 
+/// A string attribute read from a place or model file is a `BinaryString`
+/// (both are attribute type 0x02): shown and edited as text when it is UTF-8.
+fn as_attribute_text(v: Variant) -> Variant {
+    match v {
+        Variant::BinaryString(b) => match std::str::from_utf8(b.as_ref()) {
+            Ok(t) => Variant::String(t.to_string()),
+            Err(_) => Variant::BinaryString(b),
+        },
+        other => other,
+    }
+}
+
 /// Parses an attribute text edit back into the same `Variant` type.
 fn parse_attribute_value(old: &Variant, raw: &str) -> Option<Variant> {
     let t = raw.trim();
@@ -6805,55 +6823,7 @@ fn ref_value_accepts_in_doc(
     true
 }
 
-fn collision_fidelity_prop_changes(
-    doc: &doc::Document,
-    sel: &[Ref],
-    e: Enum,
-) -> Vec<(Ref, rbx_dom_weak::Ustr, Variant)> {
-    let doc_dir = doc.path.as_deref().and_then(|p| p.parent());
-    let fid = e.to_u32();
-    let mut changes = Vec::new();
-    for &r in sel {
-        let Some(c) = doc.class_of(r) else {
-            continue;
-        };
-        if !has_prop(&c, "CollisionFidelity") {
-            continue;
-        }
-        changes.push((r, ustr("CollisionFidelity"), Variant::Enum(e)));
-        if !doc::is_a(&c, "MeshPart") {
-            continue;
-        }
-        // (A part without a mesh has InitialSize 0, 0, 0, the class default.)
-        let size = ["InitialSize", "Size"]
-            .iter()
-            .find_map(|name| match doc.prop(r, name) {
-                Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)).filter(|v| *v != Vec3::ZERO),
-                _ => None,
-            })
-            .unwrap_or(Vec3::ONE);
-        let cfg = if fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
-            Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
-        } else {
-            let mesh_id = doc::content_string(doc.prop(r, "MeshId"))
-                .filter(|s| !s.is_empty())
-                .or_else(|| doc::content_string(doc.prop(r, "MeshContent")).filter(|s| !s.is_empty()));
-            mesh_id
-                .as_deref()
-                .and_then(|id| rustudio_core::assets::cached_bytes(id, doc_dir))
-                .and_then(|bytes| rustudio_core::mesh::parse(&bytes).ok())
-                .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, fid))
-        };
-        if let Some(cfg) = cfg {
-            for (k, v) in cfg.dom_properties() {
-                changes.push((r, k, v));
-            }
-        }
-    }
-    changes
-}
-
-fn mesh_uri(doc: &doc::Document, r: Ref) -> Option<String> {
+pub(crate) fn mesh_uri(doc: &doc::Document, r: Ref) -> Option<String> {
     ["MeshId", "MeshContent"].iter().find_map(|name| doc::content_string(doc.prop(r, name)).filter(|uri| !uri.is_empty()))
 }
 
@@ -6872,7 +6842,7 @@ impl SizedMesh {
 
     /// What MeshPart `r` stores about its mesh, for this one. `collision`: it
     /// had stored collision data, made again here at the same fidelity. A part
-    /// without any stays so, as an imported one.
+    /// without any stays so.
     fn part_changes(&self, doc: &doc::Document, r: Ref, collision: bool) -> Vec<(rbx_dom_weak::Ustr, Variant)> {
         let size = Variant::Vector3(rustudio_core::math::rv3(self.size));
         let mut changes = vec![(ustr("InitialSize"), size.clone())];
@@ -6885,9 +6855,14 @@ impl SizedMesh {
             changes.push((ustr("HasSkinnedMesh"), Variant::Bool(skinned)));
         }
         if collision {
-            use rustudio_physics::{collision::FIDELITY_DEFAULT, physics_mesh};
-            let fidelity = physics_mesh::fidelity(doc, r).unwrap_or(FIDELITY_DEFAULT);
-            changes.extend(physics_mesh::build_physical_config(&self.mesh.positions, self.size, fidelity).dom_properties());
+            let (fidelity, precision) = crate::collision_data::wanted(doc, inst);
+            if fidelity == rustudio_physics::physics_mesh::FIDELITY_TUNABLE {
+                // (Takes seconds for a big mesh: made as if set just now.)
+                changes.extend(crate::collision_data::values(fidelity, precision));
+                changes.push((ustr("PhysicalConfigData"), Variant::SharedString(rbx_dom_weak::types::SharedString::new(Vec::new()))));
+            } else {
+                changes.extend(rustudio_physics::physics_mesh::stored_config(&self.mesh, self.size, fidelity, Default::default()).dom_properties());
+            }
         }
         changes
     }
@@ -6940,10 +6915,18 @@ fn mesh_id_prop_changes(
                 changes.push((r, ustr("MeshSize"), zero));
             }
             // The old data also said the part's fidelity: keep it for the new.
-            if let Some(fidelity) = rustudio_physics::physics_mesh::fidelity(doc, r).filter(|_| !stored("CollisionFidelity")) {
-                changes.push((r, ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(fidelity))));
+            if collision {
+                let (fidelity, precision) = crate::collision_data::wanted(doc, inst);
+                changes.extend(crate::collision_data::values(fidelity, precision).map(|(name, value)| (r, name, value)));
             }
             waiting.push((r, collision));
+        }
+        // The airflow mesh was the old mesh's. Without one it is Automatic,
+        // until the new mesh is known.
+        let precise = Variant::Enum(Enum::from_u32(crate::collision_data::PRECISE_AIRFLOW));
+        if doc.prop(r, "FluidFidelity") == Some(precise.clone()) {
+            changes.push((r, ustr("FluidFidelity"), precise));
+            changes.push((r, ustr("FluidFidelityInternal"), Variant::Enum(Enum::from_u32(0))));
         }
         let reset = reset.into_iter().filter(|name| stored(name));
         changes.extend(reset.filter_map(|name| Some((r, ustr(name), default(name)?))));
@@ -7406,67 +7389,6 @@ mod tests {
         assert!(super::ref_value_accepts_in_doc(&doc, "Parent", &[part], "Instance", folder));
     }
 
-    #[test]
-    fn collision_fidelity_updates_physical_config_data() {
-        use rbx_dom_weak::types::{Enum, Variant, Vector3};
-        use rbx_dom_weak::InstanceBuilder;
-        use rustudio_physics::physics_mesh::{
-            self, Geometry, FIDELITY_BOX, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
-        };
-
-        let mut doc = rustudio_core::doc::Document::new_place();
-        let ws = doc.workspace().unwrap();
-        let mesh_id = "rbxtemp://test-prop-fidelity-lprism";
-        rustudio_core::assets::register_generated(
-            mesh_id,
-            rustudio_physics::collision::l_prism_obj().into_bytes(),
-        );
-        let mp = doc.dom.insert(
-            ws,
-            InstanceBuilder::new("MeshPart")
-                .with_name("L")
-                .with_property("MeshId", Variant::ContentId(mesh_id.into()))
-                .with_property("InitialSize", Variant::Vector3(Vector3::new(8.0, 8.0, 8.0)))
-                .with_property("Size", Variant::Vector3(Vector3::new(8.0, 8.0, 8.0))),
-        );
-
-        for fid in [FIDELITY_BOX, FIDELITY_HULL, FIDELITY_DEFAULT, FIDELITY_PRECISE] {
-            let changes = super::collision_fidelity_prop_changes(&doc, &[mp], Enum::from_u32(fid));
-            let map: std::collections::HashMap<_, _> =
-                changes.into_iter().map(|(_, k, v)| (k.as_str().to_string(), v)).collect();
-            assert_eq!(map.get("CollisionFidelity"), Some(&Variant::Enum(Enum::from_u32(fid))));
-            let Some(Variant::SharedString(ss)) = map.get("PhysicalConfigData") else {
-                panic!("missing PhysicalConfigData for fid={fid}");
-            };
-            let decoded = physics_mesh::decode(ss.data()).expect("decode PhysicalConfigData");
-            if fid == FIDELITY_BOX {
-                assert!(matches!(decoded, Geometry::Block));
-            } else {
-                let Geometry::Pieces(p) = decoded else { panic!("expected Pieces for fid={fid}") };
-                assert_eq!(p.fidelity, fid);
-                assert!(!p.hulls.is_empty());
-            }
-            assert!(matches!(map.get("UnscaledVolume"), Some(Variant::Float32(v)) if *v > 0.0));
-            assert!(matches!(map.get("UnscaledCofm"), Some(Variant::Vector3(_))));
-            assert!(matches!(map.get("UnscaledVolInertiaDiags"), Some(Variant::Vector3(_))));
-            assert!(matches!(map.get("UnscaledVolInertiaOffDiags"), Some(Variant::Vector3(_))));
-        }
-
-        // Uncached remote mesh: Box still succeeds; Hull skips PhysicalConfigData gracefully.
-        let uncached = doc.dom.insert(
-            ws,
-            InstanceBuilder::new("MeshPart")
-                .with_name("Uncached")
-                .with_property("MeshId", Variant::ContentId("rbxassetid://999999999991".into()))
-                .with_property("InitialSize", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0))),
-        );
-        let changes_box = super::collision_fidelity_prop_changes(&doc, &[uncached], Enum::from_u32(FIDELITY_BOX));
-        assert!(changes_box.iter().any(|(_, k, _)| k.as_str() == "PhysicalConfigData"));
-        let changes_hull = super::collision_fidelity_prop_changes(&doc, &[uncached], Enum::from_u32(FIDELITY_HULL));
-        assert_eq!(changes_hull.len(), 1);
-        assert_eq!(changes_hull[0].1.as_str(), "CollisionFidelity");
-    }
-
     /// An editor on a new place, and a MeshPart fresh from Insert Object.
     fn editor_with_mesh_part(ctx: &egui::Context) -> (crate::app::RustudioApp, super::Ref) {
         let mut harness = crate::app::Harness::test_empty();
@@ -7603,7 +7525,7 @@ mod tests {
         let mesh = std::sync::Arc::new(rustudio_physics::collision::l_prism_obj().into_bytes());
         app.ed.props.poll_meshes(&mut app.ed.game.doc, false, |_| Fetch::Ready(mesh.clone()));
         let sized = super::SizedMesh::parse(&mesh).unwrap();
-        let new = physics_mesh::build_physical_config(&sized.mesh.positions, sized.size, FIDELITY_HULL);
+        let new = physics_mesh::stored_config(&sized.mesh, sized.size, FIDELITY_HULL, Default::default());
         for (name, value) in new.dom_properties() {
             assert_eq!(own(&app, part, name.as_str()), Some(value), "{name}");
         }
@@ -8060,6 +7982,28 @@ mod tests {
         assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Name").as_ref(), "Name"));
         assert!(!ed.is_prop_mixed(same_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
         assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
+    }
+
+    /// As observed in Studio 0.751 on a turned wedge.
+    #[test]
+    fn center_of_mass_rows_show_the_part_and_the_world() {
+        use glam::{Mat3, Vec3};
+        use rustudio_core::math::{rv3, v3, Xform};
+
+        let mut harness = crate::app::Harness::test_empty();
+        (harness.no_plugins, harness.no_addons) = (true, true);
+        let mut app = crate::app::RustudioApp::new_in(&egui::Context::default(), None, None, None, harness, false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let at = Xform { pos: Vec3::new(10.0, 40.0, -5.0), rot: Mat3::from_rotation_y(1.0) };
+        let wedge = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("WedgePart")
+            .with_property("Size", rv3(Vec3::new(2.0, 3.0, 6.0)))
+            .with_property("CFrame", at.to_cframe()));
+        let com = Vec3::new(0.0, -0.5, 1.0);
+        for (name, want) in [("CenterOfMass", com), ("AssemblyCenterOfMass", at.apply(com))] {
+            let Some(rbx_types::Variant::Vector3(got)) = ed.prop_value(wedge, "WedgePart", name) else { panic!("{name}") };
+            assert!(v3(got).abs_diff_eq(want, 1e-4), "{name}: {got:?}");
+        }
     }
 
     #[test]
@@ -8697,6 +8641,43 @@ mod tests {
             ed.game.doc.dom.get_by_ref(keep_b).unwrap().properties.get(&rbx_dom_weak::ustr("Texture")),
             Some(&Variant::ContentId(ContentId::from("rbxassetid://555555")))
         );
+    }
+
+    /// A place file keeps an attribute string as raw bytes (`BinaryString`).
+    #[test]
+    fn a_string_attribute_from_a_place_file_shows_its_text() {
+        use rbx_dom_weak::types::{Attributes, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let mut attrs = Attributes::new();
+        attrs.insert("Title".into(), Variant::BinaryString(b"hello there".to_vec().into()));
+        let part = InstanceBuilder::new("Part").with_property("Attributes", Variant::Attributes(attrs));
+        let part = ed.game.doc.insert(ws, part);
+        ed.game.doc.selection = vec![part];
+
+        let mut edits = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            ed.attributes_section(&mut p, part, &mut edits);
+        });
+        out.textures_delta.clear();
+        let texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"hello there"), "{texts:?}");
     }
 
     #[test]

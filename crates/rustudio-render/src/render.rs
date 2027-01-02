@@ -868,6 +868,11 @@ pub struct PartDraw {
     pub material_id: u32,
     /// Material texture array layer (-1: none, draw flat).
     pub mat_layer: i32,
+    /// A MeshPart's Size, which decides how far its material can shift. `size`
+    /// is what the mesh covers, and an EditableMesh can change that. Studio
+    /// 0.751 moves the material when Size changes, and leaves it in place
+    /// when a vertex moves outside the mesh's bounds.
+    pub offset_size: Option<Vec3>,
     /// Drawn with a SurfaceAppearance: its Color (sRGB, clamped 0..1), which
     /// multiplies the ColorMap texel before squaring; None for every other part.
     pub surface_tint: Option<[f32; 3]>,
@@ -1377,7 +1382,7 @@ mod gpu_tests {
     use super::*;
 
     #[test]
-    fn material_offsets_preserve_union_projection_and_scale() {
+    fn material_offsets_preserve_mesh_projection_and_scale() {
         // Synthetic eight-byte identities exercise the same FNV bits as
         // Studio 0.750, independent of ASLR.
         let size = Vec3::new(4.0, 5.0, 7.0);
@@ -1387,7 +1392,7 @@ mod gpu_tests {
         let wood = offset(512);
         assert_eq!(wood, [-3.0535998, 4.719616]);
         let k = 0.125;
-        for tag in [-1.0, -3.0] {
+        for tag in [-1.0, -2.0, -3.0] {
             let mesh = [k, k, 0.0, tag];
             assert_eq!(material_transform(mesh, true, wood), [k, wood[0], wood[1], tag]);
             assert_eq!(material_transform(mesh, true, [0.0; 2]), [k, 0.0, 0.0, tag]);
@@ -1946,15 +1951,15 @@ mod gpu_tests {
         let corners = (max as usize / std::mem::size_of::<Vertex>() / 3 + 1) * 3;
         let positions: Vec<Vec3> = (0..corners).map(|i| Vec3::new(i as f32, 0.0, 0.0)).collect();
         let normals = vec![Vec3::Y; corners];
-        let first = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[]);
+        let first = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[], None);
         let meshes = r.meshes.len();
         for _ in 0..3 {
-            assert_eq!(r.set_mesh(&device, &queue, Some(first), &positions, &normals, &[], &[]), first);
+            assert_eq!(r.set_mesh(&device, &queue, Some(first), &positions, &normals, &[], &[], None), first);
         }
         assert_eq!(r.meshes.len(), meshes);
         assert_eq!(r.meshes[first as usize + BUILTIN_MESHES].count, 0);
         let shared: Vec<_> = positions[..3].iter().cycle().take(corners).copied().collect();
-        assert_eq!(r.set_mesh(&device, &queue, Some(first), &shared, &normals, &[], &[]), first);
+        assert_eq!(r.set_mesh(&device, &queue, Some(first), &shared, &normals, &[], &[], None), first);
         assert_eq!(r.meshes.len(), meshes);
         let recovered = &r.meshes[first as usize + BUILTIN_MESHES];
         assert_eq!(recovered.count as usize, corners);
@@ -1987,7 +1992,7 @@ mod gpu_tests {
 
         let positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
         let normals = vec![Vec3::Z; 3];
-        let mesh_slot = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[]);
+        let mesh_slot = r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[], None);
         assert_eq!(mesh_slot, 0);
         assert_eq!(r.meshes.len(), BUILTIN_MESHES + 1);
 
@@ -2010,7 +2015,7 @@ mod gpu_tests {
 
         // Subsequent uploads cleanly reuse fresh indices starting from slot 1 / mesh 0.
         assert_eq!(r.add_texture(&device, &queue, 16, 16, &vec![255u8; 16 * 16 * 4]), 1);
-        assert_eq!(r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[]), 0);
+        assert_eq!(r.set_mesh(&device, &queue, None, &positions, &normals, &[], &[], None), 0);
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
@@ -2325,6 +2330,113 @@ mod sky_env_tests {
         let right = vec![128u8; 6 * pre * pre * 4];
         let mips = prefilter_env_mips(&right, pre as u32, None);
         assert_eq!(mips[0].1.len(), 6 * pre * pre * 4);
+    }
+
+    /// A renderer with a plain 256px sky, and Globals with an Atmosphere.
+    fn renderer_with_sky() -> Option<(Renderer, wgpu::Queue, Globals)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        let faces = std::array::from_fn(|f| vec![40 * f as u8; 256 * 256 * 4]);
+        r.set_sky(&device, &queue, 256, Some(&cube_mips(256, &faces)));
+        let mut g: Globals = bytemuck::Zeroable::zeroed();
+        g.atmos[3] = 1.0;
+        g.params[3] = 1.0;
+        g.sun_dir = [0.0, 1.0, 0.0, 1.0];
+        Some((r, queue, g))
+    }
+
+    /// Draws frames until no filter is running.
+    fn finish_sky_env(r: &mut Renderer, queue: &wgpu::Queue, g: &Globals) {
+        for _ in 0..2000 {
+            r.update_sky_env(queue, &mut g.clone());
+            if r.sky_env_job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the filter never finished");
+    }
+
+    #[test]
+    fn reflections_are_read_as_atmosphere_until_plain_ones_replace_them() {
+        let Some((mut r, queue, mut g)) = renderer_with_sky() else {
+            eprintln!("no GPU adapter: reflections_are_read_as_atmosphere_until_plain_ones_replace_them skipped");
+            return;
+        };
+        finish_sky_env(&mut r, &queue, &g);
+        r.update_sky_env(&queue, &mut g);
+        assert_eq!(g.atmos_glare[3], 1.0);
+        // The Atmosphere is gone, but the texture still holds its mips.
+        g.atmos[3] = 0.0;
+        r.update_sky_env(&queue, &mut g);
+        assert!(r.sky_env_job.is_some());
+        assert_eq!(g.atmos_glare[3], 1.0, "the shader would read them as a plain sky's");
+        finish_sky_env(&mut r, &queue, &g);
+        r.update_sky_env(&queue, &mut g);
+        assert_eq!(g.atmos_glare[3], 0.0);
+    }
+
+    #[test]
+    fn reflections_stay_when_lighting_changes_back_during_a_filter() {
+        let Some((mut r, queue, g)) = renderer_with_sky() else {
+            eprintln!("no GPU adapter: reflections_stay_when_lighting_changes_back_during_a_filter skipped");
+            return;
+        };
+        finish_sky_env(&mut r, &queue, &g);
+        let before = r.sky_env_key;
+        let mut other = g;
+        other.sun_dir = [1.0, 0.0, 0.0, 1.0];
+        r.update_sky_env(&queue, &mut other);
+        for _ in 0..2000 {
+            assert!(r.sky_env_key == before, "the finished filter replaced reflections that were right");
+            if r.sky_env_job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            r.update_sky_env(&queue, &mut g.clone());
+        }
+        panic!("the filter never finished");
+    }
+
+    #[test]
+    fn prefilter_in_steps_pauses_and_gives_the_same_mips() {
+        use std::future::Future;
+        let size = 64u32;
+        let raw: Vec<u8> = (0..6 * size * size)
+            .flat_map(|i| [(i * 7 % 251) as u8, (i / 64 * 11 % 241) as u8, (i % 64 * 4) as u8, 255])
+            .collect();
+        let mut g: Globals = bytemuck::Zeroable::zeroed();
+        g.sun_dir = [0.48, 0.6, 0.64, 1.5];
+        g.sun_color = [1.0, 0.9, 0.7, 0.0];
+        g.sky_grad = [[0.9, 0.95, 1.0, 1.0], [0.5, 0.6, 0.8, 1.0]];
+        g.atmos_cube = std::array::from_fn(|i| [0.1 + 0.05 * i as f32, 0.2, 0.3, 1.0]);
+        g.atmos_sky = [-0.4, 0.8, 1.0, 0.25];
+        g.atmos_glare = [6.0, 9.0, 14.0, 0.0];
+        // 64, 32, 16, 8, 4, 2 and 1 texels: every kind of level.
+        let rows = |sizes: &[usize]| 6 * sizes.iter().sum::<usize>();
+        let (downsampled, filtered) = (rows(&[32, 16, 8, 4, 2]), rows(&[32, 16, 8, 4, 2, 1]));
+        // The base is computed, then rounded to what the texture can store.
+        let base = 2 * rows(&[64]);
+        let packed = |base: usize| 6 * base + filtered;
+        for (atmos, pauses) in [
+            (Some(&g), base + downsampled + filtered + packed(64)),
+            (None, base + downsampled + filtered + packed(0)),
+        ] {
+            let mut steps = std::pin::pin!(prefilter_env_mips_async(&raw, size, atmos, true));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for pause in 0..pauses {
+                assert!(steps.as_mut().poll(&mut cx).is_pending(), "done after {pause} of {pauses} pauses");
+            }
+            let std::task::Poll::Ready(mips) = steps.as_mut().poll(&mut cx) else {
+                panic!("paused more than {pauses} times");
+            };
+            assert!(mips == prefilter_env_mips(&raw, size, atmos), "the mips differ");
+        }
     }
 }
 
@@ -2945,6 +3057,84 @@ mod cull_tests {
         }
     }
 
+    /// Each MeshPart shifts its material by its own amount, as a Part does.
+    #[test]
+    fn mesh_parts_shift_their_material_apart() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let size = Vec3::new(8.0, 8.0, 0.2);
+        let positions = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.5));
+        let normals = [Vec3::Z * size; 6];
+        // The +Z plane's (x, -y) in studs, at 16 studs per tile.
+        let flat = positions.map(|p| glam::Vec2::new(p.x * size.x, -p.y * size.y) / 16.0);
+        let mesh = r.add_mesh(&rs.device, &positions, &normals, &[glam::Vec2::ZERO; 6]);
+        let mut picture = |r: &mut Renderer, item: Ref, mesh: u32, mat_layer: i32, uvt: [f32; 4]| {
+            let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+            let sz = 128usize;
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+            let irr = [Vec3::splat(0.5); 6];
+            let mut fl = crate::lighting::globals(&rustudio_core::doc::Document::new_place(), &cam, rect, 0, false, &irr, &irr);
+            // The debug view RUSTUDIO_SHADE_DEBUG=uv, at full shading detail.
+            fl.globals.sky_rot[2] = 3.0;
+            fl.globals.perf[0] = 2.0;
+            r.set_item(item, vec![PartDraw {
+                custom_mesh: Some(mesh),
+                color: [1.0; 3],
+                material_id: 864,
+                mat_layer,
+                cast_shadow: false,
+                uvt,
+                ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), size)
+            }]);
+            let frame = Frame {
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+            r.finish_frame(&rs);
+            let img = r.read_frame(&rs).unwrap().2;
+            r.set_item(item, vec![]);
+            (36..92).flat_map(|y| (36..92).map(move |x| (y * sz + x) * 4)).map(|i| [img[i], img[i + 1]]).collect::<Vec<_>>()
+        };
+        let mut seen = Vec::new();
+        // Fixed parts, since two random ones can get the same shift.
+        for item in [1, 2, 3].map(Ref::some) {
+            let off = crate::matpack::uv_offset(size, 864, u64::from_str_radix(&item.to_string()[16..], 16).unwrap());
+            let got = picture(&mut r, item, mesh, 0, [1.0 / 16.0, 1.0 / 16.0, 0.0, -2.0]);
+            let written = r.add_mesh(&rs.device, &positions, &normals, &flat.map(|uv| uv + glam::Vec2::from(off)));
+            let want = picture(&mut r, item, written, -1, [1.0, 1.0, 0.0, 0.0]);
+            let wrong = got.iter().zip(&want).filter(|(a, b)| (0..2).any(|c| a[c].abs_diff(b[c]) > 2 && a[c].abs_diff(b[c]) < 250)).count();
+            assert!(wrong * 50 < got.len(), "offset {off:?}: {wrong} of {} pixels have other coordinates", got.len());
+            seen.push(got);
+        }
+        assert!(seen[0] != seen[1] && seen[1] != seen[2]);
+
+        // The shift follows Size, whatever the mesh covers.
+        let item = Ref::some(1);
+        let mut shift = |covers: Vec3, offset_size| {
+            let base = part(block, MeshKind::Block, Vec3::ZERO, covers);
+            r.set_item(item, vec![PartDraw { custom_mesh: Some(mesh), material_id: 864, mat_layer: 0, uvt: [1.0, 1.0, 0.0, -2.0], offset_size, ..base }]);
+            r.item_draws(item).unwrap()[0].uvt
+        };
+        let at_first = shift(size, Some(size));
+        assert_eq!(shift(size * 1.5, Some(size)), at_first);
+        assert_ne!(shift(size, Some(size * 1.5)), at_first);
+    }
+
     /// UVs past a Decal's image hold its edge at low and full quality, however
     /// far they run per pixel, and never pick up the opposite edge.
     #[test]
@@ -3014,6 +3204,227 @@ mod cull_tests {
             }
             r.set_item(item, vec![]);
         }
+    }
+
+    /// A mesh with one bone, its corners' material planes as the loader
+    /// makes them.
+    fn one_bone_base(positions: &[Vec3], normals: &[Vec3], extent: Vec3) -> crate::skin::Base {
+        use rustudio_core::mesh::{Skin, SkinBone};
+        let n = positions.len();
+        crate::skin::Base {
+            positions: positions.to_vec(),
+            normals: normals.to_vec(),
+            uvs: vec![glam::Vec2::ZERO; n],
+            colors: vec![glam::Vec4::ONE; n],
+            planes: rustudio_core::mesh::mesh_file_planes(&positions.iter().map(|p| *p * extent).collect::<Vec<_>>()),
+            extent,
+            center: Vec3::ZERO,
+            skin: Skin {
+                bones: vec![SkinBone { name: "Root".into(), parent: None, pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }],
+                corner_bones: vec![[0; 4]; n],
+                corner_weights: vec![[1.0, 0.0, 0.0, 0.0]; n],
+                corner_vertex: (0..n as u32).collect(),
+                vertex_bones: vec![],
+                vertex_weights: vec![],
+            },
+            firsts: (0..n as u32).collect(),
+            corner_unique: (0..n as u32).collect(),
+            facs: None,
+            whole: true,
+        }
+    }
+
+    /// The material coordinates (their fractions, as red and green) over the
+    /// middle of an 8 stud wide MeshPart whose front is 7.9 studs away.
+    fn material_coordinates(r: &mut Renderer, rs: &egui_wgpu::RenderState, block: PartDraw, mesh: u32, size: Vec3, uvt: [f32; 4]) -> Vec<[u8; 2]> {
+        // RUSTUDIO_SHADE_DEBUG=uv
+        debug_view(r, rs, block, mesh, size, uvt, 3.0).iter().map(|p| [p[0], p[1]]).collect()
+    }
+
+    fn debug_view(r: &mut Renderer, rs: &egui_wgpu::RenderState, block: PartDraw, mesh: u32, size: Vec3, uvt: [f32; 4], view: f32) -> Vec<[u8; 3]> {
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 128usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let mut fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        // One of RUSTUDIO_SHADE_DEBUG's views, at full shading detail.
+        fl.globals.sky_rot[2] = view;
+        fl.globals.perf[0] = 2.0;
+        let draw = PartDraw {
+            custom_mesh: Some(mesh),
+            color: [1.0; 3],
+            material: 0.0,
+            material_id: 256,
+            cast_shadow: false,
+            uvt,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -7.9 - size.z * 0.5), size)
+        };
+        let item = Ref::new();
+        r.set_item(item, vec![draw]);
+        let frame = Frame {
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: true,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+            adorn: &[],
+        };
+        r.render_with_effects(rs, [sz as u32, sz as u32], &frame, None);
+        r.finish_frame(rs);
+        let img = r.read_frame(rs).unwrap().2;
+        r.set_item(item, vec![]);
+        (36..92).flat_map(|y| (36..92).map(move |x| (y * sz + x) * 4)).map(|i| [img[i], img[i + 1], img[i + 2]]).collect()
+    }
+
+    fn assert_same_coordinates(name: &str, got: &[[u8; 2]], want: &[[u8; 2]]) {
+        assert!((0..2).all(|k| want.iter().any(|p| p[k] > 200) && want.iter().any(|p| p[k] < 50)), "{name}: nothing to compare");
+        let off = got.iter().zip(want).filter(|(g, w)| (0..2).any(|k| g[k].abs_diff(w[k]) > 3)).count();
+        assert_eq!(off, 0, "{name}: {off} of {} pixels have other coordinates", want.len());
+    }
+
+    /// A MeshPart's material takes one plane per triangle, so corner normals
+    /// pointing along three axes don't smear it. It starts at the file's own
+    /// origin, and a posed mesh keeps the rest pose's coordinates (Studio
+    /// 0.751).
+    #[test]
+    fn mesh_material_takes_one_plane_per_triangle() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        // Two triangles facing the camera, drawn at twice the mesh's size.
+        let extent = Vec3::new(4.0, 4.0, 0.1);
+        let size = extent * 2.0;
+        let positions = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.5));
+        let normals = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::X, Vec3::Z, Vec3::NEG_Y].map(|n| n * extent);
+        let mut base = one_bone_base(&positions, &normals, extent);
+        base.center = Vec3::new(1.5, -0.5, 2.0);
+        let planes: Vec<glam::Vec4> = (0..positions.len()).map(|i| base.projection(i)).collect();
+        let quarter = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2) }];
+        let still = r.add_mesh_projected(&rs.device, &positions, &normals, &base.uvs, &[], &planes);
+        let (turned, turned_normals) = crate::skin::deform(&base, &quarter, size / extent, Vec3::ZERO);
+        let on_cpu = r.set_mesh(&rs.device, &rs.queue, None, &turned, &turned_normals, &base.uvs, &[], Some(&base));
+        // What each should look like, with the +Z plane's (x, -y) in
+        // studs of the drawn size, written into the mesh's own UVs.
+        let on_plane = |from: Vec3| positions.map(|p| glam::Vec2::new(p.x * size.x + from.x, -p.y * size.y - from.y) / 16.0);
+        let written = on_plane(base.center * (size / extent));
+        let still_want = r.add_mesh(&rs.device, &positions, &normals, &written);
+        let turned_want = r.add_mesh(&rs.device, &turned, &turned_normals, &written);
+        // CSG bytes in a MeshPart, tagged with another plane. They don't say
+        // where their origin is.
+        let csg_want = r.add_mesh(&rs.device, &positions, &normals, &on_plane(Vec3::ZERO));
+        let csg = r.add_mesh_projected(&rs.device, &positions, &[Vec3::Z * extent; 6], &base.uvs, &[], &[extent.extend(8.0 + 2.0); 6]);
+        let mut cases = vec![("at rest", still, still_want), ("CSG", csg, csg_want), ("turned on the CPU", on_cpu, turned_want)];
+        if r.can_skin_gpu() {
+            let req = crate::skin_gpu::Request { key: "quad", base: &base, palette: &quarter, scale: size / extent, origin: Vec3::ZERO };
+            cases.push(("turned on the GPU", r.skin_mesh(&rs.device, &rs.queue, None, &req), turned_want));
+        }
+        for (name, mesh, want) in cases {
+            let got = material_coordinates(&mut r, &rs, block, mesh, size, [1.0 / 16.0, 1.0 / 16.0, 0.0, -2.0]);
+            let want = material_coordinates(&mut r, &rs, block, want, size, [1.0, 1.0, 0.0, 0.0]);
+            assert_same_coordinates(name, &got, &want);
+        }
+
+        // A corner 99 mesh widths from the origin isn't taken for the slope
+        // of a wedge, which would change its vertex color.
+        let mut tinted = |x: f32| {
+            base.center.x = x * extent.x;
+            let planes: Vec<glam::Vec4> = (0..positions.len()).map(|i| base.projection(i)).collect();
+            let mesh = r.add_mesh_projected(&rs.device, &positions, &normals, &base.uvs, &[glam::Vec4::new(1.0, 0.5, 0.2, -2.0); 6], &planes);
+            // (RUSTUDIO_SHADE_DEBUG=albedo)
+            debug_view(&mut r, &rs, block, mesh, size, PartDraw::NO_UVT, 2.0)
+        };
+        let near = tinted(0.0);
+        assert!(near[0][0] > near[0][1] && near[0][1] > near[0][2], "{:?}", near[0]);
+        assert!(tinted(-98.5) == near);
+    }
+
+    /// A resized union made of a mesh file keeps the file's UVs at every
+    /// corner, also at one that sits on the file's origin.
+    #[test]
+    fn a_unions_mesh_file_keeps_its_uvs_at_the_origin() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let extent = Vec3::new(4.0, 4.0, 0.1);
+        let size = extent * 2.0;
+        let positions = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| Vec3::new(x, y, 0.5));
+        let normals = [Vec3::Z * extent; 6];
+        let mut base = one_bone_base(&positions, &normals, extent);
+        base.center = extent * Vec3::new(0.5, 0.5, -0.5);
+        let planes: Vec<glam::Vec4> = (0..positions.len()).map(|i| base.projection(i)).collect();
+        assert_eq!(planes[0].truncate(), Vec3::ZERO);
+        let uvs = positions.map(|p| glam::Vec2::new(p.x * size.x + 1.0, -p.y * size.y - 1.0));
+        let mesh = r.add_mesh_projected(&rs.device, &positions, &normals, &uvs, &[], &planes);
+        let k = 1.0 / 16.0;
+        let resized = material_coordinates(&mut r, &rs, block, mesh, size, [k, k, 0.0, -1.0]);
+        let authored = material_coordinates(&mut r, &rs, block, mesh, size, [k, k, 0.0, -3.0]);
+        assert_same_coordinates("resized union", &resized, &authored);
+    }
+
+    /// A skinned part given another mesh with as many corners draws that one,
+    /// though its slot's vertices and indices were laid out for the first.
+    /// So does one whose mesh was edited under the same id.
+    #[test]
+    fn skinned_slot_is_rebuilt_for_another_mesh() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        if !r.can_skin_gpu() {
+            return;
+        }
+        let extent = Vec3::new(4.0, 4.0, 2.0);
+        // A 4 by 4 grid of quads, its middle vertex at `z`.
+        let grid = |z: f32| {
+            let at = |x: usize, y: usize| Vec3::new(x as f32 / 4.0 - 0.5, y as f32 / 4.0 - 0.5, if (x, y) == (2, 2) { z } else { 0.5 });
+            let positions: Vec<Vec3> = (0..16)
+                .map(|i| (i % 4, i / 4))
+                .flat_map(|(x, y)| [at(x, y), at(x + 1, y), at(x + 1, y + 1), at(x, y), at(x + 1, y + 1), at(x, y + 1)])
+                .collect();
+            one_bone_base(&positions, &vec![Vec3::Z * extent; 96], extent)
+        };
+        let (flat, dented) = (grid(0.5), grid(-0.5));
+        let palette = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }];
+        let skin = |r: &mut Renderer, slot: Option<u32>, key: &str, base: &crate::skin::Base| {
+            let req = crate::skin_gpu::Request { key, base, palette: &palette, scale: Vec3::splat(2.0), origin: Vec3::ZERO };
+            r.skin_mesh(&rs.device, &rs.queue, slot, &req)
+        };
+        // A slot's own buffer and how many vertices it holds.
+        let buffer = |r: &Renderer, slot: u32| {
+            let m = &r.meshes[slot as usize + BUILTIN_MESHES];
+            (m.bind_key, m.vbuf.size() as usize / std::mem::size_of::<Vertex>())
+        };
+        let mut compare = |r: &mut Renderer, name: &str, slot: u32, fresh: u32| {
+            let [got, want] = [slot, fresh].map(|mesh| material_coordinates(r, &rs, block, mesh, extent * 2.0, [1.0 / 16.0, 1.0 / 16.0, 0.0, -2.0]));
+            assert_same_coordinates(name, &got, &want);
+        };
+        let slot = skin(&mut r, None, "flat", &flat);
+        assert_eq!(buffer(&r, slot).1, 25);
+        let slot = skin(&mut r, Some(slot), "dented", &dented);
+        // The dent's sides take other planes, so its corners share less.
+        let made = buffer(&r, slot);
+        assert_eq!(made.1, 38);
+        let fresh = skin(&mut r, None, "dented", &dented);
+        compare(&mut r, "after the swap", slot, fresh);
+        // The same mesh again keeps its buffer.
+        let again = skin(&mut r, Some(slot), "dented", &dented);
+        assert_eq!((again, buffer(&r, again)), (slot, made));
+        r.forget_skinned_mesh("dented");
+        let slot = skin(&mut r, Some(slot), "dented", &flat);
+        let fresh = skin(&mut r, None, "flat", &flat);
+        compare(&mut r, "after the edit", slot, fresh);
+        // One with fewer corners takes the slot over as well.
+        let quad = one_bone_base(&flat.positions[..6], &flat.normals[..6], extent);
+        let count = r.meshes.len();
+        assert_eq!(skin(&mut r, Some(slot), "quad", &quad), slot);
+        assert_eq!((buffer(&r, slot).1, r.meshes.len()), (6, count));
     }
 
     #[test]
@@ -4227,6 +4638,7 @@ mod caster_tests {
             surfaces: 0,
             material_id: 1568,
             mat_layer: -1,
+            offset_size: None,
             surface_tint: None,
             tex_pixelated: false,
             cast_shadow: true,
@@ -6888,10 +7300,12 @@ struct ViewportPipelines {
     plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<u32, Option<[wgpu::RenderPipeline; 2]>>>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
+    foliage_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     layered_glass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
     transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
+    foliage: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// Decals and Textures: drawn one-sided (back-face culled) on the face's
@@ -7268,10 +7682,12 @@ impl ViewportPipelines {
             plain_spec: Default::default(),
             plain_src: (spec_base, part_layout, ms),
             transparent_culled: std::sync::OnceLock::new(),
+            foliage_culled: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             glass_culled: std::sync::OnceLock::new(),
             layered_glass: Default::default(),
             transparent: std::sync::OnceLock::new(),
+            foliage: std::sync::OnceLock::new(),
             decal_depth: std::sync::OnceLock::new(),
             decal_depth_culled: std::sync::OnceLock::new(),
             decal_color: std::sync::OnceLock::new(),
@@ -7686,12 +8102,26 @@ impl ViewportPipelines {
         })
     }
 
+    fn foliage(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.foliage.get_or_init(|| {
+            let buffers = part_vertex_buffers();
+            self.make(device, "parts-foliage", "vs_part", "fs_part_enc_cutout", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, None)
+        })
+    }
+
     // See-through built-in shapes show their front faces only, as in
     // Studio (round 19: from inside a translucent part it draws nothing).
     fn transparent_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.transparent_culled.get_or_init(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts-transparent-culled", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
+        })
+    }
+
+    fn foliage_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.foliage_culled.get_or_init(|| {
+            let buffers = part_vertex_buffers();
+            self.make(device, "parts-foliage_culled", "vs_part", "fs_part_enc_cutout", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, None)
         })
     }
 
@@ -8506,10 +8936,7 @@ pub struct Renderer {
     /// In-flight background GGX prefilter of `sky_base_raw`:
     /// `(desired_key, receiver of (sky_gen, base_mip, key, mips))`.
     /// Keeps the main thread from stalling ~40 ms whenever sky/atmosphere changes.
-    sky_env_job: Option<(
-        Option<SkyEnvKey>,
-        std::sync::mpsc::Receiver<(u64, u32, Option<SkyEnvKey>, Vec<(u32, Vec<u8>)>)>,
-    )>,
+    sky_env_job: Option<(Option<SkyEnvKey>, SkyEnvReceiver)>,
     /// Studio's indoor environment (textures/sky/indoor512); white 1×1 until
     /// loaded. The scene probe's slots start as it (env_probe_gpu).
     indoor_view: wgpu::TextureView,
@@ -12383,22 +12810,6 @@ impl Renderer {
     }
 
     fn update_sky_env(&mut self, queue: &wgpu::Queue, globals: &mut Globals) {
-        // Collect any finished background prefilter first.
-        if let Some((_, rx)) = &self.sky_env_job {
-            match rx.try_recv() {
-                Ok((gen, base, key, mips)) => {
-                    self.sky_env_job = None;
-                    if gen == self.sky_gen {
-                        self.upload_sky_env_mips(queue, base, mips);
-                        self.sky_env_key = key;
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.sky_env_job = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
         let pre = rustudio_core::mech::ENV_PREFILTER_SIZE;
         let active = globals.atmos[3] > 0.5 && globals.params[3] > 0.5 && self.sky_size >= pre * 2;
         let desired_key = if active {
@@ -12410,38 +12821,83 @@ impl Renderer {
         } else {
             None
         };
+        // Collect any finished background prefilter first.
+        if let Some((_, rx)) = &mut self.sky_env_job {
+            match rx.try_recv() {
+                Ok((gen, base, key, mips)) => {
+                    self.sky_env_job = None;
+                    // Lighting that changed back still has its reflections.
+                    if gen == self.sky_gen && self.sky_env_key != desired_key {
+                        self.upload_sky_env_mips(queue, base, mips);
+                        self.sky_env_key = key;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sky_env_job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if self.sky_env_key != desired_key {
             if let Some(base_raw) = self.sky_base_raw.clone() {
                 let base = reflection_base_mip(self.sky_size);
-                let sync = cfg!(target_arch = "wasm32") || rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic();
+                let sync = rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic();
                 if sync {
                     let mips = prefilter_env_mips(&base_raw, pre, active.then_some(globals));
                     self.upload_sky_env_mips(queue, base, mips);
                     self.sky_env_key = desired_key;
                 } else if self.sky_env_job.is_none() {
-                    // Run GGX cubemap prefiltering off the main thread (one job
-                    // at a time so continuous clock changes coalesce cleanly).
+                    // Run GGX cubemap prefiltering off the main thread, or a
+                    // little at a time in the browser (one job at a time so
+                    // continuous clock changes coalesce cleanly).
                     let sky_gen = self.sky_gen;
                     let atmos = active.then_some(*globals);
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let job_raw = base_raw.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("rustudio-sky-env".into())
-                        .spawn(rustudio_core::loading::counted(move || {
-                            let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
-                            let _ = tx.send((sky_gen, base, desired_key, mips));
-                        }));
-                    if spawned.is_ok() {
-                        self.sky_env_job = Some((desired_key, rx));
-                    } else {
-                        let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
-                        self.upload_sky_env_mips(queue, base, mips);
-                        self.sky_env_key = desired_key;
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        // Lighting may change again before this is done. It still
+                        // runs to its end, or steady changes would never show.
+                        let steps = sky_env_filter::Steps::new(async move {
+                            let mips = prefilter_env_mips_async(&base_raw, pre, atmos.as_ref(), true).await;
+                            (sky_gen, base, desired_key, mips)
+                        });
+                        self.sky_env_job = Some((desired_key, steps));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let job_raw = base_raw.clone();
+                        let spawned = std::thread::Builder::new()
+                            .name("rustudio-sky-env".into())
+                            .spawn(rustudio_core::loading::counted(move || {
+                                let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
+                                let _ = tx.send((sky_gen, base, desired_key, mips));
+                            }));
+                        if spawned.is_ok() {
+                            self.sky_env_job = Some((desired_key, rx));
+                        } else {
+                            let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
+                            self.upload_sky_env_mips(queue, base, mips);
+                            self.sky_env_key = desired_key;
+                        }
                     }
                 }
             }
         }
-        globals.atmos_glare[3] = if active && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
+        // How the shader reads the mips. Until a removed Atmosphere's are
+        // replaced they still need its encoding.
+        globals.atmos_glare[3] = if globals.params[3] > 0.5 && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
+    }
+
+    /// Whether the current sky is still waiting for its first reflections
+    /// with the Atmosphere.
+    pub fn sky_env_awaited(&self) -> bool {
+        self.sky_env_job.is_some() && self.sky_env_key.is_none()
+    }
+
+    /// Whether the sky's reflections are still being prepared.
+    #[cfg(target_arch = "wasm32")]
+    pub fn sky_env_pending(&self) -> bool {
+        self.sky_env_job.is_some()
     }
 
     /// Loads or caches a single celestial texture (`Sky.SunTextureId` or `Sky.MoonTextureId`).
@@ -13919,6 +14375,16 @@ impl Renderer {
         fx: Option<&crate::world_gui::FxFrame>,
     ) -> Option<egui::TextureId> {
         self.render_with_culling(rs, size, frame, fx, CullOff::now())
+    }
+
+    /// In place of `render_with_effects` for a frame nobody will see: what
+    /// goes on from frame to frame still does.
+    pub fn skip_frame(&mut self, rs: &egui_wgpu::RenderState, water: crate::water::WaterLook) {
+        self.water_clock.advance(water);
+        self.finish_frame(rs);
+        self.pool.flush();
+        self.material_uploads = 0;
+        self.tick_material_cooldown();
     }
 
     fn render_with_culling(
@@ -16292,25 +16758,25 @@ impl Renderer {
             if has_cutout {
                 // Opaque SurfaceAppearance AlphaMode=Transparency (Cutout) parts:
                 // opaque texels (>= 0.5) wrote scene depth in decal_depth; color
-                // blends in Studio's sqrt-encoded scene (before split water/glass
+                // draws into Studio's sqrt-encoded scene (before split water/glass
                 // copy so foliage shows through glass and water).
                 unbind();
                 pass.set_bind_group(2, &target.glass_bg, &[]);
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));
                 for r in static_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
                     pass.set_pipeline(if self.culls_back(r.1 .0) {
-                        viewport.transparent_culled(device)
+                        viewport.foliage_culled(device)
                     } else {
-                        viewport.transparent(device)
+                        viewport.foliage(device)
                     });
                     draw(pass, r.1, r.2..r.3, r.4, calls);
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &cutout_runs {
                     pass.set_pipeline(if self.culls_back(r.0 .0) {
-                        viewport.transparent_culled(device)
+                        viewport.foliage_culled(device)
                     } else {
-                        viewport.transparent(device)
+                        viewport.foliage(device)
                     });
                     draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
                 }
@@ -17887,34 +18353,20 @@ impl Renderer {
         true
     }
 
-    /// Rewrites loaded mesh `index` whole from these arrays (the same
-    /// layout `add_mesh_projected` builds), in place. A skinning slot gets
-    /// its rest pose here and is queued for the compute pass again with the
-    /// palette it already holds. False when the sizes differ.
-    #[allow(clippy::too_many_arguments)]
-    pub fn rewrite_mesh(
-        &mut self, queue: &wgpu::Queue, index: u32, positions: &[Vec3], normals: &[Vec3],
-        uvs: &[glam::Vec2], colors: &[glam::Vec4], projection: [f32; 4],
-    ) -> bool {
+    /// Rewrites loaded mesh `index` whole from its skin base (the same
+    /// layout the mesh loader and `skin_mesh` build), in place. A skinning
+    /// slot gets its rest pose here and is queued for the compute pass again
+    /// with the palette it already holds. False when the sizes differ.
+    pub fn rewrite_mesh(&mut self, queue: &wgpu::Queue, index: u32, base: &crate::skin::Base) -> bool {
         self.pool.flush();
         self.mesh_gen += 1;
         let Some(m) = self.meshes.get(index as usize + BUILTIN_MESHES) else { return false };
-        if m.corners() as usize != positions.len() || normals.len() != positions.len() {
+        let n = base.positions.len();
+        if m.corners() as usize != n || base.normals.len() != n {
             return false;
         }
-        let projection = if m.storage { [0.0; 4] } else { projection };
-        let verts: Vec<Vertex> = positions
-            .iter()
-            .zip(normals)
-            .enumerate()
-            .map(|(i, (p, n))| Vertex {
-                pos: p.to_array(),
-                normal: n.to_array(),
-                projection,
-                uv: uvs.get(i).map(|u| u.to_array()).unwrap_or([0.0, 0.0]),
-                color: colors.get(i).map(|c| c.to_array()).unwrap_or([0.0; 4]),
-            })
-            .collect();
+        let planes: Vec<glam::Vec4> = (0..n).map(|i| base.projection(i)).collect();
+        let verts = rustudio_core::vertex::corners(&base.positions, &base.normals, &base.uvs, &base.colors, &planes);
         let Some(verts) = m.contents(&verts) else { return false };
         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
         rustudio_core::bench::add("live_mesh_bytes", 0.0, (verts.len() * std::mem::size_of::<Vertex>()) as u64);
@@ -17933,14 +18385,24 @@ impl Renderer {
         true
     }
 
+    /// The skinned mesh `id` has new bytes (an EditableMesh was edited).
+    pub fn forget_skinned_mesh(&mut self, id: &str) {
+        self.skin.forget(id);
+    }
+
+    /// Whether skinning slot `slot` still draws the mesh `id`.
+    pub fn slot_draws(&self, slot: u32, id: &str) -> bool {
+        self.skin.made_from(slot, id)
+    }
+
     /// Whether GPU compute skinning is supported on this device.
     pub fn can_skin_gpu(&self) -> bool {
         self.skin.is_available()
     }
 
     /// A skinned part's mesh slot deformed on the GPU (skin_gpu.rs): the
-    /// slot `index` when it is one made for skinning with the same corner
-    /// count, else a new one holding the mesh's unique rest vertices (sharing
+    /// slot `index` when it is one made for skinning this mesh, else a new
+    /// one holding the mesh's unique rest vertices (sharing
     /// the mesh's index buffer across all rigs); then this frame's palette is
     /// queued for the compute pass. Returns the index to draw with.
     pub fn skin_mesh(
@@ -17950,12 +18412,14 @@ impl Renderer {
         let base = req.base;
         let ok = index
             .and_then(|i| self.meshes.get(i as usize + BUILTIN_MESHES))
-            .is_some_and(|m| m.storage && m.corners() as usize == base.positions.len());
+            .is_some_and(|m| m.storage && m.corners() as usize == base.positions.len())
+            && index.is_some_and(|i| self.skin.made_from(i, req.key));
         let idx = match index {
             Some(i) if ok => i,
             _ => {
                 if let Some(i) = index {
                     self.free_skin_slot(i);
+                    self.mesh_gen += 1;
                 }
                 let src = self.skin.prepare_source(device, req.key, base);
                 let verts: Vec<Vertex> = src
@@ -17966,7 +18430,7 @@ impl Renderer {
                         Vertex {
                             pos: base.positions[i].to_array(),
                             normal: base.normals.get(i).copied().unwrap_or(Vec3::Y).to_array(),
-                            projection: [0.0; 4],
+                            projection: base.projection(i).to_array(),
                             uv: base.uvs.get(i).copied().unwrap_or(glam::Vec2::ZERO).to_array(),
                             color: base.colors.get(i).copied().unwrap_or(glam::Vec4::ZERO).to_array(),
                         }
@@ -18039,6 +18503,7 @@ impl Renderer {
         let fallback = self.meshes[0].clone();
         let old = std::mem::replace(&mut self.meshes[idx], fallback);
         if old._pool_range.is_none() && old.bind_key != self.meshes[0].bind_key {
+            self.wire_indices.retain(|key, _| key.0 != old.bind_key);
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             {
                 old.vbuf.destroy();
@@ -18061,28 +18526,21 @@ impl Renderer {
 
     /// Rewrites a loaded mesh's vertices in place (skinned parts re-upload
     /// their deformed copy, skin.rs), or adds a new mesh when `index` is
-    /// None or its size differs. Returns the index to draw with.
+    /// None or its size differs. `rest` is the skin base it was deformed
+    /// from. Returns the index to draw with.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_mesh(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: Option<u32>,
         positions: &[Vec3], normals: &[Vec3], uvs: &[glam::Vec2], colors: &[glam::Vec4],
+        rest: Option<&crate::skin::Base>,
     ) -> u32 {
+        let planes: Vec<glam::Vec4> = rest.map_or_else(Vec::new, |b| (0..b.planes.len()).map(|i| b.projection(i)).collect());
         self.pool.flush();
         self.mesh_gen += 1;
         let slot = index.map(|i| i as usize + BUILTIN_MESHES);
         match (index, slot.and_then(|s| self.meshes.get_mut(s))) {
             (Some(i), Some(m)) if m.count == 0 || m.corners() as usize == positions.len() => {
-                let verts: Vec<Vertex> = positions
-                    .iter()
-                    .zip(normals)
-                    .enumerate()
-                    .map(|(i, (p, n))| Vertex {
-                        pos: p.to_array(),
-                        normal: n.to_array(),
-                        projection: [0.0; 4],
-                        uv: uvs.get(i).map(|u| u.to_array()).unwrap_or([0.0, 0.0]),
-                        color: colors.get(i).map(|c| c.to_array()).unwrap_or([0.0; 4]),
-                    })
-                    .collect();
+                let verts = rustudio_core::vertex::corners(positions, normals, uvs, colors, &planes);
                 if m.count == 0 {
                     // A new pose can share enough corners to fit. Keep the
                     // same slot even when the upload still exceeds the limit.
@@ -18099,10 +18557,10 @@ impl Renderer {
                         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
                         i
                     }
-                    None => self.add_mesh_colored(device, positions, normals, uvs, colors),
+                    None => self.add_mesh_projected(device, positions, normals, uvs, colors, &planes),
                 }
             }
-            _ => self.add_mesh_colored(device, positions, normals, uvs, colors),
+            _ => self.add_mesh_projected(device, positions, normals, uvs, colors, &planes),
         }
     }
 }
@@ -18134,10 +18592,10 @@ fn tex_mode(p: &PartDraw) -> f32 {
     }
 }
 
-// Studio 0.750: apply phase after scaling the union UV.
+// Studio 0.750: apply phase after scaling the projected UV.
 // Reuse the duplicate scale slot to retain the projection tag.
-fn material_transform(uvt: [f32; 4], union: bool, [du, dv]: [f32; 2]) -> [f32; 4] {
-    if union {
+fn material_transform(uvt: [f32; 4], projected: bool, [du, dv]: [f32; 2]) -> [f32; 4] {
+    if projected {
         [uvt[0], du, dv, uvt[3]]
     } else {
         [uvt[0], uvt[1], du, dv]
@@ -18154,21 +18612,22 @@ impl Renderer {
         let mut identity: Option<u64> = None;
         for d in &mut draws {
             // Union UVs are either regenerated in studs (-1) or authored (-3).
-            // MeshPart projection (-2) and explicit textures have separate UVs.
-            let union = d.custom_mesh.is_some() && matches!(d.uvt[3], -1.0 | -3.0);
-            if d.mat_layer >= 0 && (d.custom_mesh.is_none() || union) && d.tex_mode == TexMode::None {
+            // A MeshPart's are regenerated (-2), and Studio 0.751 offsets
+            // them as it does a Part's. Explicit textures have separate UVs.
+            let projected = d.custom_mesh.is_some() && matches!(d.uvt[3], -1.0 | -2.0 | -3.0);
+            if (projected || d.custom_mesh.is_none() && d.mat_layer >= 0) && d.tex_mode == TexMode::None {
                 // Studio returns no offset for a MaterialVariant.
-                let variant = self.materials.cpu.get(d.mat_layer as usize)
+                let variant = self.materials.cpu.get(d.mat_layer.max(0) as usize)
                     .is_some_and(|m| rustudio_core::texture_pack::is_variant_pack(m.pack));
-                let off = if variant {
+                let off = if variant || d.mat_layer < 0 {
                     [0.0; 2]
                 } else {
                     let id = *identity.get_or_insert_with(|| {
                         u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0)
                     });
-                    crate::matpack::uv_offset(d.size, d.material_id, id)
+                    crate::matpack::uv_offset(d.offset_size.unwrap_or(d.size), d.material_id, id)
                 };
-                d.uvt = material_transform(d.uvt, union, off);
+                d.uvt = material_transform(d.uvt, projected, off);
             }
         }
         if let Some(layer) = self.vf.layer_of.get(&r).copied() {
@@ -18493,6 +18952,24 @@ impl Renderer {
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;
+    }
+
+    /// The world's items (no ViewportFrame's) that `pick` names, and whether
+    /// any other is left.
+    pub fn world_items_where(&self, pick: impl Fn(Ref) -> bool) -> (Vec<Ref>, bool) {
+        let mut left = false;
+        let picked = self
+            .items
+            .keys()
+            .copied()
+            .filter(|r| !self.vf.layer_of.contains_key(r))
+            .filter(|&r| {
+                let picked = pick(r);
+                left |= !picked;
+                picked
+            })
+            .collect();
+        (picked, left)
     }
 
     /// Releases all per-place GPU resources (part textures, material texture
@@ -19025,10 +19502,28 @@ impl SkyEnvKey {
     }
 }
 
+/// Where `sky_env_job`'s `(sky_gen, base_mip, key, mips)` come from: a thread,
+/// or in the browser a little work in each frame.
+#[cfg(not(target_arch = "wasm32"))]
+type SkyEnvReceiver = std::sync::mpsc::Receiver<SkyEnvMips>;
+#[cfg(target_arch = "wasm32")]
+type SkyEnvReceiver = sky_env_filter::Steps<SkyEnvMips>;
+type SkyEnvMips = (u64, u32, Option<SkyEnvKey>, Vec<(u32, Vec<u8>)>);
+
 /// Evaluates Studio's `AdvSkyLinearEnvFS` (when `atmos` is `Some`) at `base_size`
 /// or SkyLinearFS for a plain sky, filters its environment mips, and
 /// encodes each mip level as 6 contiguous RGBA8 cube faces.
 fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) -> Vec<(u32, Vec<u8>)> {
+    sky_env_filter::finish(prefilter_env_mips_async(base_raw, base_size, atmos, false))
+}
+
+/// `prefilter_env_mips`, pausing after every row when `in_steps`.
+async fn prefilter_env_mips_async(
+    base_raw: &[u8],
+    base_size: u32,
+    atmos: Option<&Globals>,
+    in_steps: bool,
+) -> Vec<(u32, Vec<u8>)> {
     use rustudio_core::mech as m;
     let bw = base_size as usize;
     // Six faces of exactly base_size; anything else would read or write past
@@ -19093,17 +19588,25 @@ fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) 
                     }
                     mip0.push(lin);
                 }
+                if in_steps {
+                    sky_env_filter::pause().await;
+                }
             }
         }
     } else {
         // SkyLinearFS: square the sky texel before filtering. The visible
         // sky shares this texture and still needs the exact original base.
-        for p in base_raw.chunks_exact(4) {
-            let rgb = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.0;
-            mip0.push((rgb * rgb * (p[3] as f32 / 255.0)).to_array());
+        for row in base_raw.chunks_exact(4 * bw) {
+            for p in row.chunks_exact(4) {
+                let rgb = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 255.0;
+                mip0.push((rgb * rgb * (p[3] as f32 / 255.0)).to_array());
+            }
+            if in_steps {
+                sky_env_filter::pause().await;
+            }
         }
     }
-    sky_env_filter::filter(mip0, base_size, levels, atmos.is_none().then_some(base_raw))
+    sky_env_filter::filter(mip0, base_size, levels, atmos.is_none().then_some(base_raw), in_steps).await
 }
 
 /// Six square faces, each with its mip chain, layer-major (a cube upload).
@@ -19989,26 +20492,41 @@ mod gles_shader_tests {
     use wgpu::naga;
 
     fn compile_gles(wgsl: &str, stage: naga::ShaderStage, entry: &str, version: u16) -> String {
+        let (module, info) = parse_and_validate(wgsl, entry);
+        write_glsl(&module, &info, stage, entry, naga::back::glsl::Version::new_gles(version)).0
+    }
+
+    fn parse_and_validate(wgsl: &str, label: &str) -> (naga::Module, naga::valid::ModuleInfo) {
         let module = naga::front::wgsl::parse_str(wgsl)
-            .unwrap_or_else(|e| panic!("WGSL parse failed for {entry}: {}", e.emit_to_string(wgsl)));
+            .unwrap_or_else(|e| panic!("WGSL parse failed for {label}: {}", e.emit_to_string(wgsl)));
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
         )
         .validate(&module)
-        .unwrap_or_else(|e| panic!("WGSL validate failed for {entry}: {e:?}"));
+        .unwrap_or_else(|e| panic!("WGSL validate failed for {label}: {e:?}"));
+        (module, info)
+    }
+
+    /// One entry point of a validated module as GLSL, and the number of
+    /// textures it samples (from naga's reflection, one per texture and
+    /// sampler pair).
+    fn write_glsl(
+        module: &naga::Module,
+        info: &naga::valid::ModuleInfo,
+        stage: naga::ShaderStage,
+        entry: &str,
+        version: naga::back::glsl::Version,
+    ) -> (String, usize) {
         let (module, info) = naga::back::pipeline_constants::process_overrides(
-            &module,
-            &info,
+            module,
+            info,
             Some((stage, entry)),
             &Default::default(),
         )
         .unwrap_or_else(|e| panic!("override resolution failed for {entry}: {e:?}"));
         let mut glsl = String::new();
-        let opts = naga::back::glsl::Options {
-            version: naga::back::glsl::Version::new_gles(version),
-            ..Default::default()
-        };
+        let opts = naga::back::glsl::Options { version, ..Default::default() };
         let pipe = naga::back::glsl::PipelineOptions {
             shader_stage: stage,
             entry_point: entry.to_string(),
@@ -20022,11 +20540,12 @@ mod gles_shader_tests {
             &pipe,
             naga::proc::BoundsCheckPolicies::default(),
         )
-        .unwrap_or_else(|e| panic!("GLSL ES {version} writer init failed for {entry}: {e:?}"));
-        writer
+        .unwrap_or_else(|e| panic!("GLSL {version:?} writer init failed for {entry}: {e:?}"));
+        let reflection = writer
             .write()
-            .unwrap_or_else(|e| panic!("GLSL ES {version} write failed for {entry}: {e:?}"));
-        glsl
+            .unwrap_or_else(|e| panic!("GLSL {version:?} write failed for {entry}: {e:?}"));
+        drop(writer);
+        (glsl, reflection.texture_mapping.len())
     }
 
     fn count_samplers(glsl: &str) -> usize {
@@ -20034,6 +20553,35 @@ mod gles_shader_tests {
             .filter(|l| {
                 let t = l.trim_start();
                 t.starts_with("uniform ") && t.contains("sampler")
+            })
+            .count()
+    }
+
+    /// Uniform blocks that ANGLE's Direct3D backend can turn into structured
+    /// buffers. ANGLE converts a std140 block whose single member is an array
+    /// of 50 or more (`CanTranslateUniformBlockToStructuredBuffer` and
+    /// `kMinArraySizeUseStructuredBuffer` in its
+    /// RecordUniformBlocksWithLargeArrayMember.cpp). ANGLE also checks the
+    /// element type and that the shader only indexes the array. This skips
+    /// both checks, so it may count a block that ANGLE leaves alone, but it
+    /// never misses one that ANGLE converts.
+    fn count_angle_structured_buffers(glsl: &str) -> usize {
+        glsl.lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                let (true, Some(open), Some(close)) =
+                    (t.starts_with("layout(std140) uniform "), t.find('{'), t.rfind('}'))
+                else {
+                    return false;
+                };
+                let members: Vec<&str> =
+                    t[open + 1..close].split(';').map(str::trim).filter(|m| !m.is_empty()).collect();
+                let [member] = members.as_slice() else { return false };
+                member
+                    .strip_suffix(']')
+                    .and_then(|m| m.rsplit_once('['))
+                    .and_then(|(_, n)| n.parse::<u32>().ok())
+                    .is_some_and(|n| n >= 50)
             })
             .count()
     }
@@ -20181,6 +20729,7 @@ mod gles_shader_tests {
             for entry in [
                 "fs_part",
                 "fs_part_enc",
+                "fs_part_enc_cutout",
                 "fs_part_cutout_test",
                 "fs_part_opaque_low",
                 "fs_part_opaque_shadowed",
@@ -20242,6 +20791,77 @@ mod gles_shader_tests {
         }
     }
 
+    /// Chrome and Firefox draw WebGL on Windows through ANGLE's Direct3D 11
+    /// backend. ANGLE numbers each structured buffer it makes (see
+    /// `count_angle_structured_buffers`) in the same register range as the
+    /// shader's textures (ResourcesHLSL.cpp). Direct3D 11 has 128 of those
+    /// registers, but ANGLE's state keeps only 16 per stage
+    /// (`StateManager11::ensureInitialized`, from `maxShaderTextureImageUnits`),
+    /// and a shader that needs more indexes past the end. In Chromium and
+    /// Firefox that crashed the GPU process on the first draw, and the page
+    /// stayed blank.
+    #[test]
+    fn webgl_shaders_fit_angle_direct3d_texture_slots() {
+        // What wgpu's GL backend asks naga for in a browser.
+        let webgl = naga::back::glsl::Version::Embedded { version: 300, is_webgl: true };
+
+        // Both counts must read naga's output correctly. Otherwise this test
+        // passes without checking anything.
+        let probe = "@group(0) @binding(0) var<uniform> bare: array<vec4<f32>, 64>;\n\
+            struct Wrapped { rows: array<vec4<f32>, 64> };\n\
+            @group(0) @binding(1) var<uniform> wrapped: Wrapped;\n\
+            @group(0) @binding(2) var tex: texture_2d<f32>;\n\
+            @group(0) @binding(3) var samp: sampler;\n\
+            @fragment fn fs_bare(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {\n\
+                return bare[u32(p.x) % 64u] + textureSample(tex, samp, p.xy);\n\
+            }\n\
+            @fragment fn fs_wrapped(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {\n\
+                return wrapped.rows[u32(p.x) % 64u] + textureSample(tex, samp, p.xy);\n\
+            }\n";
+        let (module, info) = parse_and_validate(probe, "probe");
+        for (entry, buffers) in [("fs_bare", 1), ("fs_wrapped", 0)] {
+            let (glsl, textures) = write_glsl(&module, &info, naga::ShaderStage::Fragment, entry, webgl);
+            assert_eq!((textures, count_angle_structured_buffers(&glsl)), (1, buffers), "{entry}:\n{glsl}");
+        }
+
+        // WebGL always takes reduced bindings and never storage buffers. These
+        // are the only shaders on the web with a uniform array of 50 or more
+        // (the ReShade effects are desktop only).
+        let mut sources = Vec::new();
+        for (tight, full_mat) in [(false, true), (false, false), (true, true), (true, false)] {
+            let src = shader_source(true, tight, false, full_mat)
+                .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
+            sources.push((
+                format!("shader.wgsl (tight={tight}, full_mat={full_mat})"),
+                crate::gpu_caps::gl_shader(&single_sample_shader(src)),
+            ));
+        }
+        sources.push((
+            "world_gui".to_string(),
+            crate::gpu_caps::gl_shader(&crate::world_gui::gles_shader_source_for_test(false)),
+        ));
+        sources.push(("env_probe.wgsl".to_string(), crate::gpu_caps::gl_shader(include_str!("env_probe.wgsl"))));
+
+        let mut over = Vec::new();
+        let mut checked = 0;
+        for (label, src) in &sources {
+            let (module, info) = parse_and_validate(src, label);
+            for ep in &module.entry_points {
+                if !matches!(ep.stage, naga::ShaderStage::Vertex | naga::ShaderStage::Fragment) {
+                    continue;
+                }
+                let (glsl, textures) = write_glsl(&module, &info, ep.stage, &ep.name, webgl);
+                let buffers = count_angle_structured_buffers(&glsl);
+                checked += 1;
+                if textures + buffers > 16 {
+                    over.push(format!("{label} `{}`: {textures} textures + {buffers} structured buffers", ep.name));
+                }
+            }
+        }
+        assert!(checked > 0);
+        assert!(over.is_empty(), "over ANGLE's 16 texture slots on Direct3D 11:\n{}", over.join("\n"));
+    }
+
     #[test]
     fn gles320_shaders_pass_glslang_validator() {
         use std::io::Write;
@@ -20296,6 +20916,7 @@ mod gles_shader_tests {
             for entry in [
                 "fs_part",
                 "fs_part_enc",
+                "fs_part_enc_cutout",
                 "fs_part_cutout_test",
                 "fs_part_opaque_low",
                 "fs_part_opaque_shadowed",

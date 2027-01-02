@@ -280,7 +280,7 @@ pub fn for_mesh(id: &str) -> Option<Arc<MeshBvh>> {
     if let Some(hit) = cached(id) {
         return Some(hit);
     }
-    let (tris, extent) = crate::assets::mesh_geometry(id)?;
+    let (tris, extent, _) = crate::assets::mesh_geometry(id)?;
     let mut tree = MeshBvh::build(tris);
     tree.extent = extent;
     let bvh = Some(Arc::new(tree));
@@ -344,19 +344,25 @@ mod tests {
 
 }
 
-/// Where a union's geometry sits in its part, as a fraction of Size: the
-/// centre of the mesh's bounds over their extent. Studio-made unions (and
-/// BasePart:UnionAsync results) are centred (zero); GeometryService keeps
-/// the main part's CFrame, so its results' geometry sits off-centre and
-/// moves with Size (measured: Size doubled → the offset doubles). Drawing,
-/// colliders and world queries fit the mesh to the Size box, then shift it
-/// by this × Size. Only union meshes (`rbxtemp://rustudio/union/…`) and
-/// GeometryService's MeshParts (`rbxtemp://rustudio/geometry/…`: fragments
-/// keep the source part's CFrame the same way).
+/// A union's mesh or a GeometryService fragment's.
+fn is_generated_solid(id: &str) -> bool {
+    id.starts_with("rbxtemp://rustudio/union/") || id.starts_with("rbxtemp://rustudio/geometry/")
+}
+
+/// Where a mesh's geometry sits in its part, as a fraction of Size: the
+/// centre of the mesh's bounds over their extent. A part shows its mesh in
+/// the mesh's own coordinates, stretched about the CFrame by Size over
+/// InitialSize (Studio 0.751: a sword and an arm whose files aren't centred,
+/// Size stretched or not). Uploaded meshes, Studio-made unions and
+/// BasePart:UnionAsync results are centred (zero); older mesh files needn't
+/// be, and GeometryService keeps the main part's CFrame. Drawing, colliders
+/// and world queries fit the mesh to the Size box, then shift it by this ×
+/// Size. A mesh file's place is known once its triangles are parsed; only a
+/// cloud union's (`allow_cloud`) is read here.
 fn union_bounds(id: &str, allow_cloud: bool) -> Option<(Vec3, Vec3)> {
-    let is_generated = id.starts_with("rbxtemp://rustudio/union/") || id.starts_with("rbxtemp://rustudio/geometry/");
+    let is_generated = is_generated_solid(id);
     if !is_generated && !allow_cloud {
-        return None;
+        return crate::assets::parsed_mesh_bounds(id);
     }
     static CACHE: Mutex<Option<HashMap<String, Option<(Vec3, Vec3)>>>> = Mutex::new(None);
     if let Some(v) = CACHE.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(id).copied())) {
@@ -405,6 +411,13 @@ fn union_bounds(id: &str, allow_cloud: bool) -> Option<(Vec3, Vec3)> {
 
 pub fn union_offset(id: &str) -> Vec3 {
     offset_from_bounds(union_bounds(id, false), None)
+}
+
+/// `union_offset` for a part that collides without stored pieces. A mesh
+/// file's part that collides as its box does so around its CFrame, wherever
+/// the mesh is drawn (Studio 0.751).
+pub fn collider_offset(id: &str, boxed: bool) -> Vec3 {
+    if boxed && !is_generated_solid(id) { Vec3::ZERO } else { union_offset(id) }
 }
 
 pub fn union_offset_for_initial(id: &str, initial_size: Option<Vec3>, allow_cloud: bool) -> Vec3 {

@@ -874,6 +874,7 @@ pub(crate) fn write_live_terrain(
             _ => false,
         };
     let mut boxes = Vec::new();
+    rustudio_core::terrain::load_custom_materials(inst);
     let applied = collect_live_terrain_boxes(lods, chunks, &mut boxes);
     if applied == 0 {
         return 0;
@@ -905,14 +906,15 @@ pub(crate) fn collect_live_terrain_boxes(
     chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
     out: &mut Vec<([i32; 3], [i32; 3], (u8, u8, u16))>,
 ) -> usize {
-    use rustudio_core::terrain::{material_name, WATER};
+    use rustudio_core::terrain::WATER;
     use rustudio_net::replicator::TerrainRun;
 
     let mut applied = 0;
     for mut chunk in chunks {
         let authoritative = chunk.runs.is_empty() || matches!(chunk.mode, None | Some(2));
+        // Every valid 6-bit slot is kept, known or not: a skipped chunk is a hole in the ground.
         let selected = (authoritative || lods.get(&chunk.origin).is_none_or(|lod| chunk.lod <= *lod))
-            && chunk.runs.iter().all(|run| material_name(run.material) != "Unknown");
+            && chunk.runs.iter().all(|run| run.material < 64);
         if !selected {
             continue;
         }

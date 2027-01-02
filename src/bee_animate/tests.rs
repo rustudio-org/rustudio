@@ -381,7 +381,7 @@ fn live_module_sync_preserves_helpers_relinks_and_respects_undo() {
         .source = "return shared() + 1".into();
     p.commit(&state.animation_data.as_ref().unwrap().events);
     assert_eq!(sync(&mut doc, &mut state, true).unwrap(), Some(r));
-    let lua = mlua::Lua::new();
+    let lua = rustudio_engine::runtime::new_lua();
     let source = &state.event_preview.as_ref().unwrap().link.source;
     let module = lua.load(source).eval::<mlua::Table>().unwrap();
     let f = module.get::<mlua::Table>("Fragments").unwrap();
@@ -429,7 +429,7 @@ fn clip_module_escapes_strings_and_skips_unused_fragments() {
     );
     scripts.insert("Removed".into(), Fragment::loaded("invalid code!".into()));
     let src = generate_luau_modulescript(&s).unwrap();
-    let lua = mlua::Lua::new();
+    let lua = rustudio_engine::runtime::new_lua();
     let module = lua.load(&src).eval::<mlua::Table>().unwrap();
     assert_eq!(module.get::<String>("Name").unwrap(), special);
     let fragments = module.get::<mlua::Table>("Fragments").unwrap();

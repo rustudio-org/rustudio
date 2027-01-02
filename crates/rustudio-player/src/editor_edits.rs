@@ -78,6 +78,9 @@ pub(crate) fn apply_doc_edits(rt: &rustudio_engine::runtime::Runtime, edits: Vec
             }
             EditorEdit::Property(r, key, None) => {
                 rt.reset_prop_default(r, &key);
+                if let Some(mut w) = rt.world_mut() {
+                    w.record(rustudio_engine::runtime::RepOp::Prop(r, key.to_string()));
+                }
                 rt.sync_editor_sound(r, &key);
             }
             // (it goes for good once no script holds it: the collector's)

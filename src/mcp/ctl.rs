@@ -221,9 +221,9 @@ fn save_picture(data: &str, to: Option<&Path>, n: usize) -> Result<PathBuf, Stri
         Some(p) if n == 0 => p.to_path_buf(),
         Some(p) => {
             let mut name = p.file_stem().unwrap_or_default().to_os_string();
-            name.push(format!("-{n}"));
-            let ext = p.extension().unwrap_or("png".as_ref());
-            p.with_file_name(name).with_extension(ext)
+            name.push(format!("-{n}."));
+            name.push(p.extension().unwrap_or("png".as_ref()));
+            p.with_file_name(name)
         }
         None => std::env::temp_dir().join(format!("rustudio-ctl-{}-{n}.png", std::process::id())),
     };

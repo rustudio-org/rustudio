@@ -4,7 +4,10 @@
 //! here each frame places their parts from their joints, outward from the
 //! anchored part: Part1 = Part0 · C0 · Transform · C1⁻¹ (and the inverse
 //! when the anchored side is Part1). Parts the server also has are left
-//! alone: server physics and replication own them.
+//! alone: server physics and replication own them. Only those a client's own
+//! Transform moves are placed here too, when they hang from an anchored part
+//! (`drive`): the server never hears of a Transform, and in Studio every client
+//! sees its own.
 //!
 //! WeldConstraint and RigidConstraint hold their parts too (one assembly in
 //! Studio): a WeldConstraint uses its latched `CFrame0` offset when active
@@ -246,6 +249,14 @@ pub struct ClientJoints {
     /// cars: ~430 client joints, placed twice a frame because one car's
     /// wheels turned.)
     rest_static: Option<RestStatic>,
+    /// The server's parts that this client's own Transforms move (`drive`), whose
+    /// joints are in `joints` too.
+    driven: HashSet<Ref>,
+    /// Joints with a Transform `drive` found nothing to move by: a rig's, or with
+    /// no anchored part. Looked at again (`undriven_stale`, at most every 60 frames:
+    /// it walks the joints) once a joint, a controller or an Anchored changed.
+    undriven: HashSet<Ref>,
+    undriven_stale: bool,
     /// Each rig's joints the same way (model → them), and what each rig's
     /// were read from → (model, how a mark on it matters). Animated rigs
     /// change only their Transforms: posing one read every joint's parts,
@@ -725,6 +736,65 @@ impl ClientJoints {
         posed.get(&model).is_some_and(|p| p.pose == pose)
     }
 
+    /// Takes over the assemblies of the server's `motors`, whose Transform this
+    /// client set: the parts joined to each other out to the anchored ones, and their
+    /// joints. A rig with a controller is posed whole elsewhere (`pose_rigs_with`).
+    /// Returns whether there were any.
+    fn drive(&mut self, cd: &Document, ws: Option<Ref>, motors: &[Ref]) -> bool {
+        let (Some(ws), false) = (ws, motors.is_empty()) else { return false };
+        let rigs: HashSet<Ref> = self.controllers.iter().filter_map(|c| cd.dom.get_by_ref(*c).map(|i| i.parent())).collect();
+        let rigged = |j: Ref| {
+            let mut cur = j;
+            while let Some(i) = cd.dom.get_by_ref(cur).filter(|_| cur != ws) {
+                if rigs.contains(&cur) {
+                    return true;
+                }
+                cur = i.parent();
+            }
+            false
+        };
+        let (rigged, motors): (Vec<Ref>, Vec<Ref>) =
+            motors.iter().filter(|m| !self.joints.contains(*m)).partition(|m| rigged(**m));
+        self.undriven.extend(rigged);
+        if motors.is_empty() {
+            return false;
+        }
+        let mut by_part: HashMap<Ref, Vec<(Ref, Ref)>> = HashMap::default();
+        for i in cd.dom.descendants_of(ws).filter(|i| joint_class(i.class.as_str())) {
+            let j = i.referent();
+            if let Some((p0, p1)) = rustudio_core::body::joint_parts(cd, j) {
+                by_part.entry(p0).or_default().push((j, p1));
+                by_part.entry(p1).or_default().push((j, p0));
+            }
+        }
+        let mut any = false;
+        for m in motors {
+            if self.joints.contains(&m) {
+                continue;
+            }
+            let (mut joints, mut parts, mut based) = (Vec::new(), HashSet::default(), false);
+            let mut stack: Vec<Ref> = rustudio_core::body::joint_parts(cd, m).map_or(Vec::new(), |(a, b)| vec![a, b]);
+            while let Some(p) = stack.pop() {
+                if anchored(cd, p) {
+                    based = true;
+                } else if parts.insert(p) {
+                    for &(j, other) in by_part.get(&p).into_iter().flatten() {
+                        joints.push(j);
+                        stack.push(other);
+                    }
+                }
+            }
+            if based && !joints.is_empty() {
+                self.joints.extend(joints);
+                self.driven.extend(parts);
+                any = true;
+            } else {
+                self.undriven.insert(m);
+            }
+        }
+        any
+    }
+
     fn solve_rest(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap, marks: doc::Marks, rig_written: &[Ref]) {
         let ws = cd.find_child(cd.dom.root_ref(), "Workspace");
         // Under Workspace, or under a WorldModel (a ViewportFrame's world:
@@ -740,7 +810,24 @@ impl ClientJoints {
             }
             false
         };
-        let wanted = |cd: &Document, r: Ref| !c2s.contains_key(&r) && is_joint(cd, r) && in_world(cd, r);
+        let mut driven = std::mem::take(&mut self.driven);
+        if cd.id != self.doc_id {
+            driven.clear();
+        }
+        let wanted = |cd: &Document, r: Ref| {
+            is_joint(cd, r)
+                && in_world(cd, r)
+                && (!c2s.contains_key(&r)
+                    || !driven.is_empty()
+                        && rustudio_core::body::joint_parts(cd, r).is_some_and(|(a, b)| driven.contains(&a) || driven.contains(&b)))
+        };
+        // The server's motors this client moves for the first time.
+        let mut motors: Vec<Ref> = Vec::new();
+        if self.undriven_stale && self.frame % 60 == 0 {
+            self.undriven_stale = false;
+            motors.extend(self.undriven.drain());
+            motors.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        }
         let mut rest_dirty = !self.rest_solved;
         // (whether the joints' structure may have changed: `rest_static`;
         // the kept structure's pieces to place again, and the joints whose
@@ -769,6 +856,10 @@ impl ClientJoints {
                                 }
                             } else {
                                 for r in cd.subtree(t) {
+                                    if !self.undriven.is_empty() && !self.undriven_stale {
+                                        self.undriven_stale =
+                                            cd.class_any(r).is_some_and(|c| joint_class(&c) || is_rig_controller(&c));
+                                    }
                                     let changed = if wanted(cd, r) {
                                         self.joints.insert(r)
                                     } else {
@@ -785,6 +876,18 @@ impl ClientJoints {
                             }
                         }
                         doc::Mark::Prop(r, key) => {
+                            if key == ukey!("Transform") {
+                                if !self.joint_rig.contains_key(&r)
+                                    && !self.joints.contains(&r)
+                                    && !self.undriven.contains(&r)
+                                    && c2s.contains_key(&r)
+                                    && is_joint(cd, r)
+                                {
+                                    motors.push(r);
+                                }
+                            } else if key == ukey!("Anchored") {
+                                self.undriven_stale = !self.undriven.is_empty();
+                            }
                             if structure || !self.rest_reads.contains(&r) {
                                 continue;
                             }
@@ -827,7 +930,22 @@ impl ClientJoints {
                     .map(|i| i.referent())
                     .filter(|r| wanted(cd, *r))
                     .collect();
+                self.undriven.clear();
+                let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
+                motors = c2s
+                    .keys()
+                    .filter_map(|r| cd.dom.get_by_ref(*r))
+                    .filter(|i| matches!(i.class.as_str(), "Motor6D" | "AnimationConstraint"))
+                    .filter(|i| !self.joint_rig.contains_key(&i.referent()) && !is_identity(&joint_transform(i, ident)))
+                    .map(|i| i.referent())
+                    .collect();
+                motors.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
             }
+        }
+        self.driven = driven;
+        if self.drive(cd, ws, &motors) {
+            rest_dirty = true;
+            structure = true;
         }
         if !structure && !rig_written.is_empty() {
             if let Some(st) = self.rest_static.as_ref() {
@@ -928,8 +1046,9 @@ impl ClientJoints {
         } else {
             Box::new(pieces.iter().flat_map(|&p| st.piece_parts[p as usize].iter()))
         };
+        let servers = |p: Ref| c2s.contains_key(&p) && !self.driven.contains(&p);
         for &p in seeds {
-            if anchored(cd, p) || c2s.contains_key(&p) {
+            if anchored(cd, p) || servers(p) {
                 if let Some(xf) = cframe(cd, p, ukey!("CFrame")) {
                     placed.insert(p, xf);
                     queue.push_back(p);
@@ -946,7 +1065,7 @@ impl ClientJoints {
                 } else {
                     (p0, compose(&compose(&at, &c1), &c0t.inverse()))
                 };
-                if placed.contains_key(&other) || anchored(cd, other) || c2s.contains_key(&other) {
+                if placed.contains_key(&other) || anchored(cd, other) || servers(other) {
                     continue;
                 }
                 placed.insert(other, xf);
@@ -1976,6 +2095,38 @@ mod tests {
         cj.solve(&mut d, &none);
         assert!((pos(&d, c) - Vec3::new(101.0, 4.0, 0.0)).length() < 1e-4, "{:?}", pos(&d, c));
         assert!((pos(&d, a_body) - Vec3::new(10.0, 2.0, 0.0)).length() < 1e-4);
+    }
+
+    /// The server's model hanging from an anchored part follows the Transform this
+    /// client sets, whichever end is anchored, with what is welded on. Without an
+    /// anchored part the server's own places stand.
+    #[test]
+    fn a_clients_transform_moves_the_servers_anchored_model() {
+        for (anchor, base_is_part0) in [(true, true), (true, false), (false, true)] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+            let part = |d: &mut Document, y: f32, anchored: bool| {
+                d.dom.insert(model, InstanceBuilder::new("Part").with_property("Anchored", anchored).with_property("CFrame", at(0.0, y, 0.0)))
+            };
+            let (base, arm, hand) = (part(&mut d, 10.0, anchor), part(&mut d, 10.0, false), part(&mut d, 11.0, false));
+            let (p0, p1) = if base_is_part0 { (base, arm) } else { (arm, base) };
+            let motor = d.dom.insert(base, InstanceBuilder::new("Motor6D").with_property("Part0", p0).with_property("Part1", p1));
+            let weld = d.dom.insert(hand, InstanceBuilder::new("Weld").with_property("Part0", arm).with_property("Part1", hand).with_property("C0", at(0.0, 1.0, 0.0)));
+            let replicated = [base, arm, hand, motor, weld].into_iter().map(|r| (r, r)).collect();
+            d.mark_all();
+            let mut joints = ClientJoints::default();
+            joints.solve(&mut d, &replicated);
+            let x = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos.x;
+            assert_eq!((x(&d, arm), x(&d, hand)), (0.0, 0.0));
+            for t in [3.0, 5.0, 0.0] {
+                d.dom.get_by_ref_mut(motor).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(at(t, 0.0, 0.0)));
+                d.mark_prop(motor, ustr("Transform"));
+                joints.solve(&mut d, &replicated);
+                let want = if !anchor { 0.0 } else if base_is_part0 { t } else { -t };
+                assert_eq!((x(&d, base), x(&d, arm), x(&d, hand)), (0.0, want, want), "anchored {anchor}, Part0 {base_is_part0}");
+            }
+        }
     }
 
     /// An anchored root moved by script carries a client-made limb with it.

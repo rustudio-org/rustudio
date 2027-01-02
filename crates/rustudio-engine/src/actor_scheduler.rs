@@ -477,6 +477,7 @@ pub(super) fn multicast(w: &mut World, r: Ref, name: &str, args: &EventArgs) {
     let packed = match args {
         EventArgs::Values(args) => args.iter().map(actor_value::Payload::pack).collect::<mlua::Result<Vec<_>>>(),
         EventArgs::Instance(r) => Ok(vec![actor_value::Payload::Plain(Xfer::Inst(*r))]),
+        EventArgs::Collection(_) => return,
     };
     let args = match packed {
         Ok(args) => args,

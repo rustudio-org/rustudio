@@ -69,7 +69,9 @@ impl WeakDom {
         self.find(root, order, skipped, |i| *known.entry(i.class).or_insert_with(|| wants(i.class.as_str())))
     }
 
-    fn in_tree_order(&self, root: Ref, order: TreeOrder, skipped: &[Ref], found: Vec<Ref>) -> Vec<Ref> {
+    /// Those of `found` that are `root` or below it, but for the trees of
+    /// `skipped`, in `order`.
+    pub fn in_tree_order(&self, root: Ref, order: TreeOrder, skipped: &[Ref], found: Vec<Ref>) -> Vec<Ref> {
         // Where each child of a parent whose children have moved is.
         let mut moved: AHashMap<Ref, AHashMap<Ref, u32>> = AHashMap::default();
         let mut path_of = |r: Ref| {

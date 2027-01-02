@@ -45,6 +45,8 @@ pub(crate) mod utf8_norm;
 mod starting;
 #[path = "services_query.rs"]
 mod query;
+#[path = "services_collections.rs"]
+pub(crate) mod collections;
 pub use starting::{connection_stats_item, populate_starting_tree};
 
 /// The web answer Roblox's CoreScripts wait on first as they start (the
@@ -851,6 +853,8 @@ struct State {
     /// `World::conn_seq` at each instance's last move or tag change while a
     /// collection lived (`note_collection_event`).
     col_touched: HashMap<Ref, u64>,
+    /// How many `col_touched` may hold before those that are gone are dropped.
+    col_touched_max: usize,
     /// Optional LogService context tables keyed by `World.output` line index.
     pending_log_ctx: HashMap<usize, mlua::RegistryKey>,
     /// Client Play `LogService.MessageOut` lines buffered across `with_side` until the render step.
@@ -4434,69 +4438,19 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     rs.set(
-        "mark_collections",
-        lua.create_function(|lua, on: bool| {
-            state(lua)?.has_collections = on;
-            Ok(())
-        })?,
-    )?;
-    rs.set(
-        "is_destroyed",
-        lua.create_function(|lua, v: Value| {
-            let Some(r) = opt_inst(&v) else { return Ok(true) };
-            let w = world(lua)?;
-            Ok(w.destroyed.contains(&r) || w.d().dom.get_by_ref(r).is_none())
-        })?,
-    )?;
-    rs.set(
         "query_validate",
         lua.create_function(|_, q: mlua::LuaString| {
-            match query::parse_selector_str(&q.as_bytes()) {
-                Ok(()) => Ok((true, None)),
+            match query::Query::parse(&q.as_bytes()) {
+                Ok(_) => Ok((true, None)),
                 Err(msg) => Ok((false, Some(msg))),
             }
         })?,
     )?;
-    rs.set(
-        "query_eval",
-        lua.create_function(|lua, (root, q, tree_order): (Value, mlua::LuaString, Option<bool>)| {
-            let Some(r) = opt_inst(&root) else {
-                return Ok(lua.create_table()?);
-            };
-            query::eval_selector_str(lua, r, &q.as_bytes(), tree_order.unwrap_or(false))
-        })?,
-    )?;
-    rs.set(
-        "query_matches",
-        lua.create_function(|lua, (root, q, inst): (Value, mlua::LuaString, Value)| {
-            let (Some(r), Some(t)) = (opt_inst(&root), opt_inst(&inst)) else {
-                return Ok(false);
-            };
-            query::matches_one_str(lua, r, &q.as_bytes(), t)
-        })?,
-    )?;
+    collections::install(lua, &rs)?;
     rs.set(
         "cast_str",
         lua.create_function(|lua, (v, idx): (Value, usize)| {
             crate::runtime::ext::cast_string_param(lua, &v, idx, true)
-        })?,
-    )?;
-    rs.set(
-        "col_defer",
-        lua.create_function(|lua, (kind, id, inst, extra): (String, usize, Value, Value)| {
-            let kind_v = Value::String(lua.create_string(&kind)?);
-            let id_v = Value::Integer(id as mlua::Integer);
-            if let Ok(mut w) = world(lua) {
-                let (seq, depth) = (w.conn_seq, w.defer_depth);
-                w.events.push((
-                    Ref::none(),
-                    rbx_dom_weak::ustr("\0col"),
-                    vec![kind_v, id_v, inst, extra].into(),
-                    seq,
-                    depth,
-                ));
-            }
-            Ok(())
         })?,
     )?;
     rs.set(
@@ -4529,6 +4483,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         .set_name("=rustudio.services")
         .call(rs.clone())?;
     lua.set_named_registry_value("svc_impl", m)?;
+    #[cfg(test)]
+    query::collections_tests::install(lua)?;
     if let Ok(lm) = lua.globals().get::<Table>("__rs_lua_methods") {
         lm.set(
             "__rs_log_error",
@@ -5094,8 +5050,12 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     flush_item_changed(lua)?;
     pump_streams(lua)?;
     if state(lua).is_ok_and(|st| st.has_collections) {
-        let f = impl_fn(lua, "collections_step")?;
-        let _ = f.call::<()>(());
+        #[cfg(test)]
+        if let Ok(f) = impl_fn(lua, "plain_step") {
+            let _ = f.call::<()>(());
+            return Ok(());
+        }
+        let _ = collections::refresh_all(lua, false);
     }
     Ok(())
 }
@@ -5112,19 +5072,16 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
     if !state(lua).is_ok_and(|st| st.has_collections) {
         return;
     }
-    let Ok(kind_v) = lua.create_string(kind).map(Value::String) else { return };
-    let Ok(inst_v) = inst_value(lua, r) else { return };
-    let prop_v = match prop {
-        Some(p) => lua.create_string(p).map(Value::String).unwrap_or(Value::Nil),
-        None => Value::Nil,
+    let kind = match kind {
+        "move" => collections::Kind::Move,
+        "tag" => collections::Kind::Tag,
+        "prop" => collections::Kind::Prop,
+        "attr" => collections::Kind::Attr,
+        _ => collections::Kind::Destroy,
     };
     // Eligibility depends on where this write happened, not just on where
     // the object ends up when deferred callbacks run.
-    let parent = world(lua).ok().and_then(|w| w.d().dom.get_by_ref(r).map(|i| i.parent()));
-    let parent_v = match parent.filter(|p| p.is_some()) {
-        Some(p) => match inst_value(lua, p) { Ok(v) => v, Err(_) => return },
-        None => Value::Nil,
-    };
+    let parent = world(lua).ok().and_then(|w| w.d().dom.get_by_ref(r).map(|i| i.parent())).unwrap_or_else(Ref::none);
     // A collection hears an instance's Changed through a connection it makes
     // as the instance joins, and the newest connection hears first: after
     // the instance moved or was tagged since the script connected its own
@@ -5135,21 +5092,22 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
     // A.Changed(Name) OnChanged(A2,string:Name)").
     let seq = world(lua).map(|w| w.conn_seq).unwrap_or(0);
     let before = match kind {
-        "move" | "tag" => {
+        collections::Kind::Move | collections::Kind::Tag => {
             if let Ok(mut st) = state(lua) {
-                if st.col_touched.len() > 4096 {
+                if st.col_touched.len() > st.col_touched_max {
                     if let Ok(w) = world(lua) {
                         st.col_touched.retain(|t, _| w.d().exists(*t));
                     }
+                    st.col_touched_max = (st.col_touched.len() * 2).max(mech::COLLECTION_TOUCHED_MIN);
                 }
                 st.col_touched.insert(r, seq);
-                if kind == "tag" {
+                if kind == collections::Kind::Tag {
                     *st.col_tag_pending.entry(r).or_default() += 1;
                 }
             }
             false
         }
-        "prop" => {
+        collections::Kind::Prop => {
             let touched = state(lua).ok().and_then(|st| st.col_touched.get(&r).copied());
             touched.is_some_and(|t| crate::runtime::newest_conn(lua, r, "Changed").is_some_and(|c| t >= c))
         }
@@ -5167,7 +5125,10 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
         } else {
             None
         };
-        let ev = (Ref::none(), rbx_dom_weak::ustr("\0col"), vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v].into(), seq, depth);
+        // (an attribute's name is never told)
+        let prop = prop.filter(|_| kind != collections::Kind::Attr).map(rbx_dom_weak::ustr);
+        let event = collections::CollectionEvent::Changed(collections::Changed { kind, inst: r, prop, parent });
+        let ev = (Ref::none(), rbx_dom_weak::ustr("\0col"), event.into(), seq, depth);
         match at {
             Some(i) => w.events.insert(i, ev),
             None => w.events.push(ev),
@@ -5181,36 +5142,23 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
 /// collection_handles "added signal E 3": E, parented and then tagged,
 /// isn't counted yet when InstanceAdded's handler runs ahead of the tag's
 /// own update).
-pub fn run_collection_hook(lua: &Lua, args: &[Value]) {
-    let kind = match args.first() {
-        Some(Value::String(s)) => s.as_bytes().to_vec(),
-        _ => Vec::new(),
-    };
+pub fn run_collection_hook(lua: &Lua, event: &collections::CollectionEvent) {
     let mut later_tag = false;
-    if let (Some(r), Ok(mut st)) = (args.get(2).and_then(crate::runtime::opt_inst), state(lua)) {
-        if let Some(n) = st.col_tag_pending.get_mut(&r) {
-            match kind.as_slice() {
-                b"tag" => {
+    if let (collections::CollectionEvent::Changed(ev), Ok(mut st)) = (event, state(lua)) {
+        if let Some(n) = st.col_tag_pending.get_mut(&ev.inst) {
+            match ev.kind {
+                collections::Kind::Tag => {
                     *n -= 1;
                     if *n == 0 {
-                        st.col_tag_pending.remove(&r);
+                        st.col_tag_pending.remove(&ev.inst);
                     }
                 }
-                b"move" => later_tag = true,
+                collections::Kind::Move => later_tag = true,
                 _ => {}
             }
         }
     }
-    if let Ok(f) = impl_fn(lua, "collections_hook") {
-        let mut mv: MultiValue = args.iter().cloned().collect();
-        if later_tag {
-            while mv.len() < 5 {
-                mv.push_back(Value::Nil);
-            }
-            mv.push_back(Value::Boolean(true));
-        }
-        let _ = f.call::<()>(mv);
-    }
+    let _ = collections::run(lua, event, later_tag);
 }
 
 /// CollectionService.TagAdded / TagRemoved and ServiceProvider.ServiceAdded

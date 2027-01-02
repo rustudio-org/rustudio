@@ -1954,6 +1954,25 @@ fn sync_tag_cache<'a>(
     Ok(c)
 }
 
+/// Reads the lists of `tags` as `tagged` does, up to the first empty one,
+/// without handing them out.
+pub(crate) fn read_tags(lua: &Lua, tags: &[&str]) -> mlua::Result<()> {
+    ensure_tag_cache(lua);
+    let mut w = world(lua)?;
+    let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
+    let mut c = sync_tag_cache(lua, &mut w, skip_core)?;
+    let d = w.d();
+    let c = &mut *c;
+    for tag in tags {
+        let Some((list, set, dirty)) = c.by_tag.get_mut(*tag) else { break };
+        compact_tag(d, list, set, dirty, &mut c.of);
+        if list.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     ensure_tag_cache(lua);
     let mut w = world(lua)?;

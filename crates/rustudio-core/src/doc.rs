@@ -150,11 +150,13 @@ pub enum Reader {
     TouchInterest = 33,
     /// Parts whose collision data the editor makes again (src/collision_data.rs).
     CollisionData = 34,
+    /// CollectionService's collections (crates/rustudio-engine/src/domains/services_collections.rs).
+    Collections = 35,
 }
 
-const JOURNAL_READERS: usize = Reader::CollisionData as usize + 1;
+const JOURNAL_READERS: usize = Reader::Collections as usize + 1;
 
-const FILTERED_READERS: usize = 12;
+const FILTERED_READERS: usize = 13;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -172,8 +174,33 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::PlayersChat => Some(9),
         Reader::TouchInterest => Some(10),
         Reader::CollisionData => Some(11),
+        Reader::Collections => Some(12),
         _ => None,
     }
+}
+
+/// Properties a collection's selector can ask about and trust the journal
+/// for: an instance's own, written nowhere without a mark (what is drawn, hit
+/// or joined by them reads the journal, too).
+pub fn is_collection_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "Anchored"
+            | "CanCollide"
+            | "CanQuery"
+            | "CanTouch"
+            | "CastShadow"
+            | "ClassName"
+            | "DisplayOrder"
+            | "Massless"
+            | "Material"
+            | "Name"
+            | "Reflectance"
+            | "Shape"
+            | "Text"
+            | "Transparency"
+            | "Visible"
+    )
 }
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
@@ -193,12 +220,15 @@ struct Journal {
     /// general journal and rebuild: spatial queries (`Reader::Query`:
     /// tree, CFrame, Size, CanCollide, CanQuery, SmoothGrid and Shape
     /// marks), CollectionService's tag index (`Reader::Tags`: tree and
-    /// Tags marks), media assets (`Reader::Media`: tree + SoundId / AudioContent
+    /// Tags marks), its collections (`Reader::Collections`: tree, Name, Tags
+    /// and Attributes marks), media assets (`Reader::Media`: tree + SoundId / AudioContent
     /// marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
     /// `Reader::Highlights`, `Reader::ForceFields`), and
     /// `Reader::AnimatorBindings` (tree + joint attachment/part refs).
     /// By `filtered_slot`; None means the next read must rebuild.
     filtered: [Option<Vec<Mark>>; FILTERED_READERS],
+    /// `Reader::Collections` also gets the marks of `is_collection_prop`.
+    collection_props: bool,
     /// Selector inputs can outlive the general journal between GUI steps.
     styles: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
@@ -2826,6 +2856,7 @@ impl Document {
             selector_revision: 0,
             physics_data_revision: 0,
             journal: Journal {
+                collection_props: false,
                 base: 0,
                 marks: Vec::new(),
                 filtered: [const { None }; FILTERED_READERS],
@@ -3259,9 +3290,11 @@ impl Document {
             Mark::Tree(_) => {
                 if pure_gui {
                     // Pure 2D GUI / Style subtrees only affect `Reader::Tags`
-                    // among the filtered slots (never 3D Query, ModelParts,
-                    // Anim, Media, Highlights, ForceFields, ClientSim, etc.).
+                    // and `Reader::Collections` among the filtered slots (never
+                    // 3D Query, ModelParts, Anim, Media, Highlights,
+                    // ForceFields, ClientSim, etc.).
                     push_slot(&mut j.filtered[1]);
+                    push_slot(&mut j.filtered[12]);
                 } else {
                     for slot in &mut j.filtered {
                         push_slot(slot);
@@ -3317,6 +3350,11 @@ impl Document {
                 }
                 if j.filtered[1].is_some() && s == "Tags" {
                     push_slot(&mut j.filtered[1]);
+                }
+                if j.filtered[12].is_some()
+                    && (matches!(s, "Name" | "Tags" | "Attributes") || j.collection_props && is_collection_prop(s))
+                {
+                    push_slot(&mut j.filtered[12]);
                 }
                 if j.filtered[11].is_some() && matches!(s, "CollisionFidelity" | "CollisionPrecision" | "FluidFidelity") {
                     push_slot(&mut j.filtered[11]);
@@ -3434,6 +3472,11 @@ impl Document {
         };
         self.advance_mark_reader(reader);
         ok
+    }
+
+    /// Whether `Reader::Collections` gets the marks of `is_collection_prop`.
+    pub fn watch_collection_props(&mut self, on: bool) {
+        self.journal.collection_props = on;
     }
 
     /// Advance past changes already known to a reader, such as its own writes.

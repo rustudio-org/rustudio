@@ -1130,6 +1130,8 @@ pub enum EventArgs {
     /// comes in queues a fire for each of its instances at once, and values
     /// made then would all be held together.
     Instance(Ref),
+    /// A change CollectionService's collections hear (under "\0col").
+    Collection(Box<domains::services::collections::CollectionEvent>),
 }
 
 impl EventArgs {
@@ -1141,7 +1143,7 @@ impl EventArgs {
     pub fn values(&self) -> &[Value] {
         match self {
             Self::Values(v) => v,
-            Self::Instance(_) => &[],
+            Self::Instance(_) | Self::Collection(_) => &[],
         }
     }
 
@@ -1149,7 +1151,14 @@ impl EventArgs {
         match self {
             Self::Values(v) => Ok(v),
             Self::Instance(r) => Ok(vec![inst_value(lua, r)?]),
+            Self::Collection(_) => Ok(Vec::new()),
         }
+    }
+}
+
+impl From<domains::services::collections::CollectionEvent> for EventArgs {
+    fn from(e: domains::services::collections::CollectionEvent) -> Self {
+        Self::Collection(Box::new(e))
     }
 }
 
@@ -10920,10 +10929,16 @@ fn list(lua: &Lua, refs: Vec<Ref>) -> mlua::Result<Table> {
     list_slice(lua, &refs)
 }
 
-fn list_slice(lua: &Lua, refs: &[Ref]) -> mlua::Result<Table> {
+/// Whether the running thread can be handed `refs`.
+fn list_access(lua: &Lua, refs: &[Ref]) -> mlua::Result<()> {
     if domains::assets_cloud::scene::any_access_blocked(lua, refs) {
         return Err(rt_err("The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)"));
     }
+    Ok(())
+}
+
+fn list_slice(lua: &Lua, refs: &[Ref]) -> mlua::Result<Table> {
+    list_access(lua, refs)?;
     let t = lua.create_table_with_capacity(refs.len(), 0)?;
     let mut c = cache(lua)?;
     let weak = c.weak.clone();
@@ -18608,7 +18623,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             .chain(&w.held_events)
             .map(|e| &e.2)
             .chain(w.now.iter().map(|e| &e.2))
-            .filter_map(|a| if let EventArgs::Instance(r) = a { Some(*r) } else { None })
+            .flat_map(|a| match a {
+                EventArgs::Instance(r) => std::slice::from_ref(r),
+                EventArgs::Collection(e) => e.instances(),
+                EventArgs::Values(_) => &[],
+            })
+            .copied()
             .collect();
         let root = w.d().dom.root_ref();
         let reset_button = w.reset_button;
@@ -19045,8 +19065,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         self.start_queued(r);
                     } else if name.as_str() == REAP_HOOK {
                         reap_dead_of(lua, r);
-                    } else if name.as_str() == "\0col" {
-                        signal_timing::deliver_collection(lua, args.values(), depth);
+                    } else if let EventArgs::Collection(event) = args {
+                        signal_timing::deliver_collection(lua, &event, depth);
                     } else if name.as_str().starts_with('\0') {
                         domains::anim::run_hook(lua, name.as_str(), args.values());
                     } else {
@@ -26030,6 +26050,10 @@ mod text_font_tests;
 #[cfg(test)]
 #[path = "selftest/query_descendants.rs"]
 mod query_descendants_tests;
+
+#[cfg(test)]
+#[path = "selftest/collections_bench.rs"]
+mod collections_bench;
 
 /// `Runtime::notify_prop` from inside Lua (ChangeHistoryService's undo,
 /// src/plugin_host/api_history.rs): Changed for a property changed outside

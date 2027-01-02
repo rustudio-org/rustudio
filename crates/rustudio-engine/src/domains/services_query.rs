@@ -9,6 +9,11 @@
 //! - General queries walk `WeakDom` `Ref`s directly in Rust with zero Lua
 //!   allocations for non-matching nodes and zero per-node `RefCell` borrows on
 //!   pure-DOM selectors.
+//!
+//! `Query` is a selector kept parsed for CollectionService's collections
+//! (services_collections.rs).
+
+use std::cell::Cell;
 
 use glam::Vec3;
 use mlua::{Lua, MultiValue, ObjectLike, Table, Value};
@@ -227,6 +232,9 @@ impl<'a> Parser<'a> {
                         }
                     } else if key == "ClassName" && op == Some(CmpOp::Eq) {
                         filters.push(Filter::ClassExact(val.unwrap_or_default()));
+                    } else if key == "Name" && op == Some(CmpOp::Eq) {
+                        // (as `#name`, for names `#` can't write)
+                        filters.push(Filter::Name(val.unwrap_or_default()));
                     } else {
                         filters.push(Filter::Prop {
                             key,
@@ -587,6 +595,51 @@ struct EvalCtx<'a> {
     radius_cache: FxHashMap<usize, Vec<Vec3>>,
 }
 
+impl<'a> EvalCtx<'a> {
+    fn new(lua: &'a Lua, root: Ref) -> Self {
+        EvalCtx {
+            lua,
+            root,
+            k_tags: rbx_dom_weak::ustr("Tags"),
+            k_attrs: rbx_dom_weak::ustr("Attributes"),
+            radius_cache: FxHashMap::default(),
+        }
+    }
+}
+
+/// The filters an instance is asked first, up to the first that can fail
+/// with an error or that looks at other instances.
+fn leading(steps: &[Step]) -> impl Iterator<Item = &Filter> {
+    let filters = steps.last().map_or(&[][..], |s| s.filters.as_slice());
+    filters.iter().take_while(|f| {
+        matches!(f, Filter::Class(_) | Filter::ClassExact(_) | Filter::Tag(_) | Filter::Name(_) | Filter::HasAttr(_))
+    })
+}
+
+/// False when `i` can't match, whatever is around it: its evaluation ends at
+/// a leading filter, or at an attribute it doesn't have.
+fn could_match(i: &rbx_dom_weak::Instance, sels: &[Complex], k_tags: Ustr, k_attrs: Ustr) -> bool {
+    let has_attr = |k: &str| matches!(i.properties.get(&k_attrs), Some(Variant::Attributes(a)) if a.get(k).is_some());
+    sels.iter().any(|steps| {
+        let Some(last) = steps.last() else { return false };
+        for f in &last.filters {
+            let passes = match f {
+                Filter::Class(c) => doc::is_a(i.class.as_str(), c),
+                Filter::ClassExact(c) => i.class.as_str() == c,
+                Filter::Tag(t) => has_tag_native(i, t, k_tags),
+                Filter::Name(n) => i.name == *n,
+                Filter::HasAttr(k) => has_attr(k),
+                Filter::Attr { key, .. } => return has_attr(key),
+                _ => return true,
+            };
+            if !passes {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 /// Returns the required tag name(s) on the rightmost step of a complex selector.
 fn trailing_tags(steps: &[Step]) -> Vec<&str> {
     let Some(last) = steps.last() else { return Vec::new() };
@@ -689,45 +742,90 @@ fn collect_candidates(lua: &Lua, root: Ref, sels: &[Complex]) -> mlua::Result<Ve
         return Ok(out);
     }
 
-    // 3. General fast path: native pre-order DFS over WeakDom Refs (zero Lua allocations).
+    // 3. Everything below `root`, in tree order, but for what a leading filter
+    //    rules out.
     let w = world(lua)?;
     let d = w.d();
-    let skip_hidden = root == d.dom.root_ref() && crate::runtime::security::hides_core_services(lua);
-    let mut stack = Vec::with_capacity(64);
-    let mut out = Vec::new();
-    if let Some(i) = d.dom.get_by_ref(root) {
-        for &c in i.children().iter().rev() {
-            if skip_hidden
-                && d.dom
-                    .get_by_ref(c)
-                    .is_some_and(|ci| crate::runtime::security::is_hidden_service_class(&ci.class))
-            {
-                continue;
-            }
-            stack.push(c);
-        }
+    let mut hidden = Vec::new();
+    if root == d.dom.root_ref() && crate::runtime::security::hides_core_services(lua) {
+        let of_root = d.dom.get_by_ref(root).map_or(&[][..], |i| i.children());
+        hidden.extend(of_root.iter().copied().filter(|c| {
+            d.dom.get_by_ref(*c).is_some_and(|i| crate::runtime::security::is_hidden_service_class(&i.class))
+        }));
     }
+    let (k_tags, k_attrs) = (rbx_dom_weak::ustr("Tags"), rbx_dom_weak::ustr("Attributes"));
+    let wanted = |i: &rbx_dom_weak::Instance| could_match(i, sels, k_tags, k_attrs);
+    let share = d.dom.len() / rustudio_core::mech::QUERY_WALK_SHARE;
+    let mut left = share;
+    let mut stack = vec![root];
+    let mut out = Vec::new();
     while let Some(r) = stack.pop() {
-        out.push(r);
-        if let Some(i) = d.dom.get_by_ref(r) {
-            for &c in i.children().iter().rev() {
-                stack.push(c);
+        if left == 0 && out.len() <= share / rustudio_core::mech::QUERY_WALK_SHARE {
+            let mut out = d.dom.find(root, rbx_dom_weak::TreeOrder::DepthFirst, &hidden, wanted);
+            if out.first() == Some(&root) {
+                out.remove(0);
             }
+            return Ok(out);
         }
+        // (where many can match the walk goes on, and leaves it at that:
+        // a scan's finds would have to be put in tree order)
+        let many = left == 0;
+        left = left.saturating_sub(1);
+        let Some(i) = d.dom.get_by_ref(r) else { continue };
+        if r != root && (many || wanted(i)) {
+            out.push(r);
+        }
+        stack.extend(i.children().iter().rev().filter(|c| !hidden.contains(c)));
     }
     Ok(out)
 }
 
-fn needs_lua_eval(sels: &[Complex]) -> bool {
-    fn filter_needs(f: &Filter) -> bool {
-        match f {
-            Filter::Prop { .. } | Filter::Radius { .. } => true,
-            Filter::Not(inner) | Filter::Has(inner) => needs_lua_eval(inner),
-            _ => false,
-        }
+/// The document holds no value of a property a selector asks about: its Lua
+/// value is asked for instead (`match_any`).
+#[derive(Debug)]
+struct Unstored;
+
+impl std::fmt::Display for Unstored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the property has no stored value")
     }
-    sels.iter()
-        .any(|steps| steps.iter().any(|s| s.filters.iter().any(filter_needs)))
+}
+
+impl std::error::Error for Unstored {}
+
+fn is_unstored<T>(r: &mlua::Result<T>) -> bool {
+    matches!(r, Err(e) if e.downcast_ref::<Unstored>().is_some())
+}
+
+/// Every filter of `sels`, those in `:not()` and `:has()` too.
+fn any_filter(sels: &[Complex], is: &dyn Fn(&Filter) -> bool) -> bool {
+    sels.iter().flatten().flat_map(|s| &s.filters).any(|f| {
+        is(f) || matches!(f, Filter::Not(inner) | Filter::Has(inner) | Filter::Radius { inner, .. } if any_filter(inner, is))
+    })
+}
+
+/// Whether the document alone can tell what matches (`match_any_doc`), but
+/// for `Unstored`.
+fn has_radius(sels: &[Complex]) -> bool {
+    any_filter(sels, &|f| matches!(f, Filter::Radius { .. }))
+}
+
+/// A property's value in the document; None when the class has no such
+/// property.
+fn stored_value(d: &Document, r: Ref, key: &str) -> mlua::Result<Option<(Variant, Option<&'static str>)>> {
+    let Some(inst) = d.dom.get_by_ref(r) else { return Ok(None) };
+    let k = rbx_dom_weak::ustr(key);
+    if !is_property_member(inst.class, k) {
+        return Ok(None);
+    }
+    match key {
+        "Name" => Ok(Some((Variant::String(inst.name.clone()), None))),
+        "ClassName" => Ok(Some((Variant::String(inst.class.to_string()), None))),
+        _ => match d.prop_key(r, k) {
+            Some(v) => Ok(Some((v, prop_enum_type(inst.class, k)))),
+            None => Err(mlua::Error::external(Unstored)),
+        },
+    }
 }
 
 fn match_filter_doc(
@@ -773,7 +871,11 @@ fn match_filter_doc(
             }
             Ok(false)
         }
-        Filter::Prop { .. } | Filter::Radius { .. } => unreachable!(),
+        Filter::Prop { key, op, val } => match stored_value(d, r, key)? {
+            Some((v, enum_type)) => compare_variant("property", key, &v, enum_type, *op, val),
+            None => Ok(false),
+        },
+        Filter::Radius { .. } => unreachable!("has_radius"),
     }
 }
 
@@ -874,26 +976,10 @@ fn match_filter(ctx: &mut EvalCtx<'_>, r: Ref, f: &Filter, scope_root: Ref) -> m
             compare_variant("attribute", key, &v, None, *op, val)
         }
         Filter::Prop { key, op, val } => {
-            let (native_val, enum_ty) = {
-                let w = world(ctx.lua)?;
-                let d = w.d();
-                let Some(inst) = d.dom.get_by_ref(r) else { return Ok(false) };
-                let cls = inst.class;
-                let k_u = rbx_dom_weak::ustr(key);
-                if !is_property_member(cls, k_u) {
-                    return Ok(false);
-                }
-                if key == "Name" {
-                    (Some(Variant::String(inst.name.clone())), None)
-                } else if key == "ClassName" {
-                    (Some(Variant::String(cls.to_string())), None)
-                } else {
-                    let en = prop_enum_type(cls, k_u);
-                    (d.prop_key(r, k_u), en)
-                }
-            };
-            if let Some(v) = native_val {
-                return compare_variant("property", key, &v, enum_ty, *op, val);
+            let stored = stored_value(world(ctx.lua)?.d(), r, key);
+            if !is_unstored(&stored) {
+                let Some((v, enum_type)) = stored? else { return Ok(false) };
+                return compare_variant("property", key, &v, enum_type, *op, val);
             }
             let iv = inst_value(ctx.lua, r)?;
             let Value::UserData(ud) = iv else { return Ok(false) };
@@ -1014,127 +1100,234 @@ pub(super) fn query_descendants(lua: &Lua, this: Ref, args: &MultiValue) -> mlua
         }
     };
     let cands = collect_candidates(lua, this, &sels)?;
-    let k_tags = rbx_dom_weak::ustr("Tags");
-    let k_attrs = rbx_dom_weak::ustr("Attributes");
-    let mut matched = Vec::new();
-    if !needs_lua_eval(&sels) {
-        let w = world(lua)?;
-        let d = w.d();
-        for r in cands {
-            if match_any_doc(d, r, &sels, this, k_tags, k_attrs)? {
-                matched.push(r);
-            }
-        }
-    } else {
-        let mut ctx = EvalCtx {
-            lua,
-            root: this,
-            k_tags,
-            k_attrs,
-            radius_cache: FxHashMap::default(),
+    list(lua, matching(lua, this, &sels, cands)?.0)
+}
+
+/// Those of `cands` that match, and whether the document alone told.
+fn matching(lua: &Lua, root: Ref, sels: &[Complex], cands: Vec<Ref>) -> mlua::Result<(Vec<Ref>, bool)> {
+    if !has_radius(sels) {
+        let found = {
+            let w = world(lua)?;
+            let (k_tags, k_attrs) = (rustudio_core::ukey!("Tags"), rustudio_core::ukey!("Attributes"));
+            matching_by(&cands, |r| match_any_doc(w.d(), r, sels, root, k_tags, k_attrs))
         };
-        for r in cands {
-            if match_any(&mut ctx, r, &sels, this)? {
-                matched.push(r);
-            }
+        if !is_unstored(&found) {
+            return Ok((found?, true));
         }
     }
-    list(lua, matched)
+    let mut ctx = EvalCtx::new(lua, root);
+    Ok((matching_by(&cands, |r| match_any(&mut ctx, r, sels, root))?, false))
 }
 
-pub(super) fn parse_selector_str(raw: &[u8]) -> Result<(), String> {
-    if raw.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(());
-    }
-    Parser::new(raw).parse().map(|_| ())
-}
-
-/// `tree_order`: the matches in the order a walk of `root`'s tree meets
-/// them (a tag's own list keeps no such order).
-pub(super) fn eval_selector_str(lua: &Lua, root: Ref, raw: &[u8], tree_order: bool) -> mlua::Result<Table> {
-    if raw.iter().all(|b| b.is_ascii_whitespace()) {
-        return lua.create_table();
-    }
-    let sels = Parser::new(raw).parse().map_err(rt_err)?;
-    let cands = collect_candidates(lua, root, &sels)?;
-    let k_tags = rbx_dom_weak::ustr("Tags");
-    let k_attrs = rbx_dom_weak::ustr("Attributes");
-    let mut matched = Vec::new();
-    if !needs_lua_eval(&sels) {
-        let w = world(lua)?;
-        let d = w.d();
-        for r in cands {
-            if match_any_doc(d, r, &sels, root, k_tags, k_attrs)? {
-                matched.push(r);
-            }
+fn matching_by(cands: &[Ref], mut matches: impl FnMut(Ref) -> mlua::Result<bool>) -> mlua::Result<Vec<Ref>> {
+    let mut found = Vec::new();
+    for r in cands {
+        if matches(*r)? {
+            found.push(*r);
         }
-    } else {
-        let mut ctx = EvalCtx {
-            lua,
-            root,
-            k_tags,
-            k_attrs,
-            radius_cache: FxHashMap::default(),
+    }
+    Ok(found)
+}
+
+/// Which instances `Query::find` looks at, and so the order it finds them in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Among {
+    /// The root's children.
+    Children,
+    /// Those with a tag every match has, in the order they got it.
+    Tagged,
+    /// Everything below the root, in tree order.
+    Tree,
+}
+
+/// Something an instance must have to match, by which it can be looked up.
+#[derive(Clone, Copy)]
+pub(super) enum Anchor<'a> {
+    Tag(&'a str),
+    Name(&'a str),
+    Class(&'a str),
+}
+
+/// What an ancestor's change can mean for what is below it
+/// (`Query::above`).
+pub(super) const ABOVE_NAME: u8 = 1;
+pub(super) const ABOVE_TAGS: u8 = 2;
+pub(super) const ABOVE_ATTRS: u8 = 4;
+pub(super) const ABOVE_PROPS: u8 = 8;
+
+/// A collection's selector.
+pub(super) struct Query {
+    sels: Vec<Complex>,
+    /// It asks about the document alone (`match_any_doc`): not, once a
+    /// property turned out to have no stored value.
+    plain: Cell<bool>,
+    /// The journal has every change to what matches (`is_journaled`).
+    journaled: bool,
+    /// What matches can change with nothing in the journal (`is_live`).
+    live: bool,
+    /// It asks about properties the journal is told to keep.
+    pub(super) props: bool,
+    among: Among,
+    /// Of an ancestor of a match: which of its properties count (`ABOVE_*`).
+    pub(super) above: u8,
+    /// A write to or a tag on an instance looks at everything below it, too:
+    /// the selector has a combinator, or a space.
+    pub(super) spaced: bool,
+}
+
+fn above(sels: &[Complex]) -> u8 {
+    /// What `f` reads of the instance it is asked about.
+    fn read(f: &Filter) -> u8 {
+        match f {
+            Filter::Name(_) => ABOVE_NAME,
+            Filter::Tag(_) => ABOVE_TAGS,
+            Filter::HasAttr(_) | Filter::Attr { .. } => ABOVE_ATTRS,
+            Filter::Prop { .. } => ABOVE_PROPS | ABOVE_NAME,
+            Filter::Not(inner) => inner.iter().flatten().flat_map(|s| &s.filters).fold(0, |m, f| m | read(f)),
+            _ => 0,
+        }
+    }
+    sels.iter().fold(0, |m, steps| {
+        let Some((last, up)) = steps.split_last() else { return m };
+        let up = up.iter().flat_map(|s| &s.filters).fold(m, |m, f| m | read(f));
+        last.filters.iter().fold(up, |m, f| if let Filter::Not(inner) = f { m | above(inner) } else { m })
+    })
+}
+
+impl Query {
+    pub(super) fn parse(raw: &[u8]) -> Result<Self, String> {
+        let blank = raw.iter().all(|b| b.is_ascii_whitespace());
+        let sels = if blank { Vec::new() } else { Parser::new(raw).parse()? };
+        let all = |is: fn(&Complex) -> bool| !sels.is_empty() && sels.iter().all(is);
+        let radius = has_radius(&sels);
+        let live = radius || any_filter(&sels, &|f| matches!(f, Filter::Prop { key, .. } if !doc::is_collection_prop(key)));
+        Ok(Query {
+            plain: Cell::new(!radius),
+            journaled: !live && !any_filter(&sels, &|f| matches!(f, Filter::Has(_))),
+            live,
+            props: !live && any_filter(&sels, &|f| matches!(f, Filter::Prop { .. })),
+            among: if all(|s| s.len() == 1 && s[0].comb == Comb::Child) {
+                Among::Children
+            } else if all(|s| !trailing_tags(s).is_empty()) {
+                Among::Tagged
+            } else {
+                Among::Tree
+            },
+            above: above(&sels),
+            spaced: raw.iter().any(|b| matches!(b, b' ' | b'\t'..=b'\r' | b'>')),
+            sels,
+        })
+    }
+
+    /// Whether the journal's marks tell every change to what matches.
+    pub(super) fn is_journaled(&self) -> bool {
+        self.journaled && self.plain.get()
+    }
+
+    /// Whether what matches can change while the document's revision doesn't.
+    pub(super) fn is_live(&self) -> bool {
+        self.live || !self.plain.get()
+    }
+
+    /// Whether `matches_in` and `finds` can be asked; once one of them was
+    /// told of a property with no stored value, no longer.
+    pub(super) fn is_plain(&self) -> bool {
+        self.plain.get()
+    }
+
+    /// `matches_in`'s or `finds`' answer, or None if only `matches` and
+    /// `find` can tell.
+    pub(super) fn answer(&self, r: mlua::Result<bool>) -> mlua::Result<Option<bool>> {
+        if is_unstored(&r) {
+            self.plain.set(false);
+            return Ok(None);
+        }
+        r.map(Some)
+    }
+
+    pub(super) fn is_by_tag(&self) -> bool {
+        self.among == Among::Tagged
+    }
+
+    /// Reads the lists of the tags its matches have, as `find` does.
+    pub(super) fn read_tags(&self, lua: &Lua) -> mlua::Result<()> {
+        self.sels.iter().try_for_each(|s| crate::runtime::ext::read_tags(lua, &trailing_tags(s)))
+    }
+
+    /// For each of the selector's alternatives what its matches can be
+    /// looked up by; None when one has nothing of the kind.
+    pub(super) fn anchors(&self) -> Option<Vec<Vec<Anchor<'_>>>> {
+        let of = |steps| {
+            let list: Vec<Anchor<'_>> = leading(steps)
+                .filter_map(|f| match f {
+                    Filter::Tag(t) => Some(Anchor::Tag(t)),
+                    Filter::Name(n) => Some(Anchor::Name(n)),
+                    Filter::Class(c) | Filter::ClassExact(c) => Some(Anchor::Class(c)),
+                    _ => None,
+                })
+                .collect();
+            (!list.is_empty()).then_some(list)
         };
-        for r in cands {
-            if match_any(&mut ctx, r, &sels, root)? {
-                matched.push(r);
-            }
-        }
+        self.sels.iter().map(|steps| of(steps.as_slice())).collect()
     }
-    if tree_order && matched.len() > 1 {
-        matched = in_tree_order(lua, root, matched)?;
-    }
-    list(lua, matched)
-}
 
-/// `refs` (all under `root`) in pre-order of `root`'s tree.
-fn in_tree_order(lua: &Lua, root: Ref, refs: Vec<Ref>) -> mlua::Result<Vec<Ref>> {
-    let mut want: FxHashSet<Ref> = refs.into_iter().collect();
-    let mut out = Vec::with_capacity(want.len());
-    let w = world(lua)?;
-    let d = w.d();
-    let mut stack: Vec<Ref> = d.dom.get_by_ref(root).map(|i| i.children().iter().rev().copied().collect()).unwrap_or_default();
-    while let Some(r) = stack.pop() {
-        if want.remove(&r) {
-            out.push(r);
-            if want.is_empty() {
-                break;
-            }
+    /// What matches below `root`, in the order of `among`. `indexed` holds
+    /// every instance that can match, in tree order, when an index knows them.
+    pub(super) fn find(&self, lua: &Lua, root: Ref, indexed: Option<Vec<Ref>>) -> mlua::Result<Vec<Ref>> {
+        if self.sels.is_empty() {
+            return Ok(Vec::new());
         }
-        if let Some(i) = d.dom.get_by_ref(r) {
-            stack.extend(i.children().iter().rev().copied());
-        }
-    }
-    Ok(out)
-}
-
-pub(super) fn matches_one_str(lua: &Lua, root: Ref, raw: &[u8], target: Ref) -> mlua::Result<bool> {
-    if raw.iter().all(|b| b.is_ascii_whitespace()) || target == root {
-        return Ok(false);
-    }
-    {
-        let w = world(lua)?;
-        let d = w.d();
-        if !d.exists(target) || !d.is_ancestor(root, target) {
-            return Ok(false);
-        }
-    }
-    let sels = Parser::new(raw).parse().map_err(rt_err)?;
-    let k_tags = rbx_dom_weak::ustr("Tags");
-    let k_attrs = rbx_dom_weak::ustr("Attributes");
-    if !needs_lua_eval(&sels) {
-        let w = world(lua)?;
-        let d = w.d();
-        match_any_doc(d, target, &sels, root, k_tags, k_attrs)
-    } else {
-        let mut ctx = EvalCtx {
-            lua,
-            root,
-            k_tags,
-            k_attrs,
-            radius_cache: FxHashMap::default(),
+        let cands = match indexed {
+            Some(list) if self.among == Among::Tree => list,
+            _ => collect_candidates(lua, root, &self.sels)?,
         };
-        match_any(&mut ctx, target, &sels, root)
+        let (found, plain) = matching(lua, root, &self.sels, cands)?;
+        self.plain.set(plain);
+        Ok(found)
+    }
+
+    /// Whether `target`, somewhere below `root`, matches.
+    pub(super) fn matches(&self, lua: &Lua, root: Ref, target: Ref) -> mlua::Result<bool> {
+        {
+            let w = world(lua)?;
+            if self.is_plain() {
+                if let Some(matches) = self.answer(self.matches_in(w.d(), root, target))? {
+                    return Ok(matches);
+                }
+            }
+            if target == root || !w.d().exists(target) || !w.d().is_ancestor(root, target) {
+                return Ok(false);
+            }
+        }
+        match_any(&mut EvalCtx::new(lua, root), target, &self.sels, root)
+    }
+
+    /// `matches` for a selector that reads nothing but the document.
+    pub(super) fn matches_in(&self, d: &Document, root: Ref, target: Ref) -> mlua::Result<bool> {
+        let (k_tags, k_attrs) = (rustudio_core::ukey!("Tags"), rustudio_core::ukey!("Attributes"));
+        let Some(i) = d.dom.get_by_ref(target) else { return Ok(false) };
+        Ok(target != root
+            && could_match(i, &self.sels, k_tags, k_attrs)
+            && d.is_ancestor(root, target)
+            && match_any_doc(d, target, &self.sels, root, k_tags, k_attrs)?)
+    }
+
+    /// `matches_in` as `find` has it: for an instance `find` doesn't look at
+    /// no filter is asked, so none fails.
+    pub(super) fn finds(&self, d: &Document, root: Ref, target: Ref) -> mlua::Result<bool> {
+        let Some(i) = d.dom.get_by_ref(target) else { return Ok(false) };
+        let looked_at = match self.among {
+            Among::Children => i.parent() == root,
+            Among::Tagged => {
+                let k_tags = rustudio_core::ukey!("Tags");
+                self.sels.iter().any(|s| trailing_tags(s).iter().all(|t| has_tag_native(i, t, k_tags)))
+            }
+            Among::Tree => true,
+        };
+        Ok(looked_at && self.matches_in(d, root, target)?)
     }
 }
+
+#[cfg(test)]
+#[path = "../selftest/collections.rs"]
+pub(super) mod collections_tests;

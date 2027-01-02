@@ -31,7 +31,8 @@ Changes, in `src/dom.rs`, `src/instance.rs`, `src/lib.rs`, and `src/props.rs` (m
   cached CoreScripts patch installs without decoding again.
 - `WeakDom::instances` and `WeakDom::find` / `find_classes` (`src/find.rs`):
   linear scan over stored instances with tree-order sorting for sparse
-  startup queries on large places.
+  startup queries on large places. `WeakDom::in_tree_order` sorts instances
+  found some other way.
 
 Why: `Instance:Destroy()` and `ClearAllChildren()` on large models
 (tens of thousands of parts) removed children one at a time, scanning the

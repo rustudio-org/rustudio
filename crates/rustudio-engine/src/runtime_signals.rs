@@ -344,10 +344,10 @@ fn reject_signal(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) {
     }
 }
 
-pub(super) fn deliver_collection(lua: &Lua, args: &[Value], depth: u32) {
+pub(super) fn deliver_collection(lua: &Lua, event: &domains::services::collections::CollectionEvent, depth: u32) {
     if depth >= MAX_REENTRANCY { return }
     let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, depth + 1)).ok();
-    domains::services::run_collection_hook(lua, args);
+    domains::services::run_collection_hook(lua, event);
     if let (Some(p), Ok(mut w)) = (prev, world(lua)) { w.defer_depth = p; }
 }
 

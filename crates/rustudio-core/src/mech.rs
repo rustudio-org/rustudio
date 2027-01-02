@@ -419,6 +419,17 @@ pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
 /// A WebSocket a script closed reports Closed after this long when the
 /// server has not ended the connection by then (estimate).
 pub const WEBSOCKET_CLOSE_TIMEOUT_S: f32 = 5.0;
+/// A selector looks at its root's tree by walking it up to this share of all
+/// instances, and past that reads every instance in the order they are
+/// stored, which is about ten times as fast for each (rustudio's own).
+pub const QUERY_WALK_SHARE: usize = 16;
+/// A collection is worked out anew rather than look again at more instances
+/// than this, or QUERY_WALK_SHARE's share of all if that is more (rustudio's
+/// own).
+pub const COLLECTION_DIRTY_MIN: usize = 1024;
+/// Instances whose last move or tag change collections remember before those
+/// that are gone are first dropped (rustudio's own).
+pub const COLLECTION_TOUCHED_MIN: usize = 4096;
 pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
 
 // Physics

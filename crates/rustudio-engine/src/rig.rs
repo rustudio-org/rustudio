@@ -1331,11 +1331,33 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
 /// leg to the sole, less half the root's height (how Roblox derives it). None
 /// without those attachments, or when they give nothing to stand on.
 pub fn hip_from_rig(doc: &Document, model: Ref) -> Option<f32> {
-    let part = |name: &str| doc.find_named(model, name);
+    let part = |name: &str| {
+        doc.dom.get_by_ref(model)?.children().iter().copied().find(|&c| {
+            doc.dom.get_by_ref(c).is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart"))
+        })
+    };
     let half = |part: Ref| vec3_of(doc.prop(part, "Size")).map(|s| s.y * 0.5);
     let at = |part: Ref, joint: &str| {
-        let a = doc.find_named(part, &format!("{joint}RigAttachment"))?;
-        rustudio_core::attachment::in_part(doc, a, false).map(|(_, x)| x.pos.y)
+        let want = format!("{joint}RigAttachment");
+        // Search direct children first, then attachments nested under Bones at rest.
+        let mut queue = std::collections::VecDeque::from([(
+            part,
+            rustudio_core::math::Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+        )]);
+        while let Some((holder, base)) = queue.pop_front() {
+            let Some(hi) = doc.dom.get_by_ref(holder) else { continue };
+            for &c in hi.children() {
+                let Some(ci) = doc.dom.get_by_ref(c) else { continue };
+                if ci.class == "Attachment" && ci.name == want {
+                    let local = rustudio_core::attachment::local(doc, c, false);
+                    return Some(rustudio_core::attachment::compose(base, local).pos.y);
+                } else if ci.class == "Bone" {
+                    let local = rustudio_core::attachment::local(doc, c, false);
+                    queue.push_back((c, rustudio_core::attachment::compose(base, local)));
+                }
+            }
+        }
+        None
     };
     let (root, foot) = (part("HumanoidRootPart")?, part("LeftFoot")?);
     let mut y = 0.0;

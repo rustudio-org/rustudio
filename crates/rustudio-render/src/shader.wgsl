@@ -384,6 +384,9 @@ const WATER_INSIDE_MIN_UP: f32 = 0.5;
 // 110 / (110 + x^2) times a smoothstep window to 0 at Range.
 const LIGHT_FADE_START: f32 = 0.71; // Studio light record: inner = 0.71 × Range (mech::LIGHT_INNER)
 const LIGHT_FALLOFF_K: f32 = 110.0;
+// How close to a SurfaceLight's face a point counts as on it (estimate: above
+// the rounding error of a position a few thousand studs from the origin).
+const LIGHT_FACE_STUDS: f32 = 0.02;
 
 /// ImageProcessFXCompositionLinearFS consumes linear scene values and emits
 /// the rational curve directly. Its coefficients already map to display colour;
@@ -1344,6 +1347,14 @@ fn light_point(l: Light, world: vec3<f32>) -> vec3<f32> {
     return source;
 }
 
+/// Whether a point `d` from a light is on the face a SurfaceLight shines from.
+/// There is no direction to the light there. Studio lights that face all over,
+/// as if the light were straight in front of it. The normal `n` leaves out the
+/// sides of the part, and the back of a thin one.
+fn on_light_face(l: Light, d: f32, n: vec3<f32>) -> bool {
+    return l.color.w > 1.5 && d < LIGHT_FACE_STUDS && dot(n, l.dir.xyz) > 0.5;
+}
+
 fn local_light(l: Light, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let to = light_point(l, world) - world;
     let d = length(to);
@@ -1351,7 +1362,8 @@ fn local_light(l: Light, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (d >= range || range <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let dir = to / max(d, 1e-4);
+    let on_face = on_light_face(l, d, n);
+    let dir = select(to / max(d, 1e-4), l.dir.xyz, on_face);
     var k = light_falloff(d, range);
     let kind = l.color.w;
     var ndl = max(dot(n, dir), 0.0);
@@ -1361,7 +1373,7 @@ fn local_light(l: Light, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         // A SurfaceLight with Angle == 0 (cos_cut == 1) emits a collimated
         // rectangular beam straight out of its emitting face: points inside
         // the rectangle's forward projection have c == 1 and get full light.
-        let c = dot(-dir, l.dir.xyz);
+        let c = select(dot(-dir, l.dir.xyz), 1.0, on_face);
         var cone: f32;
         if (kind > 1.5 && l.dir.w >= 0.9999) {
             cone = smoothstep(0.998, 0.9999, c);
@@ -1515,12 +1527,13 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
         let d2 = dot(to, to);
         if (d2 >= range * range) { continue; }
         let d = sqrt(d2);
-        let direction = to / max(d, 1e-4);
+        let on_face = on_light_face(light, d, n);
+        let direction = select(to / max(d, 1e-4), light.dir.xyz, on_face);
         var k = light_falloff(d, range);
         let kind = light.color.w;
         var ndl = max(dot(n, direction), 0.0);
         if (kind > 0.5) {
-            let c = dot(-direction, light.dir.xyz);
+            let c = select(dot(-direction, light.dir.xyz), 1.0, on_face);
             var cone: f32;
             if (kind > 1.5 && light.dir.w >= 0.9999) {
                 cone = smoothstep(0.998, 0.9999, c);

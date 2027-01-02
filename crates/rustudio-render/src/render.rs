@@ -4000,6 +4000,67 @@ mod cull_tests {
         assert!(max_luma > min_luma.saturating_add(20), "expected lit & shadowed floor contrast, got min={min_luma} max={max_luma}");
     }
 
+    /// In both light loops of the shader: local_light and local_pbr.
+    #[test]
+    fn a_surface_light_lights_the_face_it_shines_from() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        // A wall with its front at z = 0, and a SurfaceLight over that front.
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -0.5), Vec3::new(8.0, 8.0, 1.0))]);
+        let light = LightRaw {
+            pos_range: [0.0, 0.0, 0.0, 11.0],
+            color: [0.5, 0.5, 0.5, 2.0], // SurfaceLight
+            dir: [0.0, 0.0, 1.0, 40f32.to_radians().cos()],
+            surface_u: [1.0, 0.0, 0.0, 4.0],
+            surface_v: [0.0, 1.0, 0.0, 4.0],
+            extra: [4.0, 4.0, 0.0, -1.0], // no shadows
+        };
+        // The same light on the back of a wall only 0.01 studs thick.
+        let behind = LightRaw {
+            pos_range: [0.0, 0.0, -0.01, 11.0],
+            dir: [0.0, 0.0, -1.0, light.dir[3]],
+            ..light
+        };
+        let (cam, dir) = (Vec3::new(0.0, 0.0, 8.0), -Vec3::Z);
+        let proj = Mat4::perspective_rh(0.6, 16.0 / 9.0, 0.1, 1000.0);
+        for pbr in [0.0, 1.0] {
+            let mut centre_red = |lights: &[LightRaw]| {
+                let mut globals: Globals = bytemuck::Zeroable::zeroed();
+                globals.view_proj = (proj * Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y)).to_cols_array_2d();
+                globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+                globals.params = [lights.len() as f32, 1.0, 0.0, 0.0];
+                globals.perf = [2.0, 0.0, 0.0, 0.0];
+                globals.env_spec[2] = pbr;
+                let frame = Frame {
+                    globals,
+                    postfx: Default::default(),
+                    quality: None,
+                    cull_view_proj: proj * Mat4::look_to_rh(cam, dir, Vec3::Y),
+                    fov_y: 0.6,
+                    lights,
+                    shadows: false,
+                    immediate_shadows: true,
+                    sun_cascades: crate::sun_shadow::cascades(cam, dir, [0.3 * 16.0 / 9.0, 0.3], Vec3::Y, 0.2),
+                    lines: &[],
+                    sky: false,
+                    water: Default::default(),
+                    clouds: None,
+                    probe: None,
+                    wireframe: false,
+                    adorn: &[],
+                };
+                r.render(&rs, [320, 180], &frame);
+                r.finish_frame(&rs);
+                crate::render_thread::wait();
+                let (w, h, px) = r.read_frame(&rs).expect("read_frame");
+                px[((h / 2 * w + w / 2) * 4) as usize]
+            };
+            let (off, on) = (centre_red(&[]), centre_red(&[light]));
+            assert!(on > off.saturating_add(40), "pbr {pbr}: {off} without the light, {on} with it");
+            assert_eq!(centre_red(&[behind]), off, "pbr {pbr}: a light on the back lit the front");
+        }
+    }
+
     /// Studio's part shaders and depth pass apply zero per-part depth bias. Two
     /// coplanar cylinders of different radii must therefore Z-fight visibly
     /// rather than one artificially masking the other.

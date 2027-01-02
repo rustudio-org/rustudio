@@ -344,10 +344,10 @@ fn reject_signal(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) {
     }
 }
 
-pub(super) fn deliver_collection(lua: &Lua, args: &[Value], depth: u32) {
+pub(super) fn deliver_collection(lua: &Lua, event: &domains::services::collections::CollectionEvent, depth: u32) {
     if depth >= MAX_REENTRANCY { return }
     let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, depth + 1)).ok();
-    domains::services::run_collection_hook(lua, args);
+    domains::services::run_collection_hook(lua, event);
     if let (Some(p), Ok(mut w)) = (prev, world(lua)) { w.defer_depth = p; }
 }
 
@@ -591,47 +591,82 @@ fn invoke_handler(lua: &Lua, event: &str, c: &Conn, args: std::borrow::Cow<'_, [
         },
     };
     // (An Actor's VM routes each resumption by phase: actor_vm::route.)
-    let direct = !c.parallel
-        && !super::in_actor_vm(lua)
-        && !rustudio_core::bench::lua_prof_on()
-        && !crate::script_profiler::on()
-        && !rustudio_core::bench::hitch_on();
+    let direct = !c.parallel && !super::in_actor_vm(lua) && !crate::script_profiler::on();
     if direct {
-        let outermost = super::begin_budget(lua);
-        let returned = run_handler_direct(lua, co, &args);
-        if outermost {
-            super::end_budget(lua);
-        }
+        let run = || {
+            let outermost = super::begin_budget(lua);
+            let hitch = rustudio_core::bench::hitch_on().then(|| super::hitch_begin(outermost));
+            let returned = run_handler_direct(lua, co, &args);
+            if let Some(t0) = hitch {
+                super::hitch_end(t0, outermost, || handler_label(lua, c, event));
+            }
+            if outermost {
+                super::end_budget(lua);
+            }
+            returned
+        };
+        let returned = if rustudio_core::bench::lua_prof_on() {
+            let _core = (c.ident == super::security::CORE).then(super::CoreScope::enter);
+            rustudio_core::bench::lua_timed(
+                handler_key(co, c, event),
+                || handler_label(lua, c, event),
+                run,
+            )
+        } else {
+            run()
+        };
         if returned && !c.once {
             keep_thread(lua, c, kept, new);
         }
         return;
     }
     let th = new.map_or_else(|| thread_of_state(lua, co), Ok);
-    let (th, f) = match th.and_then(|th| Ok((th, c.func(lua)?))) {
-        Ok(run) => run,
+    let th = match th {
+        Ok(th) => th,
         Err(e) => {
             report(lua, &e);
             return;
         }
     };
     let call_args = args.into_owned();
-    if rustudio_core::bench::lua_prof_on() {
-        rustudio_core::bench::lua_timed(
-            f.to_pointer() as usize ^ name_key(event),
-            || format!("{} {}", function_label(&f), super::sig_text(lua, event)),
+    let run = || {
+        crate::script_profiler::with_handler_entry(
+            &c.handler.profiled,
+            || (handler_function(lua, c), super::sig_text(lua, event)),
             || resume(lua, &th, call_args),
         )
+    };
+    if rustudio_core::bench::lua_prof_on() {
+        rustudio_core::bench::lua_timed(
+            handler_key(co, c, event),
+            || handler_label(lua, c, event),
+            run,
+        )
     } else {
-        crate::script_profiler::with_entry(
-            crate::script_profiler::EntryKind::Event,
-            || (Some(function_label(&f)), Some(super::sig_text(lua, event))),
-            || resume(lua, &th, call_args),
-        );
+        run()
     }
     if th.status() == ThreadStatus::Finished && !c.once {
         keep_thread(lua, c, kept, Some(th));
     }
+}
+
+/// A bench key for connection `c`'s handler in the VM of thread `co`. (By the
+/// connection's number: a later one can have its handler at the same address.)
+fn handler_key(co: *mut mlua::ffi::lua_State, c: &Conn, event: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    // SAFETY: `co` is alive; lua_callbacks only reads its VM's address.
+    (unsafe { mlua::ffi::lua_callbacks(co) } as usize, c.id, event).hash(&mut h);
+    h.finish() as usize
+}
+
+/// "chunk:line event" of connection `c`'s handler (bench labels).
+fn handler_label(lua: &Lua, c: &Conn, event: &str) -> String {
+    format!("{} {}", handler_function(lua, c), super::sig_text(lua, event))
+}
+
+fn handler_function(lua: &Lua, c: &Conn) -> String {
+    c.func(lua).map_or_else(|_| "?".to_string(), |f| function_label(&f))
 }
 
 /// Zero-allocation direct C fast path for `BindableEvent:Fire(...)`:
@@ -996,18 +1031,17 @@ fn deliver_to(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: EventArgs, seq: 
                 } else {
                     super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
                 };
-                if rustudio_core::bench::lua_prof_on() {
-                    rustudio_core::bench::lua_timed(
-                        name_key(&key.1),
-                        || format!("(Wait) {}", key.1),
-                        || resume_waiter(lua, &th, call_args),
-                    )
-                } else {
+                let run = || {
                     crate::script_profiler::with_entry(
                         crate::script_profiler::EntryKind::Wait,
                         || (None, Some(key.1.to_string())),
                         || resume_waiter(lua, &th, call_args),
-                    );
+                    )
+                };
+                if rustudio_core::bench::lua_prof_on() {
+                    rustudio_core::bench::lua_timed(name_key(&key.1), || format!("(Wait) {}", key.1), run)
+                } else {
+                    run()
                 }
             }
         }

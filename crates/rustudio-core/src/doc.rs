@@ -150,11 +150,13 @@ pub enum Reader {
     TouchInterest = 33,
     /// Parts whose collision data the editor makes again (src/collision_data.rs).
     CollisionData = 34,
+    /// CollectionService's collections (crates/rustudio-engine/src/domains/services_collections.rs).
+    Collections = 35,
 }
 
-const JOURNAL_READERS: usize = Reader::CollisionData as usize + 1;
+const JOURNAL_READERS: usize = Reader::Collections as usize + 1;
 
-const FILTERED_READERS: usize = 12;
+const FILTERED_READERS: usize = 13;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -172,8 +174,33 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::PlayersChat => Some(9),
         Reader::TouchInterest => Some(10),
         Reader::CollisionData => Some(11),
+        Reader::Collections => Some(12),
         _ => None,
     }
+}
+
+/// Properties a collection's selector can ask about and trust the journal
+/// for: an instance's own, written nowhere without a mark (what is drawn, hit
+/// or joined by them reads the journal, too).
+pub fn is_collection_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "Anchored"
+            | "CanCollide"
+            | "CanQuery"
+            | "CanTouch"
+            | "CastShadow"
+            | "ClassName"
+            | "DisplayOrder"
+            | "Massless"
+            | "Material"
+            | "Name"
+            | "Reflectance"
+            | "Shape"
+            | "Text"
+            | "Transparency"
+            | "Visible"
+    )
 }
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
@@ -193,12 +220,15 @@ struct Journal {
     /// general journal and rebuild: spatial queries (`Reader::Query`:
     /// tree, CFrame, Size, CanCollide, CanQuery, SmoothGrid and Shape
     /// marks), CollectionService's tag index (`Reader::Tags`: tree and
-    /// Tags marks), media assets (`Reader::Media`: tree + SoundId / AudioContent
+    /// Tags marks), its collections (`Reader::Collections`: tree, Name, Tags
+    /// and Attributes marks), media assets (`Reader::Media`: tree + SoundId / AudioContent
     /// marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
     /// `Reader::Highlights`, `Reader::ForceFields`), and
     /// `Reader::AnimatorBindings` (tree + joint attachment/part refs).
     /// By `filtered_slot`; None means the next read must rebuild.
     filtered: [Option<Vec<Mark>>; FILTERED_READERS],
+    /// `Reader::Collections` also gets the marks of `is_collection_prop`.
+    collection_props: bool,
     /// Selector inputs can outlive the general journal between GUI steps.
     styles: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
@@ -613,6 +643,62 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Sparkles" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => Some(Variant::Float32(0.0)),
         _ => None,
     }
+}
+
+/// The names `Document::prop_key_by_rules` has rules of its own for, in the
+/// order it takes them.
+const RULED_NAMES: [&str; 30] = [
+    "Enabled",
+    "Disabled",
+    "IgnoreGuiInset",
+    "ScreenInsets",
+    "MaterialColors",
+    "LightingStyle",
+    "PrioritizeLightingQuality",
+    "ClockTime",
+    "TimeOfDay",
+    "BrickColor",
+    "Color",
+    "Health",
+    "Health_XML",
+    "PlaybackSpeed",
+    "Pitch",
+    "Style",
+    "style",
+    "Use2022Materials",
+    "Use2022MaterialsXml",
+    "MeshSize",
+    "InitialSize",
+    "Value",
+    "value",
+    "ConstrainedValue",
+    "PhysicalConfigData",
+    "CollisionFidelity",
+    "CollisionPrecision",
+    "FluidFidelity",
+    "FluidFidelityInternal",
+    "WorldPivot",
+];
+
+/// Whether a value stored under `key` on an instance of `class` is what
+/// `Document::prop_key` reads: none of its rules is for that name (or one
+/// with the same hash bit) or for the whole class.
+#[inline]
+fn stored_is_read(class: Ustr, key: Ustr) -> bool {
+    static RULED: std::sync::OnceLock<[u64; 8]> = std::sync::OnceLock::new();
+    let bit = |key: Ustr| {
+        let h = key.precomputed_hash() as usize;
+        (h >> 6 & 7, 1u64 << (h & 63))
+    };
+    let ruled = RULED.get_or_init(|| {
+        let mut bits = [0u64; 8];
+        for (word, mask) in RULED_NAMES.map(|name| bit(ustr(name))) {
+            bits[word] |= mask;
+        }
+        bits
+    });
+    let (word, mask) = bit(key);
+    ruled[word] & mask == 0 && class != "BodyColors" && class != "UICorner"
 }
 
 /// The instance-independent part of `Document::prop`'s fallback chain.
@@ -2770,6 +2856,7 @@ impl Document {
             selector_revision: 0,
             physics_data_revision: 0,
             journal: Journal {
+                collection_props: false,
                 base: 0,
                 marks: Vec::new(),
                 filtered: [const { None }; FILTERED_READERS],
@@ -3203,9 +3290,11 @@ impl Document {
             Mark::Tree(_) => {
                 if pure_gui {
                     // Pure 2D GUI / Style subtrees only affect `Reader::Tags`
-                    // among the filtered slots (never 3D Query, ModelParts,
-                    // Anim, Media, Highlights, ForceFields, ClientSim, etc.).
+                    // and `Reader::Collections` among the filtered slots (never
+                    // 3D Query, ModelParts, Anim, Media, Highlights,
+                    // ForceFields, ClientSim, etc.).
                     push_slot(&mut j.filtered[1]);
+                    push_slot(&mut j.filtered[12]);
                 } else {
                     for slot in &mut j.filtered {
                         push_slot(slot);
@@ -3261,6 +3350,11 @@ impl Document {
                 }
                 if j.filtered[1].is_some() && s == "Tags" {
                     push_slot(&mut j.filtered[1]);
+                }
+                if j.filtered[12].is_some()
+                    && (matches!(s, "Name" | "Tags" | "Attributes") || j.collection_props && is_collection_prop(s))
+                {
+                    push_slot(&mut j.filtered[12]);
                 }
                 if j.filtered[11].is_some() && matches!(s, "CollisionFidelity" | "CollisionPrecision" | "FluidFidelity") {
                     push_slot(&mut j.filtered[11]);
@@ -3378,6 +3472,11 @@ impl Document {
         };
         self.advance_mark_reader(reader);
         ok
+    }
+
+    /// Whether `Reader::Collections` gets the marks of `is_collection_prop`.
+    pub fn watch_collection_props(&mut self, on: bool) {
+        self.journal.collection_props = on;
     }
 
     /// Advance past changes already known to a reader, such as its own writes.
@@ -5360,7 +5459,22 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 29]> = std::sync::OnceLock::new();
+        let inst = self.dom.get_by_ref(r)?;
+        // Most names: what is stored is the answer.
+        if stored_is_read(inst.class, key) {
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
+            }
+        }
+        self.prop_key_by_rules(inst, key)
+    }
+
+    /// `prop_key` the long way. A name whose read depends on more than the
+    /// value stored under it belongs in `RULED_NAMES` (the test
+    /// `prop_key_reads_what_its_rules_say` finds one that isn't).
+    fn prop_key_by_rules(&self, inst: &rbx_dom_weak::Instance, key: rbx_dom_weak::Ustr) -> Option<Variant> {
+        static KEYS: std::sync::OnceLock<[Ustr; RULED_NAMES.len()]> = std::sync::OnceLock::new();
+        let r = inst.referent();
         let [
             k_enabled,
             k_disabled,
@@ -5391,40 +5505,8 @@ impl Document {
             k_collision_precision,
             k_fluid,
             k_fluid_saved,
-        ] = *SPECIAL_KEYS.get_or_init(|| {
-            [
-                ustr("Enabled"),
-                ustr("Disabled"),
-                ustr("IgnoreGuiInset"),
-                ustr("ScreenInsets"),
-                ustr("MaterialColors"),
-                ustr("LightingStyle"),
-                ustr("PrioritizeLightingQuality"),
-                ustr("ClockTime"),
-                ustr("TimeOfDay"),
-                ustr("BrickColor"),
-                ustr("Color"),
-                ustr("Health"),
-                ustr("Health_XML"),
-                ustr("PlaybackSpeed"),
-                ustr("Pitch"),
-                ustr("Style"),
-                ustr("style"),
-                ustr("Use2022Materials"),
-                ustr("Use2022MaterialsXml"),
-                ustr("MeshSize"),
-                ustr("InitialSize"),
-                ustr("Value"),
-                ustr("value"),
-                ustr("ConstrainedValue"),
-                ustr("PhysicalConfigData"),
-                ustr("CollisionFidelity"),
-                ustr("CollisionPrecision"),
-                ustr("FluidFidelity"),
-                ustr("FluidFidelityInternal"),
-            ]
-        });
-        let inst = self.dom.get_by_ref(r)?;
+            k_world_pivot,
+        ] = *KEYS.get_or_init(|| RULED_NAMES.map(ustr));
         if key == k_enabled {
             if inst.class == "WeldConstraint" {
                 return Some(Variant::Bool(crate::body::joint_enabled(self, r)));
@@ -5551,7 +5633,7 @@ impl Document {
             if let Some(v) = ui_corner_read(inst, key.as_str()) {
                 return Some(v);
             }
-        } else if inst.class == "Model" && key.as_str() == "WorldPivot" {
+        } else if inst.class == "Model" && key == k_world_pivot {
             // WorldPivotData is canonical (written by draggers, Properties, and
             // mirrored by WorldPivot writes via prop_twins); check it first so a
             // previously written WorldPivot key never shadows newer drag edits.
@@ -6823,6 +6905,99 @@ mod tests {
                 assert_eq!(is_a(&class.to_string(), &base.to_string()), want, "{class} is_a {base}");
                 assert_eq!(is_a(class, base), want, "{class} is_a {base}");
             }
+        }
+    }
+
+    /// A value of a property's type, different for each `n`: a switch `on`
+    /// or off, a number far above 0 or below, where a rule may limit it.
+    fn stored_sample(ty: &rbx_reflection::DataType, n: u16, on: bool) -> Variant {
+        use rbx_dom_weak::types::{self as t, VariantType as T};
+        let f = (f32::from(n) + 1000.5) * if on { 1.0 } else { -1.0 };
+        let v3 = t::Vector3::new(f, 1.0, 2.0);
+        let c3 = t::Color3::new(f / 1000.0, 0.25, 0.75);
+        let rbx_reflection::DataType::Value(ty) = ty else {
+            return Variant::Enum(t::Enum::from_u32(u32::from(n)));
+        };
+        match ty {
+            T::Bool => Variant::Bool(on),
+            T::BrickColor => Variant::BrickColor(t::BrickColor::from_number([1, 21, 26][usize::from(n) % 3]).unwrap()),
+            T::CFrame => Variant::CFrame(t::CFrame::new(v3, t::Matrix3::identity())),
+            T::OptionalCFrame => Variant::OptionalCFrame(Some(t::CFrame::new(v3, t::Matrix3::identity()))),
+            T::Color3 => Variant::Color3(c3),
+            T::Color3uint8 => Variant::Color3uint8(t::Color3uint8::new(n as u8, 1, 2)),
+            T::Content => Variant::Content(t::Content::from_uri(format!("rbxassetid://{n}"))),
+            T::ContentId => Variant::ContentId(t::ContentId::from(format!("rbxassetid://{n}"))),
+            T::Float32 => Variant::Float32(f),
+            T::Float64 => Variant::Float64(f64::from(f)),
+            T::Int32 => Variant::Int32(i32::from(n)),
+            T::Int64 => Variant::Int64(i64::from(n)),
+            T::NumberRange => Variant::NumberRange(t::NumberRange::new(f, f + 1.0)),
+            T::SharedString => Variant::SharedString(t::SharedString::new(n.to_le_bytes().to_vec())),
+            T::BinaryString => Variant::BinaryString(n.to_le_bytes().to_vec().into()),
+            T::UDim => Variant::UDim(t::UDim::new(f, 1)),
+            T::UDim2 => Variant::UDim2(t::UDim2::new(t::UDim::new(f, 1), t::UDim::new(0.0, 2))),
+            T::Vector2 => Variant::Vector2(t::Vector2::new(f, 1.0)),
+            T::Vector3 => Variant::Vector3(v3),
+            _ => Variant::String(format!("stored {n}")),
+        }
+    }
+
+    /// `prop_key` answers with the value stored under a name unless one of
+    /// its rules is for that name. Each class's properties, alone and beside
+    /// everything else the instance may store (twins, aliases and names only
+    /// files have included), read the same with the short cut and without. A
+    /// new rule whose name isn't in `RULED_NAMES` fails here.
+    #[test]
+    fn prop_key_reads_what_its_rules_say() {
+        let number = rbx_reflection::DataType::Value(rbx_dom_weak::types::VariantType::Float32);
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let mut ruled = std::collections::BTreeSet::new();
+        for class in db().classes.keys() {
+            let mut types = std::collections::BTreeMap::new();
+            for c in db().superclasses_iter(&db().classes[class]) {
+                for (name, p) in &c.properties {
+                    types.entry(name.to_string()).or_insert(&p.data_type);
+                }
+            }
+            for name in types.keys().cloned().collect::<Vec<_>>() {
+                let plan = prop_plan(ustr(class), ustr(&name)).expect("a reflected class");
+                let others = [plan.stored_as, plan.twin, Some(plan.xml)].into_iter().flatten().map(|u| u.to_string());
+                for other in others.chain(plan.upper.clone()).chain(content_legacy_names(&name).into_iter().map(String::from)) {
+                    let ty = types[&name];
+                    types.entry(other).or_insert(ty);
+                }
+            }
+            for name in RULED_NAMES {
+                types.entry(name.to_string()).or_insert(&number);
+            }
+            let r = doc.dom.insert(root, rbx_dom_weak::InstanceBuilder::new(ustr(class)));
+            // (`on` for its own value and the others': a rule may read one
+            // switch off another)
+            for (own, others) in [(true, None), (false, None), (true, Some(false)), (false, Some(true)), (true, Some(true)), (false, Some(false))] {
+                let all = |on: bool| types.iter().enumerate().map(move |(n, (name, ty))| (ustr(name), stored_sample(ty, n as u16 + 1, on)));
+                let inst = doc.dom.get_by_ref_mut(r).unwrap();
+                inst.properties = others.into_iter().flat_map(all).collect();
+                for (key, value) in all(own) {
+                    let before = doc.dom.get_by_ref_mut(r).unwrap().properties.insert(key, value.clone());
+                    let inst = doc.dom.get_by_ref(r).unwrap();
+                    let by_rules = doc.prop_key_by_rules(inst, key);
+                    assert_eq!(doc.prop_key(r, key), by_rules, "{class}.{key} (RULED_NAMES lacks it?)");
+                    if by_rules != Some(value) {
+                        ruled.insert(key.to_string());
+                    }
+                    let properties = &mut doc.dom.get_by_ref_mut(r).unwrap().properties;
+                    match before {
+                        Some(v) => properties.insert(key, v),
+                        None => properties.remove(&key),
+                    };
+                }
+            }
+            doc.dom.destroy(r);
+        }
+        // (it does find the rules there are)
+        for name in ["Enabled", "IgnoreGuiInset", "ClockTime", "BrickColor", "WorldPivot"] {
+            assert!(ruled.contains(name), "{name} missing from {ruled:?}");
         }
     }
 

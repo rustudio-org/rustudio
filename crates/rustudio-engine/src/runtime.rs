@@ -692,6 +692,17 @@ side {
     /// animations) but not waits (Studio 0.746 at 4 fps: delay(1) fired at
     /// time() +0.27). Play sets it; off for fixed-step (deterministic) runs.
     pub realtime: bool,
+    /// The frame times come from the wall clock too (a window, a headless
+    /// run), so the wall clock alone says when a wait is over, as Roblox's
+    /// scheduler does. Off where the frame times are given instead (a test's):
+    /// frames can come faster than those pass, so the game's clock ends waits
+    /// as well.
+    pub paced: bool,
+    /// How much longer than its step the frame took (`advance_frame`), and
+    /// the same for every frame so far: what time() missed.
+    pub lost_dt: f64,
+    pub lost_time: f64,
+    pub(crate) physics_rate: PhysicsRate,
     /// Round-trip seconds. The host keeps a distinct measured value per
     /// connected player in addition to the simulated session default.
     pub network_ping: f64,
@@ -911,6 +922,9 @@ side {
     pub(crate) styled_layout_marks: Vec<doc::Mark>,
     pub(crate) read_layout: rustc_hash::FxHashMap<Ref, ext::ReadLayout>,
     pub(crate) read_layout_text_gen: u64,
+    /// The sizes the reads measured (`AutomaticSize`, a list's items), kept
+    /// until something in what was measured changes.
+    pub(crate) kept_sizes: crate::gui::KeptSizes,
     /// something they depend on changes: a script reading the same undrawn
     /// objects again (a game's marquee poll: 277 labels every 0.5 s,
     /// most in hidden menus) laid each one out again on every read.
@@ -919,7 +933,8 @@ side {
     /// by `abs_clock`. `abs_child_stamps`: when a container's children-only
     /// layout (UIListLayout/UIGridLayout/UIPadding/CanvasPosition) last
     /// changed without altering the container's own box. `abs_epoch` moves
-    /// with the journal and the drawn layout (`abs_epoch_key`); a read kept
+    /// with the last journal entry that may change a layout (`abs_moved`)
+    /// and the drawn layout (`abs_epoch_key`); a read kept
     /// in the current one is not checked again. `abs_holders`: the non-GUI
     /// objects on the way up of a kept read (a Folder, a Model holding frames).
     pub(crate) abs_memo: rustc_hash::FxHashMap<Ref, ext::AbsMemo>,
@@ -931,6 +946,7 @@ side {
     /// polling (e.g. `web_social_http`) can pace burst completions per step.
     pub(crate) step_seq: u64,
     pub(crate) abs_epoch: u64,
+    pub(crate) abs_moved: u64,
     pub(crate) abs_epoch_key: (u64, u64),
     pub(crate) abs_holders: rustc_hash::FxHashSet<Ref>,
     /// TextBounds measured for reads of undrawn text (`ext::text_bounds_kept`),
@@ -1119,6 +1135,8 @@ pub enum EventArgs {
     /// comes in queues a fire for each of its instances at once, and values
     /// made then would all be held together.
     Instance(Ref),
+    /// A change CollectionService's collections hear (under "\0col").
+    Collection(Box<domains::services::collections::CollectionEvent>),
 }
 
 impl EventArgs {
@@ -1130,7 +1148,7 @@ impl EventArgs {
     pub fn values(&self) -> &[Value] {
         match self {
             Self::Values(v) => v,
-            Self::Instance(_) => &[],
+            Self::Instance(_) | Self::Collection(_) => &[],
         }
     }
 
@@ -1138,7 +1156,14 @@ impl EventArgs {
         match self {
             Self::Values(v) => Ok(v),
             Self::Instance(r) => Ok(vec![inst_value(lua, r)?]),
+            Self::Collection(_) => Ok(Vec::new()),
         }
+    }
+}
+
+impl From<domains::services::collections::CollectionEvent> for EventArgs {
+    fn from(e: domains::services::collections::CollectionEvent) -> Self {
+        Self::Collection(Box::new(e))
     }
 }
 
@@ -1151,9 +1176,7 @@ impl From<Vec<Value>> for EventArgs {
 struct Timer {
     at: f64,
     started: f64,
-    /// Wall-clock start: a wait returns the larger of the simulated and the
-    /// real elapsed time, so it agrees with os.clock across frame hitches
-    /// (Play caps dt at mech::MAX_FRAME_DT, so time() lags the wall clock then).
+    /// Wall-clock start (`elapsed`).
     wall: Instant,
     thread: SchedThread,
     args: Option<Vec<Held>>,
@@ -1162,6 +1185,71 @@ struct Timer {
     /// A WaitForChild's once-a-frame check (`child_wait_tick`) instead of a
     /// resume: `thread` is the waiting thread.
     child_wait: Option<Box<ChildWait>>,
+}
+
+/// The game time of the last frames against the time they took
+/// (Workspace:GetRealPhysicsFPS).
+#[derive(Default)]
+pub(crate) struct PhysicsRate {
+    /// (time it took, its step) of each frame.
+    frames: VecDeque<(f64, f64)>,
+    took: f64,
+    stepped: f64,
+}
+
+impl PhysicsRate {
+    fn frame(&mut self, took: f64, step: f64) {
+        self.frames.push_back((took, step));
+        self.took += took;
+        self.stepped += step;
+        while self.took > mech::PHYSICS_FPS_WINDOW_S && self.frames.len() > 1 {
+            let (took, step) = self.frames.pop_front().unwrap_or_default();
+            self.took -= took;
+            self.stepped -= step;
+        }
+    }
+
+    pub(crate) fn fps(&self, side: Side) -> f64 {
+        let share = if self.took > 0.0 { (self.stepped / self.took).min(1.0) } else { 1.0 };
+        let full = side == Side::Client && share >= mech::PHYSICS_FPS_CLIENT_FULL;
+        mech::PHYSICS_FPS * if full { 1.0 } else { share }
+    }
+}
+
+/// The clocks a pass over the due timers goes by.
+struct WaitClock {
+    /// `World::time`, with the frame ahead for the legacy queue.
+    now: f64,
+    /// What a legacy wait returns second: time() with what it missed in slow
+    /// frames (as observed in Studio 0.751: it runs on through them, and
+    /// starts a few seconds before time() does there).
+    session: f64,
+    /// Fixed-step runs have no wall clock.
+    wall: bool,
+    /// `World::realtime`.
+    realtime: bool,
+}
+
+impl Timer {
+    /// What the wait returns. In realtime Play that is the time that passed
+    /// until this thread goes on, as os.clock counts it, whatever the frames
+    /// did to the game's clock: as observed in Studio 0.751 for task.wait and
+    /// wait, around busy loops of 50 to 800 ms in the waiting script, in
+    /// another one of the same pass and on the other side. Never less than
+    /// was asked for, also when the game's clock ended the wait
+    /// (`World::paced`).
+    fn elapsed(&self, clock: &WaitClock) -> f64 {
+        let game = clock.now - self.started;
+        if !clock.wall {
+            return game;
+        }
+        let real = rustudio_core::sim_clock::now().saturating_duration_since(self.wall).as_secs_f64();
+        if clock.realtime {
+            real.max(self.at - self.started)
+        } else {
+            game.max(real)
+        }
+    }
 }
 
 /// What a pending `Instance:WaitForChild` (the prelude's) checks once a
@@ -1517,7 +1605,7 @@ impl Sched {
         Some(freed_slot)
     }
 
-    fn extract_due(&mut self, now: f64, realtime: bool, which: Due) {
+    fn extract_due(&mut self, now: f64, realtime: bool, paced: bool, which: Due) {
         let step = self.step;
         let wanted = |t: &Timer| match which {
             Due::All => true,
@@ -1553,7 +1641,7 @@ impl Sched {
             for (&id, t) in &self.timer_map {
                 if t.scheduled_step < step
                     && wanted(t)
-                    && (t.at <= now + 1e-9
+                    && ((!paced && t.at <= now + 1e-9)
                         || wall_now.saturating_duration_since(t.wall).as_secs_f64() >= t.at - t.started)
                 {
                     due_ids.push(id);
@@ -1695,6 +1783,8 @@ struct Handler {
     /// (runtime_signals::kept_thread). Boxed (once) as each run takes it out
     /// and puts it back: a pointer moves without stalling on its own stores.
     kept: std::cell::Cell<Option<Box<ThreadAnchor>>>,
+    /// Its function and event in the script profiler.
+    profiled: std::cell::Cell<Option<(crate::script_profiler::Name, crate::script_profiler::Name)>>,
 }
 
 impl Conn {
@@ -2698,6 +2788,10 @@ impl World {
             awaits_humanoid: None,
             open_point: false,
             realtime: false,
+            paced: false,
+            lost_dt: 0.0,
+            lost_time: 0.0,
+            physics_rate: PhysicsRate::default(),
             display_command_as_4: false,
             kept_gui_pos: Default::default(),
             rep_ranks: Default::default(),
@@ -2803,6 +2897,7 @@ impl World {
             styled_layout_marks: Vec::new(),
             read_layout: Default::default(),
             read_layout_text_gen: 0,
+            kept_sizes: Default::default(),
             abs_memo: Default::default(),
             abs_memo_key: None,
             abs_stamps: Default::default(),
@@ -2810,6 +2905,7 @@ impl World {
             abs_clock: 0,
             step_seq: 0,
             abs_epoch: 0,
+            abs_moved: 0,
             abs_epoch_key: (u64::MAX, u64::MAX),
             abs_holders: Default::default(),
             text_memo: Default::default(),
@@ -7427,6 +7523,7 @@ fn set_parent_opts(
             && !matches!(class_str, "Camera" | "Plugin")
         {
             w.dm().mark_tree_detached(r);
+            ext::note_detached_move(&mut w, r);
         } else if new_parent.is_none() && !matches!(class_str, "Camera" | "Plugin") {
             w.dm().mark_tree_orphan(r, !flags.has_non_pure_gui);
         } else {
@@ -10840,10 +10937,16 @@ fn list(lua: &Lua, refs: Vec<Ref>) -> mlua::Result<Table> {
     list_slice(lua, &refs)
 }
 
-fn list_slice(lua: &Lua, refs: &[Ref]) -> mlua::Result<Table> {
+/// Whether the running thread can be handed `refs`.
+fn list_access(lua: &Lua, refs: &[Ref]) -> mlua::Result<()> {
     if domains::assets_cloud::scene::any_access_blocked(lua, refs) {
         return Err(rt_err("The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)"));
     }
+    Ok(())
+}
+
+fn list_slice(lua: &Lua, refs: &[Ref]) -> mlua::Result<Table> {
+    list_access(lua, refs)?;
     let t = lua.create_table_with_capacity(refs.len(), 0)?;
     let mut c = cache(lua)?;
     let weak = c.weak.clone();
@@ -11386,15 +11489,19 @@ struct ModelParts {
 }
 
 struct ModelPartList {
-    /// (part, its parent when listed)
-    parts: std::rc::Rc<[(Ref, Ref)]>,
+    parts: PartList,
+    /// The Models inside, which keep their pivots with the parts.
+    models: PartList,
     /// The model and every descendant.
     members: rustc_hash::FxHashSet<Ref>,
 }
 
-/// `model`'s BasePart descendants (itself first when it is one), each with
-/// its parent when listed (see `ModelParts`).
-pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(Ref, Ref)]>> {
+/// Instances, each with its parent when listed.
+type PartList = std::rc::Rc<[(Ref, Ref)]>;
+
+/// `model`'s BasePart descendants (itself first when it is one), and the
+/// Models under it (see `ModelParts`).
+pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<(PartList, PartList)> {
     if lua.app_data_ref::<ModelParts>().is_none() {
         lua.set_app_data(ModelParts::default());
     }
@@ -11447,22 +11554,24 @@ pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(R
         }
     }
     if let Some(e) = c.lists.get(&model) {
-        return Ok(e.parts.clone());
+        return Ok((e.parts.clone(), e.models.clone()));
     }
     if c.lists.len() >= mech::MODEL_PART_LISTS {
         c.lists.clear();
     }
     let mut members = rustc_hash::FxHashSet::default();
-    let mut parts = Vec::new();
+    let (mut parts, mut models) = (Vec::new(), Vec::new());
     for i in d.dom.descendants_of(model) {
         members.insert(i.referent());
         if doc::is_a(&i.class, "BasePart") {
             parts.push((i.referent(), i.parent()));
+        } else if i.referent() != model && doc::is_a(&i.class, "Model") {
+            models.push((i.referent(), i.parent()));
         }
     }
-    let parts: std::rc::Rc<[(Ref, Ref)]> = parts.into();
-    c.lists.insert(model, ModelPartList { parts: parts.clone(), members });
-    Ok(parts)
+    let (parts, models): (PartList, PartList) = (parts.into(), models.into());
+    c.lists.insert(model, ModelPartList { parts: parts.clone(), models: models.clone(), members });
+    Ok((parts, models))
 }
 
 /// Drops `model`'s kept part list (a part in it was found moved).
@@ -11479,7 +11588,7 @@ pub(crate) fn model_parts_map<T>(
     model: Ref,
     mut read: impl FnMut(&Document, Ref, &str) -> Option<T>,
 ) -> mlua::Result<Vec<T>> {
-    let list = model_parts(lua, model)?;
+    let (list, _) = model_parts(lua, model)?;
     {
         let w = world(lua)?;
         let d = w.d();
@@ -13270,8 +13379,8 @@ function wait(t)
     can_yield("thread is not yieldable")
     local dur = tonumber(t) or 0
     rs_wait(running(), dur, true)
-    local elapsed = yield()
-    return elapsed, time()
+    local elapsed, clock = yield()
+    return elapsed, clock or time()
 end
 
 local print_tostring, warn_tostring = __rs_print_tostring, __rs_warn_tostring
@@ -15639,6 +15748,7 @@ impl Runtime {
                         func: s.anchors.function(lua, f)?,
                         env: env.map(|e| s.anchors.table(lua, e)).transpose()?,
                         kept: Default::default(),
+                        profiled: Default::default(),
                     });
                     s.next_id += 1;
                     let id = s.next_id;
@@ -17484,16 +17594,24 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 security::set_script(lua, th, Some(r));
             });
         match started {
-            Ok(th) if rustudio_core::bench::lua_prof_on() => rustudio_core::bench::lua_timed(
-                th.to_pointer() as usize,
-                || format!("(start) {}", world(lua).map(|w| w.full_name(r)).unwrap_or_default()),
-                || resume(lua, &th, vec![]),
-            ),
-            Ok(th) => crate::script_profiler::with_entry(
-                crate::script_profiler::EntryKind::Start,
-                || (Some("(main chunk)".into()), None),
-                || resume(lua, &th, vec![]),
-            ),
+            Ok(th) => {
+                let run = || {
+                    crate::script_profiler::with_entry(
+                        crate::script_profiler::EntryKind::Start,
+                        || (Some("(main chunk)".into()), None),
+                        || resume(lua, &th, vec![]),
+                    )
+                };
+                if rustudio_core::bench::lua_prof_on() {
+                    rustudio_core::bench::lua_timed(
+                        start_key(r),
+                        || format!("(start) {}", world(lua).map(|w| w.full_name(r)).unwrap_or_default()),
+                        run,
+                    )
+                } else {
+                    run()
+                }
+            }
             // A script that does not compile: its message alone, no stack
             // and no ScriptContext.Error (REE script_starts "log
             // MessageError <path>.E3T3:2: Expected identifier ...").
@@ -17825,9 +17943,19 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     /// Advances simulation time and scheduler step counter for a new frame.
     pub fn advance_time(&self, dt: f64) {
+        self.advance_frame(dt, dt);
+    }
+
+    /// `advance_time` for a frame that took `real` seconds and gets a step of
+    /// `dt` (mech::MAX_FRAME_DT).
+    pub fn advance_frame(&self, dt: f64, real: f64) {
         let lua = &self.lua;
         if let Some(mut w) = lua.app_data_mut::<World>() {
             w.time += dt;
+            w.lost_dt = (real - dt).max(0.0);
+            w.lost_time += w.lost_dt;
+            let took = dt + w.lost_dt;
+            w.physics_rate.frame(took, dt);
         }
         if let Ok(mut s) = sched(lua) {
             s.step += 1;
@@ -17836,6 +17964,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 s.frame_spent0 = game_clock_spent();
             }
         }
+    }
+
+    /// The time a frame of step `dt` took: what Heartbeat's and
+    /// RenderStepped's handlers get.
+    pub fn real_dt(&self, dt: f64) -> f64 {
+        dt + self.lua.app_data_ref::<World>().map_or(0.0, |w| w.lost_dt)
     }
 
     /// Updates `Workspace.DistributedGameTime` to match `World::time` (after `PreSimulation`).
@@ -18225,18 +18359,16 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// Resumes the waits and delays due at `now` (`which` of them).
     fn resume_due_timers(&self, now: f64, realtime: bool, fixed_step: bool, which: Due) {
         let lua = &self.lua;
+        let (paced, session) = lua.app_data_ref::<World>().map_or((false, now), |w| (w.paced, w.time + w.lost_time));
         {
             let Ok(mut s) = sched(lua) else { return };
-            s.extract_due(now, realtime, which);
+            s.extract_due(now, realtime, paced, which);
         }
         let started = Instant::now();
         let budgeted = !fixed_step && !rustudio_core::sim_clock::on();
-        let wall_now = if fixed_step { started } else { rustudio_core::sim_clock::now() };
+        let clock = WaitClock { now, session, wall: !fixed_step, realtime };
         // (An Actor's VM resumes each thread through actor_vm::route.)
-        let fast_resume = !rustudio_core::bench::lua_prof_on()
-            && !crate::script_profiler::on()
-            && !rustudio_core::bench::hitch_on()
-            && !in_actor_vm(lua);
+        let fast_resume = !resumes_measured() && !in_actor_vm(lua);
         let outermost = if fast_resume { begin_budget(lua) } else { false };
         let mut freed_slots = Vec::new();
         let sched_tbl = lua.named_registry_value::<Table>("rs_sched_threads").ok();
@@ -18261,16 +18393,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                             }
                             let co = t.thread.state();
                             let slot_opt = t.thread.slot();
-                            let wait_elapsed = if t.args.is_none() {
-                                let real = if fixed_step {
-                                    0.0
-                                } else {
-                                    wall_now.saturating_duration_since(t.wall).as_secs_f64()
-                                };
-                                Some((now - t.started).max(real))
-                            } else {
-                                None
-                            };
+                            let wait_elapsed = t.args.is_none().then(|| t.elapsed(&clock));
                             let cs = ffi::lua_costatus(cur, co);
                             if cs == ffi::LUA_COSUS {
                                 let nargs = if let Some(el) = wait_elapsed {
@@ -18343,17 +18466,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     }
                     continue;
                 }
+                let elapsed = t.elapsed(&clock);
                 let args = t.args.map(|a| Held::into_values(a, lua)).unwrap_or_else(|| {
-                    let real = if fixed_step {
-                        0.0
-                    } else {
-                        wall_now.saturating_duration_since(t.wall).as_secs_f64()
-                    };
-                    let el = (now - t.started).max(real);
                     if t.legacy {
-                        vec![Value::Number(el), Value::Number(now)]
+                        vec![Value::Number(elapsed), Value::Number(clock.session)]
                     } else {
-                        vec![Value::Number(el)]
+                        vec![Value::Number(elapsed)]
                     }
                 });
                 if outermost {
@@ -18391,17 +18509,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     }
                     continue;
                 }
+                let elapsed = t.elapsed(&clock);
                 let args = t.args.map(|a| Held::into_values(a, lua)).unwrap_or_else(|| {
-                    let real = if fixed_step {
-                        0.0
-                    } else {
-                        wall_now.saturating_duration_since(t.wall).as_secs_f64()
-                    };
-                    let el = (now - t.started).max(real);
                     if t.legacy {
-                        vec![Value::Number(el), Value::Number(now)]
+                        vec![Value::Number(elapsed), Value::Number(clock.session)]
                     } else {
-                        vec![Value::Number(el)]
+                        vec![Value::Number(elapsed)]
                     }
                 });
                 match t.thread {
@@ -18413,7 +18526,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         );
                     }
                     SchedThread::Slot { state: co, slot } => {
-                        resume_state(lua, co, args);
+                        resume_slot_timed(lua, co, args, crate::script_profiler::EntryKind::Timer);
                         if let Some(tbl) = &sched_tbl {
                             let _ = tbl.raw_set(slot, Value::Nil);
                         }
@@ -18515,7 +18628,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             .chain(&w.held_events)
             .map(|e| &e.2)
             .chain(w.now.iter().map(|e| &e.2))
-            .filter_map(|a| if let EventArgs::Instance(r) = a { Some(*r) } else { None })
+            .flat_map(|a| match a {
+                EventArgs::Instance(r) => std::slice::from_ref(r),
+                EventArgs::Collection(e) => e.instances(),
+                EventArgs::Values(_) => &[],
+            })
+            .copied()
             .collect();
         let root = w.d().dom.root_ref();
         let reset_button = w.reset_button;
@@ -18638,6 +18756,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.scroll_seen.remove(x);
                 w.abs_memo.remove(x);
                 w.text_memo.remove(x);
+                w.kept_sizes.forget(*x);
                 w.abs_stamps.remove(x);
                 w.abs_holders.remove(x);
                 w.started.remove(x);
@@ -18952,8 +19071,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         self.start_queued(r);
                     } else if name.as_str() == REAP_HOOK {
                         reap_dead_of(lua, r);
-                    } else if name.as_str() == "\0col" {
-                        signal_timing::deliver_collection(lua, args.values(), depth);
+                    } else if let EventArgs::Collection(event) = args {
+                        signal_timing::deliver_collection(lua, &event, depth);
                     } else if name.as_str().starts_with('\0') {
                         domains::anim::run_hook(lua, name.as_str(), args.values());
                     } else {
@@ -18967,10 +19086,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 let _sc = rustudio_core::bench::scope("dis_deferred");
                 let batch = pending.as_slice().iter().take_while(|t| t.2 == point).count();
                 let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, point.depth)).ok();
-                let fast_def = !rustudio_core::bench::lua_prof_on()
-                    && !crate::script_profiler::on()
-                    && !rustudio_core::bench::hitch_on()
-                    && !in_actor_vm(lua);
+                let fast_def = !resumes_measured() && !in_actor_vm(lua);
                 let sched_tbl = lua.named_registry_value::<Table>("rs_sched_threads").ok();
                 let outermost = if fast_def { begin_budget(lua) } else { false };
                 let mut done_slots: Vec<i32> = Vec::new();
@@ -19041,7 +19157,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                                 );
                             }
                             SchedThread::Slot { state: co, slot } => {
-                                resume_state(lua, co, args);
+                                resume_slot_timed(lua, co, args, crate::script_profiler::EntryKind::Deferred);
                                 done_slots.push(slot);
                             }
                         }
@@ -19361,7 +19477,7 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             frames.push((path, line, None));
         }
     }
-    let fallback_script = lua
+    let errored = lua
         .try_app_data_mut::<World>()
         .ok()
         .flatten()
@@ -19423,8 +19539,11 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             combined.push_str("\n    Stack End");
             w.output.push((Level::Error, combined));
         }
-        // ScriptContext.Error(message, stackTrace, script): the script from
-        // the message's "Full.Name:line:" prefix when it resolves.
+        // ScriptContext.Error(message, stackTrace, script): the script whose
+        // thread it was, not the one the code was written in (as observed in
+        // Studio 0.751: a module's handler, another script's function, two
+        // scripts of one name or of one text); without one, the script of the
+        // message's "Full.Name:line:" prefix when it resolves.
         w.doc.as_ref().and_then(|d| {
             let root = d.dom.root_ref();
             let sc = d.find_child(root, "ScriptContext")?;
@@ -19432,13 +19551,16 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
                 rustudio_core::telemetry::fired("Error");
                 return None;
             }
+            if let Some(r) = errored.filter(|&r| d.exists(r)) {
+                return Some((sc, Some(r)));
+            }
             // An engine error has no prefix: the innermost frame's script.
             let path = match error_origin(&msg) {
                 Some((p, _)) => p,
                 None => frames.first().map(|f| f.0.as_str()).unwrap_or(""),
             };
             if path.is_empty() {
-                return Some((sc, fallback_script.filter(|&r| d.exists(r))));
+                return Some((sc, None));
             }
             let mut cur = root;
             let mut found = !path.is_empty();
@@ -19499,6 +19621,14 @@ fn name_key(name: &str) -> usize {
     h.finish() as usize
 }
 
+/// A bench key for a script's start.
+fn start_key(script: Ref) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    ("start", script).hash(&mut h);
+    h.finish() as usize
+}
+
 /// "Chunk:line" where a function is defined (bench labels).
 fn function_label(f: &Function) -> String {
     let i = f.info();
@@ -19513,23 +19643,22 @@ fn function_label(f: &Function) -> String {
 /// first frame outside rustudio's own chunks (wait / task.wait). A thread
 /// not started yet (a signal's handler, a spawned function) has no frames:
 /// it is named by the function waiting on its stack, where it is defined.
-fn thread_label(lua: &Lua, th: &Thread) -> String {
-    let Ok(info) = lua
-        .globals()
-        .get::<Table>("debug")
-        .and_then(|d| d.get::<Function>("info"))
-    else {
-        return "(resume) ?".to_string();
-    };
+fn thread_label(th: &Thread) -> String {
+    let l = th.state();
     for level in 1..6 {
-        match info.call::<(Option<String>, Option<i64>)>((th.clone(), level, "sl")) {
-            Ok((Some(src), line))
-                if !src.trim_start_matches('=').starts_with("rustudio.") && !src.starts_with('[') =>
-            {
-                return format!("(resume) {}:{}", src.trim_start_matches('='), line.unwrap_or(0));
+        // SAFETY: the thread's state is alive while `th` is; getinfo only
+        // reads, and the chunk's name is read before anything runs.
+        let at = unsafe {
+            let mut ar: mlua::ffi::lua_Debug = std::mem::zeroed();
+            if mlua::ffi::lua_getinfo(l, level, c"sl".as_ptr(), &mut ar) == 0 || ar.short_src.is_null() {
+                break;
             }
-            Ok((Some(_), _)) => continue,
-            _ => break,
+            let src = std::ffi::CStr::from_ptr(ar.short_src).to_string_lossy();
+            let src = src.trim_start_matches('=');
+            (!src.starts_with("rustudio.") && !src.starts_with('[')).then(|| format!("(resume) {src}:{}", ar.currentline))
+        };
+        if let Some(at) = at {
+            return at;
         }
     }
     unstarted_label(th).unwrap_or_else(|| "(resume) ?".to_string())
@@ -19562,16 +19691,56 @@ thread_local! {
     static CORE_RESUMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A CoreScript thread runs until this drops: `lua_core`, counted once when
+/// one resumes another.
+struct CoreScope(Option<rustudio_core::bench::Scope>);
+
+impl CoreScope {
+    fn enter() -> Self {
+        CoreScope((!CORE_RESUMING.replace(true)).then(|| rustudio_core::bench::scope("lua_core")))
+    }
+}
+
+impl Drop for CoreScope {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            CORE_RESUMING.set(false);
+        }
+    }
+}
+
 /// `resume`, timed per thread while a bench runs. A new thread is labelled
 /// before it runs: once resumed it may have finished, and a finished
 /// thread's stack names nothing ("(resume) ?").
 fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if rustudio_core::bench::lua_prof_on() && th.status() == ThreadStatus::Resumable {
         let key = th.to_pointer() as usize;
-        let pre = (!rustudio_core::bench::lua_seen(key)).then(|| thread_label(lua, th));
-        rustudio_core::bench::lua_timed(key, || pre.filter(|l| l != "(resume) ?").unwrap_or_else(|| thread_label(lua, th)), || resume(lua, th, args))
+        let pre = (!rustudio_core::bench::lua_seen(key)).then(|| thread_label(th));
+        rustudio_core::bench::lua_timed(key, || pre.filter(|l| l != "(resume) ?").unwrap_or_else(|| thread_label(th)), || resume(lua, th, args))
     } else {
         resume(lua, th, args)
+    }
+}
+
+/// Whether a bench, the script profiler or the hitch log wants each resume.
+fn resumes_measured() -> bool {
+    rustudio_core::bench::lua_prof_on() || crate::script_profiler::on() || rustudio_core::bench::hitch_on()
+}
+
+/// `resume_state`, but while something measures the thread is timed and named
+/// as any other.
+fn resume_slot_timed(
+    lua: &Lua,
+    co: *mut mlua::ffi::lua_State,
+    args: Vec<Value>,
+    kind: crate::script_profiler::EntryKind,
+) {
+    if !resumes_measured() {
+        return resume_state(lua, co, args);
+    }
+    match thread_of_state(lua, co) {
+        Ok(th) => crate::script_profiler::with_entry(kind, || (None, None), || resume_thread_timed(lua, &th, args)),
+        Err(e) => report(lua, &e),
     }
 }
 
@@ -19846,7 +20015,7 @@ pub(crate) unsafe fn connect_signal_fast(
     let Ok(keep) = anchors(lua) else { return false };
     let Ok(env) = env.map(|e| keep.table(lua, e)).transpose() else { return false };
     // SAFETY: `l` is the running thread, its argument 2 a function.
-    let handler = std::rc::Rc::new(Handler { func: unsafe { keep.keep_at(l, 2) }, env, kept: Default::default() });
+    let handler = std::rc::Rc::new(Handler { func: unsafe { keep.keep_at(l, 2) }, env, kept: Default::default(), profiled: Default::default() });
     let key = (r, uname);
     let id = unsafe {
         Lua::rs_fast_app_mut::<SLOT_SIGNALS, Signals, _>(l, |s| {
@@ -20027,11 +20196,8 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         args
     };
     let outermost = begin_budget(lua);
-    let hitch = rustudio_core::bench::hitch_on().then(Instant::now);
-    let label = hitch.map(|_| thread_label(lua, th));
-    if hitch.is_some() && outermost {
-        rustudio_core::bench::hitch_api_take();
-    }
+    let label = rustudio_core::bench::hitch_on().then(|| thread_label(th));
+    let hitch = label.as_ref().map(|_| hitch_begin(outermost));
     unsafe {
         lua.with_app_data_mut::<ProfileDepth, _>(|p| {
             if !p.0.is_empty() {
@@ -20040,106 +20206,97 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         });
     }
     let prof = crate::script_profiler::begin_resume(lua, th);
-    let core = (rustudio_core::bench::lua_prof_on() && security::of(th) == security::CORE && !CORE_RESUMING.replace(true))
-        .then(|| rustudio_core::bench::scope("lua_core"));
-    let r: mlua::Result<()> = if hitch.is_none() && prof.is_none() {
-        let st = unsafe {
-            lua.exec_raw_lua(|raw| {
-                let cur = raw.state();
-                let nargs = args.len() as std::ffi::c_int;
-                if nargs > 0 {
-                    ffi::luaL_checkstack(co, nargs + 2, std::ptr::null());
-                    for v in &args {
-                        match v {
-                            Value::Nil => ffi::lua_pushnil(co),
-                            Value::Boolean(b) => ffi::lua_pushboolean(co, *b as _),
-                            Value::Integer(i) => ffi::lua_pushnumber(co, *i as f64),
-                            Value::Number(x) => ffi::lua_pushnumber(co, *x),
-                            Value::Vector(vec) => ffi::lua_pushvector(co, vec.x(), vec.y(), vec.z()),
-                            other => {
-                                let _ = raw.push_value(other);
-                                ffi::lua_xmove(cur, co, 1);
-                            }
+    let core = (rustudio_core::bench::lua_prof_on() && security::of(th) == security::CORE).then(CoreScope::enter);
+    let st = unsafe {
+        lua.exec_raw_lua(|raw| {
+            let cur = raw.state();
+            let nargs = args.len() as std::ffi::c_int;
+            if nargs > 0 {
+                ffi::luaL_checkstack(co, nargs + 2, std::ptr::null());
+                for v in &args {
+                    match v {
+                        Value::Nil => ffi::lua_pushnil(co),
+                        Value::Boolean(b) => ffi::lua_pushboolean(co, *b as _),
+                        Value::Integer(i) => ffi::lua_pushnumber(co, *i as f64),
+                        Value::Number(x) => ffi::lua_pushnumber(co, *x),
+                        Value::Vector(vec) => ffi::lua_pushvector(co, vec.x(), vec.y(), vec.z()),
+                        other => {
+                            let _ = raw.push_value(other);
+                            ffi::lua_xmove(cur, co, 1);
                         }
                     }
-                }
-                let mut nres: std::ffi::c_int = 0;
-                let st = ffi::lua_resume(co, cur, nargs, &mut nres);
-                if ended_for_awaiter(raw, co, st, !spawned) {
-                    return ffi::LUA_YIELD;
-                }
-                if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
-                    ffi::lua_settop(co, 0);
-                }
-                st
-            })
-        };
-        if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
-            Ok(())
-        } else {
-            Err(unsafe {
-                lua.exec_raw_lua(|raw| {
-                    let ty = ffi::lua_type(co, -1);
-                    if matches!(ty, ffi::LUA_TSTRING | ffi::LUA_TNUMBER | ffi::LUA_TUSERDATA) {
-                        let err = raw.rs_pop_error(co, st);
-                        if ty == ffi::LUA_TUSERDATA && matches!(&err, mlua::Error::RuntimeError(m) if m.starts_with("(error object is a ")) {
-                            mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
-                        } else {
-                            err
-                        }
-                    } else {
-                        ffi::lua_pop(co, 1);
-                        mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
-                    }
-                })
-            })
-        }
-    } else {
-        match th.resume::<MultiValue>(MultiValue::from_vec(args)) {
-            Ok(_) if !AWAITING.get() || th.status() == ThreadStatus::Resumable => Ok(()),
-            r => {
-                let outcome = match &r {
-                    Ok(vals) => std::iter::once(Value::Boolean(true)).chain(vals.iter().cloned()).collect(),
-                    Err(e) => vec![Value::Boolean(false), lua.create_string(describe_error(e)).map_or(Value::Nil, Value::String)],
-                };
-                match take_awaiter(lua, vm_key(lua), th.to_pointer() as usize) {
-                    Some(awaiter) => {
-                        if let Some(mut a) = lua.app_data_mut::<Awaits>() {
-                            a.ended.push((awaiter, outcome));
-                        }
-                        Ok(())
-                    }
-                    None => r.map(|_| ()),
                 }
             }
-        }
+            let mut nres: std::ffi::c_int = 0;
+            let st = ffi::lua_resume(co, cur, nargs, &mut nres);
+            if ended_for_awaiter(raw, co, st, !spawned) {
+                return ffi::LUA_YIELD;
+            }
+            if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+                ffi::lua_settop(co, 0);
+            }
+            st
+        })
+    };
+    let r: mlua::Result<()> = if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+        Ok(())
+    } else {
+        Err(unsafe {
+            lua.exec_raw_lua(|raw| {
+                let ty = ffi::lua_type(co, -1);
+                if matches!(ty, ffi::LUA_TSTRING | ffi::LUA_TNUMBER | ffi::LUA_TUSERDATA) {
+                    let err = raw.rs_pop_error(co, st);
+                    if ty == ffi::LUA_TUSERDATA && matches!(&err, mlua::Error::RuntimeError(m) if m.starts_with("(error object is a ")) {
+                        mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
+                    } else {
+                        err
+                    }
+                } else {
+                    ffi::lua_pop(co, 1);
+                    mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
+                }
+            })
+        })
     };
     hand_on_ends(lua);
-    if core.is_some() {
-        CORE_RESUMING.set(false);
-    }
     drop(core);
     if let Some(p) = prof {
         crate::script_profiler::end_resume(p, th.status() != ThreadStatus::Resumable);
     }
-    if let (Some(t0), Some(l)) = (hitch, label) {
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if ms > 10.0 {
-            let after = thread_label(lua, th);
+    if let (Some(t0), Some(label)) = (hitch, label) {
+        hitch_end(t0, outermost, || {
             let err = r.as_ref().err().map(|e| describe_error(e)).unwrap_or_default();
-            eprintln!("HITCH resume {ms:.1} ms {l} / after {after} {err:.200}");
-            if outermost && ms > 300.0 {
-                for (k, t, n) in rustudio_core::bench::hitch_api_take().into_iter().take(12) {
-                    eprintln!("HITCH   {t:.1} ms {n}x {k}");
-                }
-            }
-        }
+            format!("{label} / after {} {err:.200}", thread_label(th))
+        });
     }
     if outermost {
         end_budget(lua);
     }
     if let Err(e) = r {
         report_frames(lua, &e, thread_frames(lua, th));
+    }
+}
+
+/// RUSTUDIO_HITCH: a resume begins (`outermost`: no other is running).
+fn hitch_begin(outermost: bool) -> Instant {
+    if outermost {
+        rustudio_core::bench::hitch_api_clear();
+    }
+    Instant::now()
+}
+
+/// RUSTUDIO_HITCH: the resume begun at `t0` is over; prints it, and the
+/// engine calls inside, if it was long.
+fn hitch_end(t0: Instant, outermost: bool, label: impl FnOnce() -> String) {
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if ms <= 10.0 {
+        return;
+    }
+    eprintln!("HITCH resume {ms:.1} ms {}", label());
+    if outermost && ms > 300.0 {
+        for (k, t, n) in rustudio_core::bench::hitch_api_take().into_iter().take(12) {
+            eprintln!("HITCH   {t:.1} ms {n}x {k}");
+        }
     }
 }
 
@@ -20437,6 +20594,39 @@ pub(crate) fn place_chunk_name(full_name: &str) -> String {
     format!("@{}", &full_name[..end])
 }
 
+/// Per VM (its table's address, 0 for the side's own) and text (its hash and
+/// length): the first script that ran it, and the name it ran under.
+#[derive(Default)]
+struct ChunkNames(HashMap<(usize, u64, usize), (Ref, String)>);
+
+/// The name script `r` runs under, `name` or the one of an earlier script of
+/// the same text in its VM, while that one exists: Roblox compiles a text
+/// once, and the chunk keeps its name in debug.info, errors and traces (as
+/// observed in Studio 0.751 for Scripts, LocalScripts and ModuleScripts: kept
+/// long after the first one had ended, given up once it was destroyed).
+fn shared_chunk_name(lua: &Lua, vm: Option<&Table>, r: Ref, source: &str, name: String) -> String {
+    use std::hash::Hasher;
+    // (an empty one has no code to name)
+    if source.is_empty() {
+        return name;
+    }
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(source.as_bytes());
+    let key = (vm.map_or(0, |t| t.to_pointer() as usize), h.finish(), source.len());
+    if lua.app_data_ref::<ChunkNames>().is_none() {
+        lua.set_app_data(ChunkNames::default());
+    }
+    let (Some(w), Some(mut names)) = (lua.app_data_ref::<World>(), lua.app_data_mut::<ChunkNames>()) else { return name };
+    let is_there = |first: Ref| first != r && !w.destroyed.contains(&first) && w.doc.as_ref().is_some_and(|d| d.exists(first));
+    match names.0.get(&key) {
+        Some((first, shared)) if is_there(*first) => shared.clone(),
+        _ => {
+            names.0.insert(key, (r, name.clone()));
+            name
+        }
+    }
+}
+
 /// Whether a source asks for native code (`--!native` among the hot
 /// comments at its top; a rough look at the first lines, for the
 /// `[startup]` summary only).
@@ -20547,42 +20737,7 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     if defer {
         lua.enable_jit(false);
     }
-    // Weak-value per-VM chunk-sharing cache (matches Studio: identical module
-    // source text keeps the first live compiled chunk's name until GC frees it).
-    let chunk_protos: Option<Table> = match vm {
-        Some(vmt) => match vmt.raw_get::<Value>("__chunk_protos") {
-            Ok(Value::Table(t)) => Some(t),
-            _ => {
-                let t = lua.create_table()?;
-                let mt = lua.create_table()?;
-                mt.raw_set("__mode", "v")?;
-                let _ = t.set_metatable(Some(mt));
-                let _ = vmt.raw_set("__chunk_protos", t.clone());
-                Some(t)
-            }
-        },
-        None => match lua.named_registry_value::<Table>("rs_chunk_protos") {
-            Ok(t) => Some(t),
-            Err(_) => {
-                let t = lua.create_table()?;
-                let mt = lua.create_table()?;
-                mt.raw_set("__mode", "v")?;
-                let _ = t.set_metatable(Some(mt));
-                let _ = lua.set_named_registry_value("rs_chunk_protos", t.clone());
-                Some(t)
-            }
-        },
-    };
-    let shared_chunk_name = chunk_protos.as_ref().and_then(|t| {
-        t.raw_get::<Value>(source.as_str()).ok().and_then(|v| match v {
-            Value::Function(prev) => prev.info().short_src,
-            _ => None,
-        })
-    });
-    let chunk_label = match &shared_chunk_name {
-        Some(prev_name) => place_chunk_name(prev_name),
-        None => place_chunk_name(&name),
-    };
+    let chunk_label = place_chunk_name(&shared_chunk_name(lua, vm, r, &source, name));
     let f = match cached {
         Some(b) => lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(chunk_label)
@@ -20609,9 +20764,6 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
             Err(err) => Err(err),
         },
     };
-    if let (Ok(func), None, Some(t)) = (&f, &shared_chunk_name, &chunk_protos) {
-        let _ = t.raw_set(source.as_str(), func.clone());
-    }
     if defer {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         lua.enable_jit(true);
@@ -23635,6 +23787,175 @@ mod tests {
         );
     }
 
+    /// What waits return in realtime Play, as observed in Studio 0.751 in
+    /// frames slowed by busy loops of 50 to 800 ms, server and client: the
+    /// time os.clock counts, to the moment the waiting thread goes on, with a
+    /// busy loop earlier in the same pass in it; never less than was asked
+    /// for, though the game's clock takes a slow frame in later than it
+    /// passed and no more than 1/15 s of it; and wait() no less than 30 ms.
+    #[test]
+    fn waits_return_the_time_os_clock_counts() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.realtime = true;
+        w.paced = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                off, short, seen = 0, {}, {}
+                local function measured(name, fn, asked)
+                    task.spawn(function()
+                        while true do
+                            local t0 = os.clock()
+                            local said, clock = fn(asked)
+                            local passed = os.clock() - t0
+                            off = math.max(off, math.abs(said - passed))
+                            short[name] = math.min(short[name] or 1, passed)
+                            seen[name] = math.max(seen[name] or 0, said)
+                            ahead = clock and clock - time() or ahead
+                        end
+                    end)
+                end
+                measured("before", task.wait)
+                task.spawn(function()
+                    for i = 1, 200 do
+                        task.wait()
+                        if i == 5 then
+                            local t0 = os.clock()
+                            while os.clock() - t0 < 0.12 do end
+                        end
+                    end
+                end)
+                measured("after", task.wait)
+                measured("asked", task.wait, 0.05)
+                measured("legacy", wait)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let frame = |ms: u64, dt: f64, real: f64| {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            rt.advance_frame(dt, real);
+            rt.world_mut().unwrap().time_advanced_this_frame = true;
+            rt.step(dt);
+            rt.resume_legacy(dt);
+        };
+        for _ in 0..8 {
+            frame(5, 0.005, 0.005);
+        }
+        // (the slow frame's time reaches the game a frame late, capped)
+        frame(1, 1.0 / 15.0, 0.12);
+        for _ in 0..40 {
+            frame(5, 0.005, 0.005);
+        }
+        let get = |k: &str| rt.lua.load(format!("return {k}")).eval::<f64>().unwrap();
+        // (far under the busy loop, far over what a loaded machine adds)
+        assert!(get("off") < 0.05, "a wait's answer is {} s off os.clock", get("off"));
+        assert!(get("short.asked") >= 0.05, "{}", get("short.asked"));
+        assert!(get("short.legacy") >= 0.03, "{}", get("short.legacy"));
+        for waiter in ["before", "after", "asked", "legacy"] {
+            assert!(get(&format!("seen.{waiter}")) >= 0.12, "{waiter} missed the slow frame");
+        }
+        // wait's second answer goes on through slow frames, where time() lost
+        // most of this one
+        let ahead = get("ahead");
+        assert!((ahead - (0.12 - 1.0 / 15.0)).abs() < 0.01, "{ahead}");
+    }
+
+    /// Where a test steps a realtime session faster than its frame times pass,
+    /// the game's clock ends waits too; they still say what was asked.
+    #[test]
+    fn the_games_clock_ends_waits_where_frames_are_not_measured() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.realtime = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load("task.spawn(function() said = task.wait(5) end)").exec().unwrap();
+        for _ in 0..51 {
+            rt.step(0.1);
+        }
+        let said: Option<f64> = rt.lua.globals().get("said").unwrap();
+        assert!(said.is_some_and(|s| s >= 5.0), "{said:?}");
+    }
+
+    /// Scripts of one text run under the first one's name while that one
+    /// exists, and ScriptContext.Error names the script whose thread failed,
+    /// wherever the code was written (as observed in Studio 0.751, server and
+    /// client).
+    #[test]
+    fn errors_name_the_chunk_and_the_script_that_ran_it() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let mut add = |class: &str, name: &str, source: &str| {
+            let it = rbx_dom_weak::InstanceBuilder::new(class).with_name(name).with_property("Source", source.to_string());
+            d.dom.insert(sss, it)
+        };
+        let twin = "script:SetAttribute('Is', script.Name)\nerror('twin ' .. debug.info(1, 's'))";
+        let other = "-- another text\nerror('twin ' .. debug.info(1, 's'))";
+        let watch = add(
+            "Script",
+            "Watch",
+            "_G.log = {} game:GetService('ScriptContext').Error:Connect(function(text, trace, from)
+                local ran = string.match(text, 'twin (.*)')
+                if ran then table.insert(_G.log, `{ran} {string.match(trace, '([^,]*),')} {from and (from:GetAttribute('Is') or from.Name)}`) end
+            end)",
+        );
+        add("ModuleScript", "Module", "return function(signal) signal:Connect(function() error('twin ' .. debug.info(1, 's')) end) end");
+        add("ModuleScript", "Bad", "error('twin ' .. debug.info(1, 's'))");
+        let scripts = [
+            add("Script", "First", twin),
+            add("Script", "Second", twin),
+            // (one name, two texts)
+            add("Script", "Same", "script:SetAttribute('Is', 'Same1') error('twin ' .. debug.info(1, 's'))"),
+            add("Script", "Same", "script:SetAttribute('Is', 'Same2') error('twin ' .. debug.info(1, 's'))"),
+            add("Script", "Gone", other),
+            add("Script", "Destroys", "script.Parent.Gone:Destroy()"),
+            add("Script", "Stays", other),
+            add("Script", "Connects", "local b = Instance.new('BindableEvent') require(script.Parent.Module)(b.Event) b:Fire()"),
+            add("Script", "Gives", "_G.given = function() error('twin ' .. debug.info(1, 's')) end"),
+            add("Script", "Takes", "task.spawn(_G.given)"),
+            add("Script", "Requires", "require(script.Parent.Bad)"),
+        ];
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(watch);
+        for s in scripts {
+            rt.run_script(s);
+            rt.step(1.0 / 60.0);
+            rt.lua.gc_collect().unwrap();
+        }
+        let s = add_log_reader(&rt, sss);
+        rt.run_script(s);
+        let out = rt.leave().output;
+        let log: Vec<&str> = out.iter().filter_map(|(_, t)| t.strip_prefix("LOG ")).map(|t| t.split("  —").next().unwrap_or(t)).collect();
+        let p = |s: &str| format!("ServerScriptService.{s} ServerScriptService.{s}");
+        assert_eq!(
+            log,
+            [
+                format!("{} First", p("First")),
+                format!("{} Second", p("First")),
+                format!("{} Same1", p("Same")),
+                format!("{} Same2", p("Same")),
+                format!("{} Gone", p("Gone")),
+                format!("{} Stays", p("Stays")),
+                format!("{} Connects", p("Module")),
+                format!("{} Takes", p("Gives")),
+                format!("{} Bad", p("Bad")),
+            ],
+            "{out:#?}"
+        );
+    }
+
+    /// A script that prints what `errors_name_the_chunk_and_the_script_that_ran_it` noted.
+    fn add_log_reader(rt: &Runtime, parent: Ref) -> Ref {
+        let it = rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", "for _, l in _G.log do print('LOG ' .. l) end");
+        rt.world_mut().unwrap().doc.as_mut().unwrap().dom.insert(parent, it)
+    }
+
     /// A BasePart's pivot is CFrame · PivotOffset (Roblox): PivotTo puts that
     /// point on the target, so the part's CFrame is target · PivotOffset⁻¹.
     #[test]
@@ -23656,6 +23977,35 @@ mod tests {
             out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("part pivot offset")),
             "{out:?}"
         );
+    }
+
+    /// A model inside keeps its own pivot with the parts at every PivotTo of
+    /// the outer one, from the call after it came in to the last before it
+    /// left, as does one whose pivot is first set between two calls.
+    #[test]
+    fn inner_model_pivots_follow_while_inside() {
+        let out = run(r#"
+            local function near(m, x, y, z) local p = m:GetPivot().Position
+                assert((p - Vector3.new(x, y, z)).Magnitude < 1e-3, m.Name .. " " .. tostring(p)) end
+            local function part(x, parent) local p = Instance.new("Part") p.Anchored = true p.Position = Vector3.new(x, 0, 0) p.Parent = parent return p end
+            local m = Instance.new("Model") part(0, m)
+            m.WorldPivot = CFrame.new(0, 0, 0) m.Parent = workspace
+            local folder = Instance.new("Folder") folder.Parent = m
+            m:PivotTo(CFrame.new(0, 10, 0))
+            local inner = Instance.new("Model") inner.Name = "Inner"
+            part(5, inner) inner.WorldPivot = CFrame.new(5, 10, 0) inner.Parent = folder
+            local late = Instance.new("Model") late.Name = "Late" late.Parent = inner
+            m:PivotTo(CFrame.new(0, 20, 0))
+            near(inner, 5, 20, 0)
+            late.WorldPivot = CFrame.new(7, 20, 0)
+            m:PivotTo(CFrame.new(0, 30, 0))
+            near(inner, 5, 30, 0) near(late, 7, 30, 0)
+            folder.Parent = workspace
+            m:PivotTo(CFrame.new(0, 40, 0))
+            near(inner, 5, 30, 0) near(late, 7, 30, 0)
+            print("inner pivots")
+        "#);
+        assert!(out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("inner pivots")), "{out:?}");
     }
 
     /// PivotTo and GetBoundingBox keep a model's part list between calls:
@@ -25725,6 +26075,10 @@ mod text_font_tests;
 #[cfg(test)]
 #[path = "selftest/query_descendants.rs"]
 mod query_descendants_tests;
+
+#[cfg(test)]
+#[path = "selftest/collections_bench.rs"]
+mod collections_bench;
 
 /// `Runtime::notify_prop` from inside Lua (ChangeHistoryService's undo,
 /// src/plugin_host/api_history.rs): Changed for a property changed outside

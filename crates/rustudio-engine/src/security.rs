@@ -794,6 +794,7 @@ unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut 
         crate::runtime::domains::assets_cloud::scene::thread_died(unsafe { ffi::lua_callbacks(child) } as usize, child as usize);
         crate::globals_parity::forget_memory_category(child as usize);
         awaited_thread_died(unsafe { ffi::lua_callbacks(child) } as usize, child as usize);
+        rustudio_core::bench::lua_ended(child as usize);
     }
 }
 

@@ -2407,6 +2407,7 @@ impl Guest {
         let authority = rustudio_core::authority::effective(&mirror);
         let w = side.world.as_mut().unwrap();
         w.realtime = game.fixed_dt.is_none();
+        w.paced = game.paced && w.realtime;
         w.groups = rustudio_core::collision_groups::shared_from_place(&mirror);
         w.avatar = local_avatar;
         w.authority = authority;
@@ -3228,6 +3229,12 @@ impl Guest {
         }
         self.last_recv_drain_ms = recv_start.elapsed().as_secs_f64() * 1000.0;
         self.last_host_msgs_drained = host_msgs_drained;
+        // (capped as the host's frames are: Game::step_play_with_pre_physics)
+        let real = dt;
+        let dt = if game.fixed_dt.is_none() { dt.min(rustudio_core::mech::MAX_FRAME_DT) } else { dt };
+        if let Some(s) = game.play.as_mut() {
+            s.real_dt = real;
+        }
         if self.is_early() {
             self.tick_early(game, host, dt);
             return Ok(false);

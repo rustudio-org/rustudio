@@ -575,6 +575,9 @@ LUA_API const char* lua_rs_callname(lua_State* L, int level);
 // calls (2 / 3) with the C function and its name. NULL to remove.
 typedef void (*lua_RsCallHook)(lua_State* L, int event, const void* key, const char* name);
 LUA_API void lua_rs_setcallhook(lua_RsCallHook hook);
+// rustudio (script profiler, exact mode): how many Protos were freed so far,
+// in every VM. While it stays the same, a Proto seen before is the same one.
+LUA_API unsigned lua_rs_protosfreed();
 LUA_API int lua_getargument(lua_State* L, int level, int n);
 LUA_API const char* lua_getlocal(lua_State* L, int level, int n);
 LUA_API const char* lua_setlocal(lua_State* L, int level, int n);

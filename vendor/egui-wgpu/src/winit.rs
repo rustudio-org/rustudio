@@ -24,6 +24,42 @@ pub fn root_surface_uses_mailbox() -> bool {
     ROOT_SURFACE_MAILBOX.load(Ordering::Relaxed)
 }
 
+// rustudio: whether the root window must not wait for vsync (the player
+// window's RUSTUDIO_PERF_FPS), and the mode its surface was configured with.
+static ROOT_WITHOUT_VSYNC: AtomicBool = AtomicBool::new(false);
+static ROOT_PRESENT_MODE: std::sync::Mutex<Option<wgpu::PresentMode>> = std::sync::Mutex::new(None);
+
+/// rustudio: with `on`, a root surface without Mailbox presents in Immediate
+/// where it has that, instead of waiting for vsync. Set before the window opens.
+pub fn set_root_without_vsync(on: bool) {
+    ROOT_WITHOUT_VSYNC.store(on, Ordering::Relaxed);
+}
+
+/// rustudio: the present mode of the root window's surface; None before it has one.
+pub fn root_present_mode_in_use() -> Option<wgpu::PresentMode> {
+    *ROOT_PRESENT_MODE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// rustudio: the mode a root surface offering `offered` takes for `wanted`:
+/// Mailbox falls back to vsync (to Immediate first `without_vsync`), as wgpu
+/// refuses a mode the surface doesn't list unless it is one of the Auto modes.
+pub fn root_present_mode(
+    wanted: wgpu::PresentMode,
+    offered: &[wgpu::PresentMode],
+    without_vsync: bool,
+) -> wgpu::PresentMode {
+    use wgpu::PresentMode::{Fifo, FifoRelaxed, Immediate, Mailbox};
+    if wanted != Mailbox || offered.contains(&Mailbox) {
+        wanted
+    } else if without_vsync && offered.contains(&Immediate) {
+        Immediate
+    } else if offered.contains(&FifoRelaxed) {
+        FifoRelaxed
+    } else {
+        Fifo
+    }
+}
+
 /// rustudio: a stage of painting the root window, for `RUSTUDIO_PRESENT_TRACE`
 /// (rustudio's src/present_trace.rs).
 #[derive(Debug)]
@@ -212,22 +248,19 @@ impl Painter {
             } else {
                 present_mode
             }
-        } else if present_mode == wgpu::PresentMode::Mailbox
-            && !surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
-        {
-            if surface_state.present_modes.contains(&wgpu::PresentMode::FifoRelaxed) {
-                wgpu::PresentMode::FifoRelaxed
-            } else {
-                wgpu::PresentMode::Fifo
-            }
         } else {
-            present_mode
+            root_present_mode(
+                present_mode,
+                &surface_state.present_modes,
+                ROOT_WITHOUT_VSYNC.load(Ordering::Relaxed),
+            )
         };
         if surface_state.is_root {
             ROOT_SURFACE_MAILBOX.store(
                 present_mode == wgpu::PresentMode::Mailbox,
                 Ordering::Relaxed,
             );
+            *ROOT_PRESENT_MODE.lock().unwrap_or_else(|e| e.into_inner()) = Some(present_mode);
         }
         static SHOWN: std::sync::Once = std::sync::Once::new();
         SHOWN.call_once(|| {

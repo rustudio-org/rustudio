@@ -1384,6 +1384,9 @@ pub struct PlaySession {
     /// Accumulated dt while this client is an unfocused background window in
     /// interactive `multi_window` mode (flushed on its next paced step).
     pub(crate) bg_accum_dt: f32,
+    /// How long the frame being stepped took, more than the step it gets
+    /// when that is capped (mech::MAX_FRAME_DT).
+    pub(crate) real_dt: f32,
     /// True when the active client stepped its client Lua/sim on the current tick.
     pub(crate) bg_stepped: bool,
     /// True when the active client is pinned to full quality / full frame rate.
@@ -1553,6 +1556,7 @@ impl PlaySession {
             client_user_ids: Vec::new(),
             client_slots: Vec::new(),
             bg_accum_dt: 0.0,
+            real_dt: 0.0,
             bg_stepped: true,
             full_quality: false,
             server_full_quality: false,
@@ -3317,6 +3321,7 @@ impl Game {
             // it is fixed-step drains the whole join/streaming backlog
             // unbudgeted in one frame (a multi-second Play freeze).
             w.realtime = self.fixed_dt.is_none();
+            w.paced = self.paced && w.realtime;
         };
         if let Some(w) = server.world.as_mut() {
             configure_world(w);
@@ -3864,6 +3869,7 @@ impl Game {
             w.sim.fixed = authority.fixed_simulation;
             w.network_ping = simulated_rtt;
             w.realtime = self.fixed_dt.is_none();
+            w.paced = self.paced && w.realtime;
         }
         // Filter out all existing players' private containers (PlayerGui,
         // Backpack, StarterGear, PlayerScripts) from the late-join snapshot.
@@ -9539,13 +9545,9 @@ impl Game {
                     });
                     let Some((physics, ready)) = result else {
                         // An unfinished step can miss presentation without
-                        // blocking it. Limit the elapsed time the next step
-                        // inherits to the same simulation hitch budget.
-                        let elapsed = pending.deferred_dt + dt;
-                        pending.deferred_dt = elapsed.min(rustudio_core::mech::MAX_FRAME_DT);
-                        if elapsed > pending.deferred_dt {
-                            rustudio_core::bench::add("physics_elapsed_clipped", f64::from(elapsed - pending.deferred_dt) * 1000.0, 1);
-                        }
+                        // blocking it: the next one takes its time in (up to
+                        // the cap below).
+                        pending.deferred_dt += dt;
                         rustudio_core::bench::add("physics_wait_frames", 0.0, 1);
                         return false;
                     };
@@ -9611,11 +9613,16 @@ impl Game {
             }
         }
         // Roblox steps the game by at most 1/15 s a frame: slower frames slow
-        // time(), physics and animations, while waits keep wall time (World::realtime).
+        // time(), physics and animations, while waits keep wall time
+        // (World::realtime) and Heartbeat's and RenderStepped's handlers get
+        // the time the frame took (Runtime::real_dt).
         let realtime = self.fixed_dt.is_none();
         let elapsed = dt.clamp(0.0, rustudio_core::mech::MAX_FRAME_DT);
         if realtime && dt > elapsed {
             rustudio_core::bench::add("physics_elapsed_clipped", f64::from(dt - elapsed) * 1000.0, 1);
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.real_dt = if realtime { dt } else { elapsed };
         }
         let dt = elapsed;
         // Fixed simulation: the whole 1/60 s frames this frame's time covers
@@ -10275,7 +10282,7 @@ impl Game {
                 }
                 rt.step_tasks(dt as f64);
                 if let Some(rs) = run_service {
-                    rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
+                    rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(rt.real_dt(dt as f64))]);
                 }
                 rt.world_mut()
                     .map(|mut w| {
@@ -11206,7 +11213,8 @@ impl Game {
             ServerPhase::fire_humanoid_list(phase.hum_events.iter().filter(|e| !e.server_seated()), rt, Some(&map_s2c), true);
 
             // Finish the simulation half of the frame: PostSimulation -> task step -> Heartbeat.
-            let d_val = || Value::Number(dt as f64);
+            let real = rt.real_dt(dt as f64);
+            let d_val = || Value::Number(real);
             if let Some(mut w) = rt.world_mut() {
                 rustudio_engine::runtime::domains::world::part::step_kept_motion(&mut w);
             }
@@ -18595,6 +18603,64 @@ mod autoplay_sound_tests {
             ),
             None
         );
+        game.stop_play(&mut ());
+    }
+
+    /// A frame of 300 ms as observed in Studio 0.751, server and client: the
+    /// simulation's events, time() and DistributedGameTime get 1/15 s of it,
+    /// Heartbeat and the render events all of it, and GetRealPhysicsFPS shows
+    /// what was lost for 2 s (53 of 60).
+    #[test]
+    fn a_slow_frame_gives_scripts_its_whole_time_and_the_game_a_capped_one() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let ticks = |game: &mut Game, n: usize, dt: f32| {
+            for _ in 0..n {
+                game.play_tick(&ctx, dt, &mut (), true, false);
+            }
+        };
+        ticks(&mut game, 130, 1.0 / 60.0);
+        for side in [Side::Server, Side::Client] {
+            let set = r#"
+                local rs = game:GetService("RunService")
+                _G.most = {}
+                local function note(name, dt) _G.most[name] = math.max(_G.most[name] or 0, dt) end
+                for _, name in { "Heartbeat", "PreAnimation", "PreSimulation", "PostSimulation", "RenderStepped", "PreRender" } do
+                    if rs:IsClient() or not string.find(name, "Render") then
+                        rs[name]:Connect(function(dt) note(name, dt) end)
+                    end
+                end
+                rs.Stepped:Connect(function(_, dt) note("Stepped", dt) end)
+                if rs:IsClient() then rs:BindToRenderStep("note", 1, function(dt) note("Bound", dt) end) end
+                local game_time, dgt = time(), workspace.DistributedGameTime
+                rs.Heartbeat:Connect(function()
+                    note("time", time() - game_time) note("dgt", workspace.DistributedGameTime - dgt)
+                    game_time, dgt = time(), workspace.DistributedGameTime
+                end)
+                assert(workspace:GetRealPhysicsFPS() == 60, workspace:GetRealPhysicsFPS())
+            "#;
+            assert_eq!(game.run_luau(side, set), None);
+        }
+        ticks(&mut game, 1, 0.3);
+        ticks(&mut game, 3, 1.0 / 60.0);
+        for side in [Side::Server, Side::Client] {
+            let read = r#"
+                for name, most in _G.most do
+                    local whole = name == "Heartbeat" or name == "Bound" or string.find(name, "Render")
+                    local want = if whole then 0.3 else 1 / 15
+                    assert(math.abs(most - want) < 1e-3, `{name} got {most}, not {want}`)
+                end
+                assert(_G.most.Heartbeat and _G.most.PostSimulation and _G.most.time)
+                local fps = workspace:GetRealPhysicsFPS()
+                assert(fps > 52.5 and fps < 53.7, fps)
+            "#;
+            assert_eq!(game.run_luau(side, read), None, "{side:?}");
+        }
+        ticks(&mut game, 122, 1.0 / 60.0);
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(game.run_luau(side, "assert(math.abs(workspace:GetRealPhysicsFPS() - 60) < 1e-6)"), None, "{side:?}");
+        }
         game.stop_play(&mut ());
     }
 

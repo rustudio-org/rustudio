@@ -41,7 +41,7 @@ pub(crate) use input::surface_studs_canvas;
 mod message;
 #[path = "gui_walk.rs"]
 mod walk;
-pub(crate) use walk::padded as read_padding;
+pub(crate) use walk::{KeptSizes, padded as read_padding};
 #[path = "gui_fx.rs"]
 mod fx;
 #[path = "gui_canvas_gpu.rs"]
@@ -8063,6 +8063,11 @@ impl Drop for TextUnmeasured {
     }
 }
 
+/// What a read's text is measured with: the faces, and whether it is at all.
+fn text_faces_key() -> (u64, bool) {
+    (text_measure_gen(), TEXT_UNMEASURED.with(|c| c.get()))
+}
+
 /// `Walk::measure_text` outside the walk, with the walk's faces.
 struct FaceText;
 
@@ -8106,39 +8111,45 @@ impl walk::AutoText for FaceText {
 /// origin of `holder`: `parent`, or the GUI object the Folder `parent` is in.
 pub(crate) fn layout_slots(
     d: &Document,
+    kept: &mut KeptSizes,
     parent: Ref,
     holder: Ref,
     size: [f32; 2],
     scale: f32,
 ) -> (rustc_hash::FxHashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
+    thread_local! {
+        /// The context and assets the walk needs to exist: placing for a read
+        /// draws and loads nothing, so each thread makes them once.
+        static IDLE: std::cell::RefCell<(egui::Context, AssetStore)> = std::cell::RefCell::default();
+    }
     let _styled = enter_styled(d.id);
     let mut gui = Gui::default();
-    let ctx = egui::Context::default();
     let cam = Camera::default();
-    let mut store = AssetStore::default();
-    let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
-    let mut input = DrawIn {
-        render_state: None, doc: d, cam: &cam, rect, store: &mut store,
-        doc_dir: None, playing: false, fixed_step: true, roots: Roots::View,
-    };
-    let mut walk = walk::Walk {
-        gui: &mut gui, ctx: &ctx, input: &mut input, items: Vec::new(),
-        hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false,
-        abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
-        replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new(),
-    };
-    // (the content's local size, as the walk carries it, where the document
-    // gives it; else at scale 1 the content's size: lists and grids are laid
-    // out in float32 in it as the walk lays them out, `place_children`)
-    let basis = walk::read_content_basis(d, holder).or_else(|| (scale == 1.0).then_some(rect.size()));
-    let slots = walk.place_children(parent, rect, scale, true, basis);
-    (slots, walk.boxes)
+    IDLE.with_borrow_mut(|(ctx, store)| {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
+        let mut input = DrawIn {
+            render_state: None, doc: d, cam: &cam, rect, store,
+            doc_dir: None, playing: false, fixed_step: true, roots: Roots::View,
+        };
+        let mut walk = walk::Walk {
+            gui: &mut gui, ctx, input: &mut input, items: Vec::new(),
+            hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false,
+            abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
+            replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new(),
+        };
+        // (the content's local size, as the walk carries it, where the document
+        // gives it; else at scale 1 the content's size: lists and grids are laid
+        // out in float32 in it as the walk lays them out, `place_children`)
+        let basis = walk::read_content_basis(d, holder).or_else(|| (scale == 1.0).then_some(rect.size()));
+        let slots = walk.place_children(parent, rect, scale, Some(kept), basis);
+        (slots, walk.boxes)
+    })
 }
 
 /// Grows the requested axes from a resolved box, including a grid cell.
-pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: u32, room: f32) -> [f32; 2] {
+pub(crate) fn grow_axes(d: &Document, kept: &mut KeptSizes, r: Ref, size: [f32; 2], scale: f32, auto: u32, room: f32) -> [f32; 2] {
     let _styled = enter_styled(d.id);
-    let mut sizer = walk::Sizer::new(d, FaceText);
+    let mut sizer = walk::Sizer::reading(d, kept);
     let c = sizer.content_size_in(r, egui::vec2(size[0], size[1]), scale, auto, 0, egui::vec2(room, f32::INFINITY));
     [
         if auto & 1 != 0 { size[0].max(c.x) } else { size[0] },
@@ -8152,10 +8163,10 @@ pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: 
 /// AutomaticSize X frame two RenderSteppeds after building it: with the Play
 /// worker the walk's boxes reach scripts a step later, and it read 0).
 /// The walk's rules (`walk::Sizer`) with the text faces available to scripts.
-pub fn auto_grow_now(d: &Document, r: Ref, size: [f32; 2], parent: [f32; 2], position: [f32; 2], scale: f32) -> Option<[f32; 2]> {
+pub(crate) fn auto_grow_now(d: &Document, kept: &mut KeptSizes, r: Ref, size: [f32; 2], parent: [f32; 2], position: [f32; 2], scale: f32) -> Option<[f32; 2]> {
     let _styled = enter_styled(d.id);
     let auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
-    Some(grow_axes(d, r, size, scale, auto, parent[0] - position[0]))
+    Some(grow_axes(d, kept, r, size, scale, auto, parent[0] - position[0]))
 }
 
 /// Tests: lets reads measure text as if the walk had drawn some with

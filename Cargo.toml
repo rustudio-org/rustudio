@@ -202,9 +202,10 @@ mlua = { path = "vendor/mlua" }
 egui = { path = "vendor/egui" }
 # egui-wgpu 0.36.2 + a Mailbox request that falls back to Fifo when the
 # surface lists no mailbox (src/winit.rs, marked rustudio): the editor's
-# interactive present mode (offscreen.rs wgpu_options). And a present
-# observer (set_present_observer) that sees the root window's acquire,
-# submit and present: src/present_pacing.rs, src/present_trace.rs.
+# interactive present mode (offscreen.rs wgpu_options); to Immediate first for
+# a player window without vsync (crates/rustudio-player/src/frame_rate.rs).
+# And a present observer (set_present_observer) that sees the root window's
+# acquire, submit and present: src/present_pacing.rs, src/present_trace.rs.
 egui-wgpu = { path = "vendor/egui-wgpu" }
 # epaint 0.36.2 + Fonts::set_measure_only (marked rustudio): TextScaled's
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was

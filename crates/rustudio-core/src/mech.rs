@@ -419,6 +419,17 @@ pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
 /// A WebSocket a script closed reports Closed after this long when the
 /// server has not ended the connection by then (estimate).
 pub const WEBSOCKET_CLOSE_TIMEOUT_S: f32 = 5.0;
+/// A selector looks at its root's tree by walking it up to this share of all
+/// instances, and past that reads every instance in the order they are
+/// stored, which is about ten times as fast for each (rustudio's own).
+pub const QUERY_WALK_SHARE: usize = 16;
+/// A collection is worked out anew rather than look again at more instances
+/// than this, or QUERY_WALK_SHARE's share of all if that is more (rustudio's
+/// own).
+pub const COLLECTION_DIRTY_MIN: usize = 1024;
+/// Instances whose last move or tag change collections remember before those
+/// that are gone are first dropped (rustudio's own).
+pub const COLLECTION_TOUCHED_MIN: usize = 4096;
 pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
 
 // Physics
@@ -513,7 +524,10 @@ pub const CAMERA_TYPE_FIXED: u32 = 0; // Enum.CameraType.Fixed: a joining client
 pub const CHARACTER_SKIN: [u8; 3] = [245, 205, 48]; // head and arms: Studio's offline Play character (offline Studio: Head / RightUpperArm.Color)
 pub const CHARACTER_SHIRT: [u8; 3] = [13, 105, 172]; // torso (offline Studio: UpperTorso / LowerTorso.Color)
 pub const CHARACTER_PANTS: [u8; 3] = [164, 189, 71]; // legs (offline Studio: RightUpperLeg / LeftLowerLeg.Color)
-pub const WAIT_MIN_S: f64 = 0.0333; // legacy wait(): shortest wait (Roblox docs: about 1/30 s)
+pub const WAIT_MIN_S: f64 = 0.03; // legacy wait(): shortest wait (as observed in Studio 0.751: none of 1,656 came back before 30.0 ms by os.clock, and some did right after)
+pub const PHYSICS_FPS: f64 = 60.0; // Workspace:GetRealPhysicsFPS at full speed (as observed in Studio 0.751)
+pub const PHYSICS_FPS_WINDOW_S: f64 = 2.0; // the time GetRealPhysicsFPS covers (as observed in Studio 0.751: a slow frame shows until 2 s after it began)
+pub const PHYSICS_FPS_CLIENT_FULL: f64 = 0.98; // a client's GetRealPhysicsFPS reads full speed from this share of it (as observed in Studio 0.751: 58.5 was given as it is, 59.0 as 60; the limit between them is an estimate)
 pub const WHEEL_POINTS_PER_NOTCH: f32 = 40.0; // egui's line scroll size
 pub const R15_HIP_HEIGHT: f32 = 2.0; // Humanoid.HipHeight of Studio's default R15 body (content/avatar/characterR15DynamicHeadV2.rbxm)
 #[cfg_attr(not(test), allow(dead_code))] // checked by rig::hip_tests
@@ -665,7 +679,7 @@ pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 /// between the two: such a block sinks in by 0.0034 here, a tick of fall.
 pub const TOUCHING_MIN_DEPTH: f32 = 0.001;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
-pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
+pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746 and 0.751: PreAnimation's to PostSimulation's dt, time() and DistributedGameTime stop at 0.0667 s however long the frame; Heartbeat's, RenderStepped's and PreRender's dt and waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
 // Wayland frame pacing (src/present_pacing.rs, native_loop.rs): with the
 // compositor's presentation clock, a frame may begin before the one before it
@@ -1620,6 +1634,8 @@ pub const AUDIO_WEB_LEAD_S: f64 = 0.02; // browser: how far ahead of the audio c
 pub const AUDIO_WEB_PCM_BYTES: usize = 128 << 20; // browser: decoded audio kept for reuse (estimated: six minutes of stereo; the page's memory never shrinks)
 pub const AUDIO_WEB_PCM_BYTES_SMALL: usize = 32 << 20; // the same on phones and consoles, as in the iOS and Android builds
 pub const AUDIO_WEB_SHORT_SOUND_S: f64 = 3.0; // browser: legacy Sounds with effects up to this long are decoded whole as they start, longer ones as they play (estimated: a few ms at most on the page's thread)
+pub const GUI_KEPT_SIZES_EACH: usize = 16; // sizes a GUI object keeps of what script reads measured (one per space and scale it was measured in) before the older ones go (estimated: a list item is measured in 2-6)
+pub const GUI_KEPT_SIZES_MAX: usize = 1 << 17; // GUI objects with such sizes, or under one, before they all start over (estimated: a bound on memory)
 pub const GUI_UNDRAWN_READS_PER_PASS: usize = 100; // listened, undrawn GUI objects whose box (and TextBounds) a layout-change pass works out; the rest wait for the next passes, their Changed that many frames late (estimated: a first read is ~50 µs, plus ~45 µs for its TextBounds; a game's ~2,200 at its start took 75-135 ms in one pass)
 pub const GPU_WORKER_EXIT_WAIT_S: f32 = 2.0; // most time an exit waits for worker threads still using the GPU device (light grid, pipelines, GUI mips) before going on anyway (estimated: a full light-grid build is ~0.1–0.5 s)
 pub const APP_THROTTLE_FPS: f32 = 30.0; // frame rate while RunService:setThrottleFramerateEnabled(true) (a CoreScript page out of focus) (estimated: the Roblox client binary names an "Is30FpsThrottleEnabled" setting)

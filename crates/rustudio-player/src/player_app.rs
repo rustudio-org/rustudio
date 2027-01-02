@@ -2,7 +2,7 @@
 
 use std::{path::PathBuf, time::Instant};
 
-use rustudio_core::{doc::Document, log::LogLine};
+use rustudio_core::{doc::Document, log::LogLine, rustudio_settings::FpsLimit};
 use rustudio_engine::{runtime::RunMode, theme};
 
 use crate::{
@@ -99,6 +99,7 @@ impl PlayerApp {
             std::env::var("RUSTUDIO_FIXED_DT").ok()?.parse::<f32>().ok()
                 .filter(|hz| *hz > 0.0).map(|hz| 1.0 / hz)
         });
+        game.paced = game.fixed_dt.is_none();
         if network.is_none() && (run.bench.is_none() || std::env::var_os("RUSTUDIO_SESSION").is_some())
             && std::env::var_os("RUSTUDIO_NO_SESSION").is_none()
         {
@@ -134,6 +135,9 @@ impl PlayerApp {
         let dt = frame_start.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = frame_start;
         let game = &mut self.game;
+        if let Some((warning, line)) = crate::frame_rate::report() {
+            if warning { game.warn(line) } else { game.info(line) }
+        }
         game.frame_no += 1;
         rustudio_core::load_trace::frame(game.frame_no - 1, dt as f64 * 1000.0);
         game.poll_assets();
@@ -645,6 +649,17 @@ pub fn run() -> eframe::Result<()> {
     let bench_mode = run.bench.is_some() || rustudio_core::sim_clock::on();
     let (width, height) = window_arg(&argv)
         .unwrap_or(if run.bench.is_some() { (1265, 900) } else { (1600, 900) });
+    // (a player joined to another rustudio sends it what it does every
+    // frame: that stays at the display's rate)
+    let limit = match crate::frame_rate::asked() {
+        FpsLimit::Display => FpsLimit::Display,
+        limit if network.is_none() => limit,
+        _ => {
+            eprintln!("RUSTUDIO_PERF_FPS: not used with --play-host or --play-connect");
+            FpsLimit::Display
+        }
+    };
+    crate::frame_rate::install(limit);
     let wgpu_options = offscreen::wgpu_options(bench_mode);
     if headless {
         let code = offscreen::run(
@@ -653,7 +668,8 @@ pub fn run() -> eframe::Result<()> {
             offscreen::Options {
                 size: [width, height],
                 render: !no_render,
-                paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
+                paced: !bench_mode || limit != FpsLimit::Display || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
+                limit,
                 scale: device_scale.unwrap_or(1.0),
             },
             move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
@@ -678,11 +694,9 @@ pub fn run() -> eframe::Result<()> {
         rustudio_engine::microphone::shared().arm();
     }
     // The standalone player has no redraw pacing of its own (the editor's
-    // native_loop.rs paces mailbox frames): it keeps vsync.
+    // native_loop.rs paces mailbox frames): it keeps vsync, unless asked not to.
     let mut wgpu_options = wgpu_options;
-    if !bench_mode {
-        wgpu_options.surface.present_mode = eframe::egui_wgpu::wgpu::PresentMode::AutoVsync;
-    }
+    wgpu_options.surface.present_mode = crate::frame_rate::present_mode(limit, bench_mode);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default().with_inner_size([width as f32, height as f32]),

@@ -123,7 +123,10 @@ pub fn step_tweens_now(lua: &Lua, dt: f64) -> mlua::Result<()> {
 
 /// The Animator's step: humanoids, tracks (anim_tracks.rs), then IKControls.
 fn animate(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    step_humanoids(lua, dt)?;
+    {
+        let _s = rustudio_core::bench::scope("anim_humanoids");
+        step_humanoids(lua, dt)?;
+    }
     anim_tracks::step(lua, dt)?;
     after(lua, dt as f32)
 }
@@ -360,6 +363,9 @@ struct HumKept {
     /// `step_humanoids` verifies neck integrity in O(1) instead of walking all
     /// descendants of every character model each frame.
     neck_joint: Option<(Ref, Ref, Ref)>,
+    /// The joint that held its root part the last time one did, looked at
+    /// first for the same reason.
+    held_by: Option<Ref>,
     unevaluated: Option<&'static str>,
     was_in_ws: bool,
     state: Option<&'static str>,
@@ -663,45 +669,50 @@ pub(crate) fn stop_walks_rooted_at(w: &mut crate::runtime::World, part: Ref) {
     }
 }
 
-fn hum_root_free(d: &rustudio_core::doc::Document, root: Ref) -> bool {
-    let Some(rinst) = d.dom.get_by_ref(root) else { return true };
-    if matches!(rinst.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
-        return false;
+/// What keeps a root part in place: itself anchored, or a joint of its
+/// character to an anchored part.
+#[derive(Clone, Copy, PartialEq)]
+enum RootHold {
+    Free,
+    Anchored,
+    Joint(Ref),
+}
+
+/// Whether anything holds `root`. `held`: the joint that did last time, looked
+/// at first (finding one walks the whole character).
+fn hum_root_hold(d: &rustudio_core::doc::Document, root: Ref, held: Option<Ref>) -> RootHold {
+    let Some(rinst) = d.dom.get_by_ref(root) else { return RootHold::Free };
+    if part_anchored(d, root) {
+        return RootHold::Anchored;
     }
     let parent = rinst.parent();
     if parent.is_none() || Some(parent) == d.workspace() {
-        return true;
+        return RootHold::Free;
     }
     if d.dom.get_by_ref(parent).is_none() {
-        return true;
+        return RootHold::Free;
     }
-    let p0_key = rustudio_core::ukey!("Part0");
-    let p1_key = rustudio_core::ukey!("Part1");
-    let anch_key = rustudio_core::ukey!("Anchored");
+    if let Some(j) = held.filter(|&j| d.is_ancestor(parent, j) && joint_holds(d, j, root)) {
+        return RootHold::Joint(j);
+    }
     // Check connected parts in the character model via joints.
-    for desc in d.dom.descendants_of(parent) {
-        if rustudio_core::doc::is_a(desc.class.as_str(), "JointInstance") {
-            let p0 = match desc.properties.get(&p0_key) {
-                Some(Variant::Ref(r)) if r.is_some() => Some(*r),
-                _ => None,
-            };
-            let p1 = match desc.properties.get(&p1_key) {
-                Some(Variant::Ref(r)) if r.is_some() => Some(*r),
-                _ => None,
-            };
-            if p0 == Some(root) || p1 == Some(root) {
-                for pr in [p0, p1].into_iter().flatten() {
-                    if d.dom
-                        .get_by_ref(pr)
-                        .is_some_and(|pi| matches!(pi.properties.get(&anch_key), Some(Variant::Bool(true))))
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
+    let mut joints = d.dom.descendants_of(parent).filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "JointInstance"));
+    joints.find(|i| joint_holds(d, i.referent(), root)).map_or(RootHold::Free, |i| RootHold::Joint(i.referent()))
+}
+
+/// Whether joint `j` names `root` and an anchored part.
+fn joint_holds(d: &rustudio_core::doc::Document, j: Ref, root: Ref) -> bool {
+    let Some(i) = d.dom.get_by_ref(j) else { return false };
+    let part = |key| match i.properties.get(&key) {
+        Some(Variant::Ref(r)) if r.is_some() => Some(*r),
+        _ => None,
+    };
+    let parts = [part(rustudio_core::ukey!("Part0")), part(rustudio_core::ukey!("Part1"))];
+    parts.contains(&Some(root)) && parts.into_iter().flatten().any(|p| part_anchored(d, p))
+}
+
+fn part_anchored(d: &rustudio_core::doc::Document, part: Ref) -> bool {
+    d.dom.get_by_ref(part).is_some_and(|i| matches!(i.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))))
 }
 
 fn hum_protected(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
@@ -944,8 +955,9 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     if hums.is_empty() {
         return Ok(());
     }
+    rustudio_core::bench::add("count: anim_humanoids", hums.len() as f64, 1);
     for h in hums {
-        let cached_neck = with_hums(lua, |st| st.kept.get(&h).and_then(|k| k.neck_joint))?;
+        let (cached_neck, held_by) = with_hums(lua, |st| st.kept.get(&h).map_or((None, None), |k| (k.neck_joint, k.held_by)))?;
         let (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, found_neck, jump_ok, side, cur_state, dead_disabled, fall_disabled, jump_disabled, sit_disabled, ps_disabled) = {
             let w = world(lua)?;
             let d = w.d();
@@ -989,12 +1001,11 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         };
         let _ = eval_on;
         let has_neck = found_neck.is_some();
-        let free_now = match root {
-            Some(r) => {
-                let w = world(lua)?;
-                hum_root_free(w.d(), r)
-            }
-            None => false,
+        // (looked up only where it decides something: it walks the whole
+        // character, and one found free once is this side's from then on)
+        let hold = std::cell::OnceCell::new();
+        let free_now = || {
+            *hold.get_or_init(|| root.and_then(|r| world(lua).ok().map(|w| hum_root_hold(w.d(), r, held_by)))) == Some(RootHold::Free)
         };
         // (a server's free rig with a HumanoidRootPart in a Model is its NPC
         // simulation's from its first step: play_npc.rs; stepping it here
@@ -1002,11 +1013,16 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         // "birth, sitting")
         // (one born at 0 Health is the NPC simulation's too; a dead one is
         // stepped here)
-        let npc = side == Side::Server && free_now && (health > 0.0 || cur_state != "Dead") && {
-            let w = world(lua)?;
-            let d = w.d();
-            root.is_some_and(|r| d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart"))
-                && d.dom.get_by_ref(h).and_then(|i| d.class_of(i.parent())).is_some_and(|c| c == "Model")
+        let state_read = cur_state;
+        let npc = || {
+            side == Side::Server
+                && (health > 0.0 || state_read != "Dead")
+                && world(lua).is_ok_and(|w| {
+                    let d = w.d();
+                    root.is_some_and(|r| d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart"))
+                        && d.dom.get_by_ref(h).and_then(|i| d.class_of(i.parent())).is_some_and(|c| c == "Model")
+                })
+                && free_now()
         };
         let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state, server_dead) = with_hums(lua, |st| {
             let k = st.kept.entry(h).or_insert_with(|| HumKept {
@@ -1023,8 +1039,9 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                 k.neck = false;
                 k.neck_joint = None;
             }
-            if free_now {
-                k.owned = true;
+            k.owned = k.owned || free_now();
+            if let Some(Some(RootHold::Joint(j))) = hold.get() {
+                k.held_by = Some(*j);
             }
             let lost_neck = k.neck && !has_neck && requires_neck;
             k.neck = has_neck;
@@ -1043,17 +1060,7 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             };
             (fresh, k.owned, prev_healthy, k.lived, lost_neck, asked, k.state, k.server_dead)
         })?;
-        // (its health history kept above, for a death this step takes over)
-        if npc {
-            continue;
-        }
         let cur_state = kept_state.unwrap_or(cur_state);
-        // A server sets a dead one's Health back to 0 at every step (REE
-        // world/humanoid.rs "Death"; server/humanoid_death "dead, healed
-        // ... Changed Health 0").
-        if side == Side::Server && cur_state == "Dead" && health != 0.0 {
-            newindex(lua, h, "Humanoid", "Health", &Value::Number(0.0))?;
-        }
         let moves = owned && root.is_some();
         let mut next: Option<&'static str> = None;
         if let Some(req) = asked {
@@ -1079,7 +1086,7 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             } else if root.is_some() {
                 if jump_set
                     && moves
-                    && free_now
+                    && free_now()
                     && matches!(cur_state, "Running" | "Seated" | "PlatformStanding")
                     && !jump_disabled
                     && jump_ok
@@ -1109,12 +1116,24 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                 }
             }
         }
+        // A server sets a dead one's Health back to 0 at every step (as
+        // recorded in Studio: "dead, healed ... Changed Health 0").
+        let heal = side == Side::Server && cur_state == "Dead" && health != 0.0;
         // (a new Humanoid's first step with nothing else to do: from
         // RunningNoPhysics, where it was born, to Running, an anchored rig
         // with FallingDown off too; GetState read Running before. REE
         // humanoid_states "birth free", "birth, FallingDown off")
         // (a server's free rig is its NPC simulation's: play_npc.rs)
-        if next.is_none() && fresh && cur_state == "Running" && root.is_some() && (side == Side::Client || !owned) {
+        let born = next.is_none() && fresh && cur_state == "Running" && root.is_some() && (side == Side::Client || !owned);
+        // (whose it is asked last: most have nothing to do in a step. Its
+        // health history is kept above, for a death this step takes over)
+        if !(heal || born || next.is_some()) || npc() {
+            continue;
+        }
+        if heal {
+            newindex(lua, h, "Humanoid", "Health", &Value::Number(0.0))?;
+        }
+        if born {
             fire_hum_state_events(lua, h, "RunningNoPhysics", "Running")?;
         }
         if let Some(to) = next {
@@ -2456,6 +2475,92 @@ assert(c.WalkToPoint == Vector3.zero, "WalkToPoint copied: " .. tostring(c.WalkT
 assert(c.CameraOffset == Vector3.zero, "CameraOffset copied")
 print("anim-pass")
 "#, 1);
+    }
+
+    /// Whether a Humanoid's rig is free (nothing anchored holds its root)
+    /// decides at the step it comes to matter: while this side hasn't taken
+    /// the rig over yet, after it came back into the Workspace, and for a jump.
+    #[test]
+    fn a_rig_held_or_let_go_between_steps_changes_state_as_it_is_then() {
+        use crate::runtime::Side;
+        let trace = |side: Side, root: &str| {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), RunMode::Run);
+            w.side = side;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.lua
+                .load(
+                    r#"
+log = {}
+local function rig(name)
+    local m = Instance.new("Model") m.Name = name
+    local function part(n) local p = Instance.new("Part") p.Name = n p.Parent = m return p end
+    local torso, leg = part(ROOT), part("Left Leg")
+    local j = Instance.new("Motor6D") j.Part0 = torso j.Part1 = leg j.Parent = torso
+    local h = Instance.new("Humanoid") h.RequiresNeck = false h.Parent = m
+    h.StateChanged:Connect(function(a, b) table.insert(log, `{name}:{a.Name}>{b.Name}`) end)
+    return m, h, torso, leg
+end
+local a, ah, at, al = rig("free")
+local b, bh, bt = rig("anchored") bt.Anchored = true
+local c, ch, ct, cl = rig("held") cl.Anchored = true
+local d, dh, dt = rig("back")
+local e, eh, et, el = rig("twice") el.Anchored = true
+local e2 = Instance.new("Part") e2.Anchored = true e2.Parent = e
+local ej = Instance.new("Motor6D") ej.Part0 = e2 ej.Part1 = et
+for _, h in {ch, eh} do h:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false) end
+local steps = {
+    function() for _, m in {a, b, c, d, e} do m.Parent = workspace end end,
+    -- asked to jump while held: at none of these steps
+    function() al.Anchored = true ah.Jump = true ch.Jump = true eh.Jump = true end,
+    -- held by another joint instead
+    function() ej.Parent = e2 el.Anchored = false end,
+    -- let go: now
+    function() al.Anchored = false end,
+    function() cl.Anchored = false end,
+    -- gone and back, held then: it is nobody's again
+    function() d.Parent = game:GetService("ReplicatedStorage") ej.Parent = nil end,
+    function() dt.Anchored = true d.Parent = workspace end,
+    function() bt.Anchored = false bh.Jump = true end,
+}
+function act(i) table.insert(log, tostring(i)) if steps[i] then steps[i]() end end
+"#
+                        .replace("ROOT", &format!("{root:?}")),
+                )
+                .exec()
+                .unwrap();
+            let act: mlua::Function = rt.lua.globals().get("act").unwrap();
+            for i in 1..=12 {
+                act.call::<()>(i).unwrap();
+                rt.dispatch();
+                for _ in 0..3 {
+                    super::animate(&rt.lua, 1.0 / 60.0).unwrap();
+                    rt.dispatch();
+                }
+            }
+            rt.lua.load("return table.concat(log, ' ')").eval::<String>().unwrap()
+        };
+        assert_eq!(
+            trace(Side::Client, "Torso"),
+            "1 free:RunningNoPhysics>Running anchored:Running>FallingDown held:RunningNoPhysics>Running \
+             back:RunningNoPhysics>Running twice:RunningNoPhysics>Running 2 3 4 free:Running>Jumping free:Jumping>Freefall \
+             5 held:Running>Jumping held:Jumping>Freefall 6 twice:Running>Jumping twice:Jumping>Freefall \
+             7 back:Running>FallingDown 8 9 10 11 12"
+        );
+        assert_eq!(
+            trace(Side::Server, "Torso"),
+            "1 anchored:Running>FallingDown held:RunningNoPhysics>Running twice:RunningNoPhysics>Running \
+             2 3 4 free:Running>Jumping free:Jumping>Freefall 5 held:Running>Jumping held:Jumping>Freefall \
+             6 twice:Running>Jumping twice:Jumping>Freefall 7 back:Running>FallingDown 8 9 10 11 12"
+        );
+        // (a free one with a HumanoidRootPart is its NPC simulation's, and
+        // changes nothing here)
+        assert_eq!(
+            trace(Side::Server, "HumanoidRootPart"),
+            "1 anchored:Running>FallingDown held:RunningNoPhysics>Running twice:RunningNoPhysics>Running \
+             2 3 4 5 6 7 back:Running>FallingDown 8 9 10 11 12"
+        );
     }
 
     /// A Humanoid's state machine data goes with it once the collector

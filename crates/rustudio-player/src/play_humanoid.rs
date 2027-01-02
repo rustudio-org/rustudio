@@ -545,10 +545,12 @@ impl Game {
         let root = self.doc.dom.root_ref();
         let srs = self.doc.find_child(root, "RunService");
         let d = Value::Number(dt as f64);
+        // (a fixed simulation calls this per simulation frame)
+        let real = f64::from(self.play.as_ref().filter(|_| !fixed).map_or(dt, |s| s.real_dt.max(dt)));
         self.with_side(Side::Server, |rt, _, _| {
             let Some(rs) = srs else { return };
             if phase == 0 {
-                rt.advance_time(dt as f64);
+                rt.advance_frame(dt as f64, real);
                 if let Some(mut w) = rt.world_mut() {
                     w.time_advanced_this_frame = true;
                 }
@@ -591,7 +593,7 @@ impl Game {
                         .is_some_and(|s| std::mem::replace(&mut s.clock_started, true));
                     self.with_side(Side::Client, |rt, _, _| {
                         if started {
-                            rt.advance_time(dt as f64);
+                            rt.advance_frame(dt as f64, real);
                         }
                     });
                 }
@@ -609,7 +611,7 @@ impl Game {
                 let Some(rs) = crs else { return };
                 if phase == 0 {
                     if started {
-                        rt.advance_time(dt as f64);
+                        rt.advance_frame(dt as f64, real);
                     }
                     if let Some(mut w) = rt.world_mut() {
                         w.time_advanced_this_frame = true;

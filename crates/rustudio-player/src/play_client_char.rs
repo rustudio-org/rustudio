@@ -41,6 +41,11 @@ fn collide_map(cd: &Document, parts: &[(Ref, Xform)]) -> HashMap<Ref, bool> {
     parts.iter().map(|&(r, _)| (r, !matches!(cd.prop(r, "CanCollide"), Some(Variant::Bool(false))))).collect()
 }
 
+/// How long a character that got up ignores the seat its Humanoid still
+/// names, until the server's answer is here: four steps at 60 a second (the
+/// half keeps it at four when a step is a little short), as long at any rate.
+const UNSEAT_GRACE: f32 = 3.5;
+
 /// Computes `seat * C0 * C1^-1` for a `SeatWeld` on `seat` in `cd`.
 fn client_seat_root_xform(cd: &Document, seat: Ref) -> Option<Xform> {
     use rustudio_engine::ltypes::{cf_inv, cf_mul};
@@ -208,7 +213,8 @@ pub(super) struct ClientCharSim {
     last_sent_pose: Option<(Xform, Vec3, Vec3, State)>,
     last_sent_pos: Option<Vec3>,
     seat: Option<Ref>,
-    unseat_grace: u8,
+    /// Left of `UNSEAT_GRACE`, in steps of a 60th of a second.
+    unseat_grace: f32,
     /// Latched inputs captured at the end of Frame N (from ControlModule / scripts)
     /// so Frame N+1's `pre_step` consumes them reliably.
     queued_jump: bool,
@@ -266,7 +272,7 @@ impl Default for ClientCharSim {
             last_sent_pose: None,
             last_sent_pos: None,
             seat: None,
-            unseat_grace: 0,
+            unseat_grace: 0.0,
             queued_jump: false,
             jump_to_send: false,
             queued_forced_state: None,
@@ -376,7 +382,7 @@ impl ClientCharSim {
         self.last_sent_pose = None;
         self.last_sent_pos = None;
         self.seat = None;
-        self.unseat_grace = 0;
+        self.unseat_grace = 0.0;
         self.queued_jump = false;
         self.jump_to_send = false;
         self.queued_forced_state = None;
@@ -881,14 +887,13 @@ impl ClientCharSim {
             Some(Variant::Ref(sr)) if sr.is_some() && cd.exists(sr) => Some(sr),
             _ => None,
         };
-        if self.unseat_grace > 0 {
-            self.unseat_grace -= 1;
-        }
-        let had_seat = seat_part.is_some() && self.unseat_grace == 0;
+        // (a longer step counts as one)
+        self.unseat_grace = (self.unseat_grace - (dt * 60.0).min(1.0)).max(0.0);
+        let had_seat = seat_part.is_some() && self.unseat_grace == 0.0;
         let seat_jump = jump_req && (self.state == State::Seated || had_seat) && !states_off.contains("Jumping") && jump_velocity > 0.0;
         let active_seat = if seat_jump || !sit {
             if had_seat {
-                self.unseat_grace = 4;
+                self.unseat_grace = UNSEAT_GRACE;
             }
             self.seat = None;
             None
@@ -965,7 +970,7 @@ impl ClientCharSim {
             camera_relative: camera_yaw,
             jump: jump_req,
             jump_velocity,
-            sit: sit && self.unseat_grace == 0,
+            sit: sit && self.unseat_grace == 0.0,
             has_seat: active_seat.is_some() || seat_root.is_some(),
             platform_stand,
             dead: health <= 0.0,
@@ -1629,7 +1634,7 @@ mod tests {
         sim.queued_forced_state = Some("Seated".into());
         sim.queued_move_target = Some(Vec3::new(10.0, 0.0, 10.0));
         sim.seat = Some(carried_part);
-        sim.unseat_grace = 3;
+        sim.unseat_grace = 3.0;
     }
 
     fn assert_sim_clean(sim: &ClientCharSim) {
@@ -1647,7 +1652,7 @@ mod tests {
         assert!(sim.queued_move_target.is_none());
         assert!(sim.carried.is_empty());
         assert!(sim.seat.is_none());
-        assert_eq!(sim.unseat_grace, 0);
+        assert_eq!(sim.unseat_grace, 0.0);
     }
 
     #[test]

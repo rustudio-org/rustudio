@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use crate::time::Instant;
+use rustc_hash::FxHashMap;
 
 thread_local! {
     static SECTIONS: RefCell<Vec<(&'static str, f64, u64)>> = const { RefCell::new(Vec::new()) };
@@ -126,9 +127,11 @@ thread_local! {
     /// Resumes in progress (only the outermost one is timed).
     static LUA_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Key (function / thread pointer) → (label, ms, calls).
-    static LUA: RefCell<std::collections::HashMap<usize, (String, f64, u64)>> =
-        RefCell::new(std::collections::HashMap::new());
+    static LUA: RefCell<FxHashMap<usize, Tally>> = RefCell::new(FxHashMap::default());
 }
+
+/// A label, its time in ms and its calls.
+type Tally = (String, f64, u64);
 
 pub fn lua_prof_on() -> bool {
     LUA_ON.with(|c| c.get())
@@ -145,7 +148,8 @@ pub fn lua_seen(key: usize) -> bool {
 }
 
 /// Times one resume of Lua code under `key`, labelled by `label` the first
-/// time the key is seen. Nested resumes count in the outermost only.
+/// time the key is seen (`lua_ended` when it stops naming that code). Nested
+/// resumes count in the outermost only.
 pub fn lua_timed<R>(key: usize, label: impl FnOnce() -> String, f: impl FnOnce() -> R) -> R {
     let outer = LUA_DEPTH.with(|d| {
         d.set(d.get() + 1);
@@ -156,9 +160,12 @@ pub fn lua_timed<R>(key: usize, label: impl FnOnce() -> String, f: impl FnOnce()
     LUA_DEPTH.with(|d| d.set(d.get() - 1));
     if outer {
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // (before the map is taken: a label may run the VM's collector, which
+        // ends threads, `lua_ended`)
+        let label = (!lua_seen(key)).then(label);
         LUA.with(|m| {
             let mut m = m.borrow_mut();
-            let e = m.entry(key).or_insert_with(|| (label(), 0.0, 0));
+            let e = m.entry(key).or_insert_with(|| (label.unwrap_or_default(), 0.0, 0));
             if ms > 20.0 && hitch_on() {
                 eprintln!("HITCH lua {ms:.1} ms {}", e.0);
             }
@@ -169,9 +176,29 @@ pub fn lua_timed<R>(key: usize, label: impl FnOnce() -> String, f: impl FnOnce()
     r
 }
 
-/// Whether an engine call has per-call diagnostics to keep (RUSTUDIO_HITCH,
-/// RUSTUDIO_API_TOTALS, RUSTUDIO_API_SITES): the runtime's fast member
-/// reads (runtime_routes.rs) leave those calls to the full path.
+/// What `key` named is gone and its value may come to name something else (a
+/// thread's address): its time stays under its label, and the next use of
+/// `key` gets a label of its own. Called while the VM collects, so it does
+/// nothing unless a bench runs.
+pub fn lua_ended(key: usize) {
+    use std::hash::{Hash, Hasher};
+    if !lua_prof_on() {
+        return;
+    }
+    let _ = LUA.try_with(|m| {
+        let Ok(mut m) = m.try_borrow_mut() else { return };
+        let Some((label, ms, n)) = m.remove(&key) else { return };
+        let mut h = rustc_hash::FxHasher::default();
+        ("ended", &label).hash(&mut h);
+        let e = m.entry(h.finish() as usize).or_insert_with(|| (label, 0.0, 0));
+        e.1 += ms;
+        e.2 += n;
+    });
+}
+
+/// Whether every engine call is timed on its own (RUSTUDIO_HITCH,
+/// RUSTUDIO_API_TOTALS, RUSTUDIO_API_SITES): a VM made meanwhile takes the
+/// bridge's fast paths through `api_probed` (runtime_routes.rs).
 pub fn call_probes_on() -> bool {
     hitch_on() || totals_on() || sites_on()
 }
@@ -184,23 +211,40 @@ fn totals_on() -> bool {
 }
 
 thread_local! {
-    static TOTALS: RefCell<(Option<Instant>, std::collections::HashMap<String, (f64, u64)>)> =
-        RefCell::new((None, std::collections::HashMap::new()));
+    static TOTALS: RefCell<(Option<Instant>, FxHashMap<u64, Tally>)> = RefCell::new((None, FxHashMap::default()));
 }
 
-fn add_total(kind: &str, name: &str, ms: f64) {
+/// An engine member's key in the tallies.
+fn api_key(kind: &str, name: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    (kind, name).hash(&mut h);
+    h.finish()
+}
+
+/// Adds a call to `m`'s entry for `key`, labelled "kind name" the first time
+/// (the label costs more than the call it is for).
+fn tally(m: &mut FxHashMap<u64, Tally>, key: u64, kind: &str, name: &str, ms: f64) {
+    let e = m.entry(key).or_insert_with(|| (format!("{kind} {name}"), 0.0, 0));
+    e.1 += ms;
+    e.2 += 1;
+}
+
+fn slowest_first(m: impl IntoIterator<Item = Tally>) -> Vec<Tally> {
+    let mut v: Vec<Tally> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v
+}
+
+fn add_total(key: u64, kind: &str, name: &str, ms: f64) {
     TOTALS.with(|t| {
         let mut t = t.borrow_mut();
-        let e = t.1.entry(format!("{kind} {name}")).or_insert((0.0, 0));
-        e.0 += ms;
-        e.1 += 1;
+        tally(&mut t.1, key, kind, name, ms);
         let last = *t.0.get_or_insert_with(Instant::now);
         if last.elapsed().as_secs_f64() >= 5.0 {
             t.0 = Some(Instant::now());
-            let mut v: Vec<_> = t.1.iter().map(|(k, (ms, n))| (k.clone(), *ms, *n)).collect();
-            v.sort_by(|a, b| b.1.total_cmp(&a.1));
             let th = std::thread::current().name().unwrap_or("?").to_string();
-            for (k, ms, n) in v.into_iter().take(15) {
+            for (k, ms, n) in slowest_first(t.1.values().cloned()).into_iter().take(15) {
                 eprintln!("APITOTAL [{th}] {ms:10.1} ms {n:9}x {k}");
             }
             SECTIONS.with(|s| {
@@ -213,9 +257,8 @@ fn add_total(kind: &str, name: &str, ms: f64) {
 }
 
 thread_local! {
-    /// RUSTUDIO_HITCH: engine calls since the last `hitch_api_take`.
-    static HITCH_API: RefCell<std::collections::HashMap<String, (f64, u64)>> =
-        RefCell::new(std::collections::HashMap::new());
+    /// RUSTUDIO_HITCH: engine calls since the last `hitch_api_clear`.
+    static HITCH_API: RefCell<FxHashMap<u64, Tally>> = RefCell::new(FxHashMap::default());
 }
 
 /// RUSTUDIO_HITCH=1: print every Lua resume over 10 ms (with the engine
@@ -226,60 +269,64 @@ pub fn hitch_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_HITCH").is_some())
 }
 
-/// RUSTUDIO_HITCH: the engine calls gathered since last time, slowest first.
+/// RUSTUDIO_HITCH: forgets the engine calls gathered so far (a resume starts).
+pub fn hitch_api_clear() {
+    HITCH_API.with(|m| m.borrow_mut().clear());
+}
+
+/// RUSTUDIO_HITCH: the engine calls gathered since `hitch_api_clear`,
+/// slowest first.
 pub fn hitch_api_take() -> Vec<(String, f64, u64)> {
-    let mut v: Vec<(String, f64, u64)> = HITCH_API
-        .with(|m| std::mem::take(&mut *m.borrow_mut()))
-        .into_iter()
-        .map(|(k, (ms, n))| (k, ms, n))
-        .collect();
-    v.sort_by(|a, b| b.1.total_cmp(&a.1));
-    v
+    slowest_first(HITCH_API.with(|m| std::mem::take(&mut *m.borrow_mut())).into_values())
 }
 
 thread_local! {
     /// Engine API time while a bench runs: name hash → (label, ms, calls).
-    static API: RefCell<std::collections::HashMap<u64, (String, f64, u64)>> =
-        RefCell::new(std::collections::HashMap::new());
+    static API: RefCell<FxHashMap<u64, Tally>> = RefCell::new(FxHashMap::default());
+    /// `api_timed` counted a call since the innermost `api_probed` began.
+    static API_COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Times one engine API call from Lua (`kind` index / newindex / call).
 pub fn api_timed<R>(kind: &'static str, name: &str, f: impl FnOnce() -> R) -> R {
-    let hitch = hitch_on();
-    let totals = totals_on();
-    if !lua_prof_on() && !hitch && !totals {
+    if !lua_prof_on() && !hitch_on() && !totals_on() {
         return f();
     }
     let t0 = Instant::now();
     let r = f();
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if totals {
-        add_total(kind, name, ms);
-    }
-    if hitch && ms > 5.0 {
-        eprintln!("HITCH api {ms:.1} ms {kind} {name}");
-    }
-    if hitch {
-        HITCH_API.with(|m| {
-            let mut m = m.borrow_mut();
-            let e = m.entry(format!("{kind} {name}")).or_insert((0.0, 0));
-            e.0 += ms;
-            e.1 += 1;
-        });
-    }
-    if !lua_prof_on() {
-        return r;
-    }
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (kind, name).hash(&mut h);
-    API.with(|m| {
-        let mut m = m.borrow_mut();
-        let e = m.entry(h.finish()).or_insert_with(|| (format!("{kind} {name}"), 0.0, 0));
-        e.1 += ms;
-        e.2 += 1;
-    });
+    count_api(kind, name, t0.elapsed().as_secs_f64() * 1000.0);
+    API_COUNTED.with(|c| c.set(true));
     r
+}
+
+/// Times a call the bridge's fast path may answer: `f` says whether it did
+/// (a call it leaves to the full path is timed there, by `api_timed`, as is
+/// one it hands to it itself).
+pub fn api_probed<R>(kind: &'static str, name: &str, f: impl FnOnce() -> R, answered: impl FnOnce(&R) -> bool) -> R {
+    let outer = API_COUNTED.with(|c| c.replace(false));
+    let t0 = Instant::now();
+    let r = f();
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if !API_COUNTED.with(|c| c.replace(outer)) && answered(&r) {
+        count_api(kind, name, ms);
+    }
+    r
+}
+
+fn count_api(kind: &'static str, name: &str, ms: f64) {
+    let key = api_key(kind, name);
+    if totals_on() {
+        add_total(key, kind, name, ms);
+    }
+    if hitch_on() {
+        if ms > 5.0 {
+            eprintln!("HITCH api {ms:.1} ms {kind} {name}");
+        }
+        HITCH_API.with(|m| tally(&mut m.borrow_mut(), key, kind, name, ms));
+    }
+    if lua_prof_on() {
+        API.with(|m| tally(&mut m.borrow_mut(), key, kind, name, ms));
+    }
 }
 
 thread_local! {
@@ -322,9 +369,7 @@ pub fn write_sites(frames: usize) {
 
 /// This thread's engine calls timed from Lua (slowest first), taken.
 pub fn take_api() -> Vec<(String, f64, u64)> {
-    let mut v: Vec<(String, f64, u64)> = API.with(|m| std::mem::take(&mut *m.borrow_mut())).into_values().collect();
-    v.sort_by(|a, b| b.1.total_cmp(&a.1));
-    v
+    slowest_first(API.with(|m| std::mem::take(&mut *m.borrow_mut())).into_values())
 }
 
 /// Lua totals by label, slowest first: (label, ms, calls).
@@ -336,9 +381,7 @@ pub fn take_lua() -> Vec<(String, f64, u64)> {
         e.0 += ms;
         e.1 += n;
     }
-    let mut v: Vec<(String, f64, u64)> = by.into_iter().map(|(l, (ms, n))| (l, ms, n)).collect();
-    v.sort_by(|a, b| b.1.total_cmp(&a.1));
-    v
+    slowest_first(by.into_iter().map(|(l, (ms, n))| (l, ms, n)))
 }
 
 /// This thread's work so far in the bench's unit (milliseconds since an
@@ -874,5 +917,28 @@ pub mod perf {
 
     pub fn contacts(doc: u64) -> usize {
         CONTACTS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&doc).copied())).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call the fast path answers is counted once, by it or by the full
+    /// path it hands the call to; one it declines is not.
+    #[test]
+    fn a_probed_call_counts_once() {
+        set_lua_profiling(true);
+        take_api();
+        api_probed("index", "Fast", || 1, |&r| r != -1);
+        api_probed("call", "Handed", || api_timed("call", "Handed", || 1), |&r| r != -1);
+        api_probed("index", "Declined", || -1, |&r| r != -1);
+        // (a handler the call runs makes calls of its own)
+        api_probed("call", "Outer", || api_probed("index", "Inner", || 1, |_| true), |_| true);
+        let mut calls: Vec<_> = take_api().into_iter().map(|(k, _, n)| (k, n)).collect();
+        set_lua_profiling(false);
+        calls.sort();
+        let want = ["call Handed", "call Outer", "index Fast", "index Inner"].map(|k| (k.to_string(), 1));
+        assert_eq!(calls, want);
     }
 }

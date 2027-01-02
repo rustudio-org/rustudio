@@ -1676,6 +1676,70 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
         assert!(!game.has_play_worker());
     }
 
+    /// Heartbeat's times add up to os.clock on a server and a client with
+    /// threads of their own: through a frame of 300 ms, and through steps far
+    /// closer together than 1/60 s (the server's after frames of 30 ms, the
+    /// client's from a key going up and down).
+    #[test]
+    fn heartbeats_add_up_to_the_clock_on_threads_of_their_own() {
+        let mut game = Game::new(None);
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.play_thread.as_ref().is_some_and(|t| t.parallel_clients));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !game.parallel_client_joined() {
+            assert!(std::time::Instant::now() < deadline, "the client joins");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The clock less the sum is where in its frame a handler runs: the
+        // least of ten frames before against the least of the last ten.
+        let set = r#"
+            local sum, n, early, late = 0, 0, math.huge, {}
+            _G.drift = {}
+            game:GetService("RunService").Heartbeat:Connect(function(dt)
+                sum += dt n += 1
+                local off = os.clock() - sum
+                if n <= 10 then early = math.min(early, off) return end
+                late[n % 10] = off
+                if n % 2 == 0 and n < 200 then
+                    local t0, busy = os.clock(), if n == 12 then 0.3 elseif game:GetService("RunService"):IsServer() and n < 80 then 0.03 else 0
+                    while os.clock() - t0 < busy do end
+                end
+                if n >= 200 then
+                    local least = math.huge
+                    for _, off in late do least = math.min(least, off) end
+                    _G.drift[1] = _G.drift[1] or least - early
+                end
+            end)
+        "#;
+        assert_eq!(game.run_luau(Side::Server, set), None);
+        assert_eq!(game.run_luau_client(0, set), None);
+        let read = "error('DRIFT ' .. tostring(_G.drift[1]), 0)";
+        let drift = |said: Option<String>| said.and_then(|s| s.split("DRIFT ").nth(1)?.trim().parse::<f64>().ok());
+        let (mut server, mut client, mut pressed) = (None, None, false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while server.is_none() || client.is_none() {
+            assert!(std::time::Instant::now() < deadline, "200 frames: {server:?} {client:?}");
+            for _ in 0..50 {
+                pressed = !pressed;
+                game.phys.ingest_events(&[egui::Event::Key {
+                    key: egui::Key::K,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }]);
+                game.threaded_step(PlayKeyboard::focused(), 1.0 / 240.0, &mut ());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            server = drift(game.run_luau(Side::Server, read));
+            client = drift(game.run_luau_client(0, read));
+        }
+        for (side, drift) in [("server", server), ("client", client)] {
+            assert!(drift.is_some_and(|d| d.abs() < 0.015), "{side}: {drift:?} s off");
+        }
+        game.stop_play(&mut ());
+    }
+
     #[test]
     fn stall_trace_writes_compact_breakdown_line() {
         let dir = std::env::temp_dir();
@@ -2129,10 +2193,8 @@ fn run_auto_server_step(
 ) -> bool {
     let trace = stall_trace::enabled();
     let started = rustudio_core::time::Instant::now();
-    let dt = started
-        .duration_since(auto.last_step)
-        .as_secs_f32()
-        .clamp(1.0 / 240.0, rustudio_core::mech::MAX_FRAME_DT);
+    // (as measured, like run_client_thread's)
+    let dt = started.duration_since(auto.last_step).as_secs_f32();
     auto.last_step = started;
     auto.next_step_at = if urgent_early {
         // Re-anchor 60 Hz phase cleanly from the early urgent step so
@@ -3487,7 +3549,7 @@ impl Game {
         let play_here = self.play_here;
         let show_client = self.play_shows_client;
         let keep_game_settings = self.keep_game_settings;
-        let fixed_dt = self.fixed_dt;
+        let (fixed_dt, paced) = (self.fixed_dt, self.paced);
         // The view and the simulated device as Play starts: client scripts
         // that start with it (the PlayerModule) read the device's input
         // before the first frame's input reaches the worker.
@@ -3595,6 +3657,7 @@ impl Game {
             game.play_shows_client = show_client && !multi_window && !parallel_clients;
             game.keep_game_settings = keep_game_settings;
             game.fixed_dt = fixed_dt;
+            game.paced = paced;
             game.viewport_rect = viewport_rect;
             game.native_safe_insets = native_safe_insets;
             game.device = device;
@@ -4031,14 +4094,15 @@ impl Game {
                 let (shift, perf) = keyboard.taps();
                 threaded.carried_taps.0 |= shift;
                 threaded.carried_taps.1 |= perf;
-                threaded.deferred_dt = (threaded.deferred_dt + dt).min(rustudio_core::mech::MAX_FRAME_DT);
+                threaded.deferred_dt += dt;
                 rustudio_core::bench::add("gameplay_reused_frames", 0.0, 1);
                 self.play_thread = Some(threaded);
                 return;
             }
             Receive::Stopped => return,
         }
-        let dt = (dt + std::mem::take(&mut threaded.deferred_dt)).min(rustudio_core::mech::MAX_FRAME_DT);
+        // (all of it: step_play caps what the game's clock takes in)
+        let dt = dt + std::mem::take(&mut threaded.deferred_dt);
         let parallel = threaded.parallel_clients;
         let wait_for_publication =
             (!parallel && !threaded.worker_overrunning && std::mem::take(&mut threaded.follow_local_input))

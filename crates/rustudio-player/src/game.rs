@@ -81,6 +81,9 @@ pub struct Game {
     pub(crate) play_input_pose_due: bool,
     /// Fixed frame time for deterministic self-tests.
     pub fixed_dt: Option<f32>,
+    /// The frame times this is stepped with are measured ones, as a window's
+    /// or a headless run's are: waits go by the wall clock (World::paced).
+    pub paced: bool,
     /// Nobody will see this frame (a run without a window, in simulated time,
     /// with no picture due): everything runs but the 3D view isn't drawn.
     pub unseen: bool,
@@ -648,6 +651,7 @@ impl Game {
             play_origin: None,
             play_input_pose_due: false,
             fixed_dt: None,
+            paced: false,
             unseen: false,
             play_rig: None,
             play_shows_client: true,

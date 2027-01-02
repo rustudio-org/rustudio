@@ -1720,6 +1720,7 @@ pub fn run() -> eframe::Result<()> {
                 size: px,
                 render: !no_render,
                 paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
+                limit: rustudio_core::rustudio_settings::FpsLimit::Display,
                 scale: device_scale.unwrap_or(1.0),
             },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),

@@ -7047,6 +7047,7 @@ impl RustudioApp {
         let now = rustudio_core::sim_clock::wall();
         let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
         ed.last_frame = now;
+        ed.game.paced = ed.game.fixed_dt.is_none();
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
         if ctx.current_pass_index() == 0 {
             ed.fps = ed.fps_counter.record(now, ed.last_work_ms, ed.game.is_playing());

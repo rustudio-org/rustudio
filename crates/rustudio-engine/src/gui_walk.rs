@@ -1738,7 +1738,7 @@ impl Walk<'_, '_> {
             self.gui.walk_kids.push(parent);
         }
         let mut placed = if has_layout || !self.table_cells.is_empty() {
-            self.place_children(parent, content, dn.scale, false, canvas)
+            self.place_children(parent, content, dn.scale, None, canvas)
         } else {
             rustc_hash::FxHashMap::default()
         };
@@ -1793,7 +1793,7 @@ impl Walk<'_, '_> {
         }
         let (mut kids, mut laid_folders) = (Vec::new(), Vec::new());
         gui_children(d, parent, false, &mut kids, &mut laid_folders, self.gui, self.cur);
-        let mut placed = self.place_children(parent, content, dn.scale, false, canvas);
+        let mut placed = self.place_children(parent, content, dn.scale, None, canvas);
         self.place_folders(&laid_folders, content, dn.scale, canvas, &mut placed);
         let layout_boxes = self.boxes[boxes_from..].to_vec();
         let header_reads = self.gui.walk_reads[reads_from..].to_vec();
@@ -1874,13 +1874,13 @@ impl Walk<'_, '_> {
         placed: &mut rustc_hash::FxHashMap<Ref, Rect>,
     ) {
         for &folder in folders {
-            placed.extend(self.place_children(folder, content, scale, false, basis));
+            placed.extend(self.place_children(folder, content, scale, None, basis));
         }
     }
 
     /// Computes layout slots and their content extent without visiting or painting the slots.
     /// `basis`: the content's local size when the walk carries it (`children_in`'s `canvas`).
-    pub(super) fn place_children(&mut self, parent: Ref, content: Rect, scale: f32, reading: bool, basis: Option<egui::Vec2>) -> rustc_hash::FxHashMap<Ref, Rect> {
+    pub(super) fn place_children(&mut self, parent: Ref, content: Rect, scale: f32, mut reading: Option<&mut KeptSizes>, basis: Option<egui::Vec2>) -> rustc_hash::FxHashMap<Ref, Rect> {
         let d = self.input.doc;
         let pnode = self.gui.node_of(d, parent);
         let (list_layout, page_layout, grid_layout, table_layout) = match pnode {
@@ -2321,7 +2321,7 @@ impl Walk<'_, '_> {
                     } else {
                         i as f32 - cur_pos
                     };
-                    let s = self.layout_item_size(*k, content, scale, reading);
+                    let s = self.layout_item_size(*k, content, scale, reading.as_deref_mut());
                     let (sx, sy) = if vertical {
                         (content.left(), content.top() + slot_off * stride)
                     } else {
@@ -2460,7 +2460,7 @@ impl Walk<'_, '_> {
                 let mut sizes: Vec<egui::Vec2> = order
                     .iter()
                     .map(|k| match basis {
-                        Some(b) if !reading
+                        Some(b) if reading.is_none()
                             && enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) == 0
                             && ["UISizeConstraint", "UIAspectRatioConstraint", "UIScale"].iter().all(|c| child_of_class(d, *k, c).is_none()) =>
                         {
@@ -2468,7 +2468,7 @@ impl Walk<'_, '_> {
                         }
                         // (a text item keeps the size its AutomaticSize X
                         // container's measure gave it, `Sizer::list_item_in_room`)
-                        _ => with_carry(self.layout_item_size(*k, content, scale, reading), self.gui.carries.get(k).copied().unwrap_or([None, None])),
+                        _ => with_carry(self.layout_item_size(*k, content, scale, reading.as_deref_mut()), self.gui.carries.get(k).copied().unwrap_or([None, None])),
                     })
                     .collect();
                 struct FlexItemMeta {
@@ -2672,8 +2672,8 @@ impl Walk<'_, '_> {
                             && (main_sizes[j] - old_m).abs() > 1e-3
                             && enum_u32(eff_prop(d, order[i], "AutomaticSize")).unwrap_or(0) & 2 != 0
                         {
-                            sizes[i].y = if reading {
-                                Sizer::new(d, super::FaceText).height_at_width(order[i], main_sizes[j], content, scale, 0)
+                            sizes[i].y = if let Some(kept) = reading.as_deref_mut() {
+                                Sizer::reading(d, kept).height_at_width(order[i], main_sizes[j], content, scale, 0)
                             } else {
                                 Sizer::new(d, &mut *self).height_at_width(order[i], main_sizes[j], content, scale, 0)
                             };
@@ -2907,7 +2907,7 @@ impl Walk<'_, '_> {
                             )
                         };
                         placed.insert(order[i], r);
-                        if !reading {
+                        if reading.is_none() {
                             self.gui.laid_sizes.insert(order[i], if vertical { egui::vec2(size, along) } else { egui::vec2(along, size) });
                         }
                         at += along + main_gap;
@@ -2930,9 +2930,9 @@ impl Walk<'_, '_> {
         placed
     }
 
-    fn layout_item_size(&mut self, r: Ref, parent: Rect, scale: f32, reading: bool) -> egui::Vec2 {
-        if reading {
-            Sizer::new(self.input.doc, super::FaceText).own_size(r, parent, scale, 0)
+    fn layout_item_size(&mut self, r: Ref, parent: Rect, scale: f32, reading: Option<&mut KeptSizes>) -> egui::Vec2 {
+        if let Some(kept) = reading {
+            Sizer::reading(self.input.doc, kept).own_size(r, parent, scale, 0)
         } else {
             self.own_size(r, parent, scale, 0)
         }
@@ -3168,24 +3168,194 @@ impl AutoText for &mut Walk<'_, '_> {
     }
 }
 
-type SizerMemoKey = (Ref, u32, u32, u32, u32, u32, u32);
+/// What a size was measured with: whether as `content_size_in` or as
+/// `own_size_in_auto`, and that function's arguments but for the object and
+/// the depth (floats as bits).
+type SizeKey = (bool, [u32; 6]);
+
+/// Below this depth nothing is cut off: the measures stop going into
+/// children at it.
+const SIZER_DEPTH: usize = 24;
+
+/// A size worked out before.
+struct KeptSize {
+    key: SizeKey,
+    size: egui::Vec2,
+    /// How many levels below the object it was measured through. With that
+    /// many left above `SIZER_DEPTH`, measuring again gives the same.
+    levels: usize,
+    /// The pass it was last used in: within one, it holds at any depth (so
+    /// nested automatic sizes are measured once each, not once per way down).
+    pass: u32,
+}
+
+/// The sizes script reads measured (`World::kept_sizes`), by object, until
+/// something in the object changes (`KeptSizes::changed`): they depend on
+/// nothing outside it but their key and the text faces. So a read after a
+/// change measures what changed and what holds it, not all the automatic
+/// objects and lists around it.
+#[derive(Default)]
+pub(crate) struct KeptSizes {
+    of: rustc_hash::FxHashMap<Ref, Vec<KeptSize>>,
+    /// The parent each measured object's children were found in: one that
+    /// went elsewhere, or was removed, is missed there.
+    home: rustc_hash::FxHashMap<Ref, Ref>,
+    /// What all of them were measured with: the text faces and whether text
+    /// was measured at all.
+    faces: Option<(u64, bool)>,
+    pass: u32,
+}
+
+impl KeptSizes {
+    /// Starts a pass: nothing kept holds at any depth any more, and nothing
+    /// at all once the text faces changed.
+    fn start(&mut self, faces: (u64, bool)) {
+        if self.faces != Some(faces) || self.home.len() + self.of.len() > mech::GUI_KEPT_SIZES_MAX {
+            self.clear();
+            self.faces = Some(faces);
+        }
+        self.pass = self.pass.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.of.clear();
+        self.home.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.home.is_empty() && self.of.is_empty()
+    }
+
+    /// `r` is gone for good.
+    pub(crate) fn forget(&mut self, r: Ref) {
+        self.of.remove(&r);
+        self.home.remove(&r);
+    }
+
+    /// `r` changed, or came, went or moved: forgets its sizes and those of
+    /// everything above it, where it is and where it was.
+    pub(crate) fn changed(&mut self, d: &Document, r: Ref) {
+        if let Some(home) = self.home.remove(&r) {
+            if d.dom.get_by_ref(r).is_none_or(|i| i.parent() != home) {
+                self.changed_up(d, home);
+            }
+        }
+        self.changed_up(d, r);
+    }
+
+    fn changed_up(&mut self, d: &Document, mut r: Ref) {
+        loop {
+            self.of.remove(&r);
+            let Some(i) = d.dom.get_by_ref(r) else { return };
+            r = i.parent();
+        }
+    }
+
+    /// A size kept for `r` that measuring it at `depth` would give, and how
+    /// deep that goes.
+    fn get(&mut self, r: Ref, key: SizeKey, depth: usize) -> Option<(egui::Vec2, usize)> {
+        let pass = self.pass;
+        let kept = self.of.get_mut(&r)?.iter_mut().find(|k| k.key == key)?;
+        let deepest = depth.saturating_add(kept.levels);
+        if deepest >= SIZER_DEPTH && (depth == 0 || kept.pass != pass) {
+            return None;
+        }
+        if depth > 0 {
+            kept.pass = pass;
+        }
+        Some((kept.size, deepest))
+    }
+
+    fn keep(&mut self, d: &Document, r: Ref, key: SizeKey, depth: usize, deepest: usize, size: egui::Vec2) {
+        let pass = if depth > 0 { self.pass } else { 0 };
+        let levels = if deepest >= SIZER_DEPTH { usize::MAX } else { deepest - depth };
+        if levels == usize::MAX && depth == 0 {
+            return;
+        }
+        let kept = match self.of.entry(r) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                for &c in d.dom.get_by_ref(r).map_or(&[][..], |i| i.children()) {
+                    self.home.insert(c, r);
+                }
+                e.insert(Vec::new())
+            }
+        };
+        let new = KeptSize { key, size, levels, pass };
+        match kept.iter_mut().find(|k| k.key == key) {
+            Some(k) => *k = new,
+            None => {
+                if kept.len() >= mech::GUI_KEPT_SIZES_EACH {
+                    kept.retain(|k| k.pass == self.pass);
+                }
+                kept.push(new);
+            }
+        }
+    }
+}
+
+/// The sizes a `Sizer` keeps: for its one pass, where nested automatic sizes
+/// are measured once each and not once per way down, or those of script reads.
+enum Kept<'k> {
+    Pass(rustc_hash::FxHashMap<(Ref, SizeKey), egui::Vec2>),
+    Reads(&'k mut KeptSizes),
+}
 
 /// The AutomaticSize / Size rules, shared by the GUI walk and by
 /// AbsoluteSize reads of objects not laid out yet (`gui::auto_grow_now`).
 pub(super) struct Sizer<'d, M> {
     pub d: &'d Document,
     pub m: M,
-    /// Per-pass memo of `content_size_in` keyed on `(r, size.x, size.y, scale, auto, room)`
-    /// so deeply nested AutomaticSize.XY relayouts stay linear instead of exponential.
-    memo: rustc_hash::FxHashMap<SizerMemoKey, egui::Vec2>,
-    /// Per-pass memo of `own_size_in_auto` below the top, keyed on
-    /// `(r, parent width, parent height, scale, parent_auto, parent_room)`.
-    own_memo: rustc_hash::FxHashMap<SizerMemoKey, egui::Vec2>,
+    kept: Kept<'d>,
+    /// The deepest level what is being measured went through so far.
+    deepest: usize,
 }
 
 impl<'d, M> Sizer<'d, M> {
     pub(super) fn new(d: &'d Document, m: M) -> Self {
-        Self { d, m, memo: Default::default(), own_memo: Default::default() }
+        Self { d, m, kept: Kept::Pass(Default::default()), deepest: 0 }
+    }
+
+    /// `f` at `depth`, or what it gave before for `r` and `key`.
+    fn kept_or(&mut self, r: Ref, key: SizeKey, depth: usize, f: impl FnOnce(&mut Self) -> egui::Vec2) -> egui::Vec2 {
+        match &mut self.kept {
+            Kept::Pass(_) if depth == 0 => return f(self),
+            Kept::Pass(kept) => {
+                if let Some(&size) = kept.get(&(r, key)) {
+                    return size;
+                }
+            }
+            Kept::Reads(kept) => {
+                if let Some((size, deepest)) = kept.get(r, key, depth) {
+                    self.deepest = self.deepest.max(deepest);
+                    return size;
+                }
+            }
+        }
+        let outer = std::mem::replace(&mut self.deepest, depth);
+        let size = f(self);
+        let deepest = self.deepest;
+        self.deepest = outer.max(deepest);
+        match &mut self.kept {
+            Kept::Pass(kept) => {
+                kept.insert((r, key), size);
+            }
+            Kept::Reads(kept) => kept.keep(self.d, r, key, depth, deepest, size),
+        }
+        size
+    }
+
+    /// A measure that stops at `SIZER_DEPTH` is at `depth`.
+    fn at(&mut self, depth: usize) {
+        self.deepest = self.deepest.max(depth);
+    }
+}
+
+impl<'d> Sizer<'d, super::FaceText> {
+    /// For a script's read, with the sizes earlier ones measured.
+    pub(super) fn reading(d: &'d Document, kept: &'d mut KeptSizes) -> Self {
+        kept.start(super::text_faces_key());
+        Self { d, m: super::FaceText, kept: Kept::Reads(kept), deepest: 0 }
     }
 }
 
@@ -3215,12 +3385,11 @@ impl<M: AutoText> Sizer<'_, M> {
         depth: usize,
         room: egui::Vec2,
     ) -> egui::Vec2 {
-        let memo_key = (r, size.x.to_bits(), size.y.to_bits(), scale.to_bits(), auto, room.x.to_bits(), room.y.to_bits());
-        if depth > 0 {
-            if let Some(&cached) = self.memo.get(&memo_key) {
-                return cached;
-            }
-        }
+        let key = (true, [size.x.to_bits(), size.y.to_bits(), scale.to_bits(), auto, room.x.to_bits(), room.y.to_bits()]);
+        self.kept_or(r, key, depth, |s| s.content_size_worked_out(r, size, scale, auto, depth, room))
+    }
+
+    fn content_size_worked_out(&mut self, r: Ref, size: egui::Vec2, scale: f32, auto: u32, depth: usize, room: egui::Vec2) -> egui::Vec2 {
         let d = self.d;
         // UIPadding's Scale doesn't count toward an automatic size: measured
         // with its offsets alone (a Roblox 0.747 client, RUR
@@ -3592,7 +3761,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 // 100 x 90; a (0.5, 0.5) one holding a (1, 1) one in 190 x 155 of
                 // room counts 47.5 x 38.75.
                 let grows = auto & enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
-                if !leaf && grows != 0 && depth < 24 && plain_holder(d, k) {
+                if !leaf && grows != 0 && depth < SIZER_DEPTH && plain_holder(d, k) {
                     let deep = egui::vec2(
                         if grows & 1 != 0 && kid_room.x.is_finite() { kid_room.x } else { inner.width() },
                         if grows & 2 != 0 && kid_room.y.is_finite() { kid_room.y } else { inner.height() },
@@ -3635,11 +3804,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 ext = ext.max(at + egui::vec2(s.x * (1.0 - anchor[0]), s.y * (1.0 - anchor[1])));
             }
         }
-        let out = egui::vec2(ext.x + pl + pr, ext.y + pt + pb);
-        if depth > 0 {
-            self.memo.insert(memo_key, out);
-        }
-        out
+        egui::vec2(ext.x + pl + pr, ext.y + pt + pb)
     }
 
     /// What a UISizeConstraint'd object `k` of size `s` counts for to an
@@ -3653,8 +3818,9 @@ impl<M: AutoText> Sizer<'_, M> {
     /// fixtures/layout-autosize-constraint2.luau px_*, py_*, plist_*; the
     /// rule the Anime-Vanguards r-interface project measured).
     fn constraint_held(&mut self, k: Ref, s: egui::Vec2, scale: f32, axes: u32, depth: usize) -> egui::Vec2 {
+        self.at(depth);
         let d = self.d;
-        if axes == 0 || depth >= 24 || child_of_class(d, k, "UIAspectRatioConstraint").is_some() {
+        if axes == 0 || depth >= SIZER_DEPTH || child_of_class(d, k, "UIAspectRatioConstraint").is_some() {
             return s;
         }
         let Some(c) = child_of_class(d, k, "UISizeConstraint") else {
@@ -3686,6 +3852,7 @@ impl<M: AutoText> Sizer<'_, M> {
     /// (1, 1) frame count 0.8⁴ of the room; a 60 x 60 frame with 10 px of
     /// padding holding a (1, 1) frame counts 10 + 60 + 10.
     fn held_extent(&mut self, k: Ref, boxed: egui::Vec2, scale: f32, axes: u32, depth: usize) -> egui::Vec2 {
+        self.at(depth);
         let d = self.d;
         let pad = child_of_class(d, k, "UIPadding");
         let off = |name: &str| pad.map_or(0.0, |p| udim(d, p, name)[1] * scale);
@@ -3715,7 +3882,7 @@ impl<M: AutoText> Sizer<'_, M> {
             );
             let s = self.constraint_held(c, s, scale, 3, depth);
             let mut reach = corner + s;
-            if holds && depth < 24 {
+            if holds && depth < SIZER_DEPTH {
                 if plain_holder(d, c) {
                     let inside = corner + self.held_extent(c, s, scale, axes, depth + 1);
                     let csize = udim2(d, c, "Size");
@@ -3793,6 +3960,7 @@ impl<M: AutoText> Sizer<'_, M> {
     ///   avatar's label and padding would take.
     #[allow(clippy::too_many_arguments)]
     fn list_item_in_room(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, flex_room_axes: u32, depth: usize) -> egui::Vec2 {
+        self.at(depth);
         let d = self.d;
         let holds = children(d, k).into_iter().any(|c| d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")));
         let fits_ratio = holds
@@ -3810,7 +3978,7 @@ impl<M: AutoText> Sizer<'_, M> {
             if auto & 2 != 0 && room.y.is_finite() { room.y.max(inner.height()) } else { inner.height() },
         );
         let mut s = self.own_size_in_auto(k, Rect::from_min_size(Pos2::ZERO, basis), scale, depth, 0, room_in).max(egui::Vec2::ZERO);
-        if holds && auto != 0 && depth < 24 && d.class_of(k).as_deref() != Some("ScrollingFrame") && child_of_class(d, k, "UISizeConstraint").is_none() {
+        if holds && auto != 0 && depth < SIZER_DEPTH && d.class_of(k).as_deref() != Some("ScrollingFrame") && child_of_class(d, k, "UISizeConstraint").is_none() {
             let sz = udim2(d, k, "Size");
             let k_auto = enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0);
             let gx = !use_room_x && auto & 1 != 0 && sz[0] != 0.0 && k_auto & 1 == 0;
@@ -3912,6 +4080,7 @@ impl<M: AutoText> Sizer<'_, M> {
     /// `UDim2.new(1, 0, 1, -20)` frame: Studio shows the whole panel,
     /// checks/plugins/ref/corpus/screens/archimedes-click-main.jpg).
     pub(super) fn auto_child_size(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, depth: usize) -> egui::Vec2 {
+        self.at(depth);
         // A parent growing on X leaves its children the room it may grow
         // into, not its width before growing (and on Y its height).
         let room_in = egui::vec2(
@@ -3919,7 +4088,7 @@ impl<M: AutoText> Sizer<'_, M> {
             if auto & 2 != 0 { room.y.max(inner.height()) } else { inner.height() },
         );
         let mut s = self.own_size_in_auto(k, inner, scale, depth, auto, room_in).max(egui::Vec2::ZERO);
-        if depth >= 24 {
+        if depth >= SIZER_DEPTH {
             return s;
         }
         let sz = udim2(self.d, k, "Size");
@@ -3952,8 +4121,9 @@ impl<M: AutoText> Sizer<'_, M> {
         scale: f32,
         depth: usize,
     ) {
+        self.at(depth);
         let d = self.d;
-        if !room.is_finite() || room.abs() <= 1e-4 || kids.is_empty() || depth >= 24 {
+        if !room.is_finite() || room.abs() <= 1e-4 || kids.is_empty() || depth >= SIZER_DEPTH {
             return;
         }
         let ratios: Vec<(f32, f32)> = kids
@@ -4060,12 +4230,21 @@ impl<M: AutoText> Sizer<'_, M> {
         }
         // (an AutomaticSize object is sized by its first measure and by where
         // its children end up: memoized below the top so a chain of them stays linear)
-        let memo_key = (r, parent.width().to_bits(), parent.height().to_bits(), scale.to_bits(), parent_auto, parent_room.x.to_bits(), parent_room.y.to_bits());
-        if depth > 0 {
-            if let Some(&kept) = self.own_memo.get(&memo_key) {
-                return kept;
-            }
-        }
+        let key = (false, [parent.width().to_bits(), parent.height().to_bits(), scale.to_bits(), parent_auto, parent_room.x.to_bits(), parent_room.y.to_bits()]);
+        self.kept_or(r, key, depth, |s| s.own_size_worked_out(r, parent, scale, depth, parent_auto, parent_room, cached_node))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn own_size_worked_out(
+        &mut self,
+        r: Ref,
+        parent: Rect,
+        scale: f32,
+        depth: usize,
+        parent_auto: u32,
+        parent_room: egui::Vec2,
+        cached_node: Option<CachedGuiNode>,
+    ) -> egui::Vec2 {
         let d = self.d;
         let s = cached_node.map_or_else(|| udim2(d, r, "Size"), |n| n.size);
         // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2).
@@ -4125,7 +4304,7 @@ impl<M: AutoText> Sizer<'_, M> {
         // AutomaticSize: None 0, X 1, Y 2, XY 3 (runs after UISizeConstraint/AspectRatio, matching Studio).
         let auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
         let mut base = None;
-        if auto != 0 && depth < 24 {
+        if auto != 0 && depth < SIZER_DEPTH {
             let px = udim2(d, r, "Position");
             let anchor = anchor_point(d, r);
             let pos_x = px[0] * parent.width() + px[1] * scale;
@@ -4294,11 +4473,7 @@ impl<M: AutoText> Sizer<'_, M> {
         if depth == 0 {
             self.m.note_base(r, base.map(|b: egui::Vec2| b * ui_scale));
         }
-        let out = size * ui_scale;
-        if depth > 0 {
-            self.own_memo.insert(memo_key, out);
-        }
-        out
+        size * ui_scale
     }
 
     /// Where a plain container's children (no UIListLayout, UIGridLayout,

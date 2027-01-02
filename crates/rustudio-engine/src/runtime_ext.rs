@@ -1954,6 +1954,25 @@ fn sync_tag_cache<'a>(
     Ok(c)
 }
 
+/// Reads the lists of `tags` as `tagged` does, up to the first empty one,
+/// without handing them out.
+pub(crate) fn read_tags(lua: &Lua, tags: &[&str]) -> mlua::Result<()> {
+    ensure_tag_cache(lua);
+    let mut w = world(lua)?;
+    let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
+    let mut c = sync_tag_cache(lua, &mut w, skip_core)?;
+    let d = w.d();
+    let c = &mut *c;
+    for tag in tags {
+        let Some((list, set, dirty)) = c.by_tag.get_mut(*tag) else { break };
+        compact_tag(d, list, set, dirty, &mut c.of);
+        if list.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     ensure_tag_cache(lua);
     let mut w = world(lua)?;
@@ -7171,7 +7190,7 @@ struct ScrollSizeInputs {
 
 /// Geometry owned by a ScrollingFrame before its next draw.
 fn scroll_geometry(
-    d: &Document, r: Ref, inputs: ScrollSizeInputs,
+    d: &Document, kept: &mut crate::gui::KeptSizes, r: Ref, inputs: ScrollSizeInputs,
 ) -> ScrollGeometry {
     use rustudio_render::scene::{enum_u32, f32_of};
     let ScrollSizeInputs { size, parent_size, scale } = inputs;
@@ -7185,7 +7204,7 @@ fn scroll_geometry(
     let canvas = if auto == 0 {
         nominal
     } else {
-        let grown = crate::gui::grow_axes(d, r, size, scale, auto, size[0]);
+        let grown = crate::gui::grow_axes(d, kept, r, size, scale, auto, size[0]);
         [
             if auto & 1 != 0 { nominal[0].max(grown[0]) } else { nominal[0] },
             if auto & 2 != 0 { nominal[1].max(grown[1]) } else { nominal[1] },
@@ -7250,7 +7269,7 @@ fn scroll_geometry_now(w: &mut World, r: Ref, size: [f32; 2], scale: f32) -> Scr
         size
     };
     let d = w.doc.as_ref().expect("checked by World::d");
-    ReadLayout::entry(&mut w.read_layout, d, r).scroll_geometry(d, r, ScrollSizeInputs {
+    ReadLayout::entry(&mut w.read_layout, d, r).scroll_geometry(d, &mut w.kept_sizes, r, ScrollSizeInputs {
         size, parent_size: basis, scale,
     })
 }
@@ -7375,8 +7394,9 @@ struct AbsRecord {
 /// behaviour: a forgotten read is worked out again).
 const ABS_STAMPS_MAX: usize = 1 << 16;
 
-/// Forgets every kept box read and text measurement.
+/// Forgets every kept box read, text measurement and measured size.
 fn forget_abs_reads(w: &mut World) {
+    w.kept_sizes.clear();
     w.abs_memo.clear();
     w.text_memo.clear();
     w.abs_stamps.clear();
@@ -7386,8 +7406,8 @@ fn forget_abs_reads(w: &mut World) {
 }
 
 /// Brings the kept reads up to date with the view, the device, the text
-/// faces (all forgotten when one changed) and the journal and drawn layout
-/// (a new epoch: each kept read is checked again).
+/// faces (all forgotten when one changed) and the last change of a layout
+/// and the drawn one (a new epoch: each kept read is checked again).
 fn abs_memo_current(w: &mut World) {
     let key = AbsMemoKey {
         view_size: w.input.view_size.map(f32::to_bits),
@@ -7398,7 +7418,7 @@ fn abs_memo_current(w: &mut World) {
         forget_abs_reads(w);
         w.abs_memo_key = Some(key);
     }
-    let epoch = (w.d().journal_end(), w.input.gui_layout_gen);
+    let epoch = (w.abs_moved, w.input.gui_layout_gen);
     if w.abs_epoch_key != epoch {
         w.abs_epoch_key = epoch;
         w.abs_epoch += 1;
@@ -7459,7 +7479,11 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
         }
         let b = m.b;
         #[cfg(test)]
-        assert_eq!(abs_compute(w, r, None), b, "a kept box read differs from working it out");
+        if ABS_RECHECK.get() {
+            let kept = std::mem::take(&mut w.kept_sizes);
+            assert_eq!(abs_compute(w, r, None), b, "a kept box read differs from working it out");
+            w.kept_sizes = kept;
+        }
         return b;
     }
     let mut rec = AbsRecord::default();
@@ -7711,9 +7735,16 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
 }
 
 #[cfg(test)]
+#[path = "runtime_gui_reads_test.rs"]
+mod gui_reads_test;
+
+#[cfg(test)]
 thread_local! {
     /// Box reads `abs_now` worked out rather than kept.
     static ABS_WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether every kept read is worked out again and compared; a benchmark
+    /// turns it off to time the kept ones.
+    pub(crate) static ABS_RECHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// TextBounds as a script reads it: the drawn text while it is current,
@@ -7772,7 +7803,7 @@ fn text_bounds_kept(w: &mut World, r: Ref, size: [f32; 2]) -> Option<[f32; 2]> {
     if let Some(m) = w.text_memo.get(&r) {
         if m.size == key && w.abs_stamps.get(&r).is_none_or(|&s| s <= m.at) {
             #[cfg(test)]
-            assert_eq!(crate::gui::text_bounds_now(w.d(), r, size, scale), m.t, "a kept TextBounds differs from measuring it");
+            assert!(!ABS_RECHECK.get() || crate::gui::text_bounds_now(w.d(), r, size, scale) == m.t, "a kept TextBounds differs from measuring it");
             return m.t;
         }
     }
@@ -7818,11 +7849,18 @@ fn abs_start(w: &World, chain: &[Ref], root: Option<AbsBox>) -> AbsStart {
             // The root's own box (`gui_rect`) as a kept read found it: it
             // depends on the view and the device (`AbsMemoKey`), the top
             // bar (forgotten when that moves) and the root's properties
-            // (stamped), except a dock widget's, which is drawn.
+            // (stamped), except a dock widget's, which is drawn, and a
+            // ScreenGui's in a Folder, which may come into a PlayerGui or
+            // leave it with the Folder.
+            let d = w.d();
+            let shown = |r: Ref| {
+                let over = d.dom.get_by_ref(r).and_then(|i| d.dom.get_by_ref(i.parent()));
+                over.is_some_and(|p| matches!(p.class.as_str(), "PlayerGui" | "CoreGui"))
+            };
             let kept = root.filter(|_| {
-                !w.d()
-                    .class_of(chain[top])
-                    .is_some_and(|c| doc::is_a(&c, "PluginGui") || c.as_str() == "BillboardGui")
+                !d.class_of(chain[top]).is_some_and(|c| {
+                    doc::is_a(&c, "PluginGui") || c.as_str() == "BillboardGui" || c.as_str() == "ScreenGui" && !shown(chain[top])
+                })
             });
             let b = kept.unwrap_or_else(|| {
                 let (pos, size) = gui_rect(w, chain[top], 0);
@@ -7917,7 +7955,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         let parent_layout = ReadLayout::entry(&mut w.read_layout, d, cur_ref);
         let mut basis = local_size;
         if d.class_of(cur_ref).as_deref() == Some("ScrollingFrame") {
-            let geom = parent_layout.scroll_geometry(d, cur_ref, ScrollSizeInputs {
+            let geom = parent_layout.scroll_geometry(d, &mut w.kept_sizes, cur_ref, ScrollSizeInputs {
                 size: cur.size, parent_size: scroll_basis, scale,
             });
             let scroll = match d.prop(cur_ref, "CanvasPosition") {
@@ -7957,7 +7995,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         let parent = d.dom.get_by_ref(x).map_or_else(Ref::none, |i| i.parent());
         let (placed, drawn_only) = if parent == cur_ref || d.class_of(parent).as_deref() == Some("Folder") {
             let laid_by = ReadLayout::entry(&mut w.read_layout, d, parent);
-            laid_by.resolve(d, parent, cur_ref, csize, scale);
+            laid_by.resolve(d, &mut w.kept_sizes, parent, cur_ref, csize, scale);
             (laid_by.slots.get(&x).map(|&rect| (rect, laid_by.grid)), laid_by.drawn_only)
         } else {
             (None, false)
@@ -8031,7 +8069,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             // Not laid out yet (a drawn box `continue`d above): sized by
             // its content now, by the walk's rules.
             let at = [p[0] * csize[0] + p[1] * scale, p[2] * csize[1] + p[3] * scale];
-            if let Some(grown) = crate::gui::auto_grow_now(d, x, size, csize, at, scale) {
+            if let Some(grown) = crate::gui::auto_grow_now(d, &mut w.kept_sizes, x, size, csize, at, scale) {
                 size = grown;
             }
         }
@@ -8048,7 +8086,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
                 }
             }
             if grid && auto != 0 && (drawn(x).is_none() || w.layout_dirty.contains(&x)) {
-                size = crate::gui::grow_axes(d, x, size, scale, auto, size[0]);
+                size = crate::gui::grow_axes(d, &mut w.kept_sizes, x, size, scale, auto, size[0]);
             }
             (cpos[0] + slot.left(), cpos[1] + slot.top())
         } else if top_detached_gui == Some(k) {
@@ -8125,7 +8163,8 @@ pub(crate) fn layout_props() -> &'static rustc_hash::FxHashSet<rbx_dom_weak::Ust
             "ItemLineAlignment", "Wraps", "FlexMode", "GrowRatio", "ShrinkRatio", "AutomaticCanvasSize",
             "ScrollBarThickness", "VerticalScrollBarInset", "HorizontalScrollBarInset",
             "VerticalScrollBarPosition", "ScrollingDirection", "MajorAxis",
-            "FillEmptySpaceColumns", "FillEmptySpaceRows", "Circular",
+            "FillEmptySpaceColumns", "FillEmptySpaceRows", "Circular", "TextTruncate", "PlaceholderText",
+            "BorderSizePixel", "BorderMode", "Style",
         ]
         .into_iter()
         .map(rbx_dom_weak::ustr)
@@ -8346,7 +8385,7 @@ fn stamp_change(
     stamps.insert(x, clock);
     match d.dom.get_by_ref(x) {
         Some(i) if !doc::is_a(&i.class, "LayerCollector") => {
-            stamp_parent(d, stamps, child_stamps, clock, i.parent())
+            stamp_parent(d, stamps, child_stamps, clock, i.parent(), true)
         }
         _ => {}
     }
@@ -8357,25 +8396,30 @@ fn stamp_change(
 /// or a non-`GuiBase2d` holder), or in `child_stamps` when only `p`'s
 /// children's boxes depend on their siblings (`UIListLayout`, `UIGridLayout`,
 /// `UIPageLayout`, `UITableLayout`) so `p`'s own `AbsoluteSize` /
-/// `AbsoluteWindowSize` stays cached.
+/// `AbsoluteWindowSize` stays cached. Above one that keeps its own size
+/// (`sized` false: nothing in `p` changed size) only those that measure
+/// what it holds are stamped.
 fn stamp_parent(
     d: &Document,
     stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
     child_stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
     clock: u64,
     mut p: Ref,
+    mut sized: bool,
 ) {
     for _ in 0..64 {
         let Some(pi) = d.dom.get_by_ref(p) else { return };
         if !doc::is_a(&pi.class, "GuiBase2d") {
-            stamps.insert(p, clock);
+            if sized {
+                stamps.insert(p, clock);
+            }
             p = pi.parent();
             continue;
         }
         let (grows, auto_canvas) = parent_grows_or_auto_canvas(d, p);
         if grows || auto_canvas {
             stamps.insert(p, clock);
-        } else if pi.children().iter().any(|&k| {
+        } else if sized && pi.children().iter().any(|&k| {
             d.dom.get_by_ref(k).is_some_and(|k| {
                 matches!(
                     k.class.as_str(),
@@ -8385,9 +8429,10 @@ fn stamp_parent(
         }) {
             child_stamps.insert(p, clock);
         }
-        if !grows {
+        if doc::is_a(&pi.class, "LayerCollector") {
             return;
         }
+        sized = grows;
         p = pi.parent();
     }
 }
@@ -8407,31 +8452,90 @@ fn stamp_ui_component(
     if parent.is_none() {
         return;
     }
-    if is_child_only_ui_component(class)
-        && d.dom.get_by_ref(parent).is_some_and(|pi| doc::is_a(&pi.class, "GuiBase2d"))
-        && parent_grows_or_auto_canvas(d, parent) == (false, false)
-    {
-        child_stamps.insert(parent, clock);
-    } else {
+    let over = d.dom.get_by_ref(parent).filter(|pi| {
+        is_child_only_ui_component(class)
+            && doc::is_a(&pi.class, "GuiBase2d")
+            && parent_grows_or_auto_canvas(d, parent) == (false, false)
+    });
+    let Some(pi) = over else {
         stamp_change(d, stamps, child_stamps, clock, parent);
+        return;
+    };
+    child_stamps.insert(parent, clock);
+    if !doc::is_a(&pi.class, "LayerCollector") {
+        stamp_parent(d, stamps, child_stamps, clock, pi.parent(), false);
+    }
+}
+
+/// Whether `mark` may change a GUI object's box or text: most writes in a
+/// frame (a gradient's Offset, a color, a part's CFrame) don't, and leave the
+/// kept reads as they were checked.
+fn moves_layout(d: &Document, mark: &doc::Mark) -> bool {
+    match *mark {
+        doc::Mark::Tree(_) => true,
+        doc::Mark::Prop(r, name) => {
+            layout_props().contains(&name)
+                && d.dom
+                    .get_by_ref(r)
+                    .is_some_and(|i| doc::is_a(&i.class, "GuiBase2d") || doc::is_a(&i.class, "UIComponent"))
+        }
+    }
+}
+
+/// Forgets the kept sizes `marks` changed (`KeptSizes::changed`). Where an
+/// object is turned or a canvas scrolled to doesn't size anything, and a Name
+/// only through what is sorted by it.
+fn sizes_changed(d: &Document, kept: &mut crate::gui::KeptSizes, marks: &[doc::Mark]) {
+    for mark in marks {
+        if kept.is_empty() {
+            return;
+        }
+        match *mark {
+            doc::Mark::Prop(_, name) if matches!(name.as_str(), "Rotation" | "CanvasPosition") => {}
+            doc::Mark::Prop(r, name) if name.as_str() == "Name" => {
+                if let Some(p) = name_sorts_siblings(d, r) {
+                    kept.changed(d, p);
+                }
+            }
+            doc::Mark::Prop(..) if !moves_layout(d, mark) => {}
+            doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => kept.changed(d, r),
+        }
     }
 }
 
 /// Stamps what the journal's marks since `from` changed, for the kept
 /// reads (`stamp_change`); forgets them all when the journal lost track.
 fn stamp_marks(w: &mut World, from: u64) {
-    if w.abs_memo.is_empty() && w.text_memo.is_empty() {
+    let Some(marks) = w.d().marks_since(from) else {
+        w.abs_moved = w.d().journal_end();
+        forget_abs_reads(w);
+        return;
+    };
+    // The editor took a GUI object away (Delete, an undo), no script: from
+    // where is not noted (`note_child_left`), so nothing kept holds.
+    let taken = |r: Ref| w.d().in_limbo(r) && w.d().class_any(r).is_some_and(|c| doc::is_a(&c, "GuiBase2d") || doc::is_a(&c, "UIComponent") || c == "Folder");
+    if marks.iter().any(|m| matches!(*m, doc::Mark::Tree(r) if taken(r))) {
+        w.abs_moved = w.d().journal_end();
+        w.abs_all = true;
+        w.read_layout.clear();
+        forget_abs_reads(w);
         return;
     }
-    if w.d().marks_since(from).is_none() {
-        forget_abs_reads(w);
+    if marks.iter().any(|m| moves_layout(w.d(), m)) {
+        w.abs_moved = w.d().journal_end();
+        let World { doc, kept_sizes, .. } = w;
+        let d = doc.as_ref().expect("checked by World::d");
+        sizes_changed(d, kept_sizes, d.marks_since(from).unwrap_or_default());
+    } else {
+        return;
+    }
+    if w.abs_memo.is_empty() && w.text_memo.is_empty() {
         return;
     }
     w.abs_clock += 1;
     let World { doc, abs_stamps, abs_child_stamps, abs_clock, abs_holders, .. } = w;
     let d = doc.as_ref().expect("checked by World::d");
     let clock = *abs_clock;
-    let gui_holder = |r: Ref| d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "GuiBase2d") || i.class == "Folder");
     let props = layout_props();
     for mark in d.marks_since(from).unwrap_or_default() {
         match *mark {
@@ -8449,22 +8553,56 @@ fn stamp_marks(w: &mut World, from: u64) {
                     stamp_change(d, abs_stamps, abs_child_stamps, clock, r);
                 }
             }
-            doc::Mark::Tree(r) => {
-                let Some(i) = d.dom.get_by_ref(r) else { continue };
-                if doc::is_a(&i.class, "UIComponent") {
-                    abs_stamps.insert(r, clock);
-                    stamp_ui_component(d, abs_stamps, abs_child_stamps, clock, i.class.as_str(), i.parent());
-                } else if doc::is_a(&i.class, "GuiBase2d")
-                    || i.class == "Folder"
-                    || abs_holders.contains(&r)
-                    || gui_holder(i.parent())
-                {
-                    stamp_change(d, abs_stamps, abs_child_stamps, clock, r);
-                }
-            }
+            doc::Mark::Tree(r) => stamp_tree(d, abs_stamps, abs_child_stamps, abs_holders, clock, r),
             _ => {}
         }
     }
+}
+
+/// Stamps that `r` came to where it is (`stamp_change`).
+fn stamp_tree(
+    d: &Document,
+    stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
+    child_stamps: &mut rustc_hash::FxHashMap<Ref, u64>,
+    holders: &rustc_hash::FxHashSet<Ref>,
+    clock: u64,
+    r: Ref,
+) {
+    let Some(i) = d.dom.get_by_ref(r) else { return };
+    let gui_holder = |r: Ref| d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "GuiBase2d") || i.class == "Folder");
+    if doc::is_a(&i.class, "UIComponent") {
+        stamps.insert(r, clock);
+        stamp_ui_component(d, stamps, child_stamps, clock, i.class.as_str(), i.parent());
+    } else if doc::is_a(&i.class, "GuiBase2d") || i.class == "Folder" || holders.contains(&r) || gui_holder(i.parent()) {
+        stamp_change(d, stamps, child_stamps, clock, r);
+    }
+}
+
+/// `r` moved to another parent outside the DataModel, which leaves no mark
+/// (`Document::mark_tree_detached`): what was read of the GUI it is in now
+/// is worked out again.
+pub(crate) fn note_detached_move(w: &mut World, r: Ref) {
+    if w.read_layout.is_empty() && w.kept_sizes.is_empty() && w.abs_memo.is_empty() && !w.input.gui_layout.contains_key(&r) {
+        return;
+    }
+    let World {
+        doc: Some(d), abs_stamps, abs_child_stamps, abs_clock, abs_holders, abs_dirty, layout_dirty, read_layout, kept_sizes, abs_epoch, ..
+    } = w
+    else {
+        return;
+    };
+    let gui = d.dom.get_by_ref(r).is_some_and(|i| {
+        doc::is_a(&i.class, "GuiBase2d") || doc::is_a(&i.class, "UIComponent") || i.class == "Folder"
+    });
+    if !gui && !abs_holders.contains(&r) {
+        return;
+    }
+    kept_sizes.changed(d, r);
+    *abs_clock += 1;
+    stamp_tree(d, abs_stamps, abs_child_stamps, abs_holders, *abs_clock, r);
+    abs_dirty.insert(r);
+    invalidate_layout_ancestors(d, layout_dirty, read_layout, r);
+    *abs_epoch += 1;
 }
 
 /// Invalidates `child_layout_dirty` and children placements on a fixed-size
@@ -8485,7 +8623,7 @@ fn invalidate_child_only_parent(
             rl.clear_placements();
         }
         if !doc::is_a(&pi.class, "LayerCollector") {
-            invalidate_growing_ancestors(d, dirty, cache, pi.parent());
+            invalidate_growing_ancestors(d, dirty, child_dirty, cache, pi.parent());
         }
     } else {
         invalidate_layout_ancestors(d, dirty, cache, parent);
@@ -8493,13 +8631,16 @@ fn invalidate_child_only_parent(
 }
 
 /// Walks up from `r`, invalidating only ancestors whose own box or canvas
-/// depends on descendants (`AutomaticSize`, `AutomaticCanvasSize`, `Folder`).
+/// depends on descendants (`AutomaticSize`, `AutomaticCanvasSize`, `Folder`),
+/// and where one that grows is placed.
 fn invalidate_growing_ancestors(
     d: &Document,
     dirty: &mut rustc_hash::FxHashSet<Ref>,
+    child_dirty: &mut rustc_hash::FxHashSet<Ref>,
     cache: &mut rustc_hash::FxHashMap<Ref, ReadLayout>,
     mut r: Ref,
 ) {
+    let mut sized = false;
     while let Some(i) = d.dom.get_by_ref(r) {
         if !doc::is_a(&i.class, "GuiBase2d") && !doc::is_a(&i.class, "UIComponent") && i.class != "Folder" {
             break;
@@ -8508,7 +8649,13 @@ fn invalidate_growing_ancestors(
         if grows || auto_canvas || i.class == "Folder" {
             dirty.insert(r);
             cache.remove(&r);
+        } else if sized {
+            child_dirty.insert(r);
+            if let Some(laid) = cache.get_mut(&r) {
+                laid.clear_placements();
+            }
         }
+        sized = grows || sized && i.class == "Folder";
         if doc::is_a(&i.class, "LayerCollector") {
             break;
         }
@@ -8626,6 +8773,9 @@ pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
     }
     w.abs_fast_cache = None;
     w.abs_epoch += 1;
+    if let World { doc: Some(d), kept_sizes, .. } = w {
+        sizes_changed(d, kept_sizes, marks);
+    }
     for m in marks {
         let is_layout = match *m {
             doc::Mark::Tree(_) => true,
@@ -8696,6 +8846,9 @@ pub(crate) fn invalidate_layout_parent(w: &mut World, parent: Ref, whole: bool) 
 /// may depend on are checked again (`stamp_change`; `whole`: `parent`
 /// itself changed).
 pub(crate) fn note_child_left(w: &mut World, parent: Ref, whole: bool) {
+    if let World { doc: Some(d), kept_sizes, .. } = w {
+        kept_sizes.changed(d, parent);
+    }
     if w.abs_memo.is_empty() && w.text_memo.is_empty() {
         return;
     }
@@ -8708,7 +8861,7 @@ pub(crate) fn note_child_left(w: &mut World, parent: Ref, whole: bool) {
         if whole {
             stamp_change(d, abs_stamps, abs_child_stamps, *abs_clock, parent);
         } else {
-            stamp_parent(d, abs_stamps, abs_child_stamps, *abs_clock, parent);
+            stamp_parent(d, abs_stamps, abs_child_stamps, *abs_clock, parent, true);
         }
     }
 }
@@ -8791,13 +8944,13 @@ impl ReadLayout {
         })
     }
 
-    fn scroll_geometry(&mut self, d: &Document, r: Ref, inputs: ScrollSizeInputs) -> ScrollGeometry {
+    fn scroll_geometry(&mut self, d: &Document, kept: &mut crate::gui::KeptSizes, r: Ref, inputs: ScrollSizeInputs) -> ScrollGeometry {
         if let Some((previous, geometry)) = self.scroll {
             if previous == inputs {
                 return geometry;
             }
         }
-        let geometry = scroll_geometry(d, r, inputs);
+        let geometry = scroll_geometry(d, kept, r, inputs);
         self.scroll = Some((inputs, geometry));
         geometry
     }
@@ -8810,11 +8963,11 @@ impl ReadLayout {
 
     /// `holder`: the GUI object whose content box `parent`'s children lay out
     /// in, `size` big (`parent` itself, or the one above it when it is a Folder).
-    fn resolve(&mut self, d: &Document, parent: Ref, holder: Ref, size: [f32; 2], scale: f32) {
+    fn resolve(&mut self, d: &Document, kept: &mut crate::gui::KeptSizes, parent: Ref, holder: Ref, size: [f32; 2], scale: f32) {
         if self.basis == Some((size, scale)) || !(self.grid || self.list && !self.drawn_only) {
             return;
         }
-        (self.slots, self.extents) = crate::gui::layout_slots(d, parent, holder, size, scale);
+        (self.slots, self.extents) = crate::gui::layout_slots(d, kept, parent, holder, size, scale);
         self.basis = Some((size, scale));
     }
 }
@@ -9003,6 +9156,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // script reads still detect any mutations that happen after it.
         // (The kept reads are checked again against the cleared marks.)
         w.abs_scan = w.d().journal_end();
+        let scrolled = !w.scroll_pos_dirty.is_empty();
         w.abs_dirty.clear();
         w.scroll_pos_dirty.clear();
         w.child_layout_dirty.clear();
@@ -9012,7 +9166,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         }
         w.abs_all = false;
         let layout_updated = w.input.gui_layout_gen == 0 || w.input.gui_layout_gen != w.layout_gen_seen;
-        if clear_read_layout || !layout_marks.is_empty() || layout_updated {
+        if clear_read_layout || scrolled || !layout_marks.is_empty() || layout_updated {
             w.abs_epoch += 1;
         }
         let only_canvas_pos = !all && !non_scroll_layout_mark && !layout_marks.is_empty();
@@ -9509,7 +9663,7 @@ pub(crate) fn layout_box_now(w: &mut World, r: Ref) -> Option<crate::gui::GuiBox
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
     let padded = crate::gui::read_padding(d, holder, rect, scale);
     let slots = ReadLayout::entry(&mut w.read_layout, d, parent);
-    slots.resolve(d, parent, holder, [padded.width(), padded.height()], scale);
+    slots.resolve(d, &mut w.kept_sizes, parent, holder, [padded.width(), padded.height()], scale);
     Some(slots.extents.iter().find(|(lay, _)| *lay == r).map_or_else(Default::default, |(_, b)| *b))
 }
 
@@ -9638,7 +9792,7 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
     let mut size = [s[0] * psize[0] + s[1], s[2] * psize[1] + s[3]];
     if rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, r, "AutomaticSize")).unwrap_or(0) != 0 {
         let at = [p[0] * psize[0] + p[1], p[2] * psize[1] + p[3]];
-        if let Some(grown) = crate::gui::auto_grow_now(d, r, size, psize, at, 1.0) {
+        if let Some(grown) = crate::gui::auto_grow_now(d, &mut Default::default(), r, size, psize, at, 1.0) {
             size = grown;
         }
     }
@@ -12909,7 +13063,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             crate::runtime::fixed_epoch_time(lua).unwrap_or_else(rustudio_core::sim_clock::epoch_secs)
                 + crate::runtime::game_clock_spent(),
         )),
-        "GetRealPhysicsFPS" => one(Value::Number(rustudio_physics::physics::step_rate().0 as f64)),
+        "GetRealPhysicsFPS" => {
+            let w = world(lua)?;
+            one(Value::Number(w.physics_rate.fps(w.side)))
+        },
         "MoveTo" => {
             let target = vec3_arg(args, 1, "MoveTo")?;
             {

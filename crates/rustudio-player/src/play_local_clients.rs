@@ -44,6 +44,12 @@ const ACTIVE_CLIENT_STEP: Duration = Duration::from_nanos(16_666_667);
 /// enter a spurious `recv_timeout` sleep while still preventing unpaced
 /// headless benchmarks from spinning Lua at thousands of Hz.
 const MIN_DISPLAY_STEP: Duration = Duration::from_nanos(3_000_000);
+
+/// The spacing in force: none where `RUSTUDIO_PERF_FPS` sets the window's rate.
+fn min_display_step() -> Duration {
+    if crate::frame_rate::from_variable() { Duration::ZERO } else { MIN_DISPLAY_STEP }
+}
+
 /// Bounded wait budget on `Main` when joining the focused client thread's
 /// in-flight display frame before presenting on high-refresh / unpaced runs.
 pub(super) const CLIENT_JOIN_BUDGET: Duration = Duration::from_millis(3);
@@ -111,7 +117,7 @@ fn compute_step_deadline(
         // frames never add an extra 3 ms sleep before processing input.
         last_step
     } else if active && has_new_display_frame {
-        last_step + MIN_DISPLAY_STEP
+        last_step + min_display_step()
     } else if active_presenting {
         last_display_at
             .map(|t| t + ACTIVE_PRESENT_WINDOW)
@@ -906,6 +912,7 @@ fn run_client_thread(
 ) {
     let mut game = Game::new(None);
     game.is_play_worker_game = true;
+    game.paced = true;
     game.session = cfg.session.clone();
     game.doc.path = cfg.place_path.clone();
     game.viewport_rect = cfg.viewport_rect;
@@ -1060,10 +1067,9 @@ fn run_client_thread(
 
         let step_start = Instant::now();
         let raw_gap_ms = step_start.duration_since(last_step).as_secs_f64() * 1000.0;
-        let dt = step_start
-            .duration_since(last_step)
-            .as_secs_f32()
-            .clamp(1.0 / 360.0, rustudio_core::mech::MAX_FRAME_DT);
+        // (as measured: a shortest step would run this client's time ahead of
+        // the clock, and the cap comes where the game's clock takes it in)
+        let dt = step_start.duration_since(last_step).as_secs_f32();
         last_step = step_start;
 
         if joined {

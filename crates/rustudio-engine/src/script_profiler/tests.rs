@@ -255,6 +255,7 @@ fn off_records_nothing_new() {
 
 #[test]
 fn exact_mode_counts_calls_and_times_functions() {
+    let _exact = one_exact_test();
     set_exact(true);
     let out = run(
         "ProfExact",
@@ -339,4 +340,181 @@ fn resumes_and_markers_are_script_spans_on_the_timeline() {
     assert!(marks.iter().all(|m| m.cat == p::Cat::Script && m.depth >= 1));
     // The capture carries the script profile.
     assert!(cap.extensions.contains_key("scripts"));
+}
+
+/// Exact mode is one switch for the process: the tests that use it take turns.
+fn one_exact_test() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A server whose VM has met more scripts than it has memory categories.
+fn crowded_server() -> Runtime {
+    let mut d = Document::new_place();
+    let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+    let kit = d.dom.insert(sss, InstanceBuilder::new("Folder").with_name("Kit"));
+    for i in 0..300 {
+        d.dom.insert(kit, InstanceBuilder::new("ModuleScript").with_property("Source", format!("return {i}")));
+    }
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(d, RunMode::Run));
+    rt.bind_globals().unwrap();
+    start_script(&rt, "First", "for _, m in script.Parent.Kit:GetChildren() do require(m) end");
+    rt
+}
+
+fn add_script(rt: &Runtime, class: &str, name: &str, source: &str) -> rbx_dom_weak::types::Ref {
+    let mut w = rt.lua.app_data_mut::<World>().unwrap();
+    let d = w.doc.as_mut().unwrap();
+    let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+    d.dom.insert(sss, InstanceBuilder::new(class).with_name(name).with_property("Source", source.to_string()))
+}
+
+fn start_script(rt: &Runtime, name: &str, source: &str) {
+    let s = add_script(rt, "Script", name, source);
+    rt.run_script(s);
+}
+
+/// A session's frame: Heartbeat, and the waits that are over.
+fn frame(rt: &Runtime) {
+    let run_service = {
+        let w = rt.lua.app_data_ref::<World>().unwrap();
+        let d = w.doc.as_ref().unwrap();
+        d.find_child(d.dom.root_ref(), "RunService").unwrap()
+    };
+    rt.fire(run_service, "Heartbeat", vec![mlua::Value::Number(1.0 / 60.0)]);
+    rt.step(1.0 / 60.0);
+}
+
+/// Scripts `{prefix}00`, `{prefix}01`, … one after the other, each destroyed
+/// and collected before the next starts. Each calls its own function
+/// `{prefix}00_work` (on line 3 + its number) five times: as it starts, from a
+/// Heartbeat handler, in a coroutine after a wait, in a spawned thread after
+/// one, and after its own wait.
+fn replaced_scripts(rt: &Runtime, prefix: &str) -> usize {
+    const SCRIPTS: usize = 24;
+    for i in 0..SCRIPTS {
+        let (name, blank) = (format!("{prefix}{i:02}"), "\n".repeat(i));
+        start_script(
+            rt,
+            &name,
+            &format!(
+                "--!optimize 1\n{blank}
+local function {name}_work() return math.sqrt(2) end
+{name}_work()
+game:GetService('RunService').Heartbeat:Once(function() {name}_work() end)
+coroutine.wrap(function() task.wait() {name}_work() end)()
+task.spawn(function() task.wait() {name}_work() end)
+task.wait() {name}_work() task.wait()
+script:Destroy()"
+            ),
+        );
+        for _ in 0..4 {
+            frame(rt);
+        }
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+    }
+    SCRIPTS
+}
+
+/// However many scripts a VM runs, and whichever came and went before at the
+/// same addresses, each function is under the script it was written in, at
+/// its line, and each resumption under the script whose code it enters.
+#[test]
+fn work_is_named_by_its_own_script() {
+    let _exact = one_exact_test();
+    let _watchdog = Watchdog::arm("names");
+    set_live(true);
+    set_exact(true);
+    let rt = crowded_server();
+    let scripts = replaced_scripts(&rt, "ProfGone");
+    // Two scripts of one name, and a module whose handler runs for a script
+    // that does not have the function.
+    start_script(&rt, "ProfTwin", "--!optimize 1\nlocal function twin_a() return math.sqrt(1) end\ntwin_a()");
+    start_script(&rt, "ProfTwin", "--!optimize 1\n\n\nlocal function twin_b() return math.sqrt(1) end\ntwin_b()");
+    add_script(
+        &rt,
+        "ModuleScript",
+        "ProfShared",
+        "--!optimize 1\nlocal function shared_work() return math.sqrt(1) end\n\
+         return function(signal) signal:Once(function() shared_work() end) end",
+    );
+    start_script(&rt, "ProfUser", "require(script.Parent.ProfShared)(game:GetService('RunService').Heartbeat)");
+    // Two of the same text, which share its chunk and so the chunk's name.
+    for name in ["ProfCopyA", "ProfCopyB"] {
+        start_script(&rt, name, "game:GetService('RunService').Heartbeat:Once(function() end)");
+    }
+    frame(&rt);
+    // Coroutines at the addresses of another script's threads.
+    let collect = rt.lua.create_function(|lua, ()| lua.gc_collect().and_then(|()| lua.gc_collect())).unwrap();
+    rt.lua.globals().set("collect", collect).unwrap();
+    start_script(&rt, "ProfLeft", "for _ = 1, 40 do task.spawn(function() end) end");
+    start_script(&rt, "ProfNext", "collect() for _ = 1, 40 do coroutine.wrap(function() task.wait() end)() end");
+    frame(&rt);
+    set_exact(false);
+    let out = rt.leave().output;
+    assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+
+    let snap = snapshot();
+    let function = |name: &str| {
+        let found: Vec<_> = snap.functions.iter().filter(|f| &*f.name == name).map(|f| (&*f.script, f.line, f.calls)).collect();
+        assert_eq!(found.len(), 1, "{name}: {found:?}");
+        found[0]
+    };
+    let handlers = |path: &str| -> u64 {
+        let rows = snap.scripts.iter().filter(|s| &*s.path == path);
+        rows.flat_map(|s| &s.entries).filter(|e| e.kind == EntryKind::Event).map(|e| e.calls).sum()
+    };
+    let resumes = |name: &str| {
+        let path = format!("ServerScriptService.{name}");
+        snap.scripts.iter().filter(|s| *s.path == *path).map(|s| s.resumes).sum::<u64>()
+    };
+    for i in 0..scripts {
+        let (path, name) = (format!("ServerScriptService.ProfGone{i:02}"), format!("ProfGone{i:02}_work"));
+        assert_eq!(function(&name), (path.as_str(), 3 + i as u32, 5));
+        let row = snap.scripts.iter().find(|s| *s.path == *path).unwrap_or_else(|| panic!("no row for {path}"));
+        // (its start, the handler, the spawned function, and four waits)
+        assert_eq!(row.resumes, 7, "{row:?}");
+        assert_eq!(handlers(&path), 1, "{row:?}");
+    }
+    assert_eq!(function("twin_a"), ("ServerScriptService.ProfTwin", 2, 1));
+    assert_eq!(function("twin_b"), ("ServerScriptService.ProfTwin", 4, 1));
+    assert_eq!(function("shared_work"), ("ServerScriptService.ProfShared", 2, 1));
+    assert_eq!(handlers("ServerScriptService.ProfShared"), 1);
+    assert_eq!(handlers("ServerScriptService.ProfUser"), 0);
+    assert_eq!([resumes("ProfCopyA"), resumes("ProfCopyB")], [2, 2]);
+    assert_eq!([resumes("ProfLeft"), resumes("ProfNext")], [41, 41]);
+}
+
+/// The bench's list (and the hitch lines, which take their names from it)
+/// counts nothing under a script that is gone.
+#[test]
+fn bench_labels_are_the_running_code() {
+    let _watchdog = Watchdog::arm("bench labels");
+    let rt = crowded_server();
+    rustudio_core::bench::set_lua_profiling(true);
+    let scripts = replaced_scripts(&rt, "BenchGone");
+    start_script(&rt, "BenchGoneDefers", "task.defer(function() end)");
+    frame(&rt);
+    rustudio_core::bench::set_lua_profiling(false);
+    let out = rt.leave().output;
+    assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    let mut seen: Vec<(String, u64)> =
+        rustudio_core::bench::take_lua().into_iter().map(|(l, _, n)| (l, n)).filter(|(l, _)| l.contains("BenchGone")).collect();
+    seen.sort();
+    let mut want = Vec::new();
+    for i in 0..scripts {
+        let (path, line) = (format!("ServerScriptService.BenchGone{i:02}"), 3 + i);
+        want.push((format!("(start) {path}"), 1));
+        want.push((format!("{path}:{} Heartbeat", line + 2), 1));
+        // (a thread has one label, where it first waited)
+        for (waiting, waits) in [(line + 3, 1), (line + 4, 1), (line + 5, 2)] {
+            want.push((format!("(resume) {path}:{waiting}"), waits));
+        }
+    }
+    want.push(("(start) ServerScriptService.BenchGoneDefers".to_string(), 1));
+    want.push(("(resume) ServerScriptService.BenchGoneDefers:1".to_string(), 1));
+    want.sort();
+    assert_eq!(seen, want);
 }

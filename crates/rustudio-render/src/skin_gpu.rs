@@ -244,7 +244,9 @@ impl SkinGpu {
     /// Forgets the mesh `key`, whose bytes changed. A slot made from it is
     /// made again when its part is next drawn.
     pub fn forget(&mut self, key: &str) {
-        self.sources.remove(key);
+        let decal_prefix = format!("{key}|decal");
+        let suffix = format!("|{key}");
+        self.sources.retain(|k, _| k != key && !k.starts_with(&decal_prefix) && !k.ends_with(&suffix));
     }
 
     /// Queues `slot`'s vertices to be rewritten from `req` this frame.

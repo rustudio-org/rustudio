@@ -1929,11 +1929,20 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
         // part, whose own name Studio ignores then [reported from a rig with
         // clavicles in Studio, not measured here].
         let bone = match d.prop(i.referent(), "Attachment0") {
-            Some(Variant::Ref(a)) if i.class == "AnimationConstraint" => d
-                .dom
-                .get_by_ref(a)
-                .and_then(|a| d.dom.get_by_ref(a.parent()))
-                .filter(|b| b.class == "Bone"),
+            Some(Variant::Ref(mut cur)) if i.class == "AnimationConstraint" => {
+                let mut found = None;
+                while let Some(inst) = d.dom.get_by_ref(cur) {
+                    if inst.class == "Bone" {
+                        found = Some(inst);
+                        break;
+                    }
+                    if !doc::is_a(&inst.class, "Attachment") {
+                        break;
+                    }
+                    cur = inst.parent();
+                }
+                found
+            }
             _ => None,
         };
         let name = (ustr(&bone.unwrap_or(parent).name), ustr(&child.name));

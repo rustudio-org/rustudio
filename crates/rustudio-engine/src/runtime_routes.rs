@@ -1495,7 +1495,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                             }
                             let d = w.dm();
                             d.dom.transfer_within(r, new_parent);
-                            d.mark_tree_detached();
+                            d.mark_tree_detached(r);
                             w.structure_changed = true;
                             true
                         });
@@ -2380,6 +2380,9 @@ unsafe fn fast_namecall(
                                         return None;
                                     }
                                     if matches!(inst.properties.get(&arch_key), Some(Variant::Bool(false))) {
+                                        return None;
+                                    }
+                                    if domains::media::playback::is_playing(inst) {
                                         return None;
                                     }
                                     if matches!(

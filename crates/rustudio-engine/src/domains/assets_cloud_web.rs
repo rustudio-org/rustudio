@@ -232,7 +232,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         };
                         let (status, bytes) = session.fetch_asset_version(id, place).map_err(|e| e.to_string())?;
                         if !(200..300).contains(&status){return Err(format!("HTTP {status}"))} bytes
-                    } else { load::asset_bytes(id).map_err(|e|studio_asset_error(id,&e))? };
+                    } else { load::newest_asset_bytes(id).map_err(|e|studio_asset_error(id,&e))? };
                     Ok(Reply::Asset(bytes,id))
                 } else {
                     let config=rustudio_account::AccountConfig::load().map_err(|e|e.to_string())?;

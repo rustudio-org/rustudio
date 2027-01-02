@@ -4,7 +4,7 @@
 //! while the app is hidden.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -395,6 +395,10 @@ pub fn run(
         pace_next: None,
         idle_since: None,
         redraw_wanted: None,
+        root_drawn: None,
+        shown: Shown::default(),
+        frame_began: None,
+        deferred_child: None,
         modifiers: ModifiersState::empty(),
         frame_start: None,
         redraw_ms: VecDeque::with_capacity(rustudio_core::mech::PRESENT_CHAIN_SAMPLES),
@@ -444,6 +448,14 @@ struct NativeLoop<'a> {
     /// The earliest root redraw asked of winit and not yet drawn (hidden-window
     /// detection: app.rs tick_between_frames).
     redraw_wanted: Option<Instant>,
+    /// When winit last delivered a root redraw.
+    root_drawn: Option<Instant>,
+    shown: Shown,
+    /// When the last frame began, the main window's own or the child windows'.
+    frame_began: Option<Instant>,
+    /// A child window's redraw that came too soon after the last frame
+    /// (`child_frame_due`).
+    deferred_child: Option<WindowId>,
     /// Current keyboard modifiers, used to detect raw OS paste shortcuts
     /// (`Ctrl+V` / `Cmd+V` / `Ctrl+Shift+V`) before `egui-winit` drops them
     /// when the clipboard holds only custom binary MIME data.
@@ -502,18 +514,91 @@ fn redraw_asked(when: Instant, now: Instant, request_pass: u64, current_pass: Op
     (current == request_pass || current == request_pass + 1).then(|| when.max(now))
 }
 
-/// The earliest redraw asked for and not drawn since (`last_ui_frame`).
-fn earliest_unserved(wanted: Option<Instant>, asked: Instant, last_ui_frame: Option<Instant>) -> Instant {
+/// The earliest redraw asked for and not drawn since (`drawn`).
+fn earliest_unserved(wanted: Option<Instant>, asked: Instant, drawn: Option<Instant>) -> Instant {
     match wanted {
-        Some(w) if last_ui_frame.is_none_or(|l| l < w) => w.min(asked),
+        Some(w) if drawn.is_none_or(|l| l < w) => w.min(asked),
         _ => asked,
     }
 }
 
 /// A redraw asked for that hasn't come within [`HIDDEN_AFTER`]: the compositor
 /// stopped drawing the window (Wayland sends hidden surfaces no frame callbacks).
-fn stalled(wanted: Option<Instant>, last_ui_frame: Option<Instant>, now: Instant) -> bool {
-    wanted.is_some_and(|w| now >= w + HIDDEN_AFTER && last_ui_frame.is_none_or(|l| l < w))
+fn stalled(wanted: Option<Instant>, drawn: Option<Instant>, now: Instant) -> bool {
+    wanted.is_some_and(|w| now >= w + HIDDEN_AFTER && drawn.is_none_or(|l| l < w))
+}
+
+/// Which windows the compositor draws. The panel and Play client windows are
+/// drawn in the main window's frame, so while that one is hidden their own
+/// redraws start its frames (without painting it).
+#[derive(Default)]
+struct Shown {
+    /// The main window's redraws stopped coming.
+    root_hidden: bool,
+    /// Since when they come promptly again. Some compositors still redraw a
+    /// hidden window about once a second, which doesn't make it visible.
+    root_prompt_since: Option<Instant>,
+    /// The main window is marked occluded: eframe runs its frame unpainted.
+    root_occluded: bool,
+    /// The last redraw of each child window while the main one is hidden.
+    child_redraws: HashMap<WindowId, Instant>,
+    /// When a child window last got a redraw soon after its previous one.
+    child_visible: Option<Instant>,
+}
+
+impl Shown {
+    fn hide_root(&mut self) {
+        self.root_hidden = true;
+        self.root_prompt_since = None;
+    }
+
+    /// Explicit signal that the main window is visible again (focus, unoccluded,
+    /// or direct user input), so on-demand Edit mode doesn't stay stuck hidden.
+    fn show_root(&mut self) {
+        self.root_hidden = false;
+        self.root_prompt_since = None;
+        self.child_redraws.clear();
+        self.child_visible = None;
+    }
+
+    /// The main window got a redraw that was asked for at `wanted`.
+    fn root_redraw(&mut self, wanted: Option<Instant>, now: Instant) {
+        if !self.root_hidden {
+            return;
+        }
+        if wanted.is_some_and(|w| now >= w + HIDDEN_AFTER) {
+            self.root_prompt_since = None;
+        } else if now >= *self.root_prompt_since.get_or_insert(now) + HIDDEN_AFTER {
+            self.root_hidden = false;
+            self.child_redraws.clear();
+            self.child_visible = None;
+        }
+    }
+
+    fn child_redraw(&mut self, id: WindowId, now: Instant) {
+        if self.child_redraws.insert(id, now).is_some_and(|last| now < last + HIDDEN_AFTER) {
+            self.child_visible = Some(now);
+        }
+    }
+
+    /// Until when the child windows' redraws keep frames going.
+    fn children_draw_until(&self, now: Instant) -> Option<Instant> {
+        self.child_visible.map(|at| at + HIDDEN_AFTER).filter(|until| now < *until)
+    }
+}
+
+/// When a child window's redraw at `now` may start a frame, after one that
+/// began at `last`. The compositor holds a redraw to the next refresh only
+/// for a window painted in the last frame; the others (unfocused Play clients
+/// skip some) would start frames without end. Theirs wait a little longer than
+/// a refresh, so that the painted window's redraw comes first.
+fn child_frame_due(last: Option<Instant>, now: Instant, refresh: Duration) -> Instant {
+    match last {
+        Some(last) if now < last + refresh.mul_f32(rustudio_core::mech::CHILD_FRAME_EARLIEST) => {
+            last + refresh.mul_f32(rustudio_core::mech::CHILD_FRAME_FALLBACK)
+        }
+        _ => now,
+    }
 }
 
 impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
@@ -530,6 +615,8 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         self.refresh_mhz = None;
         self.idle_since = None;
         self.redraw_wanted = None;
+        self.shown = Shown::default();
+        self.deferred_child = None;
         self.frame_start = None;
         self.deferred_redraw = None;
         #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -697,6 +784,10 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             self.deferred_redraw = Some(id);
             return;
         }
+        if redraw && !root {
+            self.child_redraw(event_loop, id);
+            return;
+        }
         let wheel = root && matches!(event, WindowEvent::MouseWheel { .. });
         let trace_wheel = wheel && wheel_trace_enabled();
         let received = wheel.then(Instant::now);
@@ -712,14 +803,26 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
                 !app.borrow().ed.game.is_playing()
             })
         });
+        if root
+            && matches!(
+                event,
+                WindowEvent::Focused(true)
+                    | WindowEvent::Occluded(false)
+                    | WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::Touch(..)
+            )
+        {
+            self.shown.show_root();
+        }
         if root && redraw {
-            self.pace_next = self
-                .pace_period(event_loop)
-                .map(|period| next_paced_deadline(self.pace_next, Instant::now(), period));
-            // The display frame starts with the redraw (UI, paint, present);
-            // app.rs leaves the boundary to this loop when it runs.
-            NATIVE_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
-            rustudio_core::profiler::frame(rustudio_core::profiler::FrameKind::Render);
+            let now = Instant::now();
+            self.shown.root_redraw(self.redraw_wanted, now);
+            self.root_drawn = Some(now);
+            self.set_root_occluded(event_loop, id, false);
+            self.frame_begins(event_loop);
         }
         let _redraw = rustudio_core::bench::scope(if redraw { "native_redraw" } else { "loop_window_event" });
         let started = (root && redraw).then(|| {
@@ -728,11 +831,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         });
         self.eframe.window_event(event_loop, id, event);
         if let Some(started) = started {
-            if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
-                if let Ok(app) = app.try_borrow() {
-                    app.complete_frame_watchdog();
-                }
-            }
+            self.complete_frame_watchdog();
             crate::present_trace::redraw_end();
             self.redrawn(started);
         }
@@ -751,6 +850,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             }
         }
         if idle_wheel && !event_loop.exiting() {
+            self.set_root_occluded(event_loop, id, false);
             self.eframe.window_event(event_loop, id, WindowEvent::RedrawRequested);
         }
         if root && (redraw || idle_wheel) {
@@ -800,7 +900,10 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             if *viewport_id == egui::ViewportId::ROOT {
                 let current = self.egui_ctx.borrow().as_ref().map(|c| c.cumulative_pass_nr_for(*viewport_id));
                 if let Some(asked) = redraw_asked(*when, Instant::now(), *cumulative_pass_nr, current) {
-                    self.redraw_wanted = Some(earliest_unserved(self.redraw_wanted, asked, self.last_ui_frame()));
+                    self.redraw_wanted = Some(earliest_unserved(self.redraw_wanted, asked, self.root_drawn));
+                    if self.shown.root_hidden {
+                        self.redraw_children(event_loop, asked);
+                    }
                 }
             }
         }
@@ -852,6 +955,17 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
                 }
             }
         }
+        if let Some(id) = self.deferred_child {
+            let due = self.child_frame_due(event_loop, Instant::now());
+            if due > Instant::now() {
+                event_loop.set_control_flow(with_plugin_deadline(event_loop.control_flow(), due));
+            } else {
+                self.child_frame(event_loop, id);
+                if event_loop.exiting() {
+                    return;
+                }
+            }
+        }
         self.idle_since = Some(Instant::now());
         let _s = rustudio_core::bench::scope("loop_plugins_idle");
         // A redraw dispatched in this iteration has already ticked plugins.
@@ -862,26 +976,125 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         let now = Instant::now();
         // A redraw asked for that hasn't come: the compositor stopped
         // drawing the window (Wayland sends hidden surfaces no frame callbacks).
-        let hidden = stalled(self.redraw_wanted, app.borrow().last_ui_frame, now);
+        if !self.shown.root_hidden && stalled(self.redraw_wanted, self.root_drawn, now) {
+            self.shown.hide_root();
+            self.redraw_children(event_loop, now);
+        }
+        // Nothing starts frames: no window is visible. On Wayland, `root_drawn`
+        // tracks genuine main-window redraws (excluding synthetic child frames),
+        // preventing concurrent hidden ticks right after the main window draws.
+        let children_until = self.shown.children_draw_until(now);
+        let root_fresh_until = if self.wayland {
+            self.root_drawn
+        } else {
+            app.borrow().last_ui_frame
+        }
+        .map(|l| l + HIDDEN_AFTER)
+        .filter(|&t| t > now);
+        let hidden = self.shown.root_hidden && children_until.is_none() && root_fresh_until.is_none();
         let deadline = app.borrow_mut().tick_between_frames(now, hidden);
         if hidden && app.borrow_mut().hidden_playtest_over() {
             event_loop.exit();
             return;
         }
-        // (checks again once the stall is long enough to count as hidden)
-        let deadline = match self.redraw_wanted.filter(|_| !hidden) {
-            Some(w) if app.borrow().last_ui_frame.is_none_or(|l| l < w) => {
-                Some(deadline.map_or(w + HIDDEN_AFTER, |d| d.min(w + HIDDEN_AFTER)))
-            }
-            _ => deadline,
+        // (checks again once a stall is long enough to count as hidden)
+        let check = if self.shown.root_hidden {
+            children_until.or(root_fresh_until)
+        } else {
+            self.redraw_wanted.filter(|w| self.root_drawn.is_none_or(|l| l < *w)).map(|w| w + HIDDEN_AFTER)
         };
-        if let Some(deadline) = deadline {
+        if let Some(deadline) = [deadline, check].into_iter().flatten().min() {
             event_loop.set_control_flow(with_plugin_deadline(event_loop.control_flow(), deadline));
         }
     }
 }
 
 impl NativeLoop<'_> {
+    /// A frame of the main window (and the windows drawn in it) begins.
+    fn frame_begins(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        self.frame_began = Some(now);
+        self.deferred_child = None;
+        self.pace_next = self.pace_period(event_loop).map(|period| next_paced_deadline(self.pace_next, now, period));
+        // The display frame starts with the redraw (UI, paint, present);
+        // app.rs leaves the boundary to this loop when it runs.
+        NATIVE_FRAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+        rustudio_core::profiler::frame(rustudio_core::profiler::FrameKind::Render);
+    }
+
+    fn complete_frame_watchdog(&self) {
+        if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+            if let Ok(app) = app.try_borrow() {
+                app.complete_frame_watchdog();
+            }
+        }
+    }
+
+    /// winit delivered a child window's redraw.
+    fn child_redraw(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        let now = Instant::now();
+        self.redraw_wanted = Some(earliest_unserved(self.redraw_wanted, now, self.root_drawn));
+        if self.shown.root_hidden {
+            self.shown.child_redraw(id, now);
+            if self.child_frame_due(event_loop, now) > now {
+                self.deferred_child = Some(id);
+                return;
+            }
+        }
+        self.child_frame(event_loop, id);
+    }
+
+    fn child_frame_due(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Instant {
+        let refresh = frame_period(self.refresh_mhz(event_loop));
+        child_frame_due(self.frame_began, now, refresh)
+    }
+
+    /// Draws a child window. That is done in the main window's frame, which
+    /// eframe asks for here; a hidden main window gets none, so its frame runs
+    /// now, for the child windows alone.
+    fn child_frame(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        self.deferred_child = None;
+        let before = self.last_ui_frame();
+        let _redraw = rustudio_core::bench::scope("native_redraw");
+        self.eframe.window_event(event_loop, id, WindowEvent::RedrawRequested);
+        if !self.shown.root_hidden || event_loop.exiting() {
+            return;
+        }
+        self.frame_begins(event_loop);
+        // (eframe runs a minimized main window's frame at once; only Wayland
+        // suppresses hidden root redraws and needs a synthetic occluded frame)
+        if self.wayland && self.last_ui_frame() == before {
+            if let Some(root) = self.root_window {
+                self.set_root_occluded(event_loop, root, true);
+                self.eframe.window_event(event_loop, root, WindowEvent::RedrawRequested);
+            }
+        }
+        self.complete_frame_watchdog();
+    }
+
+    /// Asks for a redraw of every child window that isn't minimized; those the
+    /// compositor hides get theirs once they show.
+    fn redraw_children(&mut self, event_loop: &ActiveEventLoop, when: Instant) {
+        let Some(ctx) = self.egui_ctx.borrow().clone() else { return };
+        let children: Vec<egui::ViewportId> = ctx.input_for(egui::ViewportId::ROOT, |i| {
+            let shown = i.raw.viewports.iter().filter(|(_, v)| v.minimized != Some(true));
+            shown.map(|(id, _)| *id).filter(|id| *id != egui::ViewportId::ROOT).collect()
+        });
+        for viewport_id in children {
+            let cumulative_pass_nr = ctx.cumulative_pass_nr_for(viewport_id);
+            self.eframe.user_event(event_loop, UserEvent::RequestRepaint { viewport_id, when, cumulative_pass_nr });
+        }
+    }
+
+    /// An occluded main window's frame isn't painted: presenting to a surface
+    /// the compositor doesn't draw can block until it shows again.
+    fn set_root_occluded(&mut self, event_loop: &ActiveEventLoop, root: WindowId, occluded: bool) {
+        // (winit sends these itself where the system tells it)
+        if self.wayland && std::mem::replace(&mut self.shown.root_occluded, occluded) != occluded {
+            self.eframe.window_event(event_loop, root, WindowEvent::Occluded(occluded));
+        }
+    }
+
     fn pace_period(&mut self, event_loop: &ActiveEventLoop) -> Option<Duration> {
         let limit = rustudio_core::rustudio_settings::fps_limit_mode();
         let unlimited = matches!(limit, rustudio_core::rustudio_settings::FpsLimit::Unlimited);
@@ -1484,6 +1697,66 @@ mod tests {
         assert_eq!(earliest_unserved(Some(t), t + ms(50), Some(t - ms(1))), t);
         assert_eq!(earliest_unserved(Some(t), t + ms(50), Some(t + ms(10))), t + ms(50));
         assert_eq!(earliest_unserved(None, t, None), t);
+    }
+
+    #[test]
+    fn a_hidden_main_window_leaves_frames_to_the_windows_still_shown() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let [a, b] = [1, 2].map(WindowId::from);
+        let mut shown = Shown::default();
+        shown.hide_root();
+        // Child windows redrawn once a second are hidden too: Play steps on its own.
+        for second in 0..3 {
+            shown.child_redraw(a, start + ms(second * 1000));
+            shown.child_redraw(b, start + ms(second * 1000 + 100));
+            assert_eq!(shown.children_draw_until(start + ms(second * 1000 + 100)), None);
+        }
+        // One redrawn each refresh is visible until its redraws stop.
+        let t = start + ms(5000);
+        shown.child_redraw(a, t);
+        shown.child_redraw(a, t + ms(16));
+        assert!(shown.children_draw_until(t + ms(200)).is_some());
+        assert_eq!(shown.children_draw_until(t + ms(16) + HIDDEN_AFTER), None);
+
+        // The main window: a late redraw and a few after it, once a second.
+        for second in 6..9 {
+            let t = start + ms(second * 1000);
+            shown.root_redraw(Some(t - ms(800)), t);
+            shown.root_redraw(Some(t + ms(1)), t + ms(5));
+            shown.root_redraw(Some(t + ms(190)), t + ms(200));
+            assert!(shown.root_hidden);
+        }
+        // Shown again: prompt redraws go on.
+        let t = start + ms(10_000);
+        shown.root_redraw(Some(t - ms(800)), t);
+        for frame in 1..30 {
+            shown.root_redraw(Some(t + ms(frame * 16 - 15)), t + ms(frame * 16));
+        }
+        assert!(!shown.root_hidden);
+
+        // Explicit visibility/focus/input clears root_hidden immediately (Edit mode).
+        shown.hide_root();
+        shown.child_redraw(a, t + ms(1000));
+        shown.child_redraw(a, t + ms(1016));
+        assert!(shown.root_hidden);
+        shown.show_root();
+        assert!(!shown.root_hidden);
+        assert_eq!(shown.children_draw_until(t + ms(1020)), None);
+    }
+
+    #[test]
+    fn child_windows_start_one_frame_a_refresh() {
+        let ms = Duration::from_millis;
+        let last = Instant::now();
+        let due = |after| child_frame_due(Some(last), last + ms(after), ms(16));
+        // The window painted last frame: its redraw comes at the next refresh.
+        assert_eq!(due(16), last + ms(16));
+        // One that wasn't: at once, and waits until after that refresh.
+        assert!(due(1) > last + ms(16) && due(1) < last + ms(32));
+        // Alone, it starts the frame then.
+        assert!(due(24) == last + ms(24));
+        assert_eq!(child_frame_due(None, last, ms(16)), last);
     }
 
     #[test]

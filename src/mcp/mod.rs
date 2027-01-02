@@ -5,7 +5,8 @@
 //! - **Transport** (server.rs): Streamable HTTP on 127.0.0.1, a bearer
 //!   token, one port per window (44755 and up). `rustudio mcp` (bridge.rs)
 //!   is a stdio server that finds the open windows (sessions.rs) and
-//!   forwards to one, for clients that start their servers themselves.
+//!   forwards to one, for clients that start their servers themselves. It
+//!   can also start a run without a window (child.rs), which only it reaches.
 //! - **Tools** (tools.rs, exec.rs): the place tree, properties, scripts,
 //!   Luau with return values in the edit / server / client DataModels,
 //!   projects and models applied, plugins loaded at runtime, Play / Stop and
@@ -22,12 +23,22 @@
 //! loop while the window is hidden and gets no frames): most answer at once,
 //! the rest (yielding Luau, Play, screenshots, loads, waits) are polled each
 //! tick until done.
+//!
+//! What a call lets the game do is measured on the run's clock (sim_clock.rs),
+//! so under `--fixed-dt` a key held a second is held a simulated one. Limits
+//! that only keep a call from hanging are wall time (`wall_limit`). A
+//! `--headless --fixed-dt` run that MCP drives stands still between calls
+//! (`Editor::mcp_hold`).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod advance;
 #[cfg(not(target_arch = "wasm32"))]
 mod badges;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 mod bee;
+#[cfg(not(target_arch = "wasm32"))]
+mod child;
 mod exec;
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
@@ -289,8 +300,12 @@ pub(crate) enum Op {
     ShotPath { poses: Vec<(glam::Vec3, glam::Vec3)>, dir: PathBuf, next: usize, after: u64 },
     /// `record_view`: pictures of the 3D view over time.
     Record(Box<record::Recording>),
-    Play { want: bool },
+    /// `out_from`: the Output when it was asked.
+    Play { want: bool, out_from: u64 },
     Input { until: f32 },
+    /// `advance`: the game going on for a while, with pictures of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    Advance(Box<advance::Advance>),
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },
     /// A local model, image or sound decoding on a background thread; pasted
@@ -326,6 +341,38 @@ pub(crate) enum Op {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Op {
+    /// Whether the game goes on while this is waited for, in a run that stands
+    /// still between calls. Not for what only draws, reads or writes.
+    fn needs_time(&self) -> bool {
+        match self {
+            Op::Eval { done, .. } => done.is_none(),
+            Op::Record(r) => r.needs_time(),
+            Op::Advance(a) => a.needs_time(),
+            Op::Play { .. } | Op::Input { .. } | Op::Profile { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// When the next picture is wanted for it, on the harness clock.
+    fn next_picture(&self) -> Option<f64> {
+        match self {
+            Op::Eval { .. } | Op::Play { .. } | Op::Input { .. } => None,
+            Op::Advance(a) => a.next_picture(),
+            _ => Some(0.0),
+        }
+    }
+}
+
+/// The wall time a call may take that lets the game go on for `game` seconds,
+/// `spare` more in real time. A simulated second takes what the machine needs
+/// for it.
+fn wall_limit(game: f64, spare: u64) -> Duration {
+    let game = if rustudio_core::sim_clock::on() { game * 20.0 } else { game };
+    Duration::from_secs_f64(game) + Duration::from_secs(spare)
+}
+
 pub(crate) struct Pending {
     pub reply: ReplySink,
     pub act: u64,
@@ -342,6 +389,9 @@ pub struct Mcp {
     pub(crate) server: Option<Server>,
     #[cfg(not(target_arch = "wasm32"))]
     shared: Arc<Mutex<Shared>>,
+    /// The bridge that started this run, in the server's stead.
+    #[cfg(not(target_arch = "wasm32"))]
+    child: Option<child::Calls>,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     pub(crate) web: Option<web_transport::WebTransport>,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -372,6 +422,9 @@ pub struct Mcp {
     /// server the frame the document changes, so this is when the last one
     /// was sent.
     pub(crate) doc_rev: (u64, u64, Instant),
+    /// A call works on the edit place while Play runs (exec.rs
+    /// `mcp_in_edit_place`): `game.doc` is that place until it returns.
+    in_edit_place: bool,
 }
 
 impl Default for Mcp {
@@ -384,6 +437,8 @@ impl Default for Mcp {
             server: None,
             #[cfg(not(target_arch = "wasm32"))]
             shared: Arc::new(Mutex::new(Shared::default())),
+            #[cfg(not(target_arch = "wasm32"))]
+            child: None,
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             web: None,
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -407,6 +462,7 @@ impl Default for Mcp {
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             session_t: None,
             doc_rev: (0, 0, Instant::now()),
+            in_edit_place: false,
         }
     }
 }
@@ -421,6 +477,11 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    /// No call is still at work.
+    pub(crate) fn idle(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// Reads the settings kept in `file`.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_settings(&mut self, file: Option<PathBuf>) {
@@ -500,6 +561,15 @@ impl Mcp {
         }
     }
 
+    /// The bridge's own run (`--mcp-child`): the person's permissions, no
+    /// server and no entry among the windows.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn serve_bridge(&mut self) {
+        self.started = true;
+        self.settings = McpSettings::load(settings::path().as_deref());
+        self.child = Some(child::Calls::listen());
+    }
+
     pub fn wanted(&self) -> bool {
         self.settings.enabled || self.env_port.is_some()
     }
@@ -558,6 +628,12 @@ impl Mcp {
         None
     }
 
+    /// The tool calls waiting for the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn calls(&self) -> Option<&Receiver<Job>> {
+        self.child.as_ref().map(|c| &c.jobs).or(self.server.as_ref().map(|s| &s.jobs))
+    }
+
     /// Local loopback Streamable HTTP URL (`http://127.0.0.1:<port>/mcp`),
     /// available on desktop, Android, and iOS (for Termux, local Android AI
     /// clients, or PC via `adb forward`).
@@ -608,6 +684,8 @@ impl Mcp {
             ReplySink::Channel(tx) => {
                 let _ = tx.send(r);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            ReplySink::Bridge => child::answer(&r),
             ReplySink::Web { req_id, rpc_id } => {
                 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 if let Some(w) = &self.web {
@@ -622,6 +700,9 @@ impl Mcp {
     /// Starts or stops the local `127.0.0.1` HTTP server to match the settings.
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_server(&mut self, ctx: &egui::Context) {
+        if self.child.is_some() {
+            return;
+        }
         let want = self.wanted();
         let port = self.env_port.unwrap_or(self.settings.port);
         {
@@ -787,6 +868,10 @@ impl From<ToolResult> for Step {
 impl crate::app::Editor {
     /// The MCP server's frame: settings, listening, calls, pending work.
     pub fn mcp_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.harness.mcp_child && self.mcp.child.is_none() {
+            self.mcp.serve_bridge();
+        }
         let keep = crate::layout_store::enabled(&self.harness);
         self.mcp.init(keep);
         #[cfg(not(target_arch = "wasm32"))]
@@ -832,7 +917,7 @@ impl crate::app::Editor {
         let mut any_transport = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            any_transport |= self.mcp.server.is_some();
+            any_transport |= self.mcp.calls().is_some();
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
@@ -843,23 +928,15 @@ impl crate::app::Editor {
         }
         let mut jobs: Vec<Job> = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(s) = &self.mcp.server {
-            jobs.extend(s.jobs.try_iter());
+        if let Some(calls) = self.mcp.calls() {
+            jobs.extend(calls.try_iter());
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         if let Some(w) = &mut self.mcp.web {
             jobs.extend(w.drain_jobs());
         }
         for job in jobs {
-            let act = self.mcp.log_start(&job);
-            match self.mcp_gate(&job) {
-                Err(e) => self.mcp_finish(job.reply, act, ToolResult::error(e)),
-                Ok(true) => {
-                    ctx.request_repaint();
-                    self.mcp.confirm.push_back((job, act, Instant::now()));
-                }
-                Ok(false) => self.mcp_run(ctx, job, act),
-            }
+            self.mcp_take(ctx, job);
         }
         // Calls the person didn't answer in time.
         while self.mcp.confirm.front().is_some_and(|(_, _, at)| at.elapsed() > CONFIRM_TIMEOUT) {
@@ -888,14 +965,110 @@ impl crate::app::Editor {
         }
     }
 
+    /// A call that came in.
+    fn mcp_take(&mut self, ctx: &egui::Context, job: Job) {
+        let act = self.mcp.log_start(&job);
+        match self.mcp_gate(&job) {
+            Err(e) => self.mcp_finish(job.reply, act, ToolResult::error(e)),
+            Ok(true) => {
+                ctx.request_repaint();
+                self.mcp.confirm.push_back((job, act, Instant::now()));
+            }
+            Ok(false) => self.mcp_run(ctx, job, act),
+        }
+    }
+
+    /// Whether this run's time only goes on for a call: simulated time that
+    /// MCP drives, with no schedule or end of the run's own.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_steps_time(&self) -> bool {
+        let run = &self.harness.run;
+        rustudio_core::sim_clock::on()
+            && self.mcp.calls().is_some()
+            && !run.start_play
+            && !run.finished
+            && run.end_after.is_none()
+            && run.screenshot.is_none()
+            && run.bench.is_none()
+            && run.profile.is_none()
+            && self.harness.record.is_none()
+    }
+
+    /// Before each frame of a run without a window (offscreen.rs). With no
+    /// call to work on, a run that MCP drives waits here for the next one, so
+    /// no game time passes. False when there won't be one: the bridge is gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn mcp_hold(&mut self, ctx: &egui::Context) -> bool {
+        use std::sync::mpsc::RecvTimeoutError;
+        self.set_still(false);
+        if self.mcp.child.as_ref().is_some_and(|c| c.bridge_gone()) {
+            return false;
+        }
+        if !self.mcp_steps_time() {
+            return true;
+        }
+        while !self.mcp.has_work() {
+            let Some(calls) = self.mcp.calls() else { return true };
+            match calls.recv_timeout(Duration::from_millis(250)) {
+                // (the tick: what can be answered without a frame is)
+                Ok(job) => {
+                    self.mcp_take(ctx, job);
+                    self.mcp_tick(ctx);
+                }
+                // (the server's settings and session file are kept up here)
+                Err(RecvTimeoutError::Timeout) => self.mcp_tick(ctx),
+                Err(RecvTimeoutError::Disconnected) => return self.mcp.child.is_none(),
+            }
+        }
+        self.set_still(!self.mcp.pending.iter().any(|p| p.op.needs_time()));
+        true
+    }
+
+    /// Whether anyone will see the next frame of a run in simulated time: a
+    /// picture is taken of it, or is due so soon after that it is drawn to
+    /// have the view ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn next_frame_seen(&self) -> bool {
+        const STEPS: f64 = 3.5;
+        let run = &self.harness.run;
+        let (Some(dt), Some(now)) = (rustudio_core::sim_clock::dt_f64(), run.seconds()) else { return true };
+        if self.still || !self.game.is_playing() || run.bench.is_some() || run.profile.is_some() || self.harness.selftest.is_some() {
+            return true;
+        }
+        let Ok(shot) = run.next_picture() else { return true };
+        let film = self.harness.record.as_ref().map(|r| r.next_picture());
+        let calls = self.mcp.pending.iter().filter_map(|p| p.op.next_picture());
+        calls.chain(shot).chain(film).any(|at| at <= now + STEPS * dt)
+    }
+
+    /// A still frame draws the game as it is: no clock moves and Play doesn't
+    /// step.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_still(&mut self, still: bool) {
+        self.still = still;
+        if let Some(dt) = rustudio_core::sim_clock::dt() {
+            self.game.fixed_dt = Some(if still { 0.0 } else { dt });
+        }
+    }
+
     pub(crate) fn mcp_finish(&mut self, reply: ReplySink, act: u64, r: ToolResult) {
         self.mcp.log_end(act, &r);
         self.mcp.deliver_reply(reply, r);
     }
 
+    /// A tool call of a program: an MCP client or the assistant.
+    pub(crate) fn agent_call(&mut self, ctx: &egui::Context, tool: &str, args: &J) -> Step {
+        // From here on the program's code, not the person, may be behind what
+        // the place does.
+        if matches!(tool, "run_luau" | "load_plugin" | "reload_plugin" | "ui_action" | "play" | "send_input" | "advance") {
+            rustudio_core::speech::agent_ran();
+        }
+        self.mcp_call(ctx, tool, args)
+    }
+
     /// Runs a call (allowed, confirmed).
     pub(crate) fn mcp_run(&mut self, ctx: &egui::Context, job: Job, act: u64) {
-        let step = self.mcp_call(ctx, &job.tool, &job.args);
+        let step = self.agent_call(ctx, &job.tool, &job.args);
         match step {
             Step::Done(r) => self.mcp_finish(job.reply, act, r),
             Step::Wait(op, limit) => self.mcp.pending.push(Pending { reply: job.reply, act, op, deadline: Instant::now() + limit }),
@@ -914,7 +1087,7 @@ impl crate::app::Editor {
     }
 
     fn mcp_is_live(&self) -> bool {
-        self.live_team_create_ids().is_some() || self.mcp_live_activity().is_some_and(|l| l.joined)
+        self.live_team_create_ids().is_some() || self.mcp_live_activity().is_some_and(|l| l.joined) || self.mcp_live_aside()
     }
 
     /// Whether a call may run: Err(why not), Ok(needs the person's OK).
@@ -963,7 +1136,7 @@ impl crate::app::Editor {
             s.info = info.clone();
         }
         let text = info.to_string();
-        if text == self.mcp.session_json {
+        if text == self.mcp.session_json && self.mcp.session_file.as_ref().is_some_and(|f| f.exists()) {
             return;
         }
         if let Some(dir) = sessions::dir() {
@@ -1108,7 +1281,7 @@ mod tests {
         ed.mcp.pending.push(Pending {
             reply: ReplySink::Channel(tx),
             act: 0,
-            op: Op::Play { want: true },
+            op: Op::Play { want: true, out_from: 0 },
             deadline: Instant::now() + Duration::from_secs(60),
         });
         let Step::Done(res) = ed.mcp_call(&ctx, "stop", &json!({})) else { panic!("expected an answer") };
@@ -1141,5 +1314,301 @@ mod tests {
         let res = ed.mcp_timeout(&op);
         assert!(!res.is_error, "{res:?}");
         assert!(!ed.game.is_playing(), "Play is over");
+    }
+
+    fn app(ctx: &egui::Context) -> crate::app::RustudioApp {
+        crate::app::RustudioApp::new_in(ctx, None, None, None, crate::app::Harness::test_empty(), false)
+    }
+
+    /// A call's answer, frames running until it is there.
+    fn call(ed: &mut crate::app::Editor, ctx: &egui::Context, tool: &str, args: J) -> Result<J, String> {
+        let r = match ed.mcp_call(ctx, tool, &args) {
+            Step::Done(r) => r,
+            Step::Wait(mut op, _) => {
+                let end = Instant::now() + Duration::from_secs(30);
+                loop {
+                    if let Some(r) = ed.mcp_poll(&mut op, ctx) {
+                        break r;
+                    }
+                    assert!(Instant::now() < end, "{tool} never answered");
+                    ed.play_tick(ctx, 1.0 / 60.0);
+                    ed.plugin_tick(1.0 / 60.0);
+                }
+            }
+        };
+        let text = r.content[0]["text"].as_str().unwrap().to_string();
+        if r.is_error { Err(text) } else { Ok(serde_json::from_str(&text).unwrap_or(J::String(text))) }
+    }
+
+    fn part(ed: &mut crate::app::Editor, name: &str) -> rbx_dom_weak::types::Ref {
+        let ws = ed.game.doc.workspace().unwrap();
+        ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name(name))
+    }
+
+    #[test]
+    fn get_properties_reads_what_nothing_stores() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        part(ed, "P");
+        call(ed, &ctx, "run_luau", json!({ "code": "workspace.P.Position = Vector3.new(1, 2.5, -3) workspace.P.Orientation = Vector3.new(0, 90, 0)" })).unwrap();
+        let read = call(ed, &ctx, "get_properties", json!({ "path": "Workspace.P", "properties": ["Position", "Orientation", "Parent"] })).unwrap();
+        assert_eq!(read["properties"], json!({ "Position": [1, 2.5, -3], "Orientation": [0, 90, 0], "Parent": "Workspace" }));
+        // Set by the tools, they move the part: Luau reads the same.
+        call(ed, &ctx, "create_instance", json!({ "parent": "Workspace", "class": "Part", "name": "Q", "properties": { "Position": [4, 5, 6], "Orientation": [0, 90, 0] } })).unwrap();
+        call(ed, &ctx, "set_properties", json!({ "path": "Workspace.Q", "properties": { "Position": [7, 8, 9] } })).unwrap();
+        let read = call(ed, &ctx, "get_properties", json!({ "path": "Workspace.Q", "properties": ["Position", "Orientation"] })).unwrap();
+        assert_eq!(read["properties"], json!({ "Position": [7, 8, 9], "Orientation": [0, 90, 0] }));
+        let luau = "local q = workspace.Q return q.Position == Vector3.new(7, 8, 9), q.CFrame.LookVector:FuzzyEq(Vector3.new(-1, 0, 0))";
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": luau })).unwrap()["returned"], json!([true, true]));
+        let ids = json!({ "path": "game", "properties": ["PlaceId", "GameId", "CreatorId"] });
+        let read = call(ed, &ctx, "get_properties", ids.clone()).unwrap();
+        assert_eq!(read["properties"], json!({ "PlaceId": 0, "GameId": 0, "CreatorId": 0 }));
+        ed.game.doc.set_cloud(rustudio_account::CloudOrigin { place_id: 11, universe_id: 22, creator_id: 33, ..Default::default() });
+        let read = call(ed, &ctx, "get_properties", ids).unwrap();
+        assert_eq!(read["properties"], json!({ "PlaceId": 11, "GameId": 22, "CreatorId": 33 }));
+    }
+
+    #[test]
+    fn trail_lifetime_keeps_studios_limits_from_luau_and_tools() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let luau = "local t = Instance.new('Trail', workspace) local out = {} \
+            for _, v in {0, -1, 0.5, 21, math.huge} do t.Lifetime = v table.insert(out, math.round(t.Lifetime * 1000)) end \
+            t.Lifetime = 0/0 table.insert(out, tostring(t.Lifetime)) return table.unpack(out)";
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": luau })).unwrap()["returned"], json!([10, 10, 500, 20000, 20000, "nan"]));
+        let life = |ed: &mut crate::app::Editor| {
+            call(ed, &ctx, "get_properties", json!({ "path": "Workspace.T", "properties": ["Lifetime"] })).unwrap()["properties"]["Lifetime"].as_f64().unwrap()
+        };
+        call(ed, &ctx, "create_instance", json!({ "parent": "Workspace", "class": "Trail", "name": "T", "properties": { "Lifetime": 50 } })).unwrap();
+        assert_eq!(life(ed), 20.0);
+        call(ed, &ctx, "set_properties", json!({ "path": "Workspace.T", "properties": { "Lifetime": -3 } })).unwrap();
+        assert!((life(ed) - 0.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn beam_and_emitter_keep_studios_limits_from_luau_and_tools() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let luau = "local b = Instance.new('Beam') local out = {} \
+            for _, v in {0, 1.7, 1001, 1e10, math.huge, 0/0} do b.Segments = 10 b.Segments = v table.insert(out, b.Segments) end \
+            for _, k in {'Width0', 'Width1'} do for _, v in {-1, 0/0, 3} do b[k] = v table.insert(out, b[k]) end end \
+            local e = Instance.new('ParticleEmitter') e.TimeScale = 5 e.Brightness = 1e6 e.Rate = -1 \
+            table.insert(out, e.TimeScale) table.insert(out, e.Brightness) table.insert(out, e.Rate) return table.unpack(out)";
+        assert_eq!(
+            call(ed, &ctx, "run_luau", json!({ "code": luau })).unwrap()["returned"],
+            json!([1, 1, 1000, 1, 1, 1, 0, 0, 3, 0, 0, 3, 1, 10000, -1])
+        );
+        call(ed, &ctx, "create_instance", json!({ "parent": "Workspace", "class": "Beam", "name": "B", "properties": { "Segments": 5000, "Width1": -2 } })).unwrap();
+        let read = call(ed, &ctx, "get_properties", json!({ "path": "Workspace.B", "properties": ["Segments", "Width1"] })).unwrap();
+        assert_eq!(read["properties"], json!({ "Segments": 1000, "Width1": 0 }));
+    }
+
+    #[test]
+    fn a_fidelity_set_from_luau_is_saved_and_undone_whole() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let make = "local a, b = Instance.new('Part'), Instance.new('Part')
+            a.Size, b.Size = Vector3.new(8, 2, 4), Vector3.new(2, 8, 4)
+            a.Position, b.Position = Vector3.new(0, 1, 0), Vector3.new(-3, 4, 0)
+            a.Parent, b.Parent = workspace, workspace
+            local u = a:UnionAsync({ b })
+            u.Name = 'U' u.Parent = workspace";
+        call(ed, &ctx, "run_luau", json!({ "code": make })).unwrap();
+        ed.settle_collision_data(true);
+        let read = "return workspace.U.CollisionFidelity.Name, workspace.U.FluidFidelity.Name";
+        let set = "workspace.U.CollisionFidelity = Enum.CollisionFidelity.Hull workspace.U.FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry";
+        call(ed, &ctx, "run_luau", json!({ "code": set })).unwrap();
+        ed.settle_collision_data(true);
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": read })).unwrap()["returned"], json!(["Hull", "UseCollisionGeometry"]));
+        for xml in [false, true] {
+            let saved = rustudio_core::doc::Document::from_place_bytes(&ed.game.doc.encode_all(xml).unwrap(), "saved".into()).unwrap();
+            let u = saved.find_named(saved.workspace().unwrap(), "U").unwrap();
+            let one = Some(rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+            assert_eq!((saved.prop(u, "CollisionFidelity"), saved.prop(u, "FluidFidelity")), (one.clone(), one), "xml: {xml}");
+        }
+        ed.game.doc.undo();
+        ed.settle_collision_data(true);
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": read })).unwrap()["returned"], json!(["Default", "Automatic"]));
+    }
+
+    /// A script's UsePreciseGeometry is saved with its mesh, and its Box on a
+    /// mesh that isn't centred goes around that mesh.
+    #[test]
+    fn a_script_sets_values_that_need_the_mesh() {
+        use rbx_dom_weak::types::{ContentId, Enum, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+        const MESH: &str = "rbxtemp://test-mcp-off-centre";
+        rustudio_core::assets::register_generated(MESH, rustudio_physics::collision::l_prism_obj().into_bytes());
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        ed.settle_collision_data(true);
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = InstanceBuilder::new("MeshPart").with_name("M").with_property("MeshId", Variant::ContentId(ContentId::from(MESH)));
+        ed.game.doc.insert(ws, part);
+        // (Without data it reads as Box: setting Box then changes nothing.)
+        let set = "workspace.M.CollisionFidelity = Enum.CollisionFidelity.Default workspace.M.CollisionFidelity = Enum.CollisionFidelity.Box
+            workspace.M.FluidFidelity = Enum.FluidFidelity.UsePreciseGeometry";
+        call(ed, &ctx, "run_luau", json!({ "code": set })).unwrap();
+        ed.settle_collision_data(true);
+        let read = "return workspace.M.CollisionFidelity.Name, workspace.M.FluidFidelity.Name";
+        assert_eq!(call(ed, &ctx, "run_luau", json!({ "code": read })).unwrap()["returned"], json!(["Hull", "UsePreciseGeometry"]));
+        for xml in [false, true] {
+            let saved = rustudio_core::doc::Document::from_place_bytes(&ed.game.doc.encode_all(xml).unwrap(), "saved".into()).unwrap();
+            let m = saved.find_named(saved.workspace().unwrap(), "M").unwrap();
+            let of = |value| Some(Variant::Enum(Enum::from_u32(value)));
+            assert_eq!((saved.prop(m, "CollisionFidelity"), saved.prop(m, "FluidFidelity")), (of(1), of(2)), "xml: {xml}");
+            assert!(matches!(saved.prop(m, "AeroMeshData"), Some(Variant::SharedString(s)) if !s.data().is_empty()), "xml: {xml}");
+        }
+
+        // What copies a part's mesh copies its FluidFidelity with it.
+        let copy = "local function part() local p = Instance.new('Part') p.Parent = workspace return p end
+            local M = workspace.M
+            local C, D, U, V = M:Clone(), Instance.new('MeshPart'), part():UnionAsync({}), part():UnionAsync({})
+            C.Name, D.Name, U.Name, V.Name = 'C', 'D', 'U', 'V'
+            C.Parent, D.Parent, U.Parent, V.Parent = workspace, workspace, workspace, workspace
+            C.FluidFidelity, U.FluidFidelity = Enum.FluidFidelity.Automatic, Enum.FluidFidelity.UsePreciseGeometry
+            D:ApplyMesh(M) M:ApplyMesh(C)
+            V:SubstituteGeometry(U)";
+        call(ed, &ctx, "run_luau", json!({ "code": copy })).unwrap();
+        ed.settle_collision_data(true);
+        for (name, precise) in [("M", false), ("C", false), ("D", true), ("U", true), ("V", true)] {
+            let doc = &ed.game.doc;
+            let r = doc.find_named(ws, name).unwrap();
+            let mesh = matches!(doc.prop(r, "AeroMeshData"), Some(Variant::SharedString(s)) if !s.data().is_empty());
+            let value = Some(Variant::Enum(Enum::from_u32(if precise { 2 } else { 0 })));
+            assert_eq!((doc.prop(r, "FluidFidelity"), mesh), (value, precise), "{name}");
+        }
+    }
+
+    #[test]
+    fn luau_adds_one_undo_step_and_none_when_it_only_reads() {
+        use rbx_dom_weak::types::Variant;
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let p = part(ed, "P");
+        // A plugin's change, waiting for the plugin's own waypoint.
+        ed.plugins
+            .with_edit_vm(&mut ed.game.doc, |rt| {
+                rustudio_player::luau_eval::start(&rt.lua, "workspace.P.Transparency = 0.25", 1, rustudio_engine::runtime::security::PLUGIN_IDENT)
+            })
+            .unwrap()
+            .unwrap();
+        let steps = ed.game.doc.undo_len();
+        for code in ["return workspace.P.Transparency", "task.wait() return #game:GetDescendants()"] {
+            call(ed, &ctx, "run_luau", json!({ "code": code })).unwrap();
+            assert_eq!(ed.game.doc.undo_len(), steps, "{code}");
+        }
+        // One step, also for what it does after a wait and after it returned.
+        let code = "local p = workspace.P task.delay(0, function() p.Reflectance = 0.5 end) p.Anchored = true task.wait() p.Name = 'Q'";
+        call(ed, &ctx, "run_luau", json!({ "code": code })).unwrap();
+        assert_eq!(ed.game.doc.undo_len(), steps + 1);
+        assert_eq!(ed.game.doc.prop(p, "Reflectance"), Some(Variant::Float32(0.5)));
+        call(ed, &ctx, "undo", json!({})).unwrap();
+        let doc = &ed.game.doc;
+        assert_eq!(doc.dom.get_by_ref(p).unwrap().name, "P");
+        assert_ne!(doc.prop(p, "Anchored"), Some(Variant::Bool(true)));
+        assert_ne!(doc.prop(p, "Reflectance"), Some(Variant::Float32(0.5)));
+    }
+
+    /// With the group that uploads assets off, code runs without that right
+    /// (`security::PROGRAM`). Else it is command code: what it changes is one
+    /// undo step, also in the edit place during Play, and reading adds none.
+    #[test]
+    fn luau_that_may_not_upload_is_command_code_all_the_same() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let p = part(ed, "P");
+        // (nil is refused before anything is sent)
+        let upload = "local AS = game:GetService('AssetService') local _, e = pcall(AS.CreatePlatformContentAsync, AS, nil, Enum.AssetType.Model) return e.Code";
+        let bind = "return pcall(function() game:GetService('ContextActionService'):BindAction('A', print, false, Enum.KeyCode.A) end)";
+        let mut bound = Vec::new();
+        for (places, code) in [(true, "InvalidArgument"), (false, "NotAllowed")] {
+            ed.mcp.settings.groups.places = places;
+            for playing in [false, true] {
+                if playing {
+                    ed.start_play(rustudio_engine::runtime::RunMode::Run);
+                    assert!(ed.game.is_playing());
+                }
+                let run = |ed: &mut crate::app::Editor, code: &str| {
+                    call(ed, &ctx, "run_luau", json!({ "code": code, "target": "edit" })).unwrap()["returned"].clone()
+                };
+                let steps = ed.game.edit_doc().undo_len();
+                assert_eq!(run(ed, upload), json!([code]), "places {places}, playing {playing}");
+                run(ed, "task.wait() return workspace.P.Name, #game:GetDescendants()");
+                bound.push(run(ed, bind));
+                assert_eq!(ed.game.edit_doc().undo_len(), steps, "a step for reading: places {places}, playing {playing}");
+                run(ed, "workspace.P.Name = 'Q' task.wait() workspace.Q:SetAttribute('A', 1) workspace.Q:AddTag('T')");
+                assert_eq!(ed.game.edit_doc().undo_len(), steps + 1, "places {places}, playing {playing}");
+                assert!(ed.game.edit_doc_mut().undo().is_some());
+                assert_eq!(ed.game.edit_doc().dom.get_by_ref(p).unwrap().name, "P");
+                if playing {
+                    ed.stop_play();
+                }
+            }
+        }
+        assert!(bound.iter().all(|b| b == &bound[0]), "{bound:?}");
+    }
+
+    #[test]
+    fn the_edit_place_can_be_changed_during_play() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        part(ed, "P");
+        part(ed, "Gone");
+        let sss = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "ServerStorage").unwrap();
+        ed.game.doc.insert(sss, rbx_dom_weak::InstanceBuilder::new("ModuleScript").with_name("M").with_property("Source", "return 1".to_string()));
+        let edit_id = ed.game.doc.id;
+        let steps = ed.game.doc.undo_len();
+        ed.start_play(rustudio_engine::runtime::RunMode::Run);
+        assert!(ed.game.is_playing());
+
+        // Unasked, nothing changes, neither the game nor the place.
+        let half = json!({ "path": "Workspace.P", "properties": { "Transparency": 0.5 } });
+        for (tool, args) in [("set_properties", half.clone()), ("undo", json!({})), ("run_luau", json!({ "code": "workspace.P.Transparency = 0.5" }))] {
+            let refused = call(ed, &ctx, tool, args).unwrap_err();
+            assert!(refused.contains("Play is running") && refused.contains("\"edit\""), "{tool}: {refused}");
+        }
+        assert!(call(ed, &ctx, "set_properties", json!({ "path": "Workspace.P", "target": "server" })).is_err());
+        assert_eq!(ed.game.edit_doc().undo_len(), steps);
+
+        let edit = |mut args: J| {
+            args["target"] = json!("edit");
+            args
+        };
+        call(ed, &ctx, "set_properties", edit(half)).unwrap();
+        call(ed, &ctx, "create_instance", edit(json!({ "parent": "Workspace", "class": "Folder", "name": "New" }))).unwrap();
+        call(ed, &ctx, "delete_instances", edit(json!({ "paths": ["Workspace.Gone"] }))).unwrap();
+        call(ed, &ctx, "set_source", edit(json!({ "path": "ServerStorage.M", "source": "return 2" }))).unwrap();
+        call(ed, &ctx, "run_luau", edit(json!({ "code": "task.wait() workspace.New.Name = 'Newer'" }))).unwrap();
+        assert_eq!(ed.game.edit_doc().undo_len(), steps + 5);
+        call(ed, &ctx, "undo", edit(json!({}))).unwrap();
+        call(ed, &ctx, "redo", edit(json!({}))).unwrap();
+
+        // Reads: the running game, or the edit place when asked.
+        let read = json!({ "path": "Workspace.P", "properties": ["Transparency"] });
+        assert_eq!(call(ed, &ctx, "get_properties", read.clone()).unwrap()["properties"]["Transparency"], 0);
+        assert_eq!(call(ed, &ctx, "get_properties", edit(read)).unwrap()["properties"]["Transparency"], 0.5);
+        let game = "return workspace.P.Transparency, workspace:FindFirstChild('Newer') == nil, workspace:FindFirstChild('Gone') ~= nil, require(game.ServerStorage.M)";
+        let seen = call(ed, &ctx, "run_luau", json!({ "code": game, "target": "server" })).unwrap();
+        assert_eq!(seen["returned"], json!([0, true, true, 1]), "the running game got an edit");
+
+        ed.stop_play();
+        assert_eq!(ed.game.doc.id, edit_id);
+        let kept = "return workspace.P.Transparency, workspace:FindFirstChild('Newer') ~= nil, workspace:FindFirstChild('Gone') == nil, game.ServerStorage.M.Source";
+        let seen = call(ed, &ctx, "run_luau", json!({ "code": kept })).unwrap();
+        assert_eq!(seen["returned"], json!([0.5, true, true, "return 2"]));
+        for _ in 0..5 {
+            call(ed, &ctx, "undo", json!({})).unwrap();
+        }
+        let seen = call(ed, &ctx, "run_luau", json!({ "code": kept })).unwrap();
+        assert_eq!(seen["returned"], json!([0, false, false, "return 1"]));
     }
 }

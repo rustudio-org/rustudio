@@ -160,7 +160,7 @@ mod tests {
     use super::*;
     #[test]
     fn feedback_capabilities_match_native_conversions_and_priority()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local m=assert(loadstring(source))({})
 for _,case in {{false,'bool'},{123,'double'},{'x','string'},{{1},'Array'}}do local ok,e=pcall(m.prompt,{},case[1]);assert(not ok and tostring(e):find('Unable to cast '..case[2]..' to Dictionary',1,true),tostring(e))end
@@ -177,7 +177,7 @@ assert(m.classify({can_submit_review=true,capabilities={}},false)=='RateLimited'
     }
     #[test]
     fn feedback_dialog_cancellation_submission_queue_and_watchdog()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local function fixture(eligible,mode)
     local now=0;local jobs={};local timers={};local reads={};local posts={};local renders={};local current;local m

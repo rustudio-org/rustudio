@@ -1,9 +1,36 @@
 //! Studio purchase state and client/server transport. The only web calls here
 //! obtain metadata. Confirmation never calls a purchase HTTP endpoint.
-//! Bytecode: PurchasePrompt.{Thunks.completeRequest,Thunks.completePurchase,
-//! Utils.isMockingPurchases,Network.getBalanceInfo} in DataModelPatch.rbxm.
+//! The prompt is the client's, whoever opened it. As observed in Studio 0.751,
+//! Buy runs the server's ProcessReceipt at once, and closing the prompt fires
+//! its Finished event on the client and then on the server.
 use super::*;
+use crate::engine_msg::{from_client, Reader};
+use rustudio_core::mech;
+use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+/// How many more purchases the server takes from each player, and when that
+/// was counted: a modified client could send thousands.
+#[derive(Default)]
+struct Purchases(HashMap<Ref, (f64, f64)>);
+
+fn take_purchase(lua: &Lua, player: Ref) -> mlua::Result<bool> {
+    let w = world(lua)?;
+    let now = w.time;
+    let mut purchases = lua.app_data_mut::<Purchases>().expect("purchases installed");
+    if !purchases.0.contains_key(&player) {
+        let d = w.d();
+        purchases.0.retain(|p, _| d.dom.get_by_ref(*p).is_some());
+    }
+    let (left, at) = purchases.0.entry(player).or_insert((mech::PURCHASES_BURST, now));
+    *left = (*left + (now - *at) * mech::PURCHASES_PER_S).min(mech::PURCHASES_BURST);
+    *at = now;
+    let takes = *left >= 1.0;
+    if takes {
+        *left -= 1.0;
+    }
+    Ok(takes)
+}
 
 #[derive(Clone)]
 pub(crate) struct HandlerConnection(Arc<AtomicBool>);
@@ -49,10 +76,8 @@ pub(super) fn connection(lua: &Lua, disconnect: mlua::Function) -> mlua::Result<
     lua.app_data_mut::<Disconnects>().expect("disconnect queue installed").0.push((live.clone(), disconnect));
     lua.create_userdata(HandlerConnection(live))
 }
-const MARKER: &[u8] = b"\x01rustudio.web_social";
-pub fn is_engine_msg(args: &[Xfer]) -> bool {
-    matches!(args.first(), Some(Xfer::Str(s)) if s.as_ref() == MARKER)
-}
+/// Hands a message of the other side to its module: on the server one that
+/// `engine_msg::from_client` let through, with the player that sent it.
 pub fn engine_message(
     rt: &Runtime,
     inst: Ref,
@@ -62,6 +87,10 @@ pub fn engine_message(
 ) {
     let lua = &rt.lua;
     let run = || -> mlua::Result<()> {
+        let purchase = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"purchase");
+        if purchase && !take_purchase(lua, player)? {
+            return Ok(());
+        }
         let teleport = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__teleport");
         let social = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__social");
         let cancel = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__cancel");
@@ -98,7 +127,15 @@ pub fn engine_message(
     rt.dispatch();
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    lua.set_app_data(Purchases::default());
     let ctx = lua.create_table()?;
+    ctx.set("max_receipts", mech::UNHANDLED_RECEIPTS_MAX)?;
+    ctx.set(
+        "never_set",
+        lua.create_function(|lua, ()| Ok(!state(lua)?.raw_get::<bool>("ProcessReceipt")?))?,
+    )?;
+    let joined = "return function(f) game:GetService('Players').PlayerAdded:Connect(f) end";
+    ctx.set("joined", lua.load(joined).eval::<mlua::Function>()?)?;
     ctx.set(
         "connection",
         lua.create_function(|lua, disconnect: mlua::Function| connection(lua, disconnect))?,
@@ -227,18 +264,24 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     ctx.set(
         "send",
         lua.create_function(|lua, args: MultiValue| {
-            let _inst = args
-                .front()
-                .and_then(opt_inst)
-                .ok_or_else(|| rt_err("Instance expected"))?;
-            let mut xs = vec![Xfer::Str(MARKER.into())];
+            let mut xs = Reader::WebSocial.message();
             for v in args.iter().skip(1) {
                 xs.push(export(v)?);
             }
-            let inst = world(lua)?.d().dom.root_ref();
-            world(lua)?.outbox.push(RemoteMsg {
+            let mut w = world(lua)?;
+            // The server's messages are for the one player they name.
+            let target = if w.side == Side::Server {
+                Some(args.iter().skip(1).find_map(opt_inst).ok_or_else(|| rt_err("Player expected"))?)
+            } else {
+                if from_client("DataModel", &xs).is_none() {
+                    return Err(rt_err("the server doesn't take this message"));
+                }
+                None
+            };
+            let inst = w.d().dom.root_ref();
+            w.outbox.push(RemoteMsg {
                 inst,
-                target: None,
+                target,
                 kind: RemoteKind::Event,
                 args: xs,
             });
@@ -265,8 +308,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     ctx.set("mock_subscription",lua.create_function(|lua,value:Value| {
         let player=opt_inst(&value).ok_or_else(||rt_err("Player expected"))?;
-        // Native mock signal handler calls the HasRobloxSubscription
-        // descriptor binding is.
+        // A test subscription only sets the player's HasRobloxSubscription.
         store_prop(lua,player,"HasRobloxSubscription",Variant::Bool(true))
     })?)?;
     ctx.set("subscription_begin",lua.create_function(|lua,()| {
@@ -292,12 +334,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 
 pub const SOURCE: &str = r#"
 local ctx=...
-local pending={};local client={};local queue={};local active;local waiting={};local in_flight={}
+local client={};local active;local paid={};local waiting={};local receipts=0;local in_flight={}
 local module={methods={}};local bound_handlers={}
 local names={PromptPurchase='Asset',PromptGamePassPurchase='GamePass',PromptProductPurchase='Product',PromptBundlePurchase='Bundle',PromptSubscriptionPurchase='Subscription',PromptPremiumPurchase='RobloxSubscription',PromptRobloxSubscriptionPurchase='RobloxSubscription'}
 local events={Asset='PromptPurchaseFinished',GamePass='PromptGamePassPurchaseFinished',Product='PromptProductPurchaseFinished',Bundle='PromptBundlePurchaseFinished',Subscription='PromptSubscriptionPurchaseFinished'}
 local titles={Asset='Buy item',GamePass='Buy Pass',Product='Buy Product',Bundle='Buy Bundle',Subscription='Subscribe',VIPServer='Buy Private Server',Commerce='Buy item'}
-local function guid() return ctx.guid and ctx.guid() or game:GetService('HttpService'):GenerateGUID(false) end
+-- 32 lowercase hex digits, as Studio's PurchaseId.
+local function guid() return ctx.guid and ctx.guid() or string.lower((string.gsub(game:GetService('HttpService'):GenerateGUID(false),'-',''))) end
 local function schedule(f) if ctx.schedule then ctx.schedule(f) else task.spawn(f) end end
 local function log_warn(msg) if ctx.warn then ctx.warn(msg) else warn(msg) end end
 local function log_err(msg) if ctx.log_error then ctx.log_error(msg) else warn(msg) end end
@@ -365,7 +408,12 @@ local function dispatch_entry(id,entry)
         if ctx.callback then callback=ctx.callback(entry.service)
         else callback=__rs_get_callback(entry.service,'ProcessReceipt') end
     end
-    if not callback then return end
+    if not callback then
+        -- A game that never set ProcessReceipt takes them all; one that set it
+        -- to nil gets them later.
+        if ctx.never_set and ctx.never_set() then waiting[id]=nil end
+        return
+    end
     entry.running=true
     in_flight[id]=true
     schedule(function()
@@ -389,8 +437,26 @@ function module.dispatch_receipt(id)
     local entry=waiting[id]
     if entry then dispatch_entry(id,entry) end
 end
-local function receipt(request)
-    if request.kind~='Product' or request.receipt then return end
+-- The receipts no handler has taken yet, the oldest first. The oldest go when
+-- there are too many.
+local function undelivered(belongs)
+    local ids={}
+    for id,entry in waiting do
+        if entry.receipt_kind=='DeveloperProduct' and belongs(entry) then table.insert(ids,id) end
+    end
+    table.sort(ids,function(a,b)return waiting[a].number<waiting[b].number end)
+    while ctx.max_receipts and #ids>ctx.max_receipts do waiting[table.remove(ids,1)]=nil end
+    return ids
+end
+-- Hands out all of a player's receipts: at the player's next purchase and when
+-- they join again, never by itself.
+local function deliver(player)
+    for _,id in undelivered(function(entry)return entry.player_id==player.UserId end) do
+        if waiting[id] then dispatch_entry(id,waiting[id]) end
+    end
+end
+local listening=false
+local function add_receipt(request)
     local place_id=ctx.place and ctx.place() or game.PlaceId
     local channel
     if ctx.purchase_channel then
@@ -398,29 +464,44 @@ local function receipt(request)
     elseif Enum and Enum.ProductPurchaseChannel then
         channel=(tonumber(place_id) or 0)>0 and Enum.ProductPurchaseChannel.InExperience or Enum.ProductPurchaseChannel.ExperienceDetailsPage
     end
-    request.receipt={
+    local receipt={
         PurchaseId=guid(),
         PlayerId=request.player.UserId,
         ProductId=request.id,
         PlaceIdWherePurchased=place_id,
-        CurrencySpent=request.price or 0,
+        -- A test purchase spends nothing, whatever the product costs.
+        CurrencySpent=0,
         CurrencyType=ctx.robux or (Enum and Enum.CurrencyType and Enum.CurrencyType.Robux),
         ReceiptType=ctx.receipt_type or (Enum and Enum.ReceiptType and Enum.ReceiptType.DeveloperProduct),
         ProductPurchaseChannel=channel,
     }
-    waiting[request.receipt.PurchaseId]={
-        receipt=request.receipt,
+    receipts+=1
+    waiting[receipt.PurchaseId]={
+        receipt=receipt,
         receipt_kind='DeveloperProduct',
+        number=receipts,
+        player=request.player,
         player_id=request.player.UserId,
         product_id=request.id,
         service=request.service,
         running=false,
     }
-    for id,entry in waiting do
-        if entry.receipt_kind=='DeveloperProduct' and entry.player_id==request.player.UserId then
-            dispatch_entry(id,entry)
-        end
-    end
+    undelivered(function(entry)return entry.player_id~=request.player.UserId and entry.player.Parent==nil end)
+    if ctx.joined and not listening then listening=true;ctx.joined(deliver) end
+end
+-- The server asks about the product itself: there is no receipt for one that
+-- doesn't exist.
+local function receipt(request)
+    if request.kind~='Product' then return end
+    schedule(function()
+        local ok,err=pcall(function()
+            if ctx.metadata then return ctx.metadata('Product',request.id) end
+            return game:GetService('MarketplaceService'):GetProductInfoAsync(request.id,Enum.InfoType.Product)
+        end)
+        if ok then add_receipt(request)
+        else log_err('Internal error while fetching price of developer product because '..tostring(err)) end
+        deliver(request.player)
+    end)
 end
 local function enqueue_transfer_receipt(service,rkind,player_id,transfer_id,amount)
     local place_id=ctx.place and ctx.place() or game.PlaceId
@@ -452,11 +533,21 @@ local function enqueue_transfer_receipt(service,rkind,player_id,transfer_id,amou
     dispatch_entry(pid,waiting[pid])
     return pid
 end
-local function complete_server(token,player,purchased)
-    local request=pending[token]
-    if not request or request.player~=player then return end
-    pending[token]=nil
-    fire(request,purchased and request.purchased==true)
+-- What paying does on the server.
+local function pay(request)
+    receipt(request)
+    if request.kind=='RobloxSubscription' and ctx.mock_subscription then ctx.mock_subscription(request.player) end
+end
+-- Tells the server what its player did with a prompt (engine_msg.rs lists it all).
+local function tell(request,...)
+    if not ctx.peer() or ctx.server() or request.kind=='VIPServer' then return end
+    local args=table.pack(...)
+    if request.kind~='RobloxSubscription' then args.n+=1;args[args.n]=request.id end
+    ctx.send(request.service,table.unpack(args,1,args.n))
+end
+local function finish(request,purchased)
+    fire(request,purchased)
+    tell(request,'finished',request.kind,purchased)
 end
 function module.close(token)
     local request=client[token]
@@ -465,27 +556,19 @@ function module.close(token)
     if request.gui then request.gui:Destroy() end
     client[token]=nil;active=nil
     local purchased=request.purchased==true
-    if not request.signaled then
-        if ctx.server() and not ctx.peer() then complete_server(token,request.player,purchased)
-        else fire(request,purchased);if ctx.peer() then ctx.send(request.service,'complete',token,purchased) end end
-    end
-    module.pump()
+    if not request.signaled then finish(request,purchased) end
 end
 function module.confirm(token)
     local request=client[token]
     if not request or request.closed or request.purchased or request.error then return end
     request.purchased=true
-    if ctx.peer() and not ctx.server() then ctx.send(request.service,'purchase',token,request.price)
-    else
-        local server=pending[token];if server then server.purchased=true;receipt(server) end
-        if request.kind=='RobloxSubscription' and ctx.mock_subscription then ctx.mock_subscription(request.player) end
-    end
+    if ctx.peer() and not ctx.server() then tell(request,'purchase',request.kind)
+    else pay(request) end
     if request.kind=='RobloxSubscription' then
-        -- completeRobloxSubscriptionUpsellFlow signals first, then waits for
-        -- the mock server property replication (measured Client timeout: eight seconds).
+        -- Finished fires first. The prompt then stays until the player's
+        -- HasRobloxSubscription arrives from the server, for eight seconds at most.
         request.signaled=true
-        if ctx.server() and not ctx.peer() then complete_server(token,request.player,true)
-        else fire(request,true);if ctx.peer() then ctx.send(request.service,'complete',token,true) end end
+        finish(request,true)
         schedule(function()
             local start=os.clock()
             while not request.player.HasRobloxSubscription and os.clock()-start<8 do task.wait() end
@@ -504,9 +587,8 @@ function module.confirm(token)
         request.cancel.Text='OK';request.cancel.Visible=true
     end)
 end
--- RobloxSubscriptionPurchaseApp: direct REST product selection is the active
--- online Client path. The first valid period product is selected; an empty list
--- shows AlreadySubscribed. Payment-session failures are swallowed by Network.
+-- The Roblox Plus prompt offers the first product with a period. An empty list
+-- means the player is subscribed already.
 local function subscription_info()
     if ctx.metadata then return ctx.metadata('RobloxSubscription') end
     local token=ctx.subscription_begin()
@@ -584,9 +666,8 @@ local function check_third_party_blocked(request,info)
     if exp_game>0 and item_universe>0 and item_universe~=exp_game then return true end
     return false
 end
-function module.pump()
-    if active or #queue==0 then return end
-    local request=table.remove(queue,1);active=request.token;client[request.token]=request
+local function open(request)
+    active=request.token;client[request.token]=request
     schedule(function()
         local ok,info=pcall(function()
             if request.kind=='RobloxSubscription' then return subscription_info() end
@@ -641,12 +722,11 @@ function module.pump()
             if info.__owned then request.error=true;request.message='You already own this item. Your account has not been charged.'
             elseif info.IsForSale==false or info.isForSale==false or (info.product and info.product.isForSale==false) then request.error=true;request.message='This item is not currently for sale. Your account has not been charged.'
             elseif check_third_party_blocked(request,info) then request.error=true;request.message='This item cannot be purchased because third-party sales are not allowed in this experience.' end
-            if pending[request.token] then pending[request.token].price=request.price end
         end
         render(request)
     end)
 end
-local function local_prompt(service,token,player,kind,id,equip,currency)
+local function local_prompt(service,player,kind,id,equip,currency)
     local equip_bool=equip==nil and true or (equip==true)
     local currency_val=resolve_currency(currency)
     if not ctx.present and ctx.has_purchase_prompt_app and ctx.has_purchase_prompt_app() then
@@ -676,26 +756,37 @@ local function local_prompt(service,token,player,kind,id,equip,currency)
             return
         end
     end
-    table.insert(queue,{service=service,token=token,player=player,kind=kind,id=id,equip=equip_bool,currency=currency_val})
-    module.pump()
+    -- Studio drops a prompt while another is open: it fires nothing either.
+    if active then return end
+    open({service=service,token=guid(),player=player,kind=kind,id=id,equip=equip_bool,currency=currency_val})
 end
-function module.receive(service,sender,verb,token,a,b,c,d,e)
-    if verb=='prompt' and not ctx.server() then
-        local target_svc
-        if b=='Commerce' then
-            target_svc=ctx.commerce_service and ctx.commerce_service() or game:GetService('CommerceService')
-        else
-            target_svc=ctx.service and ctx.service() or game:GetService('MarketplaceService')
+local function service_of(kind)
+    if kind=='Commerce' then return ctx.commerce_service and ctx.commerce_service() or game:GetService('CommerceService') end
+    return ctx.service and ctx.service() or game:GetService('MarketplaceService')
+end
+-- On the client the server's 'prompt'. On the server what `sender`'s client
+-- says about a prompt: it is always the sender who pays, and once a prompt.
+function module.receive(service,sender,verb,...)
+    if not ctx.server() then
+        if verb=='prompt' then
+            local player,kind,id,equip,currency=...
+            local_prompt(service_of(kind),player,kind,id,equip,currency)
         end
-        return local_prompt(target_svc,token,a,b,c,d,e)
+        return
     end
-    if not ctx.server() then return end
-    local request=pending[token]
-    if not request or request.player~=sender then return end
-    if verb=='purchase' and not request.purchased then
-        request.purchased=true;request.price=tonumber(a) or 0;receipt(request)
-        if request.kind=='RobloxSubscription' and ctx.mock_subscription then ctx.mock_subscription(request.player) end
-    elseif verb=='complete' then complete_server(token,sender,a) end
+    local bought=paid[sender]
+    if verb=='purchase' then
+        if bought then return end
+        for player in paid do if player.Parent==nil then paid[player]=nil end end
+        local kind,id=...
+        local request={service=service_of(kind),player=sender,kind=kind,id=id}
+        paid[sender]=request
+        pay(request)
+    elseif verb=='finished' then
+        local kind,purchased,id=...
+        paid[sender]=nil
+        fire({service=service_of(kind),player=sender,kind=kind,id=id},purchased and bought~=nil and bought.kind==kind and bought.id==id)
+    end
 end
 function module.methods.BindReceiptHandler(service,kind,callback,filter)
     if kind==nil then error('Argument 1 missing or nil',2) end
@@ -782,6 +873,8 @@ for method,kind in names do
         if kind~='Subscription' and kind~='RobloxSubscription' then
             id=tonumber(id)
             if not id then error('Argument 2 missing or nil',2) end
+            if not (id<2^63) then error('Unable to cast number to int64',0) end
+            id=math.floor(id)
             if id<=0 then
                 if kind=='GamePass' then error('MarketplaceService::PromptGamePassPurchase() was called with an invalid game pass id (supplied game pass id was less than zero)',0)
                 elseif kind=='Bundle' then error('MarketplaceService:PromptBundlePurchase: second argument is not a valid bundleId (supplied bundleId was less than 0)',0)
@@ -790,19 +883,15 @@ for method,kind in names do
         end
         local equip_bool=equip==nil and true or (equip==true)
         local currency_wire=currency_wire_name(currency)
-        local token=guid()
-        if ctx.server() then
-            pending[token]={service=service,player=player,kind=kind,id=id,equip=equip_bool,currency=currency}
-            if ctx.peer() then
-                if kind=='Asset' or kind=='Product' then
-                    ctx.send(service,'prompt',token,player,kind,id,equip_bool,currency_wire)
-                else
-                    ctx.send(service,'prompt',token,player,kind,id)
-                end
-                return
+        if ctx.server() and ctx.peer() then
+            if kind=='Asset' or kind=='Product' then
+                ctx.send(service,'prompt',player,kind,id,equip_bool,currency_wire)
+            else
+                ctx.send(service,'prompt',player,kind,id)
             end
+            return
         end
-        local_prompt(service,token,player,kind,id,equip_bool,currency)
+        local_prompt(service,player,kind,id,equip_bool,currency)
     end
 end
 function module.methods.PromptVIPServerPurchase(service,player)
@@ -821,12 +910,8 @@ function module.methods.PromptVIPServerPurchase(service,player)
         log_warn('MarketplaceService:PromptVIPServerPurchase(): called from a local script, but not called on a local player. Local scripts can only prompt the local player.')
         return
     end
-    local token=guid()
-    if is_srv then
-        pending[token]={service=service,player=player,kind='VIPServer',id=0}
-        if ctx.peer() then ctx.send(service,'prompt',token,player,'VIPServer',0);return end
-    end
-    local_prompt(service,token,player,'VIPServer',0)
+    if is_srv and ctx.peer() then ctx.send(service,'prompt',player,'VIPServer',0);return end
+    local_prompt(service,player,'VIPServer',0)
 end
 function module.methods.PromptRobuxTransferAsync(service,sender,receiverUserId,amount)
     if not (ctx.fast_flag and ctx.fast_flag('EnablePromptRobuxTransfer')) then
@@ -864,12 +949,8 @@ function module.methods.PromptCommerceProductPurchase(service,player,commercePro
     if is_cli and not is_srv and not is_local_player(player) then
         error('Can only call PromptCommerceProductPurchase from LocalScript on the local player',0)
     end
-    local token=guid()
-    if is_srv then
-        pending[token]={service=service,player=player,kind='Commerce',id=commerceProductId}
-        if ctx.peer() then ctx.send(service,'prompt',token,player,'Commerce',commerceProductId);return end
-    end
-    local_prompt(service,token,player,'Commerce',commerceProductId)
+    if is_srv and ctx.peer() then ctx.send(service,'prompt',player,'Commerce',commerceProductId);return end
+    local_prompt(service,player,'Commerce',commerceProductId)
 end
 function module.methods.SignalPromptCommerceProductPurchaseFinished(service,productId,didTryPurchase,checkoutSessionId)
     if not valid_commerce_id(productId) then error('Invalid commerceProductId',0) end
@@ -883,8 +964,8 @@ return module
 mod tests {
     use super::*;
     #[test]
-    fn premium_routes_to_plus_and_mock_completion_has_native_arguments() -> mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+    fn premium_opens_the_plus_prompt_and_finishes_with_player_and_result() -> mlua::Result<()> {
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local log={};local seq=0;local player={UserId=123};local server=false;local current
 local products={products={{periodType='Month',localizedPriceDisplayString='$4.99',productKey={id='PLUS-1'},eligibleOffers={{offerType='FreeTrial',freeTrialOffer={duration=1,periodType='Week'}}}}}}
@@ -901,8 +982,7 @@ assert(current.request.trial=='1 week' and current.request.display_price=='1 wee
 current.close();current.close()
 assert(#log==1 and log[1].name=='PromptRobloxSubscriptionPurchaseFinished')
 assert(log[1].args.n==2 and log[1].args[1]==player and log[1].args[2]==false)
--- The active Studio mock flag takes an immediate local completion path. This
--- is exercised only in the mock VM; no native offer was ever accepted.
+-- A test subscription completes at once.
 module.methods.PromptRobloxSubscriptionPurchase({},player)
 current.confirm();current.close()
 assert(#log==2 and log[2].args.n==2 and log[2].args[2]==true)
@@ -916,7 +996,7 @@ assert(#log==4 and log[4].args[1]==player and log[4].args[2]==true)
     }
     #[test]
     fn bound_receipts_filter_prioritize_and_disconnect() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("purchase_source", SOURCE)?;
         lua.load(r#"
 local log={};local seq=0;local player={UserId=123};local service={}
@@ -941,7 +1021,7 @@ local ok,err=pcall(p.methods.BindReceiptHandler,service,'RobuxTransferSender',fu
     }
     #[test]
     fn receipt_connection_disconnects_once() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load("calls=0").exec()?;
         let f: mlua::Function = lua.load("return function()calls+=1 end").eval()?;
         lua.globals().set(
@@ -953,33 +1033,84 @@ local ok,err=pcall(p.methods.BindReceiptHandler,service,'RobuxTransferSender',fu
     #[test]
     fn peer_purchase_orders_receipt_before_completion_and_rejects_wrong_sender() -> mlua::Result<()>
     {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("purchase_source", SOURCE)?;
         lua.load(r#"
 local log={};local player={UserId=123};local impostor={UserId=456};local service={};local seq=0
 local server,client
 local function context(is_server)
- return {server=function()return is_server end,peer=function()return true end,isplayer=function(p)return p==player end,
+ return {server=function()return is_server end,peer=function()return true end,isplayer=function(p)return p==player end,islocal=function(p)return p==player end,
  service=function()return service end,guid=function()seq+=1;return tostring(seq)end,place=function()return 10000000000008 end,robux='Robux',receipt_type='DeveloperProduct',granted='PurchaseGranted',
  metadata=function()return {Name='Test',PriceInRobux=7}end,present=function()end,schedule=function(f)f()end,
  fire=function(_,event,who,id,success)table.insert(log,{is_server and 'server' or 'client',event,who,id,success})end,
- callback=function()return function(r)table.insert(log,{'receipt',r})end end,
+ callback=function()return function(r)table.insert(log,{'receipt',r});return 'PurchaseGranted'end end,
  send=function(_,...)if is_server then client.receive(service,nil,...)else server.receive(service,player,...)end end}
 end
 server=assert(loadstring(purchase_source))(context(true));client=assert(loadstring(purchase_source))(context(false))
-server.methods.PromptProductPurchase(service,player,7)
-server.receive(service,impostor,'purchase','1',7)
+local function sent() local s={};for _,e in log do table.insert(s,e[1]=='receipt' and `receipt {e[2].PlayerId} {e[2].ProductId}` or `{e[1]} {e[3]} {e[4]} {e[5]}`) end;table.clear(log);return table.concat(s,', ') end
+-- Whoever opens the prompt, paying is a receipt and closing it both Finished events.
+for _,by in {{'1',server},{'3',client}} do
+ local token,opener=by[1],by[2]
+ opener.methods.PromptProductPurchase(service,player,7)
+ opener.methods.PromptProductPurchase(service,player,8)
+ client.confirm(token);client.confirm(token)
+ assert(#log==1 and log[1][2].CurrencySpent==0 and log[1][2].CurrencyType=='Robux')
+ client.close(token);client.close(token)
+ local s=sent();assert(s=='receipt 123 7, client 123 7 true, server 123 7 true',s)
+end
+client.methods.PromptProductPurchase(service,player,7);client.close('5')
+local s=sent();assert(s=='client 123 7 false, server 123 7 false',s)
+-- A modified client pays for itself only, once a prompt, and what it paid for.
+server.receive(service,impostor,'purchase','Product',7)
+server.receive(service,impostor,'purchase','Product',7)
+server.receive(service,impostor,'finished','Product',true,9)
+server.receive(service,impostor,'finished','Product',true,7)
+local s=sent();assert(s=='receipt 456 7, server 456 9 false, server 456 7 false',s)
+"#).exec()
+    }
+    /// What the game hasn't taken comes again with the player's next purchase,
+    /// the oldest first and as it was; another player's doesn't.
+    #[test]
+    fn unhandled_receipts_come_again_at_the_players_next_purchase() -> mlua::Result<()> {
+        let lua = crate::runtime::new_lua();
+        lua.globals().set("purchase_source", SOURCE)?;
+        lua.load(r#"
+local log={};local seq=0;local service={};local handler
+local a,b={UserId=1,Parent=true},{UserId=2,Parent=true}
+local m=assert(loadstring(purchase_source))({server=function()return true end,peer=function()return true end,isplayer=function()return true end,
+ service=function()return service end,guid=function()seq+=1;return tostring(seq)end,place=function()return 1 end,robux='Robux',receipt_type='DeveloperProduct',granted='PurchaseGranted',max_receipts=3,
+ schedule=function(f)f()end,fire=function()end,callback=function()return handler end,never_set=function()return never_set end,joined=function(f)join=f end,
+ metadata=function(kind,id)assert(kind=='Product' and id~=404,'no such product')return {}end,log_error=function(m)table.insert(log,m)end})
+local function buy(player,id)
+ m.receive(service,player,'purchase','Product',id);m.receive(service,player,'finished','Product',true,id)
+ local s=table.concat(log,' ');table.clear(log);return s
+end
+local answer='NotProcessedYet'
+local function process(r)table.insert(log,`{r.PurchaseId}:{r.PlayerId}:{r.ProductId}`);return answer end
+-- Without a handler from the start they are taken, after one was set to nil they wait.
+never_set=true;assert(buy(a,9)=='')
+seq=0;never_set=false;assert(buy(a,10)=='')
+handler=process
 assert(#log==0)
-client.confirm('1');client.confirm('1')
-assert(#log==1 and log[1][1]=='receipt' and log[1][2].CurrencySpent==7)
-client.close('1');client.close('1')
-assert(#log==3 and log[2][1]=='client' and log[3][1]=='server')
-assert(log[2][2]=='PromptProductPurchaseFinished' and log[2][3]==123 and log[2][5]==true)
+assert(buy(b,20)=='2:2:20')
+assert(buy(a,11)=='1:1:10 3:1:11')
+assert(buy(a,12)=='1:1:10 3:1:11 4:1:12')
+-- The oldest goes when there are more than the server keeps.
+assert(buy(a,13)=='3:1:11 4:1:12 5:1:13')
+answer='PurchaseGranted'
+assert(buy(a,14)=='4:1:12 5:1:13 6:1:14')
+assert(buy(a,15)=='7:1:15')
+-- A player who left gets them on joining again.
+b.Parent=nil;buy(a,16);log={}
+join({UserId=2,Parent=true});assert(log[1]=='2:2:20' and #log==1);log={}
+join(b);assert(#log==0)
+-- The server knows no such product.
+local s=buy(a,404);assert(string.find(s,'^Internal error while fetching price of developer product because .*no such product$'),s)
 "#).exec()
     }
     #[test]
     fn cancellation_is_once_and_product_receipt_precedes_finished() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let ctx:Table=lua.load(r#"local log={};local n=0
 return {server=function()return true end,peer=function()return false end,isplayer=function()return true end,
  guid=function()n+=1;return tostring(n)end,place=function()return 10000000000008 end,robux='Robux',receipt_type='DeveloperProduct',granted='PurchaseGranted',
@@ -997,7 +1128,7 @@ assert(ctx.log[1][1]=='PromptProductPurchaseFinished' and ctx.log[1][2]==123 and
 probe.methods.PromptProductPurchase(service,player,7)
 probe.confirm('2');probe.confirm('2')
 assert(ctx.log[2][1]=='receipt')
-local r=ctx.log[2][2];assert(r.CurrencySpent==7 and r.ReceiptType=='DeveloperProduct');assert(r.ProductId==7 and r.PlayerId==123 and r.PlaceIdWherePurchased==10000000000008 and r.CurrencyType=='Robux')
+local r=ctx.log[2][2];assert(r.CurrencySpent==0 and r.ReceiptType=='DeveloperProduct');assert(r.ProductId==7 and r.PlayerId==123 and r.PlaceIdWherePurchased==10000000000008 and r.CurrencyType=='Robux')
 probe.close('2')
 assert(ctx.log[3][1]=='PromptProductPurchaseFinished' and ctx.log[3][4]==true)
 "#).exec()
@@ -1005,7 +1136,7 @@ assert(ctx.log[3][1]=='PromptProductPurchaseFinished' and ctx.log[3][4]==true)
 
     #[test]
     fn prompt_validation_equip_currency_guest_and_client_other_player_parity() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
@@ -1082,7 +1213,7 @@ assert(#fired==8 and fired[8].ev=='PromptSubscriptionPurchaseRequested' and fire
 
     #[test]
     fn studio_dialog_third_party_sales_and_ownership_tracking() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
@@ -1137,7 +1268,7 @@ shown[#shown].close()
 
     #[test]
     fn receipt_channel_dedup_retry_and_robux_transfer_parity() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
@@ -1174,7 +1305,7 @@ local m=assert(loadstring(source))(ctx)
 -- 1. ProductPurchaseChannel = InExperience when PlaceId > 0, in_flight dedup, and retry after error
 m.methods.PromptProductPurchase(svc,p,7)
 assert(#jobs==1); table.remove(jobs,1)() -- pump metadata
-m.confirm('G1') -- queues receipt G2 and schedules job (in_flight['G2'] == true)
+m.confirm('G1');table.remove(jobs,1)() -- queues receipt G2 and schedules job (in_flight['G2'] == true)
 assert(#jobs==1)
 -- Duplicate dispatch while in-flight logs exact error and skips
 m.dispatch_receipt('G2')
@@ -1200,6 +1331,7 @@ place_id=0
 m.methods.PromptProductPurchase(svc,p,8)
 table.remove(jobs,1)()
 m.confirm('G3')
+table.remove(jobs,1)()
 table.remove(jobs,1)()
 assert(last_receipt.ProductPurchaseChannel==Enum.ProductPurchaseChannel.ExperienceDetailsPage)
 m.close('G3')
@@ -1241,7 +1373,7 @@ c1:Disconnect(); c2:Disconnect()
 
     #[test]
     fn vip_server_and_commerce_prompt_parity() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"

@@ -736,7 +736,7 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
         if debug.raw_get::<Value>(name)?.is_nil() {
             let inner = lua.create_function(move |lua, ()| {
                 use crate::runtime::security;
-                if name == "dumpcodesize" && security::current(lua) == security::COMMAND {
+                if name == "dumpcodesize" && matches!(security::current(lua), security::COMMAND | security::PROGRAM) {
                     return Ok(());
                 }
                 Err(mlua::Error::RuntimeError(refusal.to_owned()))

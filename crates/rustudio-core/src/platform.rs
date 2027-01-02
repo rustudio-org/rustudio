@@ -4,6 +4,32 @@
 use std::path::Path;
 use crate::time::{Duration, SystemTime};
 
+/// The system's leave to record, for as long as it is held. The phones ask
+/// the person themselves the first time; until they answered this is an
+/// error, so ask again later. (macOS asks when the device opens.)
+pub struct MicrophoneUse(());
+
+pub fn use_microphone() -> Result<MicrophoneUse, String> {
+    #[cfg(target_os = "android")]
+    let answer = crate::android_ffi::microphone_permission();
+    #[cfg(target_os = "ios")]
+    let answer = crate::ios_ffi::use_microphone(true);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let answer = 1;
+    match answer {
+        0 => Err("waiting for the system's permission".into()),
+        1 => Ok(MicrophoneUse(())),
+        _ => Err("the system's settings don't let rustudio use the microphone".into()),
+    }
+}
+
+impl Drop for MicrophoneUse {
+    fn drop(&mut self) {
+        #[cfg(target_os = "ios")]
+        crate::ios_ffi::use_microphone(false);
+    }
+}
+
 /// This process's resident memory in bytes, where the system tells it.
 pub fn resident_bytes() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -443,40 +469,152 @@ pub fn open_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Opens a web address in the default browser.
+/// A web address rustudio may hand to the system: http or https, with a
+/// host and no user name or password, parsed and in its normalised form
+/// (lowercase scheme and host, punycode, percent-encoding).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebUrl(String);
+
+impl WebUrl {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why [`web_url`] refused an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlRefused {
+    Empty,
+    TooLong,
+    /// A control character, white space, `"`, `` ` ``, `\`, `<` or `>`.
+    Character(char),
+    /// A `%` not followed by two hex digits.
+    Percent,
+    Unparsable,
+    Scheme(String),
+    NoHost,
+    Credentials,
+}
+
+impl std::fmt::Display for UrlRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UrlRefused::Empty => write!(f, "the address is empty"),
+            UrlRefused::TooLong => write!(f, "the address is too long"),
+            UrlRefused::Character(c) => write!(f, "the address holds {c:?}"),
+            UrlRefused::Percent => write!(f, "the address holds a % that is not an escape"),
+            UrlRefused::Unparsable => write!(f, "the address is not a URL"),
+            UrlRefused::Scheme(s) => write!(f, "only http and https addresses open, not {s}:"),
+            UrlRefused::NoHost => write!(f, "the address has no host"),
+            UrlRefused::Credentials => write!(f, "the address holds a user name or password"),
+        }
+    }
+}
+
+/// The longest address rustudio opens.
+const MAX_URL_LEN: usize = 8192;
+
+/// `input` as an address [`open_url`] may open, or why not. Every address
+/// rustudio hands to the system passes here first.
+pub fn web_url(input: &str) -> Result<WebUrl, UrlRefused> {
+    if input.is_empty() {
+        return Err(UrlRefused::Empty);
+    }
+    if input.len() > MAX_URL_LEN {
+        return Err(UrlRefused::TooLong);
+    }
+    if let Some(c) = input
+        .chars()
+        .find(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '`' | '\\' | '<' | '>'))
+    {
+        return Err(UrlRefused::Character(c));
+    }
+    let b = input.as_bytes();
+    for (i, _) in input.match_indices('%') {
+        if !(b.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit)) {
+            return Err(UrlRefused::Percent);
+        }
+    }
+    let url = url::Url::parse(input).map_err(|_| UrlRefused::Unparsable)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(UrlRefused::Scheme(url.scheme().to_string()));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(UrlRefused::NoHost);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(UrlRefused::Credentials);
+    }
+    Ok(WebUrl(url.into()))
+}
+
+/// What [`open_url`] hands `ShellExecuteW` on Windows: the verb and the
+/// address, NUL-terminated UTF-16, and no parameters. No command line is
+/// built, so no shell or argument parser reads the address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsOpen {
+    pub verb: Vec<u16>,
+    pub file: Vec<u16>,
+    pub parameters: Option<Vec<u16>>,
+}
+
+pub fn windows_open(url: &WebUrl) -> WindowsOpen {
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    WindowsOpen { verb: wide("open"), file: wide(url.as_str()), parameters: None }
+}
+
+/// Opens a web address in the default browser, after [`web_url`] (an
+/// address it refuses is an `InvalidInput` error), without a shell.
 pub fn open_url(url: &str) -> std::io::Result<()> {
+    let url = web_url(url).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     #[cfg(target_os = "ios")]
     {
-        crate::ios_ffi::open_url(url);
+        crate::ios_ffi::open_url(url.as_str());
         Ok(())
     }
     #[cfg(target_os = "android")]
     {
-        crate::android_ffi::open_url(url);
+        crate::android_ffi::open_url(url.as_str());
         Ok(())
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = url;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "use browser window.open on web",
-        ))
+        let window = web_sys::window().ok_or_else(|| std::io::Error::other("no browser window"))?;
+        window
+            .open_with_url_and_target(url.as_str(), "_blank")
+            .map(|_| ())
+            .map_err(|_| std::io::Error::other("the browser refused to open the address"))
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map(|_| ())
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let open = windows_open(&url);
+        // SAFETY: the verb and file are NUL-terminated UTF-16 that outlive
+        // the call; parameters and directory are null.
+        let r = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                open.verb.as_ptr(),
+                open.file.as_ptr(),
+                open.parameters.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // (ShellExecuteW: a value above 32 is success)
+        if r as usize > 32 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("ShellExecuteW failed ({})", r as usize)))
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(url).spawn().map(|_| ())
+        std::process::Command::new("open").arg(url.as_str()).spawn().map(|_| ())
     }
     #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32", target_os = "windows", target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
+        std::process::Command::new("xdg-open").arg(url.as_str()).spawn().map(|_| ())
     }
 }
 
@@ -742,6 +880,109 @@ pub fn shared_library_names(stem: &str, versions: &[&str]) -> Vec<std::ffi::CStr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Addresses `open_url` refuses before anything is launched: shell
+    /// metacharacters with quotes, control characters, other schemes and
+    /// local paths, option-like text, credentials.
+    #[test]
+    fn hostile_addresses_are_refused() {
+        for bad in [
+            "",
+            r#"https://x/" & calc & ""#,
+            r#"https://x/"&calc&""#,
+            r#"https://x/a"b"#,
+            "https://x/a b",
+            "https://x/\r\nwhoami",
+            "https://x/\n",
+            "https://x/\t",
+            "https://x/\u{0}",
+            "https://x/\u{1b}[2J",
+            "https://x/\u{85}",
+            "https://x/\u{2028}",
+            "https://x/>out.txt",
+            "https://x/<y",
+            "https://x/%PATH%",
+            "https://x/%",
+            "https://x/%2",
+            "https://x/`whoami`",
+            r"https://x/\\server",
+            "file:///C:/Windows/System32/calc.exe",
+            r"C:\Windows\System32\calc.exe",
+            r"\\server\share\a.exe",
+            "/usr/bin/xterm",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "ms-msdt:/id",
+            "search-ms:query=x",
+            "roblox-player:1",
+            "steam://run/1",
+            "mailto:a@b",
+            "-a Calculator",
+            "--help",
+            "-x",
+            "/root,C:\\",
+            "https://www.roblox.com@evil.example/",
+            "https://user:pass@www.roblox.com/",
+            "http://",
+            "https://:80/",
+            "https:",
+            "www.roblox.com",
+        ] {
+            assert!(web_url(bad).is_err(), "{bad:?} was accepted");
+            let e = open_url(bad).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(web_url(&format!("https://x/{}", "a".repeat(MAX_URL_LEN))).is_err());
+    }
+
+    /// The links rustudio opens pass unchanged (one address, `&` and `'`
+    /// kept), and a few odd forms come out normalised.
+    #[test]
+    fn web_addresses_pass_normalised() {
+        for (input, want) in [
+            ("https://www.roblox.com/games/1?a=1&b=2", "https://www.roblox.com/games/1?a=1&b=2"),
+            ("https://create.roblox.com/store/asset/7?assetType=models", "https://create.roblox.com/store/asset/7?assetType=models"),
+            ("https://create.roblox.com/docs/studio/explorer#search-methods", "https://create.roblox.com/docs/studio/explorer#search-methods"),
+            ("https://www.roblox.com/my/account#!/info", "https://www.roblox.com/my/account#!/info"),
+            ("https://www.roblox.com/abusereport/asset?id=5", "https://www.roblox.com/abusereport/asset?id=5"),
+            ("https://help.roblox.com/hc/articles/115004647846-Roblox-Terms-of-Use", "https://help.roblox.com/hc/articles/115004647846-Roblox-Terms-of-Use"),
+            ("https://reshade.me", "https://reshade.me/"),
+            ("http://example.com/a'b", "http://example.com/a'b"),
+            ("https://x/?q=it's", "https://x/?q=it%27s"),
+            ("HTTPS://Create.Roblox.com/docs/reference/engine/classes/Part#Size", "https://create.roblox.com/docs/reference/engine/classes/Part#Size"),
+            ("https://bücher.example/", "https://xn--bcher-kva.example/"),
+            ("https://x/%22", "https://x/%22"),
+            ("https://x/a|b", "https://x/a|b"),
+        ] {
+            assert_eq!(web_url(input).map(|u| u.as_str().to_string()), Ok(want.to_string()), "{input:?}");
+        }
+    }
+
+    /// The exact launch on Windows: ShellExecuteW's "open" with the address
+    /// as the file and no parameters (no `cmd /C start` command line), so
+    /// no shell or argument parser ever reads the address.
+    #[test]
+    fn windows_launch_passes_the_address_alone() {
+        let text = |w: &[u16]| {
+            assert_eq!(w.last(), Some(&0), "NUL-terminated");
+            String::from_utf16(&w[..w.len() - 1]).unwrap()
+        };
+        for input in [
+            "https://www.roblox.com/games/1?a=1&b=2",
+            "https://x/?q=it's&r=%22",
+            "https://x/a|b",
+            "https://bücher.example/p",
+        ] {
+            let url = web_url(input).unwrap();
+            let open = windows_open(&url);
+            assert_eq!(text(&open.verb), "open");
+            assert_eq!(open.parameters, None);
+            let file = text(&open.file);
+            assert_eq!(file, url.as_str());
+            assert!(file.starts_with("http://") || file.starts_with("https://"), "{file}");
+            assert!(!file.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"'), "{file}");
+        }
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]

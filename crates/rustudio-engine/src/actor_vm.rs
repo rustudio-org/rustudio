@@ -583,12 +583,12 @@ fn serial(rt: &Runtime, action: Serial) -> mlua::Result<()> {
             let seq = world(lua)?.conn_seq;
             let args = m.args.iter().map(|x| super::table_copy::message_arg(lua, x)).collect::<mlua::Result<Vec<_>>>()?;
             let key = sig_key_name(lua, &format!("ActorMessage:{}", m.topic));
-            signal_timing::deliver_deferred(lua, m.actor, key, args, seq, 0);
+            signal_timing::deliver_deferred(lua, m.actor, key, args.into(), seq, 0);
         }
         Serial::Event(r, name, args, seq) => {
             let args = args.iter().map(|x| x.unpack(lua)).collect::<mlua::Result<Vec<_>>>()?;
             let key = sig_key_name(lua, &name);
-            signal_timing::deliver_deferred(lua, r, key, args, seq, 0);
+            signal_timing::deliver_deferred(lua, r, key, args.into(), seq, 0);
         }
         Serial::Timers(dt) => rt.step_actor_timers(dt),
         Serial::Tweens(dt) => domains::anim::anim_tween::step(lua, dt)?,

@@ -15,7 +15,7 @@ pub struct Stub {
     pub default: &'static str,
 }
 
-pub static STUBS: [Stub; 7458] = [
+pub static STUBS: [Stub; 7459] = [
     Stub { class: "Object", member: "ClassName", kind: Kind::Property, read_only: true, default: "\"\"" },
     Stub { class: "Object", member: "className", kind: Kind::Property, read_only: true, default: "\"\"" },
     Stub { class: "Object", member: "GetPropertyChangedSignal", kind: Kind::Function, read_only: false, default: "@signal" },
@@ -615,6 +615,7 @@ pub static STUBS: [Stub; 7458] = [
     Stub { class: "AssetService", member: "CreateMeshPartAsync", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "AssetService", member: "CreatePlaceAsync", kind: Kind::Function, read_only: false, default: "0" },
     Stub { class: "AssetService", member: "CreatePlaceInPlayerInventoryAsync", kind: Kind::Function, read_only: false, default: "0" },
+    Stub { class: "AssetService", member: "CreatePlatformContentAsync", kind: Kind::Function, read_only: false, default: "Content.none" },
     Stub { class: "AssetService", member: "CreateSurfaceAppearanceAsync", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "AssetService", member: "CreateTextContentAsync", kind: Kind::Function, read_only: false, default: "Content.none" },
     Stub { class: "AssetService", member: "CreateTextureAsync", kind: Kind::Function, read_only: false, default: "nil" },
@@ -880,7 +881,7 @@ pub static STUBS: [Stub; 7458] = [
     Stub { class: "AudioPlayer", member: "Looped", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "AudioPlayer", member: "WiringChanged", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "AudioRecorder", member: "IsRecording", kind: Kind::Property, read_only: true, default: "false" },
-    Stub { class: "AudioRecorder", member: "Layout", kind: Kind::Property, read_only: false, default: "Enum.AudioChannelLayout.Mono" },
+    Stub { class: "AudioRecorder", member: "Layout", kind: Kind::Property, read_only: false, default: "Enum.AudioChannelLayout.Stereo" },
     Stub { class: "AudioRecorder", member: "TimeLength", kind: Kind::Property, read_only: true, default: "0" },
     Stub { class: "AudioRecorder", member: "Clear", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "AudioRecorder", member: "GetConnectedWires", kind: Kind::Function, read_only: false, default: "nil" },
@@ -939,7 +940,7 @@ pub static STUBS: [Stub; 7458] = [
     Stub { class: "AudioStreamReader", member: "Layout", kind: Kind::Property, read_only: false, default: "Enum.AudioChannelLayout.Mono" },
     Stub { class: "AudioStreamReader", member: "SampleFormat", kind: Kind::Property, read_only: true, default: "Enum.AudioSampleFormat.Int16" },
     Stub { class: "AudioStreamReader", member: "SampleRate", kind: Kind::Property, read_only: true, default: "0" },
-    Stub { class: "AudioStreamReader", member: "WindowSize", kind: Kind::Property, read_only: false, default: "Enum.AudioWindowSize.Small" },
+    Stub { class: "AudioStreamReader", member: "WindowSize", kind: Kind::Property, read_only: false, default: "Enum.AudioWindowSize.Medium" },
     Stub { class: "AudioStreamReader", member: "GetConnectedWires", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "AudioStreamReader", member: "GetInputPins", kind: Kind::Function, read_only: false, default: "{}" },
     Stub { class: "AudioStreamReader", member: "GetOutputPins", kind: Kind::Function, read_only: false, default: "{}" },
@@ -949,7 +950,7 @@ pub static STUBS: [Stub; 7458] = [
     Stub { class: "AudioStreamWriter", member: "Layout", kind: Kind::Property, read_only: false, default: "Enum.AudioChannelLayout.Mono" },
     Stub { class: "AudioStreamWriter", member: "SampleFormat", kind: Kind::Property, read_only: true, default: "Enum.AudioSampleFormat.Int16" },
     Stub { class: "AudioStreamWriter", member: "SampleRate", kind: Kind::Property, read_only: true, default: "0" },
-    Stub { class: "AudioStreamWriter", member: "WindowSize", kind: Kind::Property, read_only: false, default: "Enum.AudioWindowSize.Small" },
+    Stub { class: "AudioStreamWriter", member: "WindowSize", kind: Kind::Property, read_only: false, default: "Enum.AudioWindowSize.Medium" },
     Stub { class: "AudioStreamWriter", member: "GetConnectedWires", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "AudioStreamWriter", member: "GetInputPins", kind: Kind::Function, read_only: false, default: "{}" },
     Stub { class: "AudioStreamWriter", member: "GetOutputPins", kind: Kind::Function, read_only: false, default: "{}" },

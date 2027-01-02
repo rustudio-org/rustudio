@@ -140,7 +140,7 @@ mod tests {
     use super::*;
     #[test]
     fn details_cancel_guards_and_metadata_cache_match_native()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local player={};local outsider={};local now=0;local jobs={};local calls={};local current;local fail=false;local m
 local ctx={clock=function()return now end,client=function()return true end,player=function()return player end,isplayer=function(v)return v==player or v==outsider end,enum=function(v)return v end,
@@ -173,7 +173,7 @@ local ok,e=pcall(m.prompt,{},player,0);assert(not ok and tostring(e):find('can o
     }
     #[test]
     fn details_join_completes_before_native_legacy_teleport_failure()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local player={};local jobs={};local events={};local shown;local destroyed=0;local m
 local ctx={client=function()return true end,player=function()return player end,isplayer=function(v)return v==player end,enum=function(v)return v end,

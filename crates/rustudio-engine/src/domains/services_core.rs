@@ -40,6 +40,8 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
             inst_value(lua, r)
         })?,
     )?;
+    rs.set("voice_features", lua.create_function(|lua, ()| Ok(crate::runtime::domains::media::voice::chat::features(lua)))?)?;
+    rs.set("voice_available", lua.create_function(|lua, ()| Ok(crate::runtime::domains::media::voice::chat::is_available(lua)))?)?;
     rs.set("guac_policy", lua.create_function(|lua, bundle: String| Ok(guac_policy(lua, &bundle)))?)?;
     rs.set(
         "app_storage_get",
@@ -790,7 +792,18 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         // "GetEngineFeature"
         _ => {
             let feat = name_arg(args, name)?;
-            Ok(MultiValue::from_iter([Value::Boolean(studio_engine_feature(&feat))]))
+            let has = match feat.as_str() {
+                // (asked for by Roblox's StarterScript, a CoreScript)
+                "SoundServiceControlsDefaultListenerLocation" => crate::runtime::domains::media::default_listener::is_core_scripts_job(lua),
+                "VoiceChatSupported"
+                | "UseNewVoiceChatService"
+                | "EnableMutedByLocalUser"
+                | "VoiceServiceEnableDefaultVoiceAvailable" => {
+                    crate::runtime::domains::media::voice::chat::is_supported(lua)
+                }
+                _ => studio_engine_feature(&feat),
+            };
+            Ok(MultiValue::from_iter([Value::Boolean(has)]))
         }
     }
 }

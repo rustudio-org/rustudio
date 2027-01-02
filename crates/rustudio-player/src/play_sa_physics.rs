@@ -488,7 +488,7 @@ impl CharacterSim {
         let number = |name, default| f32_of(doc.prop(h, name)).unwrap_or(default);
         let enabled = |name| !matches!(doc.prop(h, name), Some(Variant::Bool(false)));
         let yes = |name| matches!(doc.prop(h, name), Some(Variant::Bool(true)));
-        let mut dir = vec3_of(doc.prop(h, "MoveDirection")).unwrap_or_default();
+        let mut dir = w.scaled_move(h, vec3_of(doc.prop(h, "MoveDirection")).unwrap_or_default());
         // PlayerModule can run solely on the server. Its character-owned
         // ControlState is also the input for this client's prediction.
         for (cs, fields) in input.into_iter().flat_map(|i| &i.control) {

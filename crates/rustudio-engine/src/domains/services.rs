@@ -452,7 +452,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetAudioApiByDefault", "SoundService"),
     ("GetPeakLevel", "SoundService"),
     ("GetListenerWorldCFrame", "SoundService"),
-    ("GetAudioInstances", "SoundService"),
     ("GetSoundMemoryData", "SoundService"),
     ("GetIsMaterialActionAsToolEnabled", "MaterialService"),
     ("GetMaterialOverrideChanged", "MaterialService"),
@@ -1296,7 +1295,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("LogService", "ExecuteScript") => {
             if let Ok(code) = arg_str(args, 1, "string") {
                 if !code.trim().is_empty() {
-                    let _ = lua.load(&code).set_name("=DevConsoleCommand").exec();
+                    let _ = lua.load(&code).set_mode(mlua::chunk::ChunkMode::Text).set_name("=DevConsoleCommand").exec();
                 }
             }
             nothing()
@@ -2188,6 +2187,7 @@ impl mlua::UserData for LSecret {
 }
 
 fn http_enabled_check(lua: &Lua, hs: Ref) -> mlua::Result<()> {
+    world(lua)?.session.may_send().map_err(rt_err)?;
     let on = matches!(world(lua)?.d().prop(hs, "HttpEnabled"), Some(Variant::Bool(true)));
     // Plugins reach the web with HttpEnabled off (measured in Studio: a local
     // plugin's GetAsync / RequestAsync worked, no prompt).
@@ -2281,9 +2281,9 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
     Ok(http::start(http::Request {
         method,
         url,
-        headers: http::studio_headers(hv, place_id),
+        headers: http::studio_headers(hv, place_id, body.is_some()),
         body: body.map(|b| b.as_bytes().to_vec()),
-    }, crate::runtime::security::current(lua) == crate::runtime::security::PLUGIN_IDENT))
+    }, http::Caller::of(lua)))
 }
 
 /// `__svc_http_internal_start(method, url, headers, body)` → request id (CoreScript / built-in plugin only).
@@ -2322,6 +2322,12 @@ fn http_internal_start(
         Value::String(b) => Some(b.as_bytes().to_vec()),
         _ => None,
     };
+    if let Some((status, body)) = super::media::voice::chat::answer(lua, &method, &url) {
+        return Ok((Some(http::answered(status, body)), None));
+    }
+    if let Err(why) = world(lua)?.session.may_send() {
+        return Ok((None, Some(why.into())));
+    }
     let id = http::start_internal(http::Request {
         method,
         url,
@@ -2473,7 +2479,7 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
     if let Some(Decision::Deny(m)) = &decision {
         return Err(rt_err(m.clone()));
     }
-    let req = stream::Request { kind, method, url, headers: http::studio_headers(hv, place_id(lua)?), body };
+    let req = stream::Request { kind, method, url, headers: http::studio_headers(hv, place_id(lua)?, body.is_some()), body, caller: http::Caller::of(lua) };
     let r = ext::create_any(lua, "WebStreamClient")?;
     if let Some(i) = world(lua)?.dm().dom.get_by_ref_mut(r) {
         i.name = "WebStreamClient".to_string();
@@ -2592,6 +2598,10 @@ local function content_type(ct)
 	local v = if typeof(ct) == "EnumItem" then ct.Value else tonumber(ct)
 	return names[v] or "application/json"
 end
+local function has_content_type(h)
+	for k in h do if type(k) == "string" and string.lower(k) == "content-type" then return true end end
+	return false
+end
 local function cast_name(v) return if type(v) == "number" then "double" elseif type(v) == "boolean" then "bool" else typeof(v) end
 -- "HTTP 404 (Not Found)" over HTTP/1.1; HTTP/2 has no reason phrase: "HTTP 404".
 local function status_error(status, msg)
@@ -2610,7 +2620,7 @@ local function simple(self, method, url, body, ct, compress, headers)
 	if headers ~= nil and type(headers) ~= "table" then fail("Unable to cast " .. cast_name(headers) .. " to Dictionary") end
 	local h = {}
 	if headers then for k, v in headers do h[k] = v end end
-	if method == "POST" and h["Content-Type"] == nil then h["Content-Type"] = content_type(ct) end
+	if method == "POST" and not has_content_type(h) then h["Content-Type"] = content_type(ct) end
 	local id, err = begin(self, method, url, h, body)
 	if not id then fail(err) end
 	local okk, status, msg, _, resp = wait_for(id)
@@ -3425,7 +3435,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         "ServerRegion" if class == "DataModel" => s(lua, "")?,
         "GearGenreSetting" if class == "DataModel" => enum_val(lua, "GearGenreSetting", 0)?,
         "ClientGitHash" if class == "RunService" => s(lua, "000000")?,
-        "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(0),
+        "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(super::media::voice::chat::features(lua)),
         "ClientFeaturesInitialized" if class == "AvatarChatService" => Value::Boolean(true),
         "Active" if class == "VideoCaptureService" => Value::Boolean(false),
         "CameraID" if class == "VideoCaptureService" => s(lua, "")?,
@@ -4481,7 +4491,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 w.events.push((
                     Ref::none(),
                     rbx_dom_weak::ustr("\0col"),
-                    vec![kind_v, id_v, inst, extra],
+                    vec![kind_v, id_v, inst, extra].into(),
                     seq,
                     depth,
                 ));
@@ -5018,10 +5028,9 @@ fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
     let (funcs, waiters) = {
         let Ok(mut s) = signals(lua) else { return };
         let funcs: Vec<(Function, u8, Option<Ref>)> =
-            s.conns.get(&key).map(|v| v.iter().map(|c| (c.func.clone(), c.ident, c.owner)).collect()).unwrap_or_default();
+            s.conns.get(&key).map(|v| v.iter().filter_map(|c| Some((c.func(lua).ok()?, c.ident, c.owner))).collect()).unwrap_or_default();
         s.remove_connections(&key, false, |c| c.once);
-        let waiters: Vec<mlua::Thread> = s.take_waiters(&key, u64::MAX).into_iter().map(|(_, t)| t).collect();
-        (funcs, waiters)
+        (funcs, s.take_waiters(&key, u64::MAX))
     };
     for (f, ident, owner) in funcs {
         match lua.create_thread(f) {
@@ -5033,8 +5042,8 @@ fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
             Err(e) => report(lua, &e),
         }
     }
-    for th in waiters {
-        resume(lua, &th, args.clone());
+    for (_, th) in waiters {
+        crate::runtime::signal_timing::resume_waiter(lua, &th, args.clone());
     }
 }
 
@@ -5153,12 +5162,12 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
             w.events.iter().rposition(|e| {
                 e.0 == r
                     && e.1 == changed
-                    && matches!((e.2.first(), prop), (Some(Value::String(s)), Some(p)) if s.as_bytes() == p.as_bytes())
+                    && matches!((e.2.values().first(), prop), (Some(Value::String(s)), Some(p)) if s.as_bytes() == p.as_bytes())
             })
         } else {
             None
         };
-        let ev = (Ref::none(), rbx_dom_weak::ustr("\0col"), vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v], seq, depth);
+        let ev = (Ref::none(), rbx_dom_weak::ustr("\0col"), vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v].into(), seq, depth);
         match at {
             Some(i) => w.events.insert(i, ev),
             None => w.events.push(ev),

@@ -104,6 +104,14 @@ impl RayCast for Cone {
     }
 }
 
+// rustudio: the ray against the hull's own triangles, not the GJK cast. That one
+// stops within a tolerance of an edge and gives the last plane it tried: a ray
+// up to 0.05 past a wedge's top edge hit, with a normal of its own direction,
+// and one onto the slope could miss.
+//
+// Each triangle is seen along the ray (sheared so the ray is an axis), where the
+// ray hits it when it is on the inner side of its three edges. Two triangles get
+// the exact opposite value for the edge they share, so no ray slips between them.
 #[cfg(feature = "dim3")]
 #[cfg(feature = "alloc")]
 impl RayCast for ConvexPolyhedron {
@@ -113,13 +121,72 @@ impl RayCast for ConvexPolyhedron {
         max_time_of_impact: Real,
         solid: bool,
     ) -> Option<RayIntersection> {
-        local_ray_intersection_with_support_map_with_params(
-            self,
-            &mut VoronoiSimplex::new(),
-            ray,
-            max_time_of_impact,
-            solid,
-        )
+        let d = ray.dir;
+        let axis = if d.x.abs() >= d.y.abs() && d.x.abs() >= d.z.abs() {
+            0
+        } else if d.y.abs() >= d.z.abs() {
+            1
+        } else {
+            2
+        };
+        if d[axis].is_zero() {
+            return None;
+        }
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let along = 1.0 / d[axis];
+        let (shear_u, shear_v) = (d[u] * along, d[v] * along);
+        // Seen against the axis, the triangles turn the other way.
+        let facing = along.signum();
+        let points = self.points();
+        let sheared = |i: u32| {
+            let p = points[i as usize] - ray.origin;
+            (p[u] - shear_u * p[axis], p[v] - shear_v * p[axis], p[axis] * along)
+        };
+
+        // The triangles the ray goes in and out by, and where.
+        let mut enter: Option<(Real, &[u32; 3])> = None;
+        let mut exit: Option<(Real, &[u32; 3])> = None;
+        for t in self.triangles() {
+            let (a, b, c) = (sheared(t[0]), sheared(t[1]), sheared(t[2]));
+            let ea = b.0 * c.1 - b.1 * c.0;
+            let eb = c.0 * a.1 - c.1 * a.0;
+            let ec = a.0 * b.1 - a.1 * b.0;
+            if (ea < 0.0 || eb < 0.0 || ec < 0.0) && (ea > 0.0 || eb > 0.0 || ec > 0.0) {
+                continue;
+            }
+            let area = ea + eb + ec;
+            if area.is_zero() {
+                continue;
+            }
+            let toi = (ea * a.2 + eb * b.2 + ec * c.2) / area;
+            if area * facing < 0.0 {
+                if enter.is_none_or(|(best, _)| toi < best) {
+                    enter = Some((toi, t));
+                }
+            } else if exit.is_none_or(|(best, _)| toi > best) {
+                exit = Some((toi, t));
+            }
+        }
+
+        // The triangle's normal, on the side the ray comes from.
+        let hit = |toi: Real, t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| points[i as usize]);
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            let n = if n.dot(d) > 0.0 { -n } else { n };
+            (toi <= max_time_of_impact).then(|| RayIntersection::new(toi, n, FeatureId::Unknown))
+        };
+        match (enter, exit) {
+            (Some((toi, t)), _) if toi >= 0.0 => hit(toi, t),
+            // From inside.
+            (_, Some((toi, t))) if toi >= 0.0 => {
+                if solid {
+                    Some(RayIntersection::new(0.0, -d.normalize(), FeatureId::Unknown))
+                } else {
+                    hit(toi, t)
+                }
+            }
+            _ => None,
+        }
     }
 }
 

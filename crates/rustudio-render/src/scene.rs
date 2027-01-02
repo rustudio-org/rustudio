@@ -238,6 +238,16 @@ fn surface_emissive(doc: &Document, inst: &Instance) -> Option<(String, [f32; 3]
     Some((mask, factor))
 }
 
+/// Whether a texture or surface map covers a MeshPart, so its Material doesn't
+/// show. A SurfaceAppearance with no maps changes nothing.
+pub fn textured(doc: &Document, part: Ref) -> bool {
+    let Some(inst) = doc.dom.get_by_ref(part) else { return false };
+    surface_details(doc, inst).0.is_some()
+        || surface_emissive(doc, inst).is_some()
+        || surface_maps(doc, part).is_some()
+        || ["TextureID", "TextureContent"].iter().any(|p| content_string(doc.prop(part, p)).is_some())
+}
+
 /// Whether a part's active SurfaceAppearance uses `ResampleMode = Pixelated`.
 fn surface_pixelated(doc: &Document, inst: &Instance) -> bool {
     let mut pixelated = false;
@@ -591,6 +601,8 @@ pub struct SceneChanges {
     /// skinned copies are posed again, by the viewport.
     pub reposed: Vec<Ref>,
     pub removed: Vec<Ref>,
+    /// How many of `removed` `newly_removed` has given.
+    removed_seen: usize,
 }
 
 /// A property whose change only moves what is skinned to the instance
@@ -1286,6 +1298,7 @@ impl Scene {
         }
         let root = Self::root(doc);
         let Some(layer) = self.membership(doc, root, r) else { return };
+        crate::skin::forget_lookup(r);
         if let Some(mut p) = part_draw(doc, inst) {
             p.layer = layer;
             self.insert(p);
@@ -1413,6 +1426,14 @@ impl Scene {
     /// Parts removed since `take_changes`, without taking them.
     pub fn peek_removed(&self) -> Vec<Ref> {
         self.changes.removed.clone()
+    }
+
+    /// Parts removed since the last call. `take_changes` still gives them.
+    pub fn newly_removed(&mut self) -> Vec<Ref> {
+        let c = &mut self.changes;
+        let new = c.removed[c.removed_seen..].to_vec();
+        c.removed_seen = c.removed.len();
+        new
     }
 
     /// Changes since the last call.
@@ -2627,6 +2648,10 @@ fn affects_parent_draw(class: &str) -> bool {
                         self.membership_of_parent(doc, root, parent)
                     }
                 });
+            // (a part from another scene may have been posed by other Bones there)
+            if layer.is_some() && !was_present {
+                crate::skin::forget_lookup(r);
+            }
             let p = layer.and_then(|l| {
                 part_draw_with_ctx(doc, inst?, None, ms_cache.as_ref()).map(|mut p| {
                     p.layer = l;
@@ -3266,8 +3291,8 @@ fn part_draw_with_ctx(
             draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), true) * size;
         }
     }
-    // GeometryService's MeshParts (fragments) and EditableMesh MeshParts keep
-    // raw mesh coordinates in part space.
+    // A MeshPart shows its mesh in the mesh's own coordinates. A mesh file
+    // not parsed yet gets its place when it is drawn (`update_draw_bounds`).
     if class == "MeshPart" {
         if let Some(a) = &mesh_asset {
             let initial = crate::skin::initial_size_of(doc, r);
@@ -3703,6 +3728,7 @@ fn part_draw_with_ctx(
             surfaces,
             material_id,
             mat_layer: -1,
+            offset_size: (class == "MeshPart").then_some(size),
             surface_tint,
             tex_pixelated,
             cast_shadow,
@@ -4277,6 +4303,23 @@ mod tests {
         scene.sync(&mut doc);
         let c = scene.take_changes();
         assert!(c.changed.is_empty() && c.moved.is_empty() && c.restyled.is_empty() && c.removed.is_empty());
+    }
+
+    /// An EditableMesh that grows past the part's bounds is drawn larger, and
+    /// its material still shifts by the part's Size (Studio 0.751).
+    #[test]
+    fn a_mesh_that_grows_keeps_the_size_its_material_shifts_by() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let size = rbx_dom_weak::types::Vector3::new(6.0, 6.0, 2.0);
+        let mesh = doc.insert(ws, InstanceBuilder::new("MeshPart").with_property("Size", size));
+        let block = doc.insert(ws, InstanceBuilder::new("Part").with_property("Size", size));
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.update_draw_bounds(mesh, Vec3::X, Vec3::new(8.5, 6.0, 2.0));
+        let draw = scene.get(mesh).unwrap().draw;
+        assert_eq!((draw.size.x, draw.offset_size), (8.5, Some(Vec3::new(6.0, 6.0, 2.0))));
+        assert_eq!(scene.get(block).unwrap().draw.offset_size, None);
     }
 
     /// The light grid keeps each mesh part's CollisionFidelity until the

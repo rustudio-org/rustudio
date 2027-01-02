@@ -28,6 +28,8 @@ use rustudio_core::core_scripts::Bytecode;
 pub struct PluginModel {
     pub dom: Arc<WeakDom>,
     pub bytecode: Arc<HashMap<Ref, Bytecode>>,
+    /// Compiled sources of a plugin file, which were left out.
+    pub refused: usize,
 }
 
 /// Where a plugin comes from.
@@ -131,13 +133,13 @@ impl PluginSource {
         match self {
             PluginSource::BuiltIn(p) => read_builtin_file(p),
             PluginSource::Bundled(p) => {
-                read_bundled_plugin(p).map(|dom| PluginModel { dom: Arc::new(dom), bytecode: Arc::new(HashMap::new()) })
+                read_bundled_plugin(p).map(|dom| PluginModel { dom: Arc::new(dom), bytecode: Default::default(), refused: 0 })
             }
             PluginSource::Native(id) => Err(format!("Native plugin {id} is hosted directly in Rust")),
             PluginSource::File(p) | PluginSource::Nested { path: p, .. } | PluginSource::Cloud { path: p, .. } => {
                 read_file_model(p)
             }
-            PluginSource::Tree { dom, .. } => Ok(PluginModel { dom: dom.clone(), bytecode: Arc::new(HashMap::new()) }),
+            PluginSource::Tree { dom, .. } => Ok(PluginModel { dom: dom.clone(), bytecode: Default::default(), refused: 0 }),
         }
     }
 }
@@ -149,6 +151,7 @@ pub fn read_builtin_file(path: &Path) -> Result<PluginModel, String> {
     Ok(PluginModel {
         dom: Arc::new(patch.dom),
         bytecode: Arc::new(patch.bytecode),
+        refused: 0,
     })
 }
 
@@ -190,19 +193,22 @@ pub fn builtin_dir_order(dir: &Path, filter: Option<&[String]>) -> Result<Vec<Pl
     Ok(files.into_iter().map(|(_, p)| PluginSource::BuiltIn(p)).collect())
 }
 
-/// Decodes a binary or XML plugin model, stripping `HASH`/`SIGN` chunks and
-/// preserving any `ProtectedString` Luau bytecode in binary `.rbxm` files.
-fn decode_model_parts(bytes: &[u8]) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
+/// Decodes a binary or XML plugin model, stripping `HASH`/`SIGN` chunks.
+/// Compiled `ProtectedString` sources are dropped and counted: only Studio's own
+/// built-in plugins (`read_builtin_file`) run as bytecode, since bytecode
+/// from any other file is not safe to load.
+fn decode_model_parts(bytes: &[u8]) -> Result<(WeakDom, usize), String> {
     if bytes.starts_with(b"<roblox!") {
         if let Ok(patch) = rustudio_core::core_scripts::decode(bytes) {
-            return Ok((patch.dom, patch.bytecode));
+            let refused = patch.bytecode.values().filter(|b| !b.is_empty()).count();
+            return Ok((patch.dom, refused));
         }
     }
     let dom = rustudio_core::doc::Document::decode(bytes)?;
-    Ok((dom, HashMap::new()))
+    Ok((dom, 0))
 }
 
-fn read_file_parts(path: &Path) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
+fn read_file_parts(path: &Path) -> Result<(WeakDom, usize), String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     #[cfg(target_arch = "wasm32")]
     let bytes = crate::plugin_store::web_fs::read(path)
@@ -215,21 +221,18 @@ fn read_file_parts(path: &Path) -> Result<(WeakDom, HashMap<Ref, Bytecode>), Str
             let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
             let root = dom.root_ref();
             dom.insert(root, InstanceBuilder::new("Script").with_name("Script").with_property("Source", src));
-            Ok((dom, HashMap::new()))
+            Ok((dom, 0))
         }
         "rbxm" | "rbxmx" => decode_model_parts(&bytes).map_err(|e| format!("{}: {e}", path.display())),
         _ => Err(format!("{}: not a plugin file (.lua, .luau, .rbxm or .rbxmx)", path.display())),
     }
 }
 
-/// Reads a local or cloud plugin file into a [`PluginModel`], preserving any
-/// `ProtectedString` Luau bytecode from binary `.rbxm` files.
+/// Reads a local or cloud plugin file into a [`PluginModel`], without the
+/// compiled sources it may hold.
 pub fn read_file_model(path: &Path) -> Result<PluginModel, String> {
-    let (dom, bytecode) = read_file_parts(path)?;
-    Ok(PluginModel {
-        dom: Arc::new(dom),
-        bytecode: Arc::new(bytecode),
-    })
+    let (dom, refused) = read_file_parts(path)?;
+    Ok(PluginModel { dom: Arc::new(dom), bytecode: Default::default(), refused })
 }
 
 /// A plugin file as a model: a script file becomes one Script named

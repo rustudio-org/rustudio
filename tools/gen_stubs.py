@@ -92,7 +92,11 @@ SCRIPT_SECURITY = {"None", "LocalUserSecurity", "RobloxScriptSecurity"}
 # 1", true, "Heavy"; "0 1 0 1 1 0" for the ParticleEmitter sequences), and
 # the Detail & Warp textures a new ParticleEmitter reads (REE
 # particle_detail_warp, Studio 0.749 with its beta; the dump has no value).
+# The audio ones were read in a running Studio 0.751.
 KNOWN_DEFAULTS = {
+    ("AudioRecorder", "Layout"): "Enum.AudioChannelLayout.Stereo",
+    ("AudioStreamReader", "WindowSize"): "Enum.AudioWindowSize.Medium",
+    ("AudioStreamWriter", "WindowSize"): "Enum.AudioWindowSize.Medium",
     ("AvatarAccessoryRules", "EnableSpawnEffects"): "true",
     ("ForceField", "Visible"): "true",
     ("UIBlur", "Color"): "Color3.new(1, 1, 1)",

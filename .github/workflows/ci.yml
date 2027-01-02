@@ -68,6 +68,8 @@ jobs:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     timeout-minutes: 45
     runs-on: macos-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust
@@ -81,6 +83,8 @@ jobs:
     if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
     timeout-minutes: 60
     runs-on: macos-15-intel
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust
@@ -90,7 +94,7 @@ jobs:
   # notarized), built once on main pushes and reused by the v* tag release job.
   macos-app:
     if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
-    timeout-minutes: 35
+    timeout-minutes: 50
     runs-on: macos-latest
     permissions:
       contents: write
@@ -99,6 +103,7 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
       - run: tools/macos/bundle.sh --universal
       - name: Check the bundle
         run: |
@@ -167,6 +172,7 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           targets: aarch64-apple-ios
+      - run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build iOS .ipa

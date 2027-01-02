@@ -12,8 +12,9 @@
 //! GUI composites (ImageColor3 / ImageTransparency there).
 //!
 //! A frame is drawn again only when what it shows changed: one of its parts
-//! (any `set_item` / removal in its layer), its camera, size or lighting.
-//! A static frame is drawn once.
+//! (any `set_item` / removal in its layer), a mesh rewritten in place
+//! (`touch_layer_of`, `touch_layers`), its camera, size, lighting or
+//! background. A static frame is drawn once.
 use std::collections::HashMap;
 use rustudio_core::time::Instant;
 
@@ -284,6 +285,11 @@ impl Renderer {
         }
     }
 
+    /// Whether `r` was last drawn in a ViewportFrame.
+    pub fn is_layered(&self, r: Ref) -> bool {
+        self.vf.layer_of.contains_key(&r)
+    }
+
     /// Every ViewportFrame part goes (their scene is rebuilt).
     pub fn clear_layered_items(&mut self) {
         let all: Vec<Ref> = self.vf.layer_of.keys().copied().collect();
@@ -302,6 +308,21 @@ impl Renderer {
         for l in layers {
             self.vf.touch(l);
         }
+    }
+
+    /// Part `r` was posed again in the mesh slots it already had. The frame
+    /// it shows in is drawn again.
+    pub fn touch_layer_of(&mut self, r: Ref) {
+        let Some(l) = self.vf.layer_of.get(&r).copied() else { return };
+        // (a fully transparent part has nothing in the picture)
+        if self.vf.items.get(&l).and_then(|parts| parts.get(&r)).is_some_and(|draws| !draws.is_empty()) {
+            self.vf.touch(l);
+        }
+    }
+
+    /// How many ViewportFrames the last `render_viewport_frames` drew.
+    pub fn vf_drawn(&self) -> u32 {
+        self.vf.drawn
     }
 
     /// The texture a ViewportFrame was last drawn into, and its size.
@@ -390,10 +411,11 @@ impl Renderer {
         self.material_uploads = 0;
     }
 
-    /// Draws the ViewportFrames in `reqs` whose parts, camera, size or
-    /// lighting changed since their last draw; frees the targets of frames
-    /// not asked for in 30 s. After the frame's `render` (skinned vertices
-    /// and the world's globals are this frame's).
+    /// Draws the ViewportFrames in `reqs` whose parts, camera, size, lighting
+    /// or background changed since their last draw; frees the targets of
+    /// frames not asked for in 30 s. After the frame's `render`, if it has one
+    /// (the world's globals are this frame's then). Meshes still waiting for
+    /// their new pose get it before the first of the ViewportFrames is drawn.
     pub fn render_viewport_frames(&mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>) {
         self.pool.flush();
         self.vf.drawn = 0;
@@ -500,6 +522,8 @@ impl Renderer {
             let enc = encoder.get_or_insert_with(|| {
                 let mut e = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") });
                 self.encode_pending_mips(&rs.device, &mut e);
+                // (these frames can be drawn before the world, or without it)
+                self.skin.encode(&mut e);
                 e
             });
             self.draw_vf(rs, enc, vf, req, size, base, &glass_bg);

@@ -26,6 +26,7 @@ use rustudio_core::math::Xform;
 
 /// A skinned mesh in the renderer's normalized space (unit box), with what
 /// is needed to deform it.
+#[derive(Clone)]
 pub struct Base {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
@@ -211,13 +212,14 @@ pub(crate) fn cache_base(id: &str, base: Base) {
 }
 
 /// A skinned part's triangles as drawn this frame (unit box, like
-/// assets::mesh_triangles), or None at rest / not skinned.
-pub fn posed_triangles(doc: &Document, part: Ref, id: &str) -> Option<Vec<[Vec3; 3]>> {
+/// assets::mesh_triangles) in the draw space `draw_offset` puts its mesh in,
+/// or None at rest / not skinned.
+pub fn posed_triangles(doc: &Document, part: Ref, id: &str, draw_offset: Vec3) -> Option<Vec<[Vec3; 3]>> {
     let base = cached_base(id)?;
     if !lookup(doc, part, &base).any {
         return None;
     }
-    let (mats, scale, origin) = pose(doc, part, &base)?;
+    let (mats, scale, origin) = pose_with_offset(doc, part, &base, draw_offset)?;
     let (p, _) = deform(&base, &mats, scale, origin);
     Some(p.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect())
 }
@@ -995,7 +997,7 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
 }
 
 /// `matrices`, shifted into a draw space whose origin is `part.CFrame * draw_offset`
-/// (off-center EditableMesh MeshParts whose `PartDraw.xf.pos` is shifted by
+/// (off-center MeshParts, whose `PartDraw.xf.pos` is shifted by
 /// `base.center * scale` so bones at `b.pos * scale` stay at rest).
 pub fn matrices_with_offset(
     doc: &Document,
@@ -1058,7 +1060,9 @@ pub fn matrices_with_offset(
                         ident
                     } else if let Some(pr) = look.part_rest[i] {
                         let p_xf = rustudio_core::doc::xform_of(doc, p).unwrap_or(ident);
-                        mul(&part_inv, &mul(&p_xf, &pr))
+                        // (`pr` takes part space, not the shifted draw space)
+                        let shift = Xform { pos: draw_offset, rot: Mat3::IDENTITY };
+                        mul(&part_inv, &mul(&p_xf, &mul(&pr, &shift)))
                     } else {
                         ident
                     };
@@ -1684,6 +1688,12 @@ mod tests {
         let ldeps = &lookup(&doc, lower, &lower_base).deps;
         assert!(ldeps.contains(&lower) && ldeps.contains(&upper), "{ldeps:?}");
 
+        // The same mesh drawn about a centre of its own is at rest there too.
+        let off = Vec3::new(2.0, 0.5, -1.0);
+        let mut off_centre = make_s15_base(Vec3::new(0.2, -0.5, 0.3) - off);
+        off_centre.center = off;
+        assert!(matrices_with_offset(&doc, upper, &off_centre, Vec3::ONE, off).is_none());
+
         // 2. Bend Waist 45° around X + 20° around Z: UpperTorso = LowerTorso * C0 * T * inv(C1).
         let t = Xform { pos: Vec3::ZERO, rot: Mat3::from_euler(glam::EulerRot::XYZ, 0.785, 0.0, 0.35) };
         let upper_now = mul(&mul(&mul(&lower_rest, &c0), &t), &inv(&c1));
@@ -1698,6 +1708,13 @@ mod tests {
         let um = matrices(&doc, upper, &upper_base, Vec3::ONE).expect("upper deforms");
         let (lp, _) = deform(&lower_base, &lm, Vec3::ONE, origin_of(&doc, lower));
         let (up, _) = deform(&upper_base, &um, Vec3::ONE, origin_of(&doc, upper));
+        let (op, _) = deform(
+            &off_centre,
+            &matrices_with_offset(&doc, upper, &off_centre, Vec3::ONE, off).expect("off-centre upper deforms"),
+            Vec3::ONE,
+            origin_of_with_offset(&doc, upper, off),
+        );
+        assert!((op[0] + off).abs_diff_eq(up[0], 1e-4), "{} != {}", op[0] + off, up[0]);
         let l_world = lower_rest.apply(lp[0]);
         let u_world = upper_now.apply(up[0]);
         assert!(

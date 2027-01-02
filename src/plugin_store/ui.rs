@@ -984,7 +984,7 @@ fn perm_summary(ui: &mut egui::Ui, m: &mut PluginManager, p: &PluginSource) {
     let perms = permissions::global().lock().ok().and_then(|g| g.plugins.get(&p.id).cloned()).unwrap_or_default();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if perms.script_injection.is_none() && perms.http.is_empty() {
+        if perms.script_injection.is_none() && perms.create_assets.is_none() && perms.screenshot.is_none() && perms.http.is_empty() {
             ui.label(RichText::new("No Permissions Requested").small());
             return;
         }
@@ -997,6 +997,14 @@ fn perm_summary(ui: &mut egui::Ui, m: &mut PluginManager, p: &PluginSource) {
         }
         if let Some(si) = perms.script_injection {
             ui.label(RichText::new(if si { "Script Injection Allowed" } else { "Script Injection Denied" }).small());
+            ui.label(RichText::new("|").small().color(theme::text_dim()));
+        }
+        if let Some(create) = perms.create_assets {
+            ui.label(RichText::new(if create { "Asset Creation Allowed" } else { "Asset Creation Denied" }).small());
+            ui.label(RichText::new("|").small().color(theme::text_dim()));
+        }
+        if let Some(on) = perms.screenshot {
+            ui.label(RichText::new(if on { "Screenshots Allowed" } else { "Screenshots Denied" }).small());
             ui.label(RichText::new("|").small().color(theme::text_dim()));
         }
         if ui.small_button(rustudio_engine::ti::text("pencil", 12.0)).on_hover_text("Edit permissions").clicked() {
@@ -1045,6 +1053,19 @@ fn perms_page(ui: &mut egui::Ui, m: &mut PluginManager, id: &str) {
             g.set_script_injection(id, !on);
         }
         ui.end_row();
+        ui.label("Asset Creation");
+        let on = perms.create_assets.unwrap_or(false);
+        if switch(ui, on, true).clicked() {
+            g.set_create_assets(id, !on);
+        }
+        ui.end_row();
+        if let Some(on) = perms.screenshot {
+            ui.label("Screenshots");
+            if switch(ui, on, true).clicked() {
+                g.set_screenshot(id, !on);
+            }
+            ui.end_row();
+        }
     });
 }
 
@@ -1321,6 +1342,8 @@ fn prompts(ctx: &egui::Context) {
     let text = match &p.ask {
         Ask::Http(d) => format!("\"{}\" is requesting permission to make HTTP requests to {d}.", p.plugin_name),
         Ask::ScriptInjection => format!("\"{}\" is requesting permission to inject scripts (create or change scripts).", p.plugin_name),
+        Ask::CreateAssets => format!("\"{}\" is requesting permission to create and update assets on Roblox.", p.plugin_name),
+        Ask::Screenshot => format!("\"{}\" is requesting permission to capture screenshots of your 3D view, with what is shown over it.", p.plugin_name),
     };
     egui::Window::new("Plugin Permission")
         .order(egui::Order::Foreground)

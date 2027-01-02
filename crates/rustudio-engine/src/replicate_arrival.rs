@@ -76,6 +76,7 @@ pub fn place_arrives(place: &Document, client: &Runtime, map: &mut RepMap, start
     let queued = client.world_mut().map_or(0, |w| w.to_start.len());
     let created = apply(place, client, map, ops);
     note_server_humanoids(client, &created);
+    playback::copies_arrived(&client.lua, &created);
     if let Some(mut w) = client.world_mut() {
         // (the join names the scripts to start, in the server's order)
         w.to_start.truncate(queued);

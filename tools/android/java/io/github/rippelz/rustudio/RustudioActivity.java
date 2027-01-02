@@ -15,6 +15,7 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.graphics.Insets;
@@ -90,6 +91,7 @@ public class RustudioActivity extends NativeActivity {
     private static final int REQ_FILE_DIALOG = 41001;
     private static final int REQ_FOLDER_DIALOG = 41002;
     private static final int REQ_SAVE_DIALOG = 41003;
+    private static final int REQ_MICROPHONE = 41004;
     // How a staged export ended: ExportOutcome::from_native (export_outcome.rs).
     private static final int EXPORT_WRITTEN = 0;
     private static final int EXPORT_FAILED = 2;
@@ -2114,6 +2116,35 @@ public class RustudioActivity extends NativeActivity {
         });
     }
 
+    private volatile boolean microphoneAsked = false;
+    private volatile boolean microphoneRefused = false;
+
+    /** RECORD_AUDIO: 0 while the system asks, 1 granted, 2 refused. */
+    public int microphonePermission() {
+        String permission = android.Manifest.permission.RECORD_AUDIO;
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            return 1;
+        }
+        if (microphoneRefused) {
+            return 2;
+        }
+        if (!microphoneAsked) {
+            microphoneAsked = true;
+            runOnUiThread(() -> requestPermissions(new String[] { permission }, REQ_MICROPHONE));
+        }
+        return 0;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == REQ_MICROPHONE) {
+            // (no result: the question was interrupted, so it is asked again)
+            microphoneAsked = results.length > 0;
+            microphoneRefused = results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED;
+        }
+    }
+
     public void clipboardSet(String text) {
         String normalized = text != null ? text : "";
         cachedClipboard = normalized;
@@ -2829,21 +2860,58 @@ public class RustudioActivity extends NativeActivity {
         return false;
     }
 
+    private boolean isPhysicalQwertyKeyboard(android.view.InputDevice dev) {
+        if (dev == null || dev.isVirtual()) {
+            return false;
+        }
+        if ((dev.getSources() & android.view.InputDevice.SOURCE_KEYBOARD)
+                != android.view.InputDevice.SOURCE_KEYBOARD) {
+            return false;
+        }
+        if (dev.getKeyboardType() != android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+            return false;
+        }
+        // Built-in phone keypad/touch/sensor drivers (e.g. mtk-kpd, gpio-keys,
+        // xiaomi-touch, fingerprint/side-key uinput) can advertise SOURCE_KEYBOARD
+        // + KEYBOARD_TYPE_ALPHABETIC even on phones with no physical keyboard.
+        // On Android 10+ (API 29+), require an external peripheral unless running
+        // in ChromeOS, and verify the device actually exposes QWERTY movement keys.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && !dev.isExternal()
+                && !isChromeOs()) {
+            return false;
+        }
+        boolean[] has = dev.hasKeys(
+                android.view.KeyEvent.KEYCODE_Q,
+                android.view.KeyEvent.KEYCODE_W,
+                android.view.KeyEvent.KEYCODE_A,
+                android.view.KeyEvent.KEYCODE_S,
+                android.view.KeyEvent.KEYCODE_D,
+                android.view.KeyEvent.KEYCODE_SPACE);
+        if (has == null) {
+            return false;
+        }
+        for (boolean ok : has) {
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public boolean hasHardwareKeyboard() {
         try {
-            android.content.res.Configuration cfg = getResources().getConfiguration();
-            if (cfg != null
-                    && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
-                    && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
-                return true;
+            if (isChromeOs()) {
+                android.content.res.Configuration cfg = getResources().getConfiguration();
+                if (cfg != null
+                        && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
+                        && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
+                    return true;
+                }
             }
             for (int id : android.view.InputDevice.getDeviceIds()) {
                 android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
-                if (dev != null
-                        && !dev.isVirtual()
-                        && (dev.getSources() & android.view.InputDevice.SOURCE_KEYBOARD)
-                                == android.view.InputDevice.SOURCE_KEYBOARD
-                        && dev.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                if (isPhysicalQwertyKeyboard(dev)) {
                     return true;
                 }
             }

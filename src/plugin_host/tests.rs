@@ -2909,3 +2909,117 @@ fn scale_plugin_converts_offsets_once() {
     }
     assert_eq!(out, want, "{out:#?}");
 }
+
+/// An edit of more instances than `mech::EDIT_SIGNAL_BATCH`: plugins hear
+/// each change once, in order, and the engine keeps none of the values.
+#[test]
+fn a_large_edit_is_heard_once_and_keeps_no_references() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let mut h = PluginHost::default();
+    h.load(source(
+        "Large",
+        r#"
+        local added, renamed, removed, wrong = 0, 0, 0, 0
+        workspace.DescendantAdded:Connect(function(i)
+            added += 1
+            if i.Name ~= tostring(added) then wrong += 1 end
+            i:GetPropertyChangedSignal("Name"):Connect(function() renamed += 1 end)
+            i:WaitForChild("Never", 0.05)
+        end)
+        workspace.DescendantRemoving:Connect(function() removed += 1 end)
+        while true do
+            task.wait()
+            if added > 0 then print("seen", added, renamed, removed, wrong) end
+        end
+        "#,
+    ))
+    .unwrap();
+    frames(&mut h, &mut doc, 5);
+    lines(&mut h);
+    let before = rustudio_engine::runtime::live_refs(h.edit_lua().unwrap());
+    let n = rustudio_core::mech::EDIT_SIGNAL_BATCH + 10;
+    let made: Vec<_> = (1..=n).map(|i| doc.insert(ws, InstanceBuilder::new("Folder").with_name(i.to_string()))).collect();
+    frames(&mut h, &mut doc, 1);
+    let held = rustudio_engine::runtime::live_refs(h.edit_lua().unwrap());
+    assert!(held <= before + 20, "{before} references before, {held} while {n} instances are listened to");
+    for &r in &made {
+        doc.rename(r, "Renamed");
+    }
+    frames(&mut h, &mut doc, 2);
+    doc.remove(&made);
+    frames(&mut h, &mut doc, 10);
+    let out = lines(&mut h);
+    assert_eq!(out.last().unwrap(), &format!("seen {n} {n} {n} 0"), "{:?}", out.first());
+    let after = rustudio_engine::runtime::live_refs(h.edit_lua().unwrap());
+    assert!(after <= before + 20, "{before} references before, {after} after");
+}
+
+/// A plugin file's compiled (`ProtectedString`) script sources are not kept,
+/// and Output says so: only Studio's own built-in plugins run as bytecode.
+#[test]
+fn a_plugin_files_compiled_sources_are_not_kept() {
+    temp_data();
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    dom.insert(root, InstanceBuilder::new("Script").with_name("Loader").with_property("Source", "#".to_string()));
+    let tops = dom.root().children().to_vec();
+    let mut bin = Vec::new();
+    rbx_binary::Serializer::new()
+        .compression_type(rbx_binary::CompressionType::None)
+        .serialize(&mut bin, &dom, &tops)
+        .unwrap();
+    // Rewrite the Source chunk as a ProtectedString (type 0x1d) holding
+    // compiled Luau, as Studio's built-in plugin files store it.
+    let compiled = rustudio_engine::bytecode_cache::compiler().compile("print('ran')").unwrap();
+    let mut out = bin[..32].to_vec();
+    let mut rest = &bin[32..];
+    loop {
+        let name: [u8; 4] = rest[..4].try_into().unwrap();
+        let c = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(rest[8..12].try_into().unwrap()) as usize;
+        let payload = &rest[16..16 + if c == 0 { len } else { c }];
+        rest = &rest[16 + payload.len()..];
+        assert_eq!(c, 0, "written uncompressed");
+        let mut data = payload.to_vec();
+        if &name == b"PROP" && data[8..14] == *b"Source" {
+            let mut b = data[..14].to_vec();
+            b.push(0x1d);
+            b.extend_from_slice(&(compiled.len() as u32).to_le_bytes());
+            b.extend_from_slice(&compiled);
+            data = b;
+        }
+        out.extend_from_slice(&name);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&data);
+        if &name == b"END\0" {
+            break;
+        }
+    }
+    let path = std::env::temp_dir().join(format!("rustudio-compiled-plugin-{}.rbxm", std::process::id()));
+    std::fs::write(&path, &out).unwrap();
+    let builtin = super::source::read_builtin_file(&path).unwrap();
+    let file = super::source::read_file_model(&path).unwrap();
+    let mut h = PluginHost::default();
+    let mut doc = Document::new_place();
+    h.load(PluginSource::BuiltIn(path.clone())).unwrap();
+    frames(&mut h, &mut doc, 3);
+    assert_eq!(lines(&mut h), ["ran"], "a built-in plugin's are run, without a warning");
+    let id = h.load(PluginSource::File(path.clone())).unwrap();
+    let warning = format!(
+        "Plugin user_{} contains 1 compiled script, which rustudio doesn't run from plugin files",
+        path.file_name().unwrap().to_string_lossy()
+    );
+    frames(&mut h, &mut doc, 3);
+    let said = |h: &mut PluginHost| h.take_log().into_iter().filter(|(level, _)| *level == Level::Warn).collect::<Vec<_>>();
+    assert_eq!(said(&mut h), [(Level::Warn, warning.clone())], "said once");
+    h.reload(id);
+    frames(&mut h, &mut doc, 3);
+    assert_eq!(said(&mut h), [(Level::Warn, warning)], "and again when it is read again");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(builtin.bytecode.len(), 1, "the file holds one compiled source");
+    assert!(file.bytecode.is_empty(), "a plugin file's bytecode is dropped");
+}

@@ -165,7 +165,7 @@ mod tests {
     use super::*;
     #[test]
     fn notification_cancel_replacement_and_follow_order() -> mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local tasks={};local log={};local requests={};local shown={};local next_request=0
 local id=0;local client=true;local follow_error;local prompt_error;local prompt_response={canPrompt=true};local destroyed=0

@@ -107,6 +107,17 @@ impl Spec {
     }
 }
 
+/// The warning for a plugin whose compiled scripts were left out: it would do
+/// nothing, or fail somewhere else, without a word.
+fn refused_warning(name: &str, model: &source::PluginModel) -> Option<(Level, String)> {
+    let scripts = match model.refused {
+        0 => return None,
+        1 => "1 compiled script".to_string(),
+        n => format!("{n} compiled scripts"),
+    };
+    Some((Level::Warn, format!("Plugin {name} contains {scripts}, which rustudio doesn't run from plugin files")))
+}
+
 enum Cmd {
     Load(PluginId),
     Wake(PluginId),
@@ -381,6 +392,7 @@ impl PluginHost {
             Err(e) => (None, vec![e]),
         };
         let err = errors.first().cloned();
+        self.log.extend(model.as_ref().and_then(|m| refused_warning(&name, m)));
         self.specs.push(Spec { id, source, name: name.clone(), model, errors, running: false, deferred: None });
         match err {
             Some(e) => {
@@ -1206,7 +1218,10 @@ impl PluginHost {
                         s.running = false;
                         s.errors.clear();
                         match s.source.read() {
-                            Ok(m) => s.model = Some(m),
+                            Ok(m) => {
+                                log.extend(refused_warning(&s.name, &m));
+                                s.model = Some(m);
+                            }
                             Err(err) => {
                                 log.push((Level::Error, format!("Plugin {} failed to load: {err}", s.name)));
                                 s.errors.push(err);

@@ -1081,6 +1081,9 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
         match t.first_asked.get(id) {
             None => {
                 t.first_asked.insert(id.to_string(), steps);
+                if let Some(n) = asset {
+                    rustudio_core::assets::fetch_ahead(n);
+                }
                 return Ok((None, true));
             }
             Some(&at) if at == steps => return Ok((None, true)),
@@ -1924,7 +1927,28 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
         let (Some(parent), Some(child)) = (d.dom.get_by_ref(p0), d.dom.get_by_ref(p1)) else {
             continue;
         };
-        let name = (ustr(&parent.name), ustr(&child.name));
+        // Clips pose the child under the Bone that holds an AnimationConstraint's
+        // Attachment0 (UpperTorso > LeftClavicle > LeftUpperArm), not under the
+        // part, whose own name Studio ignores then [reported from a rig with
+        // clavicles in Studio, not measured here].
+        let bone = match d.prop(i.referent(), "Attachment0") {
+            Some(Variant::Ref(mut cur)) if i.class == "AnimationConstraint" => {
+                let mut found = None;
+                while let Some(inst) = d.dom.get_by_ref(cur) {
+                    if inst.class == "Bone" {
+                        found = Some(inst);
+                        break;
+                    }
+                    if !doc::is_a(&inst.class, "Attachment") {
+                        break;
+                    }
+                    cur = inst.parent();
+                }
+                found
+            }
+            _ => None,
+        };
+        let name = (ustr(&bone.unwrap_or(parent).name), ustr(&child.name));
         let enabled = rustudio_core::body::joint_enabled(d, i.referent());
         if enabled {
             // If an enabled duplicate exists for this channel, drop any earlier disabled ones
@@ -3598,6 +3622,38 @@ mod tests {
     }
 
     #[test]
+    fn an_animation_constraint_under_a_bone_takes_the_bones_pose() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Edit));
+        rt.bind_globals().unwrap();
+        let names = |bone: bool| {
+            let rig: LInst = rt.lua.load(format!(r#"
+                local rig = Instance.new("Model", workspace)
+                local torso, arm = Instance.new("Part", rig), Instance.new("Part", rig)
+                torso.Name, arm.Name = "UpperTorso", "LeftUpperArm"
+                local holder = torso
+                if {bone} then
+                    holder = Instance.new("Bone", torso)
+                    holder.Name = "LeftClavicle"
+                end
+                local joint = Instance.new("AnimationConstraint", arm)
+                joint.Attachment0 = Instance.new("Attachment", holder)
+                joint.Attachment1 = Instance.new("Attachment", arm)
+                return rig
+            "#)).eval().unwrap();
+            joints_of(&rt.lua, rig.0).unwrap().joints.iter()
+                .map(|j| (j.name.0.to_string(), j.name.1.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(names(false), [pair("UpperTorso", "LeftUpperArm")]);
+        let mut under_bone = names(true);
+        under_bone.sort();
+        assert_eq!(under_bone, [pair("LeftClavicle", "LeftUpperArm"), pair("UpperTorso", "LeftClavicle")]);
+        rt.leave();
+    }
+
+    #[test]
     fn keyframe_search_keeps_duplicate_and_endpoint_semantics() {
         let make_key = |t, x| Key {
             t,
@@ -3617,7 +3673,7 @@ mod tests {
 
     #[test]
     fn replication_preserves_priority_enum_values_without_changing_blend_order() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         // API dump: Core's value is 1000, but it blends below Idle (0).
         let priorities = [
             ("Core", 1000, -1),

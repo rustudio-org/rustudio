@@ -77,7 +77,13 @@ pub fn contact_manifold_pfm_pfm<'a, ManifoldData, ContactData, S1, S2>(
         init_dir,
     );
 
+    #[cfg(feature = "dim2")]
     let old_manifold_points = manifold.points.clone();
+    #[cfg(feature = "dim3")]
+    let old_manifold_points = {
+        let room = alloc::vec::Vec::with_capacity(manifold.points.len());
+        core::mem::replace(&mut manifold.points, room)
+    };
     manifold.clear();
 
     match contact {

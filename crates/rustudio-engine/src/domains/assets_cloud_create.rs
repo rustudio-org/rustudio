@@ -3,10 +3,13 @@
 //!
 //! Outside Edit mode (Play / Run), preserves Studio's exact refusal
 //! (`CreateAssetAsync can only be used in the Edit datamodel`).
+//!
+//! `AssetService:CreatePlatformContentAsync` (assets_cloud_platform.rs)
+//! uploads through here too.
 
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_account::cloud::AssetUploadRequest;
+use rustudio_account::cloud::{AssetUploadRequest, UploadedAsset};
 #[cfg(not(target_arch = "wasm32"))]
 use rustudio_account::{AccountConfig, Client, CloudApi, Endpoints, Session};
 use rustudio_core::assets::AssetRef;
@@ -15,6 +18,10 @@ use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
     Mutex,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "assets_cloud_platform.rs"]
+mod platform;
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -31,8 +38,11 @@ enum CreateOutcome {
 enum UploadPayload {
     Bytes(Vec<u8>),
     ImagePng(rustudio_core::texture::Rgba),
+    /// An AudioTextToSpeech's speech, generated if it isn't yet.
+    Speech(crate::speech::Speech, i64),
 }
 
+#[derive(Clone)]
 struct UploadSpec {
     asset_type: &'static str,
     filename: &'static str,
@@ -43,7 +53,12 @@ struct UploadSpec {
     asset_id: Option<u64>,
     expected_price: Option<u64>,
     is_package: bool,
+}
+
+struct UploadJob {
+    spec: UploadSpec,
     payload: UploadPayload,
+    session: rustudio_core::play_session::Session,
 }
 
 #[cfg(test)]
@@ -73,7 +88,7 @@ fn open_cloud_api() -> Result<CloudApi, (&'static str, String)> {
     if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
         return Err((
             "PermissionDenied",
-            "CreateAssetAsync requires a signed-in Roblox account".into(),
+            "Creating assets requires a signed-in Roblox account".into(),
         ));
     }
     let config = AccountConfig::load().map_err(|e| ("PermissionDenied", e.0))?;
@@ -102,6 +117,7 @@ fn parse_asset_type(val: &Value) -> mlua::Result<&'static str> {
             "Decal" => Ok("Decal"),
             "Animation" => Ok("Animation"),
             "Plugin" => Ok("Plugin"),
+            "Audio" => Ok("Audio"),
             other => Err(rt_err(format!(
                 "AssetService:CreateAssetAsync does not support Enum.AssetType.{other}"
             ))),
@@ -191,6 +207,7 @@ fn encode_png(rgba: rustudio_core::texture::Rgba) -> Result<Vec<u8>, String> {
 fn classify_error(msg: &str) -> &'static str {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("signed out")
+        || lower.contains("sign in to")
         || lower.contains("http 401")
         || lower.contains("http 403")
         || lower.contains("permission")
@@ -213,48 +230,62 @@ fn is_image_type_rejected(msg: &str) -> bool {
             || lower.contains("invalid argument"))
 }
 
-fn cache_uploaded_bytes(asset_id: u64, bytes: &[u8]) {
-    let path = rustudio_core::assets::cache_path(AssetRef {
-        id: asset_id,
-        version: None,
-    });
+fn cache_uploaded_bytes(asset: AssetRef, bytes: &[u8]) {
+    let path = rustudio_core::assets::cache_path(asset);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if std::fs::write(&path, bytes).is_ok() {
         rustudio_core::assets::forget_refusals();
-        rustudio_core::assets::content_track(&format!("rbxassetid://{asset_id}"), 2);
+        rustudio_core::assets::content_track(&format!("rbxassetid://{}", asset.id), 2);
     }
 }
 
-fn execute_upload(spec: UploadSpec) -> CreateOutcome {
-    let bytes = match spec.payload {
-        UploadPayload::Bytes(b) => b,
-        UploadPayload::ImagePng(rgba) => match encode_png(rgba) {
-            Ok(b) => b,
-            Err(message) => {
-                return CreateOutcome::Err {
-                    result: "UploadFailed",
-                    message,
-                };
-            }
-        },
-    };
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = &bytes;
-        return CreateOutcome::Err {
-            result: "PermissionDenied",
-            message: "CreateAssetAsync is not supported on web".into(),
-        };
+/// The file name and type of an audio file.
+fn audio_kind(file: &[u8]) -> (&'static str, &'static str) {
+    match file {
+        [b'O', b'g', b'g', b'S', ..] => ("asset.ogg", "audio/ogg"),
+        [b'R', b'I', b'F', b'F', ..] => ("asset.wav", "audio/wav"),
+        [b'f', b'L', b'a', b'C', ..] => ("asset.flac", "audio/flac"),
+        _ => ("asset.mp3", "audio/mpeg"),
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-    let api = match open_cloud_api() {
-        Ok(api) => api,
-        Err((result, message)) => return CreateOutcome::Err { result, message },
-    };
+}
 
+impl UploadPayload {
+    /// The file to upload, or the CreateAssetResult and the reason why there
+    /// is none. (Speech says what kind of file it is only once it is made.)
+    fn into_bytes(self, spec: &mut UploadSpec, session: &rustudio_core::play_session::Session) -> Result<Vec<u8>, (&'static str, String)> {
+        match self {
+            UploadPayload::Bytes(b) => Ok(b),
+            UploadPayload::Speech(speech, universe) => {
+                let speech = crate::speech::speak(speech, universe, session);
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs_f32(rustudio_core::mech::SPEECH_TIMEOUT_S + 10.0);
+                let spoken = loop {
+                    match speech.get() {
+                        Some(answer) => break answer,
+                        None if std::time::Instant::now() >= deadline => {
+                            break Err("timed out waiting for text to speech".into());
+                        }
+                        None => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    }
+                };
+                match spoken {
+                    Ok(spoken) => {
+                        (spec.filename, spec.mime) = audio_kind(&spoken.file);
+                        Ok(spoken.file.clone())
+                    }
+                    Err(why) => Err((classify_error(&why), format!("Failed to load text to speech: {why}"))),
+                }
+            }
+            UploadPayload::ImagePng(rgba) => encode_png(rgba).map_err(|message| ("UploadFailed", message)),
+        }
+    }
+}
+
+/// Uploads `bytes` as `spec` says, and keeps a copy of them in the asset cache.
+#[cfg(not(target_arch = "wasm32"))]
+fn upload(api: &CloudApi, spec: &UploadSpec, bytes: &[u8]) -> Result<UploadedAsset, String> {
     let req = AssetUploadRequest {
         asset_type: spec.asset_type,
         display_name: &spec.display_name,
@@ -264,7 +295,7 @@ fn execute_upload(spec: UploadSpec) -> CreateOutcome {
         expected_price: spec.expected_price,
         filename: spec.filename,
         mime: spec.mime,
-        bytes: &bytes,
+        bytes,
         resolve_image_id: spec.asset_type == "Decal" && spec.asset_id.is_none(),
     };
 
@@ -275,8 +306,7 @@ fn execute_upload(spec: UploadSpec) -> CreateOutcome {
             &[]
         };
 
-    let uploaded = match api.upload_asset_ex_with_params(&req, additional_params) {
-        Ok(u) => u,
+    let mut uploaded = match api.upload_asset_ex_with_params(&req, additional_params) {
         Err(first_err)
             if spec.asset_type == "Image"
                 && spec.asset_id.is_none()
@@ -289,46 +319,52 @@ fn execute_upload(spec: UploadSpec) -> CreateOutcome {
                 resolve_image_id: true,
                 ..req
             };
-            match api.upload_asset_ex(&fallback) {
-                Ok(u) => u,
-                Err(e) => {
-                    return CreateOutcome::Err {
-                        result: classify_error(&e.0),
-                        message: e.0,
-                    };
-                }
-            }
+            api.upload_asset_ex(&fallback)
         }
-        Err(e) => {
-            return CreateOutcome::Err {
-                result: classify_error(&e.0),
-                message: e.0,
-            };
-        }
-    };
+        first => first,
+    }
+    .map_err(|e| e.0)?;
 
-    let final_asset_id = if spec.asset_type == "Image" {
-        uploaded.image_asset_id.unwrap_or(uploaded.asset_id)
-    } else {
-        uploaded.asset_id
-    };
+    if spec.asset_type == "Image" {
+        uploaded.asset_id = uploaded.image_asset_id.unwrap_or(uploaded.asset_id);
+    }
 
     // Write uploaded bytes to the local asset cache immediately so follow-up
     // calls like CreateMeshPartAsync(Content.fromAssetId(id)) work without
     // waiting on CDN propagation.
-    if spec.asset_type == "Mesh"
-        || spec.asset_type == "Image"
-        || matches!(spec.asset_type, "Model" | "Plugin" | "Animation")
-    {
-        cache_uploaded_bytes(final_asset_id, &bytes);
+    if matches!(spec.asset_type, "Mesh" | "Image" | "Model" | "Plugin" | "Animation") {
+        cache_uploaded_bytes(AssetRef { id: uploaded.asset_id, version: None }, bytes);
     }
+    Ok(uploaded)
+}
 
-    let returned_id = if spec.asset_id.is_some() {
-        uploaded.revision_id.unwrap_or(final_asset_id)
-    } else {
-        final_asset_id
+fn execute_upload(UploadJob { mut spec, payload, session }: UploadJob) -> CreateOutcome {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (&mut spec, payload, session);
+        return CreateOutcome::Err {
+            result: "PermissionDenied",
+            message: "CreateAssetAsync is not supported on web".into(),
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+    let bytes = match payload.into_bytes(&mut spec, &session) {
+        Ok(bytes) => bytes,
+        Err((result, message)) => return CreateOutcome::Err { result, message },
     };
-    CreateOutcome::Ok(returned_id)
+    let api = match open_cloud_api() {
+        Ok(api) => api,
+        Err((result, message)) => return CreateOutcome::Err { result, message },
+    };
+    if let Err(why) = session.may_send() {
+        return CreateOutcome::Err { result: "UploadFailed", message: why.into() };
+    }
+    match upload(&api, &spec, &bytes) {
+        Ok(uploaded) if spec.asset_id.is_some() => CreateOutcome::Ok(uploaded.revision_id.unwrap_or(uploaded.asset_id)),
+        Ok(uploaded) => CreateOutcome::Ok(uploaded.asset_id),
+        Err(message) => CreateOutcome::Err { result: classify_error(&message), message },
+    }
     }
 }
 
@@ -381,6 +417,15 @@ fn begin_upload(
                 ("asset.rbxm", "model/x-rbxm", UploadPayload::Bytes(bytes))
             }
         }
+        "Audio" => {
+            if class != "AudioTextToSpeech" {
+                return Err(rt_err(format!(
+                    "CreateAssetAsync with Enum.AssetType.Audio requires an AudioTextToSpeech (got {class})"
+                )));
+            }
+            let (speech, universe) = crate::runtime::domains::media::speech_request(lua, r)?;
+            ("asset.ogg", "audio/ogg", UploadPayload::Speech(speech, universe))
+        }
         "Model" | "Plugin" | "Animation" => {
             if class == "EditableMesh" || class == "EditableImage" {
                 return Err(rt_err(format!(
@@ -393,17 +438,20 @@ fn begin_upload(
         _ => unreachable!(),
     };
 
-    let spec = UploadSpec {
-        asset_type: api_type,
-        filename,
-        mime,
-        display_name,
-        description,
-        group_id,
-        asset_id,
-        expected_price,
-        is_package,
+    let job = UploadJob {
+        spec: UploadSpec {
+            asset_type: api_type,
+            filename,
+            mime,
+            display_name,
+            description,
+            group_id,
+            asset_id,
+            expected_price,
+            is_package,
+        },
         payload,
+        session: world(lua)?.session.clone(),
     };
 
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -413,7 +461,7 @@ fn begin_upload(
         .pending
         .insert(token, rx);
     std::thread::spawn(move || {
-        let _ = tx.send(execute_upload(spec));
+        let _ = tx.send(execute_upload(job));
     });
     Ok(token)
 }
@@ -428,6 +476,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__ac_create_begin",
         lua.create_function(
             |lua, (object, asset_type, asset_id, params): (Value, Value, Value, Value)| {
+                // The person's answer to CreatePlatformContentAsync's prompt
+                // counts here too (Roblox's reference). The Studio setting for
+                // local plugins doesn't yet: they could always call this.
+                if let Err(no) = crate::runtime::domains::plugin_api::create_assets(lua) {
+                    if no.reason != "SettingOff" {
+                        return Ok((None, Some(no.message)));
+                    }
+                }
                 let target_id = match asset_id {
                     Value::Nil => None,
                     v => match positive_u64(&v) {
@@ -539,7 +595,26 @@ end
 "#,
     )
     .set_name("=rustudio.assets_cloud.create")
-    .exec()
+    .exec()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    platform::install(lua)?;
+    #[cfg(target_arch = "wasm32")]
+    lua.load(
+        r#"
+local M = __rs_lua_methods
+local prevPlatform = M.CreatePlatformContentAsync
+M.CreatePlatformContentAsync = function(self, ...)
+    if typeof(self) ~= 'Instance' or not self:IsA('AssetService') then
+        if prevPlatform then return prevPlatform(self, ...) end
+        error('CreatePlatformContentAsync is not a valid member of ' .. tostring(self), 2)
+    end
+    error('CreatePlatformContentAsync is not supported on web', 0)
+end
+"#,
+    )
+    .set_name("=rustudio.assets_cloud.platform.wasm")
+    .exec()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -553,12 +628,12 @@ mod tests {
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
-    struct MockCloudGuard<'a> {
+    pub(super) struct MockCloudGuard<'a> {
         _lock: std::sync::MutexGuard<'a, ()>,
     }
 
     impl<'a> MockCloudGuard<'a> {
-        fn set(server: Option<&MockServer>) -> Self {
+        pub(super) fn set(server: Option<&MockServer>) -> Self {
             let lock = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             let mut slot = TEST_CLOUD.lock().unwrap_or_else(|e| e.into_inner());
             *slot = server.map(|s| {
@@ -584,7 +659,7 @@ mod tests {
         }
     }
 
-    fn run_lua_script(mode: RunMode, src: &str) -> Vec<(rustudio_core::log::Level, String)> {
+    pub(super) fn run_lua_script(mode: RunMode, src: &str) -> Vec<(rustudio_core::log::Level, String)> {
         let mut d = Document::new_place();
         let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
         let script = d.dom.insert(
@@ -636,6 +711,38 @@ __create_test_done()
             output.iter().any(|(_, s)| s.contains("play-gate-ok")),
             "{output:?}"
         );
+    }
+
+    #[test]
+    fn text_to_speech_uploads_as_audio() {
+        let server = MockServer::start(Arc::new(|r| match r.path.as_str() {
+            "/apis/text-to-speech-service/v1/generate-audio" => crate::speech::tests::spoken(),
+            "/apis/assets/user-auth/v1/assets" => {
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"99000201","revisionId":"1"}}"#)
+            }
+            _ => MockReply::json(404, "{}"),
+        }))
+        .unwrap();
+        let _signed = crate::speech::tests::Signed::at(Some(&server));
+        let _guard = MockCloudGuard::set(Some(&server));
+        let output = run_lua_script(
+            RunMode::Edit,
+            r#"
+local AS = game:GetService('AssetService')
+local tts = Instance.new('AudioTextToSpeech')
+tts.Text = 'Hello'
+local result, id = AS:CreateAssetAsync(tts, Enum.AssetType.Audio, { Name = 'Greeting' })
+print('made', result, id)
+print('other', pcall(function() return AS:CreateAssetAsync(Instance.new('Sound'), Enum.AssetType.Audio) end))
+__create_test_done()
+"#,
+        );
+        assert!(output.iter().any(|(_, s)| s.contains("made Enum.CreateAssetResult.Success 99000201")), "{output:?}");
+        assert!(output.iter().any(|(_, s)| s.contains("other false") && s.contains("requires an AudioTextToSpeech")), "{output:?}");
+        let sent = server.requests();
+        assert_eq!(sent.len(), 2);
+        let upload = String::from_utf8_lossy(&sent[1].body);
+        assert!(upload.contains(r#""assetType":"Audio""#) && upload.contains("audio/wav") && upload.contains("Greeting"));
     }
 
     #[test]

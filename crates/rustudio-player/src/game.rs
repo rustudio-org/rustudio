@@ -36,6 +36,10 @@ pub struct Game {
     /// The edit view left parts or terrain for later frames.
     pub(crate) scene_more: bool,
     pub viewport_drawn: bool,
+    /// The egui pass number when a Client viewport last drew CoreGui on the
+    /// main window (used to decide whether Roblox's own top-bar mic button is
+    /// actually visible on screen this frame).
+    pub(crate) client_core_gui_drawn_pass: std::cell::Cell<Option<u64>>,
     pub doc: Document,
     pub cam: Camera,
     pub scene: Scene,
@@ -59,6 +63,9 @@ pub struct Game {
     /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
     /// skips spilling its unused `saved_doc` copy to disk).
     pub(crate) is_play_worker_game: bool,
+    /// The Play session that runs, or did last. A worker's `Game` has that of
+    /// the main thread, which alone starts, stops and cancels one.
+    pub(crate) session: rustudio_core::play_session::Session,
     /// The session such a `Game` ended, freed with it: whoever stopped Play
     /// has gone on by then.
     pub(crate) ended_play: Option<Box<crate::play::PlaySession>>,
@@ -74,6 +81,9 @@ pub struct Game {
     pub(crate) play_input_pose_due: bool,
     /// Fixed frame time for deterministic self-tests.
     pub fixed_dt: Option<f32>,
+    /// Nobody will see this frame (a run without a window, in simulated time,
+    /// with no picture due): everything runs but the 3D view isn't drawn.
+    pub unseen: bool,
     /// The rig picker: Some(R15 / R6) is an explicit choice that wins over
     /// the place's setting and the avatar; None (Auto) lets them decide.
     pub play_rig: Option<rustudio_engine::rig::RigType>,
@@ -594,6 +604,7 @@ impl Game {
             loading_at: 0,
             scene_more: false,
             viewport_drawn: false,
+            client_core_gui_drawn_pass: std::cell::Cell::new(None),
             doc: Document::new_place(),
             cam: Camera::default(),
             scene: Scene::default(),
@@ -609,12 +620,14 @@ impl Game {
             play_starting: None,
             ended_play: None,
             is_play_worker_game: false,
+            session: Default::default(),
             teleport_job: None,
             teleport_to: None,
             quiet_stop: false,
             play_origin: None,
             play_input_pose_due: false,
             fixed_dt: None,
+            unseen: false,
             play_rig: None,
             play_shows_client: true,
             allow_multi_window: true,

@@ -2407,6 +2407,7 @@ impl Guest {
         let authority = rustudio_core::authority::effective(&mirror);
         let w = side.world.as_mut().unwrap();
         w.realtime = game.fixed_dt.is_none();
+        w.paced = game.paced && w.realtime;
         w.groups = rustudio_core::collision_groups::shared_from_place(&mirror);
         w.avatar = local_avatar;
         w.authority = authority;

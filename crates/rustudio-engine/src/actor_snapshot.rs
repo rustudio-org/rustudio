@@ -24,7 +24,7 @@ macro_rules! snapshot_inputs {
 }
 snapshot_inputs! {
     mode: RunMode, side: Side, session: rustudio_core::play_session::Session,
-    time: f64, input: ext::Inputs, realtime: bool, lost_time: f64,
+    time: f64, input: ext::Inputs, realtime: bool, paced: bool, lost_time: f64,
     network_ping: f64, player_pings: HashMap<Ref, f32>, signal_mode: signal_timing::SignalMode, has_peer: bool,
     velocities: rustc_hash::FxHashMap<Ref, Vec3>, keys_down: HashSet<String>,
     humanoid_states: HashMap<Ref, &'static str>, states_disabled: HashMap<Ref, HashSet<String>>,

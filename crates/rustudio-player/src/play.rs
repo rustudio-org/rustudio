@@ -3321,6 +3321,7 @@ impl Game {
             // it is fixed-step drains the whole join/streaming backlog
             // unbudgeted in one frame (a multi-second Play freeze).
             w.realtime = self.fixed_dt.is_none();
+            w.paced = self.paced && w.realtime;
         };
         if let Some(w) = server.world.as_mut() {
             configure_world(w);
@@ -3868,6 +3869,7 @@ impl Game {
             w.sim.fixed = authority.fixed_simulation;
             w.network_ping = simulated_rtt;
             w.realtime = self.fixed_dt.is_none();
+            w.paced = self.paced && w.realtime;
         }
         // Filter out all existing players' private containers (PlayerGui,
         // Backpack, StarterGear, PlayerScripts) from the late-join snapshot.

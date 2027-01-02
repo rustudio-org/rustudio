@@ -906,6 +906,7 @@ fn run_client_thread(
 ) {
     let mut game = Game::new(None);
     game.is_play_worker_game = true;
+    game.paced = true;
     game.session = cfg.session.clone();
     game.doc.path = cfg.place_path.clone();
     game.viewport_rect = cfg.viewport_rect;

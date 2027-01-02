@@ -692,6 +692,12 @@ side {
     /// animations) but not waits (Studio 0.746 at 4 fps: delay(1) fired at
     /// time() +0.27). Play sets it; off for fixed-step (deterministic) runs.
     pub realtime: bool,
+    /// The frame times come from the wall clock too (a window, a headless
+    /// run), so the wall clock alone says when a wait is over, as Roblox's
+    /// scheduler does. Off where the frame times are given instead (a test's):
+    /// frames can come faster than those pass, so the game's clock ends waits
+    /// as well.
+    pub paced: bool,
     /// How much longer than its step the frame took (`advance_frame`), and
     /// the same for every frame so far: what time() missed.
     pub lost_dt: f64,
@@ -1156,9 +1162,7 @@ impl From<Vec<Value>> for EventArgs {
 struct Timer {
     at: f64,
     started: f64,
-    /// Wall-clock start: a wait returns the larger of the simulated and the
-    /// real elapsed time, so it agrees with os.clock across frame hitches
-    /// (Play caps dt at mech::MAX_FRAME_DT, so time() lags the wall clock then).
+    /// Wall-clock start (`elapsed`).
     wall: Instant,
     thread: SchedThread,
     args: Option<Vec<Held>>,
@@ -1195,6 +1199,42 @@ impl PhysicsRate {
         let share = if self.took > 0.0 { (self.stepped / self.took).min(1.0) } else { 1.0 };
         let full = side == Side::Client && share >= mech::PHYSICS_FPS_CLIENT_FULL;
         mech::PHYSICS_FPS * if full { 1.0 } else { share }
+    }
+}
+
+/// The clocks a pass over the due timers goes by.
+struct WaitClock {
+    /// `World::time`, with the frame ahead for the legacy queue.
+    now: f64,
+    /// What a legacy wait returns second: time() with what it missed in slow
+    /// frames (as observed in Studio 0.751: it runs on through them, and
+    /// starts a few seconds before time() does there).
+    session: f64,
+    /// Fixed-step runs have no wall clock.
+    wall: bool,
+    /// `World::realtime`.
+    realtime: bool,
+}
+
+impl Timer {
+    /// What the wait returns. In realtime Play that is the time that passed
+    /// until this thread goes on, as os.clock counts it, whatever the frames
+    /// did to the game's clock: as observed in Studio 0.751 for task.wait and
+    /// wait, around busy loops of 50 to 800 ms in the waiting script, in
+    /// another one of the same pass and on the other side. Never less than
+    /// was asked for, also when the game's clock ended the wait
+    /// (`World::paced`).
+    fn elapsed(&self, clock: &WaitClock) -> f64 {
+        let game = clock.now - self.started;
+        if !clock.wall {
+            return game;
+        }
+        let real = rustudio_core::sim_clock::now().saturating_duration_since(self.wall).as_secs_f64();
+        if clock.realtime {
+            real.max(self.at - self.started)
+        } else {
+            game.max(real)
+        }
     }
 }
 
@@ -1551,7 +1591,7 @@ impl Sched {
         Some(freed_slot)
     }
 
-    fn extract_due(&mut self, now: f64, realtime: bool, which: Due) {
+    fn extract_due(&mut self, now: f64, realtime: bool, paced: bool, which: Due) {
         let step = self.step;
         let wanted = |t: &Timer| match which {
             Due::All => true,
@@ -1587,7 +1627,7 @@ impl Sched {
             for (&id, t) in &self.timer_map {
                 if t.scheduled_step < step
                     && wanted(t)
-                    && (t.at <= now + 1e-9
+                    && ((!paced && t.at <= now + 1e-9)
                         || wall_now.saturating_duration_since(t.wall).as_secs_f64() >= t.at - t.started)
                 {
                     due_ids.push(id);
@@ -2732,6 +2772,7 @@ impl World {
             awaits_humanoid: None,
             open_point: false,
             realtime: false,
+            paced: false,
             lost_dt: 0.0,
             lost_time: 0.0,
             physics_rate: PhysicsRate::default(),
@@ -13307,8 +13348,8 @@ function wait(t)
     can_yield("thread is not yieldable")
     local dur = tonumber(t) or 0
     rs_wait(running(), dur, true)
-    local elapsed = yield()
-    return elapsed, time()
+    local elapsed, clock = yield()
+    return elapsed, clock or time()
 end
 
 local print_tostring, warn_tostring = __rs_print_tostring, __rs_warn_tostring
@@ -18278,13 +18319,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// Resumes the waits and delays due at `now` (`which` of them).
     fn resume_due_timers(&self, now: f64, realtime: bool, fixed_step: bool, which: Due) {
         let lua = &self.lua;
+        let (paced, session) = lua.app_data_ref::<World>().map_or((false, now), |w| (w.paced, w.time + w.lost_time));
         {
             let Ok(mut s) = sched(lua) else { return };
-            s.extract_due(now, realtime, which);
+            s.extract_due(now, realtime, paced, which);
         }
         let started = Instant::now();
         let budgeted = !fixed_step && !rustudio_core::sim_clock::on();
-        let wall_now = if fixed_step { started } else { rustudio_core::sim_clock::now() };
+        let clock = WaitClock { now, session, wall: !fixed_step, realtime };
         // (An Actor's VM resumes each thread through actor_vm::route.)
         let fast_resume = !rustudio_core::bench::lua_prof_on()
             && !crate::script_profiler::on()
@@ -18314,16 +18356,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                             }
                             let co = t.thread.state();
                             let slot_opt = t.thread.slot();
-                            let wait_elapsed = if t.args.is_none() {
-                                let real = if fixed_step {
-                                    0.0
-                                } else {
-                                    wall_now.saturating_duration_since(t.wall).as_secs_f64()
-                                };
-                                Some((now - t.started).max(real))
-                            } else {
-                                None
-                            };
+                            let wait_elapsed = t.args.is_none().then(|| t.elapsed(&clock));
                             let cs = ffi::lua_costatus(cur, co);
                             if cs == ffi::LUA_COSUS {
                                 let nargs = if let Some(el) = wait_elapsed {
@@ -18396,17 +18429,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     }
                     continue;
                 }
+                let elapsed = t.elapsed(&clock);
                 let args = t.args.map(|a| Held::into_values(a, lua)).unwrap_or_else(|| {
-                    let real = if fixed_step {
-                        0.0
-                    } else {
-                        wall_now.saturating_duration_since(t.wall).as_secs_f64()
-                    };
-                    let el = (now - t.started).max(real);
                     if t.legacy {
-                        vec![Value::Number(el), Value::Number(now)]
+                        vec![Value::Number(elapsed), Value::Number(clock.session)]
                     } else {
-                        vec![Value::Number(el)]
+                        vec![Value::Number(elapsed)]
                     }
                 });
                 if outermost {
@@ -18444,17 +18472,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     }
                     continue;
                 }
+                let elapsed = t.elapsed(&clock);
                 let args = t.args.map(|a| Held::into_values(a, lua)).unwrap_or_else(|| {
-                    let real = if fixed_step {
-                        0.0
-                    } else {
-                        wall_now.saturating_duration_since(t.wall).as_secs_f64()
-                    };
-                    let el = (now - t.started).max(real);
                     if t.legacy {
-                        vec![Value::Number(el), Value::Number(now)]
+                        vec![Value::Number(elapsed), Value::Number(clock.session)]
                     } else {
-                        vec![Value::Number(el)]
+                        vec![Value::Number(elapsed)]
                     }
                 });
                 match t.thread {
@@ -23686,6 +23709,100 @@ mod tests {
             out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("legacy primary part frame")),
             "{out:?}"
         );
+    }
+
+    /// What waits return in realtime Play, as observed in Studio 0.751 in
+    /// frames slowed by busy loops of 50 to 800 ms, server and client: the
+    /// time os.clock counts, to the moment the waiting thread goes on, with a
+    /// busy loop earlier in the same pass in it; never less than was asked
+    /// for, though the game's clock takes a slow frame in later than it
+    /// passed and no more than 1/15 s of it; and wait() no less than 30 ms.
+    #[test]
+    fn waits_return_the_time_os_clock_counts() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.realtime = true;
+        w.paced = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                off, short, seen = 0, {}, {}
+                local function measured(name, fn, asked)
+                    task.spawn(function()
+                        while true do
+                            local t0 = os.clock()
+                            local said, clock = fn(asked)
+                            local passed = os.clock() - t0
+                            off = math.max(off, math.abs(said - passed))
+                            short[name] = math.min(short[name] or 1, passed)
+                            seen[name] = math.max(seen[name] or 0, said)
+                            ahead = clock and clock - time() or ahead
+                        end
+                    end)
+                end
+                measured("before", task.wait)
+                task.spawn(function()
+                    for i = 1, 200 do
+                        task.wait()
+                        if i == 5 then
+                            local t0 = os.clock()
+                            while os.clock() - t0 < 0.12 do end
+                        end
+                    end
+                end)
+                measured("after", task.wait)
+                measured("asked", task.wait, 0.05)
+                measured("legacy", wait)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let frame = |ms: u64, dt: f64, real: f64| {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            rt.advance_frame(dt, real);
+            rt.world_mut().unwrap().time_advanced_this_frame = true;
+            rt.step(dt);
+            rt.resume_legacy(dt);
+        };
+        for _ in 0..8 {
+            frame(5, 0.005, 0.005);
+        }
+        // (the slow frame's time reaches the game a frame late, capped)
+        frame(1, 1.0 / 15.0, 0.12);
+        for _ in 0..40 {
+            frame(5, 0.005, 0.005);
+        }
+        let get = |k: &str| rt.lua.load(format!("return {k}")).eval::<f64>().unwrap();
+        // (far under the busy loop, far over what a loaded machine adds)
+        assert!(get("off") < 0.05, "a wait's answer is {} s off os.clock", get("off"));
+        assert!(get("short.asked") >= 0.05, "{}", get("short.asked"));
+        assert!(get("short.legacy") >= 0.03, "{}", get("short.legacy"));
+        for waiter in ["before", "after", "asked", "legacy"] {
+            assert!(get(&format!("seen.{waiter}")) >= 0.12, "{waiter} missed the slow frame");
+        }
+        // wait's second answer goes on through slow frames, where time() lost
+        // most of this one
+        let ahead = get("ahead");
+        assert!((ahead - (0.12 - 1.0 / 15.0)).abs() < 0.01, "{ahead}");
+    }
+
+    /// Where a test steps a realtime session faster than its frame times pass,
+    /// the game's clock ends waits too; they still say what was asked.
+    #[test]
+    fn the_games_clock_ends_waits_where_frames_are_not_measured() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.realtime = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load("task.spawn(function() said = task.wait(5) end)").exec().unwrap();
+        for _ in 0..51 {
+            rt.step(0.1);
+        }
+        let said: Option<f64> = rt.lua.globals().get("said").unwrap();
+        assert!(said.is_some_and(|s| s >= 5.0), "{said:?}");
     }
 
     /// A BasePart's pivot is CFrame · PivotOffset (Roblox): PivotTo puts that

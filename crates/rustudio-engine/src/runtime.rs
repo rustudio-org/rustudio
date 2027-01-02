@@ -18368,10 +18368,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         let budgeted = !fixed_step && !rustudio_core::sim_clock::on();
         let clock = WaitClock { now, session, wall: !fixed_step, realtime };
         // (An Actor's VM resumes each thread through actor_vm::route.)
-        let fast_resume = !rustudio_core::bench::lua_prof_on()
-            && !crate::script_profiler::on()
-            && !rustudio_core::bench::hitch_on()
-            && !in_actor_vm(lua);
+        let fast_resume = !resumes_measured() && !in_actor_vm(lua);
         let outermost = if fast_resume { begin_budget(lua) } else { false };
         let mut freed_slots = Vec::new();
         let sched_tbl = lua.named_registry_value::<Table>("rs_sched_threads").ok();
@@ -19089,10 +19086,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 let _sc = rustudio_core::bench::scope("dis_deferred");
                 let batch = pending.as_slice().iter().take_while(|t| t.2 == point).count();
                 let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, point.depth)).ok();
-                let fast_def = !rustudio_core::bench::lua_prof_on()
-                    && !crate::script_profiler::on()
-                    && !rustudio_core::bench::hitch_on()
-                    && !in_actor_vm(lua);
+                let fast_def = !resumes_measured() && !in_actor_vm(lua);
                 let sched_tbl = lua.named_registry_value::<Table>("rs_sched_threads").ok();
                 let outermost = if fast_def { begin_budget(lua) } else { false };
                 let mut done_slots: Vec<i32> = Vec::new();
@@ -19728,14 +19722,22 @@ fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     }
 }
 
-/// `resume_state` while something may measure: a thread kept by its slot is
-/// timed and named as any other.
+/// Whether a bench, the script profiler or the hitch log wants each resume.
+fn resumes_measured() -> bool {
+    rustudio_core::bench::lua_prof_on() || crate::script_profiler::on() || rustudio_core::bench::hitch_on()
+}
+
+/// `resume_state`, but while something measures the thread is timed and named
+/// as any other.
 fn resume_slot_timed(
     lua: &Lua,
     co: *mut mlua::ffi::lua_State,
     args: Vec<Value>,
     kind: crate::script_profiler::EntryKind,
 ) {
+    if !resumes_measured() {
+        return resume_state(lua, co, args);
+    }
     match thread_of_state(lua, co) {
         Ok(th) => crate::script_profiler::with_entry(kind, || (None, None), || resume_thread_timed(lua, &th, args)),
         Err(e) => report(lua, &e),

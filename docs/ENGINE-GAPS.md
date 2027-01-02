@@ -67,7 +67,29 @@ ordinary icon. The separate Studio ExplorerIconContent override remains open.
 
 [Standalone playback](../checks/parity/video-frame-audio.md) mixes decoded
 Opus audio with live volume, seek, pause and loop handling. Spatial gains
-are estimates. Windows and browser decoding and browser audio output remain open.
+are estimates. Windows and browser video decoding remain open.
+
+## Audio objects
+
+| Feature | Status |
+|---|---|
+| SoundService.DefaultListenerLocation | **done**: Roblox's CoreScripts make the listener where they are installed; without them the client makes the same AudioListener, Wire and AudioDeviceOutput itself |
+| AudioPlayer Play, Stop, TimePosition and Asset from server scripts | **done**: they reach every client and guest, late joiners included; each side renders its own copy, so sides run a little apart |
+| PositionType and PositionInstance of AudioEmitter and AudioListener | Setting PositionType of an AudioEmitter or AudioListener says in Output that it isn't enabled yet, and they keep the value but stay where their parent is, which matches Studio's observed behaviour. |
+| AudioEcho and AudioReverb tails | **done**: they play until nothing is left in them |
+| Audio objects a plugin makes in Edit mode | **done**: they sound; the place's own stay silent |
+| Output device | **done**: reopened after a failed start, an unplugged device or a changed default, away from the game thread. Surround devices play every channel of AudioPlayers and stream writers; an AudioListener renders stereo |
+| AudioPlayer:Stop(atTime), GetWaveformAsync | **done**: the stop ends on its frame; the waveform waits for the asset |
+| AudioWindSynthesizer | Its properties work; it makes no sound and logs nothing, which matches Studio's observed behaviour |
+| AudioStreamWriter | **done**, but Space and Write raise "AudioStreamWriter is not enabled" until Roblox's client settings switch EnableRealtimeScriptableAudio on, as observed in Studio 0.751 for Space |
+| AudioStreamReader | **done**, but Read and Peek raise "AudioStreamReader is not enabled" until the same setting is on; not observed in a running Studio |
+| AudioSearchParams.Title | kept, but not sent with a search; what Studio does with it was not checked in a running Studio |
+| CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
+| SoundService:GetAudioInstances | **done** (RobloxScriptSecurity): returns live `Audio*` instances in the DataModel |
+| AudioDeviceInput, VoiceChatService.UseAudioApi, EnableDefaultVoice and DefaultDistanceAttenuation | **done** between rustudio players ([Voice chat](VOICE-CHAT.md)). Roblox's own voice servers can't be joined. Open: echo cancellation, the browser version, voices breaking up when the host runs at about 5 fps |
+| AudioTextToSpeech, AudioSpeechToText and AssetService:CreateAssetAsync (Audio) | **done** on desktop with a signed-in Roblox account (throttled and backed off; Studio Settings > rustudio > Roblox speech services turns text-to-speech off and lists places allowed to send speech; nothing is sent in automated, offline or MCP runs; not available in the browser). Roblox refuses speech-to-text in an unpublished local place, as it does in Studio. How speech is told from noise is rustudio's own. The silence hold and the 280-character Text window are not documented by Roblox and not measured |
+| Acoustic simulation (SoundService.AcousticSimulationEnabled, OcclusionEnabled, DiffractionEnabled, ReverbEnabled, BasePart.AudioCanCollide) | walls muffle, sound bends around edges and rooms echo, for AudioEmitters heard by AudioListeners. Walls and the way around them follow losses measured in Studio 0.751. A room's level and length are a fit to rooms measured there (mostly within 0.6 dB and 15 %, for the material of its walls); its size is probed from the listener with a few rays, and with several listeners each room is looked at every few frames. OcclusionEnabled, DiffractionEnabled and ReverbEnabled change nothing. On AudioEmitter and AudioListener that matches what was measured in Studio; SoundService's were not switched there |
+| Browser audio (Audio API graph, Sound effects, Ogg/MP3/WAV/FLAC decoding) | **done** ([WEB.md](WEB.md)): decoded in slices on the page's thread and played through an AudioWorklet (or scheduled buffers on insecure pages). Microphone, voice chat and Roblox speech services are not available in the browser |
 
 ## InputBinding.UIButton (buttons bound to input actions)
 
@@ -105,7 +127,7 @@ measured in Studio's Play for each of its 43 presets:
 | UserInputService TouchStarted / TouchMoved / TouchEnded, TouchTap, TouchTapInWorld, TouchLongPress, TouchPan, TouchSwipe, TouchPinch, TouchRotate; InputBegan / Changed / Ended with UserInputType Touch (UserInputService, bound actions and GuiObjects) | **done** (mouse-as-touch on a simulated phone or tablet): one InputObject per finger; Roblox's PlayerModule thumbstick and jump button work from it |
 | Input action system KeyCode TouchPosition (with a UIModifier), TouchDelta, TouchPinch | **done**: Roblox's Input Action System player scripts (Workspace.PlayerScriptsUseInputActionSystem) get their DynamicThumbstick, touch camera and pinch zoom from fingers; which fingers count and the pinch's units are estimates |
 | Virtual controller (Controller Emulator): gamepad InputBegan / Changed / Ended from keys, GamepadConnected / Disconnected, GamepadEnabled, PreferredInput Gamepad | **done**: Studio's key map and events; Roblox's PlayerModule walks and jumps from it |
-| GuiObject.TouchTap | open: not fired yet (GuiObjects get the Touch InputBegan / InputEnded and their buttons' MouseButton1Click / Activated) |
+| GuiObject.TouchTap, TouchLongPress, TouchPan, TouchPinch, TouchRotate, TouchSwipe | **done**: UserInputService's gestures, on the button or Active object the finger landed on (as in the docs' samples), from real fingers and the simulator's; that an object neither Active nor a button hears none, that a two-finger gesture is the first finger's object's, and that a scroll or drag ends them are estimates |
 
 ## Animation and editable assets
 
@@ -208,7 +230,7 @@ documented one (create.roblox.com/docs/reference/engine/classes/…).
 | 3 | 6 | UserInputService.TextBoxFocusReleased | event-unwired | Fires when a TextBox loses focus, with that TextBox | CameraInput, ControlModule.Keyboard | **done**: fired with each TextBox.FocusLost |
 | 4 | 6 | UserInputService.WindowFocused | event-unwired | Fires when the Roblox window gains focus | CameraInput, ControlModule.Keyboard | **done**: from the OS window's focus each frame; UIS:IsWindowFocused() too |
 | 5 | 5 | Humanoid.Seated | event-unwired | Fires when the humanoid sits in or leaves a Seat / VehicleSeat: (active, seatPart) | ControlModule, Animate | **done** (round 13): touching an enabled empty Seat / VehicleSeat or Seat:Sit sits the humanoid (SeatWeld built as Studio's does: C0 (0, Size.Y × 0.5, 0)·Angles(−π/2,0,0), C1 per rig type from the rig attachments; Seat.Occupant, Humanoid.SeatPart / Sit, state Seated); jumping, Sit = false, a removed weld or a disabled / gone seat gets it up. Proved in Play on the control place: Seated(true, TestSeat), root 2.00 over the seat's centre, jump → Seated(false, nil) + Jumping, touch re-sits after the 1 s cooldown |
-| 6 | 3 | GuiService.MenuOpened | event-unwired | Fires when the player opens the Roblox Esc menu | CameraInput | **done** (round 13): Esc in Play opens a game menu (Resume / Reset Character / Leave); MenuOpened / MenuClosed fire on the client and GuiService.MenuIsOpen follows. Proved on the control place: MenuOpened(true) MenuClosed(false) ×2; Reset killed the character (Died on server and client) |
+| 6 | 3 | GuiService.MenuOpened | event-unwired | Fires when the player opens the Roblox Esc menu | CameraInput | **done** (round 13): Esc in Play opens a game menu (Resume / Reset Character / Leave); MenuOpened / MenuClosed fire on the client and GuiService.MenuIsOpen follows. Proved on the control place: MenuOpened(true) MenuClosed(false) ×2; Reset killed the character (Died on server and client). `SetCore("ResetButtonCallback")` works as measured in Studio 0.751. `false` greys the button and turns R off, and a BindableEvent fires while the character lives |
 | 7 | 3 | UserInputService.TextBoxFocused | event-unwired | Fires when a TextBox gains focus, with that TextBox | ControlModule.Keyboard | **done**: fired with each TextBox.Focused |
 | 8 | 3 | UserInputService.WindowFocusReleased | event-unwired | Fires when the Roblox window loses focus | CameraInput | **done** (as WindowFocused) |
 | 9 | 2 | DataModel.PlaceId | default-only | The place's id; 0 for an unpublished place opened from a file in Studio | Place A PlayerSettings, Progression | **done**. GameId, CreatorId and PlaceVersion are 0. JobId is the zero UUID on the Play client and empty on the server. PrivateServerId is empty. The RunService property resolves to the same service as GetService("RunService"). |
@@ -448,6 +470,14 @@ Orientation / Resolution / PixelDensity / ScalingMode `…Async`,
 Create/Remove/UpdateDeviceAsync, StopSimulationAsync, ConfigurationChanged),
 not implemented.
 
+StudioCaptureService (CaptureScreenshot, CanCaptureScreenshot,
+RequestScreenshotPermissionAsync) and StudioScreenshotCapture (GetBuffer,
+GetErrors, ScaleAsync) are **done** (`src/plugin_host/api_capture.rs`): the
+person is asked once per plugin, and the answer is in Manage Plugins. Not
+measured in Studio: the error texts, CaptureSize when left out (the rest of
+the view here), the largest image (8192 on a side here), and whether
+`UICaptureMode.All` has the editor's own overlays (it does here).
+
 ## Next (open, by how much they block real games)
 
 1. **Soft spot lights** (render): Studio spreads a SpotLight's light well
@@ -458,10 +488,14 @@ not implemented.
    work on persistent one-stud navigation tiles. Remaining Studio differences
    include corner placement, slope boundaries and rebuild timing. See
    [geometry parity](../checks/parity/geometry.md#pathfinding).
-3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
+3. ~~**TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.~~ (done: `domains/services_core.rs`, measured against Studio's edit/server rules; this list lagged the code)
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
 5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).
 6. The rest of `missing_game_members_by_class` in the coverage report.
+   Since: `Workspace:CalculateJumpHeight` / `CalculateJumpPower` /
+   `CalculateJumpDistance` (RobloxScriptSecurity; the Studio-measured
+   7.1585116386414 at gravity 196.2, JumpPower 50 — take-off at
+   `mech::JUMP_TAKEOFF_FACTOR` × JumpPower).
 
 ### UIBlur (Studio 0.750)
 
@@ -477,7 +511,8 @@ a collision pair does not deliver a notification to game scripts.
 
 `api-dump.json` is the public Roblox `API-Dump.json` for 0.750.0.7502041,
 the Studio users run; it was 0.744's with hand-added members. 970 classes,
-3909 properties, 3725 functions, 871 events, 670 enums.
+3909 properties, 3725 functions, 871 events, 670 enums. (Two members of
+0.751 were added since: see the end of this page.)
 `tools/gen_stubs.py` regenerated `api_stubs.rs` (7458 members); its
 `KNOWN_DEFAULTS` keeps the defaults that differ from the typed empty value
 (the tracker's Full-API-Dump "Default"), and a `Content` stub reads
@@ -505,3 +540,117 @@ DomainType EXPERIENCE / OAUTH and nine ModerationResultLabel items are gone;
 WrapLayer.TargetShaping is writable; HttpService.RequestAccessTokenScopesAsync
 and InstanceRegistryService.GetIdentity need PluginOrOpenCloud;
 InputActionType gains CFrame and KeyCode nine items.
+
+## Web requests and assets by ID (Studio 0.751)
+
+- **HttpService:RequestAsync with a Body and no Content-Type** sends
+  `application/json`; it sent no type, and some servers then ignore the body.
+  An estimate: Roblox documents that type as PostAsync's default, and of
+  RequestAsync only that it doesn't detect the body's format.
+- **Game scripts can't request private and reserved addresses** (this
+  computer, its network) and get Studio's error. Plugins, the command bar and
+  rustudio's own services can. Open: game scripts go around a proxy set in the
+  environment (`HTTP_PROXY`), which would look names up by itself.
+- **InsertService:LoadAssetVersion** follows asset delivery to
+  `contentdelivery.roblox.com` as well as `*.rbxcdn.com`; several calls at once
+  could fail with "invalid asset redirect". When Roblox names which host isn't
+  known.
+- **InsertService:LoadAsset, AssetService:LoadAssetAsync and game:GetObjects**
+  get an asset's newest version; the first one stayed in the cache for good.
+  Open: in the browser it still does until the page is loaded again.
+- **AssetService:CreatePlatformContentAsync** is there on desktop, after
+  Roblox's reference: options, Structured Errors, `UpdateTarget`, images and
+  meshes of a tree as assets of their own, and who may call it (local plugins
+  with Studio Settings > Allow Local Plugins To Create Assets, installed ones
+  after a prompt, MCP clients with the tool group that uploads assets). Both
+  members are 0.751's, added to the 0.750 dump by hand. CreateAssetAsync and
+  CreateAssetVersionAsync go by the same answers for installed plugins and MCP
+  clients. Open: the setting for local plugins doesn't stop those two, which
+  Roblox says it will; Studio's own per-minute limit (`RetryAfter`; Roblox
+  doesn't give its size); side assets for data derived from a tree (union
+  geometry, texture packs, layered clothing); and the browser.
+- **User.fromId(id)** works in a place that was never published, with DomainId 0,
+  as observed in Studio 0.751. It raised "universe ID is not set".
+
+## Purchases in Play (Studio 0.751)
+
+A prompt that a LocalScript opens reaches the server as one from a server script
+does: Buy runs ProcessReceipt, and closing the prompt fires its Finished event on
+the client and on the server, as observed in Studio 0.751. What still differs:
+
+- **The prompt** is rustudio's own window in PlayerGui, without the item's picture
+  or the Roblox Plus price.
+- **Receipts nobody takes.** rustudio keeps the last 50 of each player, and of all
+  who left.
+- **Passes and items.** A pass or item counts as bought on the server only after
+  its player paid in a prompt.
+- **PromptBulkPurchase.** The server doesn't learn what was bought, so
+  PlayerOwnsAsset stays false there. What Studio's server says then isn't known.
+
+## Physics and characters (Studio 0.751)
+
+What still differs, as observed in Studio 0.751:
+
+- **An NPC's jump.** With PlatformStand on, setting Jump makes the NPC get up here;
+  in Studio it stays down. Jump set in the air goes false at once in Studio, and
+  later here. With a jump height of 0, Studio's goes to Freefall and clears Jump;
+  here it stays Running, and Jump stays true.
+- **Motor6D.Transform.** A loose (unanchored) model made by the server isn't moved on
+  a client by the Transform that client sets; in Studio it is. A Transform the
+  server sets on a model without a Humanoid or an AnimationController moves the
+  part in Studio, not here.
+- **A part moved to nil and back later.** Studio keeps the client's instance, with
+  what the client changed on it; here the client gets a new one.
+- **CanCollide of a character's parts.** Jumping turns the torso's off for one step
+  in Studio, not here. Another player's client doesn't get the CanCollide that a
+  state gives the arms and legs of a character it doesn't own.
+- **Jumps off an edge at high frame rates.** At about 240 fps, launches off the edge
+  of a block or a corner wedge land up to about 0.6 studs shorter than in Studio. At
+  60 fps they match.
+- **Letting go of a wall.** A character that a LinearVelocity of constant velocity
+  and unlimited force pushed against a wall for 30 frames or more holds on for 8 to
+  over 30 frames in Studio once the drive turns round. Here it usually leaves
+  within 3.
+- **A loose block that a client owns** answers a changed drive one frame later than
+  in Studio.
+- **VectorForce on a standing character** moves it a little faster here: 0.97
+  studs/s against 0.67 in the recorded case.
+- **Stacks of parts with many pieces.** Five combs of 13 pieces each come to rest
+  sooner than in Studio with Fixed stepping (after 0.4 s on average, 0.9 in Studio).
+  With Adaptive some take longer, up to about 10 s, moving by half a stud at most.
+- **A block pressed into a slot** of a union slips down much less with Fixed
+  stepping: 0.1 to 0.4 studs in 8 s where Studio's slips about 2.6 and tilts.
+- **A small block dropped beside the middle of a part of two pieces** always tumbles
+  off in Studio. Here it sometimes stays on it.
+
+## Collision data made in the editor (Studio 0.751)
+
+Setting CollisionFidelity or CollisionPrecision makes a part's PhysicalConfigData
+again, which is all that files, Team Create and the game have of them. FluidFidelity
+UsePreciseGeometry is stored together with its AeroMeshData. What still differs from
+the data Studio 0.751 makes:
+
+- **A few pieces of a union's PreciseConvexDecomposition.** They are Studio's for
+  every mesh recorded, and nearly all of them for most unions. Where merges are
+  equally good it matters in which order a union's triangles come, so a union with
+  many holes can have a sixth more pieces than in Studio (200 instead of 173).
+- **A few pieces of a union's Default.** There are as many as in Studio for every
+  union recorded, and most are the same. Where several parts of a symmetric union are
+  equally bad, another one of them may be split.
+- **A few pieces of Tunable.** They are Studio's for nearly every mesh recorded.
+  Where merges are equally good, as in symmetric meshes, another pair may be merged
+  first below precision 1, and then the first precision can be off by up to 4/255. A
+  knot of 18,000 triangles has 1003 pieces where Studio has 1004. Flat pieces can
+  have their corners stored in another order.
+- **Very complex meshes.** At Tunable, past a fixed amount of work (about 100,000
+  triangles of a dense mesh, or a few thousand triangles that all cross each other)
+  the mesh collides as one convex hull with precision 0, and Output says so.
+  PreciseConvexDecomposition has the same bound and reaches it at about 80,000
+  triangles; Default hardly does. In the browser, where the work is done within a
+  frame, that is so from about a tenth of a second of work: at Tunable shapes with
+  round holes or many bends already reach it, at PreciseConvexDecomposition meshes of
+  1,000 to 3,000 triangles, at Default a MeshPart's mesh of about 10,000.
+- **Faces inside a mesh** stay in AeroMeshData. Studio leaves out those that no air
+  reaches, so such a mesh can get another air force.
+- **UsePreciseGeometry without its mesh.** When the mesh can't be loaded, the value
+  goes back to what it was. Studio keeps it, and the part then gets no air force.

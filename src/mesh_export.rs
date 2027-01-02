@@ -937,14 +937,13 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
             let center=(m.max+m.min)*0.5;
             // Match game_view.rs: normalize by mesh bounds, then apply the
             // mesh's own scale/origin or MeshPart Size / InitialSize.
+            let mut offset = Vec3::ZERO;
             if a.fit_to_part {
                 if class == "MeshPart" {
-                    if let Some(Variant::Vector3(v)) = doc.prop(r, "InitialSize") {
-                        let initial = Vec3::new(v.x, v.y, v.z);
-                        if initial.is_finite() && initial.min_element() > 1e-4 {
-                            size *= ext / initial;
-                        }
-                    }
+                    let mesh_scale = size / skin::initial_size_of(doc, r).unwrap_or(ext);
+                    size = ext * mesh_scale;
+                    offset = center * mesh_scale;
+                    xf.pos = sp.xf.apply(offset);
                 }
             } else {
                 size = ext * a.scale;
@@ -963,7 +962,7 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
                     return Err("Malformed skin geometry".into());
                 }
                 // None means an undeformed rest pose, not a failed load.
-                let pose = skin::pose(doc, r, base);
+                let pose = skin::pose_with_offset(doc, r, base, offset);
                 let skin_scale = skin::scale_of(doc, r, base);
                 let palette = pose.as_ref().map(|p| p.0.clone()).unwrap_or_else(|| vec![rustudio_core::math::Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }; base.skin.bones.len()]);
                 let valid_skin = gltf.is_some() && base.whole && valid_weights(base);
@@ -2038,6 +2037,38 @@ mod gltf_tests {
 mod export_integration_tests {
     use super::*;
     use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Vector3}};
+
+    /// A mesh that isn't centred is exported where the viewport draws it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_keeps_an_off_centre_mesh_in_its_place() {
+        let mesh_id = "rbxtemp://rustudio/export-fixture/off-centre";
+        assets::register_generated(mesh_id,
+            b"version 1.01\n1\n[1,0,0][0,0,1][0,0,0][3,0,0][0,0,1][1,0,0][1,1,1][0,0,1][0,1,0]".to_vec());
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let part = doc.insert(parent, InstanceBuilder::new("MeshPart").with_name("OffCentre")
+            .with_property("MeshId", mesh_id.to_owned())
+            .with_property("InitialSize", Vector3::new(2.0, 1.0, 1.0))
+            .with_property("Size", Vector3::new(4.0, 3.0, 1.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(10.0, 0.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
+        // (known or not from an earlier look at the mesh)
+        for parsed in [false, true] {
+            assert_eq!(parsed, parsed && assets::mesh_triangles(mesh_id).is_some());
+            let dir = std::env::temp_dir().join(format!("rustudio_export_test_{}", unique_suffix()));
+            fs::create_dir_all(&dir).unwrap();
+            let obj = ObjExporter { meters_per_stud: 1.0 }.export(&doc, &[part], &dir.join("m.obj")).unwrap();
+            let text = fs::read_to_string(&obj.path).unwrap();
+            let corners: Vec<Vec3> = text.lines().filter_map(|l| l.strip_prefix("v ")).map(|l| {
+                let v: Vec<f32> = l.split_whitespace().take(3).map(|n| n.parse().unwrap()).collect();
+                Vec3::from_slice(&v)
+            }).collect();
+            let want = [Vec3::new(12.0, 0.0, 0.0), Vec3::new(16.0, 0.0, 0.0), Vec3::new(12.0, 3.0, 1.0)];
+            assert!(corners.len() == 3 && corners.iter().zip(want).all(|(a, b)| a.abs_diff_eq(b, 1e-3)), "{corners:?}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+        assets::unregister_generated(mesh_id);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

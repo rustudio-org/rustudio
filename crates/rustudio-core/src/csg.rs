@@ -148,6 +148,12 @@ struct Node {
     polys: Vec<Poly>,
 }
 
+enum ClipOut {
+    AllKept,
+    AllDropped,
+    Partial(Vec<Poly>),
+}
+
 impl Node {
     fn new(polys: Vec<Poly>) -> Node {
         let mut n = Node::default();
@@ -171,54 +177,169 @@ impl Node {
         std::mem::swap(&mut self.front, &mut self.back);
     }
 
+    /// Clips a single polygon against this BSP solid while avoiding false
+    /// splits: if both halves of a spanning split survive intact, returns
+    /// `ClipOut::AllKept` so the original unsplit polygon is preserved.
+    fn clip_one(&self, p: &Poly) -> ClipOut {
+        let Some(plane) = &self.plane else {
+            return ClipOut::AllKept;
+        };
+        let mut kind = 0u8;
+        let mut has_front = false;
+        let mut has_back = false;
+        for &v in &p.v {
+            let t = plane.n.dot(v) - plane.w;
+            if t < -EPS {
+                kind |= BACK;
+                has_back = true;
+            } else if t > EPS {
+                kind |= FRONT;
+                has_front = true;
+            }
+        }
+        if !has_front && !has_back {
+            // Coplanar
+            if plane.n.dot(p.plane.n) > 0.0 {
+                match &self.front {
+                    Some(f) => f.clip_one(p),
+                    None => ClipOut::AllKept,
+                }
+            } else {
+                match &self.back {
+                    Some(b) => b.clip_one(p),
+                    None => ClipOut::AllDropped,
+                }
+            }
+        } else if kind == FRONT {
+            match &self.front {
+                Some(f) => f.clip_one(p),
+                None => ClipOut::AllKept,
+            }
+        } else if kind == BACK {
+            match &self.back {
+                Some(b) => b.clip_one(p),
+                None => ClipOut::AllDropped,
+            }
+        } else {
+            let (mut cf, mut cb, mut fvec, mut bvec) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            split(plane, p, &mut cf, &mut cb, &mut fvec, &mut bvec);
+            let f_poly = fvec.into_iter().next();
+            let b_poly = bvec.into_iter().next();
+            let rf = match (&f_poly, &self.front) {
+                (None, _) => ClipOut::AllDropped,
+                (Some(fp), Some(node)) => node.clip_one(fp),
+                (Some(_), None) => ClipOut::AllKept,
+            };
+            let rb = match (&b_poly, &self.back) {
+                (None, _) => ClipOut::AllDropped,
+                (Some(bp), Some(node)) => node.clip_one(bp),
+                (Some(_), None) => ClipOut::AllDropped,
+            };
+            match (rf, rb) {
+                (ClipOut::AllKept, ClipOut::AllKept) if f_poly.is_some() && b_poly.is_some() => {
+                    ClipOut::AllKept
+                }
+                (ClipOut::AllDropped, ClipOut::AllDropped) => ClipOut::AllDropped,
+                (ClipOut::AllKept, ClipOut::AllDropped) => {
+                    f_poly.map_or(ClipOut::AllDropped, |fp| ClipOut::Partial(vec![fp]))
+                }
+                (ClipOut::AllDropped, ClipOut::AllKept) => {
+                    b_poly.map_or(ClipOut::AllDropped, |bp| ClipOut::Partial(vec![bp]))
+                }
+                (ClipOut::AllKept, ClipOut::Partial(mut bp)) => {
+                    if let Some(fp) = f_poly {
+                        bp.push(fp);
+                    }
+                    ClipOut::Partial(bp)
+                }
+                (ClipOut::Partial(mut fp), ClipOut::AllKept) => {
+                    if let Some(bp) = b_poly {
+                        fp.push(bp);
+                    }
+                    ClipOut::Partial(fp)
+                }
+                (ClipOut::AllDropped, ClipOut::Partial(bp)) => ClipOut::Partial(bp),
+                (ClipOut::Partial(fp), ClipOut::AllDropped) => ClipOut::Partial(fp),
+                (ClipOut::Partial(mut fp), ClipOut::Partial(bp)) => {
+                    fp.extend(bp);
+                    ClipOut::Partial(fp)
+                }
+                (ClipOut::AllKept, ClipOut::AllKept) => {
+                    let mut out = Vec::new();
+                    if let Some(fp) = f_poly {
+                        out.push(fp);
+                    }
+                    if let Some(bp) = b_poly {
+                        out.push(bp);
+                    }
+                    if out.is_empty() {
+                        ClipOut::AllDropped
+                    } else {
+                        ClipOut::Partial(out)
+                    }
+                }
+            }
+        }
+    }
+
     fn clip_polygons(&self, polys: Vec<Poly>) -> Vec<Poly> {
-        let Some(plane) = &self.plane else { return polys };
-        let mut front = Vec::new();
-        let mut back = Vec::new();
-        for p in &polys {
-            let (mut cf, mut cb) = (Vec::new(), Vec::new());
-            split(plane, p, &mut cf, &mut cb, &mut front, &mut back);
-            front.extend(cf);
-            back.extend(cb);
+        let mut out = Vec::with_capacity(polys.len());
+        for p in polys {
+            match self.clip_one(&p) {
+                ClipOut::AllKept => out.push(p),
+                ClipOut::AllDropped => {}
+                ClipOut::Partial(parts) => out.extend(parts),
+            }
         }
-        let front = match &self.front {
-            Some(f) => f.clip_polygons(front),
-            None => front,
-        };
-        let back = match &self.back {
-            Some(b) => b.clip_polygons(back),
-            None => Vec::new(),
-        };
-        let mut out = front;
-        out.extend(back);
         out
-    }
-
-    fn clip_to(&mut self, other: &Node) {
-        self.polys = other.clip_polygons(std::mem::take(&mut self.polys));
-        if let Some(f) = &mut self.front {
-            f.clip_to(other);
-        }
-        if let Some(b) = &mut self.back {
-            b.clip_to(other);
-        }
-    }
-
-    fn all(&self, out: &mut Vec<Poly>) {
-        out.extend(self.polys.iter().cloned());
-        if let Some(f) = &self.front {
-            f.all(out);
-        }
-        if let Some(b) = &self.back {
-            b.all(out);
-        }
     }
 
     fn build(&mut self, polys: Vec<Poly>) {
         if polys.is_empty() {
             return;
         }
-        let plane = *self.plane.get_or_insert(polys[0].plane);
+        let plane = *self.plane.get_or_insert_with(|| {
+            // Sample a few candidate planes to keep the BSP balanced on curved
+            // meshes instead of building an O(N)-deep degenerate chain.
+            if polys.len() <= 4 {
+                return polys[0].plane;
+            }
+            let step = (polys.len() / 8).max(1);
+            let mut best_plane = polys[0].plane;
+            let mut best_score = usize::MAX;
+            let mut idx = 0usize;
+            let mut checked = 0usize;
+            while idx < polys.len() && checked < 8 {
+                let pl = polys[idx].plane;
+                let (mut f, mut b, mut s) = (0usize, 0usize, 0usize);
+                let sample_step = (polys.len() / 32).max(1);
+                for p in polys.iter().step_by(sample_step) {
+                    let mut k = 0u8;
+                    for &v in &p.v {
+                        let d = pl.n.dot(v) - pl.w;
+                        if d < -EPS {
+                            k |= BACK;
+                        } else if d > EPS {
+                            k |= FRONT;
+                        }
+                    }
+                    match k {
+                        FRONT => f += 1,
+                        BACK => b += 1,
+                        SPANNING => s += 1,
+                        _ => {}
+                    }
+                }
+                let score = f.abs_diff(b) + s * 4;
+                if score < best_score {
+                    best_score = score;
+                    best_plane = pl;
+                }
+                idx += step;
+                checked += 1;
+            }
+            best_plane
+        });
         let mut front = Vec::new();
         let mut back = Vec::new();
         for p in &polys {
@@ -236,10 +357,54 @@ impl Node {
     }
 }
 
-fn polys_of(n: &Node) -> Vec<Poly> {
-    let mut v = Vec::new();
-    n.all(&mut v);
-    v
+fn poly_aabb(p: &Poly) -> (DVec3, DVec3) {
+    let mut lo = DVec3::splat(f64::INFINITY);
+    let mut hi = DVec3::splat(f64::NEG_INFINITY);
+    for &v in &p.v {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    (lo, hi)
+}
+
+fn polys_aabb(polys: &[Poly]) -> Option<(DVec3, DVec3)> {
+    let mut lo = DVec3::splat(f64::INFINITY);
+    let mut hi = DVec3::splat(f64::NEG_INFINITY);
+    for p in polys {
+        for &v in &p.v {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    lo.x.is_finite().then_some((lo, hi))
+}
+
+fn aabb_overlaps(a: (DVec3, DVec3), b: (DVec3, DVec3)) -> bool {
+    let pad = DVec3::splat(EPS * 4.0);
+    let alo = a.0 - pad;
+    let ahi = a.1 + pad;
+    alo.x <= b.1.x && ahi.x >= b.0.x
+        && alo.y <= b.1.y && ahi.y >= b.0.y
+        && alo.z <= b.1.z && ahi.z >= b.0.z
+}
+
+fn partition_by_aabb(polys: Vec<Poly>, box_other: (DVec3, DVec3)) -> (Vec<Poly>, Vec<Poly>) {
+    let mut near = Vec::new();
+    let mut far = Vec::new();
+    for p in polys {
+        if aabb_overlaps(poly_aabb(&p), box_other) {
+            near.push(p);
+        } else {
+            far.push(p);
+        }
+    }
+    (near, far)
+}
+
+fn flip_all(polys: &mut [Poly]) {
+    for p in polys {
+        p.flip();
+    }
 }
 
 pub fn union(a: Vec<Poly>, b: Vec<Poly>) -> Vec<Poly> {
@@ -249,48 +414,95 @@ pub fn union(a: Vec<Poly>, b: Vec<Poly>) -> Vec<Poly> {
     if b.is_empty() {
         return a;
     }
-    let mut a = Node::new(a);
-    let mut b = Node::new(b);
-    a.clip_to(&b);
-    b.clip_to(&a);
-    b.invert();
-    b.clip_to(&a);
-    b.invert();
-    a.build(polys_of(&b));
-    polys_of(&a)
+    let (Some(a_box), Some(b_box)) = (polys_aabb(&a), polys_aabb(&b)) else {
+        return a;
+    };
+    if !aabb_overlaps(a_box, b_box) {
+        let mut out = a;
+        out.extend(b);
+        return out;
+    }
+    // Build read-only BSP classifiers from the full closed shells, but clip
+    // only the original unshattered polygons overlapping the other operand's
+    // AABB (and never re-insert `b` into `a`'s BSP tree). This prevents
+    // quadratic self-splitting on curved primitives like capsules and tubes.
+    let node_a = Node::new(a.clone());
+    let node_b = Node::new(b.clone());
+    let (a_near, mut out) = partition_by_aabb(a, b_box);
+    let (b_near, b_far) = partition_by_aabb(b, a_box);
+
+    let a_kept = node_b.clip_polygons(a_near);
+    let mut b_kept = node_a.clip_polygons(b_near);
+    flip_all(&mut b_kept);
+    b_kept = node_a.clip_polygons(b_kept);
+    flip_all(&mut b_kept);
+
+    out.extend(a_kept);
+    out.extend(b_far);
+    out.extend(b_kept);
+    out
 }
 
 pub fn subtract(a: Vec<Poly>, b: Vec<Poly>) -> Vec<Poly> {
     if a.is_empty() || b.is_empty() {
         return a;
     }
-    let mut a = Node::new(a);
-    let mut b = Node::new(b);
-    a.invert();
-    a.clip_to(&b);
-    b.clip_to(&a);
-    b.invert();
-    b.clip_to(&a);
-    b.invert();
-    a.build(polys_of(&b));
-    a.invert();
-    polys_of(&a)
+    let (Some(a_box), Some(b_box)) = (polys_aabb(&a), polys_aabb(&b)) else {
+        return a;
+    };
+    if !aabb_overlaps(a_box, b_box) {
+        return a;
+    }
+    let mut node_a_inv = Node::new(a.clone());
+    node_a_inv.invert();
+    let node_b = Node::new(b.clone());
+
+    let (mut a_near, mut out) = partition_by_aabb(a, b_box);
+    let (b_near, _) = partition_by_aabb(b, a_box);
+
+    flip_all(&mut a_near);
+    let mut a_kept = node_b.clip_polygons(a_near);
+    flip_all(&mut a_kept);
+
+    let mut b_kept = node_a_inv.clip_polygons(b_near);
+    flip_all(&mut b_kept);
+    b_kept = node_a_inv.clip_polygons(b_kept);
+    // `b_kept` stays flipped once (inward cavity surface of `A \ B`).
+
+    out.extend(a_kept);
+    out.extend(b_kept);
+    out
 }
 
 pub fn intersect(a: Vec<Poly>, b: Vec<Poly>) -> Vec<Poly> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
-    let mut a = Node::new(a);
-    let mut b = Node::new(b);
-    a.invert();
-    b.clip_to(&a);
-    b.invert();
-    a.clip_to(&b);
-    b.clip_to(&a);
-    a.build(polys_of(&b));
-    a.invert();
-    polys_of(&a)
+    let (Some(a_box), Some(b_box)) = (polys_aabb(&a), polys_aabb(&b)) else {
+        return Vec::new();
+    };
+    if !aabb_overlaps(a_box, b_box) {
+        return Vec::new();
+    }
+    let mut node_a_inv = Node::new(a.clone());
+    node_a_inv.invert();
+    let mut node_b_inv = Node::new(b.clone());
+    node_b_inv.invert();
+
+    let (mut a_near, _) = partition_by_aabb(a, b_box);
+    let (b_near, _) = partition_by_aabb(b, a_box);
+
+    flip_all(&mut a_near);
+    let mut a_kept = node_b_inv.clip_polygons(a_near);
+    flip_all(&mut a_kept);
+
+    let mut b_kept = node_a_inv.clip_polygons(b_near);
+    flip_all(&mut b_kept);
+    b_kept = node_a_inv.clip_polygons(b_kept);
+    flip_all(&mut b_kept);
+
+    a_kept.extend(b_kept);
+    a_kept
 }
 
 // ------------------------------------------------------------ primitives
@@ -663,5 +875,35 @@ mod tests {
             "sloped wedge normal lost: {:?}",
             wm.normals
         );
+    }
+
+    #[test]
+    fn curved_capsule_union_does_not_explode_triangles() {
+        let cyl = part_polys(
+            &Shape::Cylinder,
+            &Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            Vec3::new(2.0, 1.0, 1.0),
+            [0.5; 3],
+        );
+        let s1 = part_polys(
+            &Shape::Ball,
+            &Xform { pos: Vec3::new(-1.0, 0.0, 0.0), rot: glam::Mat3::IDENTITY },
+            Vec3::splat(1.0),
+            [0.5; 3],
+        );
+        let s2 = part_polys(
+            &Shape::Ball,
+            &Xform { pos: Vec3::new(1.0, 0.0, 0.0), rot: glam::Mat3::IDENTITY },
+            Vec3::splat(1.0),
+            [0.5; 3],
+        );
+        let capsule = union(union(cyl, s1), s2);
+        let tris = triangles(&capsule);
+        assert!(
+            tris.len() < 4000,
+            "capsule union exploded to {} triangles (limit 20k)",
+            tris.len()
+        );
+        assert!(tris.len() > 200, "unexpectedly empty capsule: {} tris", tris.len());
     }
 }

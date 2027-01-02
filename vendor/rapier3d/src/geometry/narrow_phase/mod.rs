@@ -409,6 +409,10 @@ pub struct NarrowPhase {
     /// them by more than the prediction distance.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub cylinder_separation_test: bool,
+    /// (rustudio) How deep a box or a ball has to overlap another shape for an
+    /// intersection pair to intersect (0: upstream's, touching faces do).
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    pub min_overlap: crate::math::Real,
     /// The [`MultibodyJointSet::topology_epoch`] the solver contact graph was last built at.
     /// A mismatch means bodies may have joined/left a multibody (manifolds can switch
     /// between color buckets and the generic list), forcing a full rebuild.
@@ -487,6 +491,7 @@ impl NarrowPhase {
             contact_epoch: 0,
             skip_unmoved_pairs: false,
             cylinder_separation_test: false,
+            min_overlap: 0.0,
             solver_graph_mb_epoch: 0,
             solver_graph_dirty: Vec::new(),
             force_event_pairs: Vec::new(),

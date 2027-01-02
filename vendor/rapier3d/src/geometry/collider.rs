@@ -474,13 +474,21 @@ impl Collider {
         }
     }
 
-    /// Whether an intersection pair between these two colliders is wanted: false when
-    /// one of them is a sensor and both are quiet.
+    /// (rustudio) Whether a pair of these two colliders only senses their overlap (an
+    /// intersection pair, not a contact pair): one of them is a sensor, or their
+    /// collision groups keep them apart.
+    #[inline]
+    pub fn only_senses(&self, other: &Collider) -> bool {
+        self.is_sensor()
+            || other.is_sensor()
+            || !self.flags.collision_groups.test(other.flags.collision_groups)
+    }
+
+    /// Whether a pair between these two colliders is wanted: false when it would only
+    /// sense their overlap and both are quiet.
     #[inline]
     pub fn touch_wanted(&self, other: &Collider) -> bool {
-        !(self.flags.touch_quiet
-            && other.flags.touch_quiet
-            && (self.is_sensor() || other.is_sensor()))
+        !(self.flags.touch_quiet && other.flags.touch_quiet && self.only_senses(other))
     }
 
     /// The solver groups for this collider (advanced collision filtering).

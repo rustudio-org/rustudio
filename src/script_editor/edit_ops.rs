@@ -274,6 +274,14 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Where a selection's end goes when the lines from `ls` became `out`. It stays on its
+/// line: what was removed after it doesn't pull it back into the line above, where the
+/// byte could fall inside a letter such as `é`.
+fn selection_end(b: usize, total_delta: isize, start: usize, ls: usize, out: &str) -> usize {
+    let last_line = ls + out.rfind('\n').map_or(0, |p| p + 1);
+    b.saturating_add_signed(total_delta).max(start).max(last_line)
+}
+
 /// Toggle `-- ` comments on lines spanning `a..b`. Returns new `(sec, pri)`.
 pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usize) {
     let (a, b) = (sec.min(pri), sec.max(pri));
@@ -291,7 +299,7 @@ pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usiz
         (np, np)
     } else {
         let na = ((a as isize + first_delta).max(ls as isize) as usize).min(text.len());
-        let nb = ((b as isize + total_delta).max(na as isize) as usize).min(text.len());
+        let nb = selection_end(b, total_delta, na, ls, &out).min(text.len());
         if sec <= pri { (na, nb) } else { (nb, na) }
     }
 }
@@ -438,7 +446,7 @@ pub fn indent_lines(text: &mut String, sec: usize, pri: usize, unit: &str, width
         (np, np, true)
     } else {
         let na = ((a as isize + first_delta).max(ls as isize) as usize).min(text.len());
-        let nb = ((b as isize + total_delta).max(na as isize) as usize).min(text.len());
+        let nb = selection_end(b, total_delta, na, ls, &out).min(text.len());
         if sec <= pri { (na, nb, true) } else { (nb, na, true) }
     }
 }
@@ -1008,6 +1016,22 @@ mod tests {
         assert_eq!(s, "local b = 2\nlocal a = 1\nlocal c = 3");
         let _ = duplicate_lines(&mut s, sec, pri, true);
         assert_eq!(s, "local b = 2\nlocal a = 1\nlocal a = 1\nlocal c = 3");
+    }
+
+    #[test]
+    fn selection_end_stays_on_its_line_when_the_line_gets_shorter() {
+        // From the first line to just inside the second one's indent or `--`.
+        let mut t = "\tlocal café\n    x".to_string();
+        let end = t.len() - 3;
+        let (a, b, changed) = indent_lines(&mut t, 0, end, "\t", 4, true);
+        assert_eq!((t.as_str(), changed), ("local café\nx", true));
+        assert_eq!((a, char_of(&t, b)), (0, 11));
+
+        let mut t = "-- é\n-- x".to_string();
+        let end = t.len() - 3;
+        let (a, b) = toggle_comment(&mut t, end, 0);
+        assert_eq!(t, "é\nx");
+        assert_eq!((char_of(&t, a), b), (2, 0));
     }
 
     #[test]

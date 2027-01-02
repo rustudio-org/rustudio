@@ -23,6 +23,11 @@ thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
 
+/// The DragDetector being dragged (a server ref), if any.
+pub(super) fn active_detector() -> Option<Ref> {
+    ACTIVE.with(|a| a.borrow().map(|a| a.det))
+}
+
 /// The face normal of `part`'s box nearest the point `p`.
 fn face_normal(d: &Document, part: Ref, p: Vec3) -> Vec3 {
     let Some(x) = rustudio_render::scene::xform_of(d, part) else { return Vec3::Y };

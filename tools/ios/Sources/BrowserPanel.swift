@@ -129,7 +129,12 @@ final class BrowserPanel: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func hide() {
         pendingFrame = nil
-        closePopup()
+        // Preserve any active OAuth/SSO popup while an egui modal (such as
+        // "Authorize MCP Client") temporarily covers the browser; hide it
+        // alongside the main page and restore it on the next update().
+        popup?.endEditing(true)
+        popup?.isHidden = true
+        popupBar?.isHidden = true
         page?.endEditing(true)
         if #available(iOS 15.0, *) {
             page?.pauseAllMediaPlayback(completionHandler: nil)
@@ -181,6 +186,8 @@ final class BrowserPanel: NSObject, WKNavigationDelegate, WKUIDelegate {
         view.frame = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
         view.isHidden = false
         if let bar = popupBar, let pop = popup {
+            bar.isHidden = false
+            pop.isHidden = false
             root.bringSubviewToFront(bar)
             root.bringSubviewToFront(pop)
             layoutPopupIfPresent()

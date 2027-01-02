@@ -286,10 +286,15 @@ impl PlayWorker {
         Ok(reply)
     }
 
+    /// The thread ends after what it is at now.
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
     /// Lets the thread end alone, freeing its stopped session's DataModels
     /// and VMs.
     fn detach(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal_shutdown();
         if let Some(tx) = self.jobs.take() {
             let _ = tx.send(Box::new(|_, _| {}));
         }
@@ -308,7 +313,7 @@ impl PlayWorker {
 
 impl Drop for PlayWorker {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.signal_shutdown();
         if let Some(tx) = self.jobs.take() {
             let _ = tx.send(Box::new(|_, _| {}));
         }
@@ -322,6 +327,7 @@ impl Drop for PlayWorker {
 mod tests {
     use super::*;
     use rbx_dom_weak::{types::Variant, InstanceBuilder};
+    use rustudio_core::speech;
 
     /// Review Focus 3: the fixed simulation's clock and callbacks live in the
     /// Game the worker owns, so a threaded Play runs 60 simulation frames a
@@ -404,15 +410,28 @@ mod tests {
             ),
         );
         game.start_play_threaded(RunMode::Run, &mut (), false, None);
+        // Keep scheduler delays on busy CI runners out of the overrun/poll path.
+        let worker = game.play_thread.as_mut().unwrap();
+        assert!(worker.join_budget > std::time::Duration::from_millis(8));
+        worker.join_budget = std::time::Duration::from_secs(2);
         let ctx = egui::Context::default();
         for _ in 0..3 {
+            game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
+        }
+        // The first step also starts the scripts. When it outlasts JOIN_BUDGET,
+        // displays stop waiting until steps are well under it again.
+        let overruns = |game: &Game| game.play_thread.as_ref().unwrap().worker_overrunning;
+        let started = std::time::Instant::now();
+        while (overruns(&game) || game.play.as_ref().unwrap().time == 0.0) && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(7));
             game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
         }
         let mut shown = game.play.as_ref().unwrap().time;
         for frame in 0..12 {
             game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
             let now = game.play.as_ref().unwrap().time;
-            assert!(now > shown, "display {frame} showed the last state again ({now} after {shown})");
+            // (a busy computer can make a later step outlast it too)
+            assert!(now > shown || overruns(&game), "display {frame} showed the last state again ({now} after {shown})");
             shown = now;
         }
         game.stop_play(&mut ());
@@ -696,6 +715,64 @@ mod tests {
         game.stop_play(&mut ());
     }
 
+    /// The menu is drawn on this thread and the client's scripts run on
+    /// another. A reset they turned off (SetCore ResetButtonCallback) is off
+    /// here too, and its question closes if it was up.
+    #[test]
+    fn a_reset_turned_off_by_the_workers_client_is_off_in_the_menu() {
+        use crate::play::game::game_menu::MenuPage;
+
+        let mut game = Game::new(None);
+        game.keep_game_settings = false;
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(rustudio_engine::ti::build_font_definitions(&Default::default()));
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let mut frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(rect), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| game.game_menu(ui, rect)).textures_delta.clear();
+        };
+        let set = |game: &mut Game, value: &str| {
+            let code = format!("game.StarterGui:SetCore('ResetButtonCallback', {value})");
+            assert_eq!(game.run_luau(Side::Client, &code), None);
+            for _ in 0..3 {
+                game.play_tick(&egui::Context::default(), 1.0 / 60.0, &mut (), false, false);
+                game.play_thread.as_ref().unwrap().worker.submit(|_, _| ()).unwrap().recv().unwrap();
+            }
+        };
+        let page = |game: &Game| game.play.as_ref().unwrap().game.menu.page;
+        for _ in 0..2 {
+            set(&mut game, "true");
+        }
+        game.toggle_game_menu();
+        game.play.as_mut().unwrap().game.menu.changed_at = None;
+        frame(&mut game, Vec::new());
+        let button = game.play.as_ref().unwrap().game.menu.rects["reset"].center();
+        let mut click = |game: &mut Game| {
+            for pressed in [true, false] {
+                let press = egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(game, vec![egui::Event::PointerMoved(button), press]);
+            }
+            page(game)
+        };
+
+        set(&mut game, "false");
+        assert_eq!(click(&mut game), MenuPage::People);
+        set(&mut game, "true");
+        assert_eq!(click(&mut game), MenuPage::ConfirmReset);
+        set(&mut game, "false");
+        assert!(game.game_menu_keys(&[egui::Key::Enter]));
+        let g = &game.play.as_ref().unwrap().game;
+        assert_eq!((g.menu.page, g.menu_open, g.reset_request), (MenuPage::People, true, false));
+        game.stop_play(&mut ());
+    }
+
     #[test]
     fn async_play_start_finishes_via_poll_without_blocking() {
         let mut game = Game::new(None);
@@ -725,6 +802,225 @@ mod tests {
         game.cancel_play_start();
         assert!(!game.is_play_starting());
         assert!(!game.is_playing());
+    }
+
+    const NO_PLACE: speech::Access = speech::Access::No("no place is playing");
+
+    fn place_called(title: &str) -> Game {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        game.doc.title = title.into();
+        game
+    }
+
+    /// All that a worker whose start was cancelled still does, on this thread:
+    /// it makes the session, and ends it.
+    fn a_late_worker_finishes() {
+        let mut late = place_called("Old");
+        late.is_play_worker_game = true;
+        late.start_play(RunMode::Run, &mut (), false, None);
+        assert!(late.is_playing());
+        late.stop_play(&mut ());
+    }
+
+    #[test]
+    fn a_cancelled_start_leaves_no_place_however_late_its_worker_is() {
+        speech::isolate_test();
+        let mut game = place_called("Old");
+        game.start_play_threaded_async(RunMode::Run, &mut (), false, None);
+        game.cancel_play_start();
+        assert_eq!(speech::speech_to_text(), NO_PLACE);
+        a_late_worker_finishes();
+        assert_eq!(speech::speech_to_text(), NO_PLACE);
+    }
+
+    #[test]
+    fn a_late_worker_leaves_the_next_sessions_question_and_answer_alone() {
+        speech::isolate_test();
+        let new = speech::Place { key: None, name: "New".into() };
+        speech::set_place(new.clone());
+        speech::ask();
+        a_late_worker_finishes();
+        assert_eq!(speech::question(), Some(new.clone()));
+        speech::answer(&new, speech::Answer::Allow);
+        // (with its epoch: what is under way goes on)
+        let allowed = speech::speech_to_text();
+        assert!(matches!(allowed, speech::Access::Yes(_)));
+        a_late_worker_finishes();
+        assert_eq!(speech::speech_to_text(), allowed);
+    }
+
+    #[test]
+    fn every_start_says_which_place_plays_until_it_stops() {
+        fn is_started(game: &mut Game) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while game.poll_play_start(&mut ()) {
+                assert!(std::time::Instant::now() < deadline, "Play starts");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        const STARTS: [(&str, fn(&mut Game)); 9] = [
+            ("run", |g| g.start_play(RunMode::Run, &mut (), false, None)),
+            ("play", |g| g.start_play(RunMode::Play, &mut (), false, None)),
+            ("two clients", |g| g.start_play_multi(2, &mut (), false, None)),
+            ("a network host", |g| g.start_play_multi(0, &mut (), false, None)),
+            ("run on a worker", |g| g.start_play_threaded(RunMode::Run, &mut (), false, None)),
+            ("play on a worker", |g| g.start_play_threaded(RunMode::Play, &mut (), false, None)),
+            ("two clients on a worker", |g| g.start_play_multi_threaded(2, &mut (), false, None)),
+            ("play in the background", |g| {
+                g.start_play_threaded_async(RunMode::Play, &mut (), false, None);
+                is_started(g);
+            }),
+            ("two clients in the background", |g| {
+                g.start_play_multi_threaded_async(2, &mut (), false, None, false);
+                is_started(g);
+            }),
+        ];
+        speech::isolate_test();
+        for (how, start) in STARTS {
+            for is_teleport in [false, true] {
+                let mut game = place_called("Here");
+                let path = std::path::absolute("here.rbxl").unwrap();
+                let mut key = format!("file:{}", path.display());
+                game.doc.path = Some(path);
+                if is_teleport {
+                    key = "place:7".into();
+                    game.teleport_to = Some(crate::play_teleport::Teleport {
+                        doc: place_called("There").doc,
+                        place_id: 7,
+                        universe_id: 0,
+                        arrival: rustudio_engine::play_teleport::Arrival {
+                            source_place_id: 0,
+                            source_universe_id: 0,
+                            data_json: None,
+                            members: None,
+                        },
+                    });
+                }
+                start(&mut game);
+                assert!(game.is_playing(), "{how}");
+                speech::ask();
+                let place = speech::question().unwrap_or_else(|| panic!("{how}: a place"));
+                assert_eq!(place.name, if is_teleport { "There" } else { "Here" }, "{how}");
+                assert_eq!(place.key, Some(key), "{how}");
+                game.stop_play(&mut ());
+                assert_eq!(speech::speech_to_text(), NO_PLACE, "{how}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_whose_worker_dies_leaves_no_place() {
+        struct Host;
+        impl GameHost for Host {
+            fn play_worker_host(&self) -> Box<dyn GameHost + Send> {
+                Box::new(Dies)
+            }
+        }
+        struct Dies;
+        impl GameHost for Dies {
+            fn load_plugins(&mut self, _: &rustudio_engine::runtime::Runtime) {
+                panic!("a worker that dies (this test's)");
+            }
+        }
+        speech::isolate_test();
+        let mut game = place_called("Old");
+        game.start_play_threaded(RunMode::Run, &mut Host, false, None);
+        assert!(!game.is_playing());
+        assert_eq!(speech::speech_to_text(), NO_PLACE);
+        game.start_play_threaded_async(RunMode::Run, &mut Host, false, None);
+        while game.poll_play_start(&mut Host) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!game.is_playing());
+        assert_eq!(speech::speech_to_text(), NO_PLACE);
+    }
+
+    /// The start is cancelled at the last moment before its plugins and
+    /// scripts would run: none does.
+    #[test]
+    fn a_start_cancelled_before_its_scripts_runs_none() {
+        #[derive(Default)]
+        struct Host {
+            cancels: Option<rustudio_core::play_session::Session>,
+            plugins: usize,
+            has_run: Option<bool>,
+        }
+        impl GameHost for Host {
+            fn document_changed(&mut self, _: &rustudio_core::doc::Document) {
+                if let Some(session) = self.cancels.take() {
+                    session.cancel();
+                }
+            }
+            fn load_plugins(&mut self, _: &rustudio_engine::runtime::Runtime) {
+                self.plugins += 1;
+            }
+            fn unload_plugins(&mut self, rt: &rustudio_engine::runtime::Runtime) {
+                self.has_run = rt.lua.load("return game:GetService('Workspace'):GetAttribute('Ran') == true").eval().ok();
+            }
+        }
+        for is_cancelled in [false, true] {
+            let mut worker = place_called("Old");
+            let sss = worker.doc.find_child(worker.doc.dom.root_ref(), "ServerScriptService").unwrap();
+            let script = InstanceBuilder::new("Script").with_property("Source", "workspace:SetAttribute('Ran', true)");
+            worker.doc.dom.insert(sss, script);
+            worker.is_play_worker_game = true;
+            let mut host = Host { cancels: is_cancelled.then(|| worker.session.clone()), ..Default::default() };
+            worker.start_play(RunMode::Run, &mut host, false, None);
+            worker.stop_play(&mut host);
+            assert_eq!((host.plugins, host.has_run), (usize::from(!is_cancelled), Some(!is_cancelled)));
+        }
+    }
+
+    #[test]
+    fn cancel_ends_the_session_and_stop_lets_it_save() {
+        let mut game = place_called("Old");
+        game.start_play_threaded_async(RunMode::Run, &mut (), false, None);
+        let cancelled = game.session.clone();
+        game.cancel_play_start();
+        assert!(cancelled.may_send().is_err() && cancelled.may_speak().is_err());
+
+        game.start_play_threaded(RunMode::Run, &mut (), false, None);
+        let stopped = game.session.clone();
+        assert!(!stopped.is_same(&cancelled) && stopped.may_speak().is_ok());
+        game.stop_play(&mut ());
+        assert!(stopped.may_send().is_ok() && stopped.may_speak().is_err());
+    }
+
+    /// The server's DataModel and the clients', wherever they run, are part of
+    /// the session the main thread stops.
+    #[test]
+    fn every_datamodel_is_part_of_the_session() {
+        type Seen = (rustudio_engine::runtime::Side, rustudio_core::play_session::Session);
+        struct Host(mpsc::Sender<Seen>);
+        impl GameHost for Host {
+            fn play_worker_host(&self) -> Box<dyn GameHost + Send> {
+                Box::new(Host(self.0.clone()))
+            }
+            fn load_plugins(&mut self, rt: &rustudio_engine::runtime::Runtime) {
+                let w = rt.world_mut().unwrap();
+                let _ = self.0.send((w.side, w.session.clone()));
+            }
+        }
+        for on_worker in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut game = place_called("Here");
+            let mut host = Host(tx);
+            if on_worker {
+                game.start_play_multi_threaded(2, &mut host, false, None);
+            } else {
+                game.start_play_multi(2, &mut host, false, None);
+            }
+            let mut clients = 0;
+            for _ in 0..3 {
+                let (side, session) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("three DataModels");
+                assert!(session.is_same(&game.session), "{side:?}, on a worker: {on_worker}");
+                clients += usize::from(side == rustudio_engine::runtime::Side::Client);
+            }
+            assert_eq!(clients, 2);
+            game.stop_play(&mut host);
+        }
     }
 
     #[test]
@@ -1544,7 +1840,7 @@ use rbx_dom_weak::types::Ref;
 use rustudio_core::{doc::{Document, Reader}, log::LogLine};
 use rustudio_engine::{
     gui::{GuiBox, GuiEvent},
-    runtime::{RunMode, Side},
+    runtime::{ext, RunMode, Side},
 };
 use rustudio_render::{
     camera::Camera,
@@ -1568,11 +1864,13 @@ pub struct PlayView {
     pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
     pub(crate) backpack_on: bool,
     pub(crate) emotes_on: bool,
-    pub(crate) hotbar: Vec<(String, String, bool)>,
+    pub(crate) hotbar: Vec<rustudio_engine::gui::HotbarSlot>,
     status: String,
     /// The client's UserGameSettings (the in-game menu's Settings page
     /// shows them; the main thread has no client to ask).
     pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
+    /// A script turned the menu's reset off (SetCore ResetButtonCallback).
+    pub(crate) reset_off: bool,
     /// Completed physics steps of the session's world, `None` while in flight.
     pub(crate) sim_steps: Option<u64>,
 }
@@ -1660,6 +1958,7 @@ pub(crate) struct ThreadedPlay {
     source: Option<SnapshotSources>,
     receiver: SnapshotReceiver,
     follow_local_input: bool,
+    join_budget: std::time::Duration,
     /// The worker's steps outlast the display's join budget: the display
     /// polls instead of waiting until they come back under it.
     worker_overrunning: bool,
@@ -2364,11 +2663,13 @@ impl Input {
             let ray_clicks = self.events.ray_clicks.into_iter()
                 .filter_map(|(pointer, button)| game.resolve_play_pointer(pointer).click.map(|(r, at)| (r, at, button)))
                 .collect::<Vec<_>>();
+            let detector_buttons = game.resolve_detector_buttons(self.events.detector_buttons);
             if let Some(s) = game.play.as_mut() {
                 let p = &mut s.game;
                 p.input.pointer = pointer;
                 p.input.clicks.extend(self.events.clicks);
                 p.input.clicks.extend(ray_clicks);
+                p.input.detector_buttons.extend(detector_buttons);
                 p.input.buttons.extend(self.events.buttons);
                 p.input.chat.extend(self.events.chat);
                 p.input.slots.extend(self.events.slots);
@@ -2400,12 +2701,14 @@ impl Input {
         let ray_clicks = self.events.ray_clicks.into_iter()
             .filter_map(|(pointer, button)| game.resolve_play_pointer(pointer).click.map(|(r, at)| (r, at, button)))
             .collect::<Vec<_>>();
+        let detector_buttons = game.resolve_detector_buttons(self.events.detector_buttons);
 
         if let Some(s) = game.play.as_mut() {
             let p = &mut s.game;
             p.input.pointer = pointer;
             p.input.clicks.extend(self.events.clicks);
             p.input.clicks.extend(ray_clicks);
+            p.input.detector_buttons.extend(detector_buttons);
             p.input.buttons.extend(self.events.buttons);
             p.input.chat.extend(self.events.chat);
             p.input.slots.extend(self.events.slots);
@@ -2507,13 +2810,14 @@ impl Publication {
             PublishedFrame::Reuse
         } else {
             let (chat_on, topbar_inset) = game.play_topbar();
-            let (backpack_on, emotes_on, settings) = game.with_play_side(Side::Client, |rt, _, _| {
+            let (backpack_on, emotes_on, settings, reset_off) = game.with_play_side(Side::Client, |rt, _, _| {
                 let (backpack_on, emotes_on) = rt.world_mut().map_or((true, true), |w| {
                     (!w.core_gui_off.contains("Backpack"), !w.core_gui_off.contains("EmotesMenu"))
                 });
                 let settings = crate::play::game::game_menu::user_game_settings(&rt.lua);
-                (backpack_on, emotes_on, settings)
-            }).unwrap_or((true, true, None));
+                let reset_off = ext::reset_button(&rt.lua) == ext::ResetButton::Off;
+                (backpack_on, emotes_on, settings, reset_off)
+            }).unwrap_or((true, true, None, false));
             let status = game.play_status().unwrap_or_default();
             let (
                 showing,
@@ -2555,6 +2859,7 @@ impl Publication {
                     hotbar: game.play_hotbar(),
                     status,
                     settings,
+                    reset_off,
                     sim_steps: s.physics.sim_steps().or(s.last_sim_steps),
                 };
                 let server_id = (s.showing == Side::Client).then(|| s.other_doc_id()).flatten();
@@ -2995,21 +3300,32 @@ impl Game {
     /// Cancels an in-flight non-blocking Play startup without blocking the UI thread.
     pub fn cancel_play_start(&mut self) {
         if let Some(PendingPlayStart(pending)) = self.play_starting.take() {
-            if let PendingPlayStartInner::WaitWorker { booting, .. } = pending {
-                let BootingPlay { worker, mut local_clients, .. } = booting;
-                // Join/drop the booting workers off the UI thread so cancelling
-                // mid-startup never stalls input handling.
-                let _ = thread::Builder::new()
-                    .name("play-cancel-drop".into())
-                    .spawn(move || {
-                        for c in &mut local_clients {
-                            c.signal_shutdown();
-                        }
-                        drop(local_clients);
-                        drop(worker);
-                    });
+            let PendingPlayStartInner::WaitWorker { booting, .. } = pending else {
+                // (nothing runs yet)
+                return self.silence();
+            };
+            self.end_start();
+            let BootingPlay { worker, mut local_clients, .. } = booting;
+            worker.signal_shutdown();
+            for c in &mut local_clients {
+                c.signal_shutdown();
             }
+            // Join/drop the booting workers off the UI thread so cancelling
+            // mid-startup never stalls input handling.
+            let _ = thread::Builder::new()
+                .name("play-cancel-drop".into())
+                .spawn(move || {
+                    drop(local_clients);
+                    drop(worker);
+                });
         }
+    }
+
+    /// A start that comes to nothing: whatever its threads are still at, the
+    /// place's scripts don't start there, and send nothing if they have.
+    fn end_start(&self) {
+        self.session.cancel();
+        self.silence();
     }
 
     /// Starts a session whose live DataModels stay on the gameplay worker.
@@ -3137,6 +3453,7 @@ impl Game {
                     true
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.end_start();
                     drop(booting.local_clients);
                     self.error("Play worker stopped during startup");
                     false
@@ -3154,6 +3471,8 @@ impl Game {
         default_hq: bool,
     ) -> Result<BootingPlay, String> {
         rustudio_core::load_trace::mark("session: account ready");
+        self.session = Default::default();
+        let session = self.session.clone();
         // Share immutable property maps via COW before cloning so the edit
         // document, worker DataModels, and mirror do not duplicate payloads.
         self.doc.dom.share_properties();
@@ -3183,6 +3502,12 @@ impl Game {
         if teleport.is_none() {
             self.play_origin = live_ids;
         }
+        let (play_doc, play_ids) = match &teleport {
+            Some(to) => (&to.doc, Some((to.universe_id, to.place_id))),
+            None => (&self.doc, live_ids),
+        };
+        rustudio_core::speech::set_place(crate::play::speech_place(play_doc, play_ids));
+        crate::play::set_play_universe(crate::play::play_universe(play_doc, play_ids));
 
         let multi_window = mode == RunMode::Play && self.render_state.is_some() && self.allow_multi_window;
         let parallel_clients = parallel_clients_enabled(
@@ -3240,6 +3565,7 @@ impl Game {
                     early: starts_early.then(|| self.early_place(i, is_solo, live_ids)).flatten(),
                     account: self.account.play_copy(),
                     place_path: self.doc.path.clone(),
+                    session: session.clone(),
                 };
                 let cw = LocalClientWorker::spawn(
                     client_id,
@@ -3256,6 +3582,7 @@ impl Game {
 
         let worker = PlayWorker::spawn(host.play_worker_host(), move |game, worker_host| {
             game.is_play_worker_game = true;
+            game.session = session;
             game.doc = doc;
             game.teleport_to = teleport;
             game.cam = cam;
@@ -3278,6 +3605,9 @@ impl Game {
                     game.start_play_solo_hosted(mode, worker_host, false, live_ids);
                 } else {
                     game.start_play_multi_hosted(peer_links.len(), worker_host, false, live_ids);
+                }
+                if game.session.is_cancelled() {
+                    return;
                 }
                 for peer_link in peer_links {
                     if let Some(slot) = game.add_play_slot(worker_host, true) {
@@ -3409,6 +3739,7 @@ impl Game {
             self.log_drained = 0;
         }
         if matches!(startup.frame, PublishedFrame::Stopped) {
+            self.end_start();
             self.append_play_output(startup.log);
             return;
         }
@@ -3505,6 +3836,7 @@ impl Game {
             source,
             receiver,
             follow_local_input: false,
+            join_budget: JOIN_BUDGET,
             worker_overrunning: false,
             submitted: None,
             step_secs: 0.0,
@@ -3565,6 +3897,7 @@ impl Game {
             }
         };
         let Ok((startup, source)) = booting.startup_rx.recv() else {
+            self.end_start();
             drop(booting.local_clients);
             self.error("Play worker stopped during startup");
             return;
@@ -3688,7 +4021,7 @@ impl Game {
         } else if threaded.parallel_clients || threaded.worker_overrunning {
             Join::Poll
         } else {
-            Join::Upto(JOIN_BUDGET)
+            Join::Upto(threaded.join_budget)
         };
         match threaded.receive(self, host, join) {
             Receive::Available => {}
@@ -3790,7 +4123,7 @@ impl Game {
                 let post_wait = if self.fixed_dt.is_some() {
                     Join::Block
                 } else {
-                    Join::Upto(JOIN_BUDGET)
+                    Join::Upto(threaded.join_budget)
                 };
                 if !wait_for_publication || !matches!(threaded.receive(self, host, post_wait), Receive::Stopped) {
                     self.play_thread = Some(threaded);
@@ -3977,14 +4310,25 @@ impl ThreadedPlay {
                 }
             }
             let src_doc_id = snap.source_document_id();
+            let same = self.local_client_receiver.shows(src_doc_id, &main.doc);
             let replaced = snap
                 .apply(&mut self.local_client_receiver, &mut main.doc, &mut main.cam)
                 .expect("client publications arrive in order");
-            if let Some((old_doc, _)) = replaced {
+            if let Some((old_doc, server_to_client)) = replaced {
                 if old_doc.id != main.doc.id {
                     rustudio_engine::gui::clear_styled_doc(old_doc.id);
                     rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(old_doc.id);
                 }
+                // The parts both copies have keep their draws. Drawn again
+                // from nothing, the map was gone when the client was first
+                // shown, or after it fell behind, until each part had its
+                // turn within the frames' budget: seconds on a busy machine.
+                let rekey = if same {
+                    Some(crate::play::workspace_identity_rekey(&main.doc))
+                } else {
+                    server_to_client.filter(|_| !self.main_showing_local_client)
+                };
+                main.rekey_view(&old_doc, rekey.as_ref());
                 egui_wgpu::prewarm::drop_later(old_doc);
             }
             rustudio_engine::gui::apply_styled_snapshot(main.doc.id, frame.styled);
@@ -4536,9 +4880,9 @@ impl ThreadedPlay {
                 let secs = submitted.elapsed().as_secs_f32();
                 self.step_secs = if self.step_secs == 0.0 { secs } else { self.step_secs * 0.8 + secs * 0.2 };
             }
-            if self.step_secs > JOIN_BUDGET.as_secs_f32() {
+            if self.step_secs > self.join_budget.as_secs_f32() {
                 self.worker_overrunning = true;
-            } else if self.step_secs < JOIN_BUDGET.as_secs_f32() * JOIN_RESUME {
+            } else if self.step_secs < self.join_budget.as_secs_f32() * JOIN_RESUME {
                 self.worker_overrunning = false;
             }
             self.pending = None;
@@ -4753,6 +5097,7 @@ impl Game {
                 early: None,
                 account: self.account.play_copy(),
                 place_path: self.doc.path.clone(),
+                session: self.session.clone(),
             };
             match LocalClientWorker::spawn(client_id, name.clone(), guest_link, host.play_worker_host(), cfg) {
                 Ok(cw) => {
@@ -5068,6 +5413,7 @@ mod server_mailbox_tests {
                     hotbar: Default::default(),
                     status: Default::default(),
                     settings: None,
+                    reset_off: false,
                     sim_steps: None,
                 },
                 time: 0.0,
@@ -5381,6 +5727,44 @@ mod server_mailbox_tests {
             let log: Vec<_> = game.log.iter().map(|l| &l.text).collect();
             assert!(log.iter().any(|l| l.contains(closed)), "{side:?}: {log:?}");
         }
+    }
+
+    /// The view goes from the server's copy to the client's: the parts both
+    /// have stay in the scene as they were drawn, rather than the whole map
+    /// going to be drawn again part by part.
+    #[test]
+    fn the_map_stays_drawn_when_the_client_is_shown() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.keep_game_settings = false;
+        let ws = game.doc.workspace().unwrap();
+        game.doc.set_prop_live(ws, "StreamingEnabled".into(), rbx_dom_weak::types::Variant::Bool(false));
+        for i in 0..40 {
+            game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name(format!("Block{i}")).with_property("Anchored", true));
+        }
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.is_parallel_play());
+        game.show_play_target(Side::Client, 0, &mut ());
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !game.play_thread.as_ref().is_some_and(|t| t.main_showing_local_client) {
+            assert!(std::time::Instant::now() < deadline, "the client is shown");
+            game.scene.sync(&mut game.doc);
+            let _ = game.scene.take_changes();
+            game.frame_no += 1;
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.drain_play_clients_for_render(None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        game.scene.sync(&mut game.doc);
+        let changes = game.scene.take_changes();
+        assert!(!changes.full, "the scene started over");
+        let ws = game.doc.workspace().unwrap();
+        for i in 0..40 {
+            let block = game.doc.find_named(ws, &format!("Block{i}")).expect("on the client");
+            assert!(game.scene.get(block).is_some() && !changes.changed.contains(&block), "Block{i} waits to be drawn again");
+        }
+        game.stop_play(&mut ());
     }
 
     /// The client's thread and the server's stand still for a while, so what

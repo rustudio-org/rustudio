@@ -234,13 +234,12 @@ impl Inner {
     }
 
     pub fn inner_size(&self) -> PhysicalSize<u32> {
-        let scale_factor = self.scale_factor();
-        let safe_area = self.safe_area_screen_space();
-        let size = LogicalSize {
-            width: safe_area.size.width as f64,
-            height: safe_area.size.height as f64,
-        };
-        size.to_physical(scale_factor)
+        // rustudio: Return the full UIView / CAMetalLayer bounds rather than
+        // `safe_area_screen_space()`. Subtracting `safeAreaInsets` shrinks the
+        // Metal swapchain relative to the full-bleed UIView, stretching squares
+        // (e.g. Start Page thumbnails) and desyncing full-window touch points
+        // from egui coordinates; Rustudio handles safe-area insets explicitly.
+        self.outer_size()
     }
 
     pub fn outer_size(&self) -> PhysicalSize<u32> {

@@ -97,6 +97,38 @@ impl ClientBroadphase {
         }
     }
 
+    /// Where the middle of a part's collider sits in the part's own space:
+    /// off its CFrame when its mesh or union isn't centred on it.
+    fn collider_middle(cd: &Document, r: Ref, class: &str, size: Vec3) -> Vec3 {
+        use crate::physics_mesh::{fidelity, of_part, scale, Geometry, FIDELITY_BOX};
+        let union = doc::is_a(class, "PartOperation");
+        if class != "MeshPart" && !union {
+            return Vec3::ZERO;
+        }
+        let initial = || {
+            vec3_of(cd.prop(r, "InitialSize"))
+                .or_else(|| vec3_of(cd.prop(r, "MeshSize")))
+                .filter(|v| v.max_element() > 0.0)
+                .unwrap_or(size)
+        };
+        let boxed = fidelity(cd, r) == Some(FIDELITY_BOX);
+        if !boxed {
+            if let Some(Geometry::Pieces(p)) = of_part(cd, r) {
+                return p.bounds().map_or(Vec3::ZERO, |(lo, hi)| (lo + hi) * 0.5 * scale(initial(), size));
+            }
+        }
+        let id = if union {
+            rustudio_core::mesh::union_mesh(cd, r).map(|m| m.id)
+        } else {
+            doc::content_string(cd.prop(r, "MeshId"))
+        };
+        let Some(id) = id else { return Vec3::ZERO };
+        if rustudio_core::editable_source::is_raw_local_mesh(&id) {
+            return vec3_of(cd.prop(r, "UnscaledCofm")).map_or(Vec3::ZERO, |c| c * scale(initial(), size));
+        }
+        rustudio_core::mesh_bvh::collider_offset(&id, boxed) * size
+    }
+
     fn part_aabb(cd: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
         let inst = cd.dom.get_by_ref(r)?;
         if !doc::is_a(&inst.class, "BasePart") || inst.class == "Terrain" {
@@ -124,8 +156,9 @@ impl ClientBroadphase {
         let ext = xf.rot.x_axis.abs() * half.x
             + xf.rot.y_axis.abs() * half.y
             + xf.rot.z_axis.abs() * half.z;
-        let lo = xf.pos - ext;
-        let hi = xf.pos + ext;
+        let middle = xf.pos + xf.rot * Self::collider_middle(cd, r, &inst.class, size);
+        let lo = middle - ext;
+        let hi = middle + ext;
         if !(lo.is_finite() && hi.is_finite()) {
             return None;
         }
@@ -275,6 +308,7 @@ impl ClientBroadphase {
                     if matches!(
                         key.as_str(),
                         "CFrame" | "Position" | "Orientation" | "Rotation" | "Size" | "CanCollide" | "CanTouch"
+                            | "PhysicalConfigData" | "MeshId" | "InitialSize" | "CollisionFidelity"
                     ) =>
                 {
                     if seen.insert(r) {
@@ -381,7 +415,7 @@ fn has_mesh_id(d: &Document, r: Ref) -> bool {
 
 impl MeshProof {
     pub fn read(d: &Document, r: Ref) -> Option<Self> {
-        use crate::physics_mesh::{of_part_id, scale, Geometry, BOX_BLOB, FIDELITY_BOX};
+        use crate::physics_mesh::{of_part, scale, Geometry, BOX_BLOB, FIDELITY_BOX};
         let i = d.dom.get_by_ref(r)?;
         // Mesh heads and accessory handles can take character-specific mass paths.
         if i.class != "MeshPart"
@@ -431,11 +465,10 @@ impl MeshProof {
         if !has_mesh_id(d, r) {
             return None;
         }
-        let (Geometry::Pieces(pieces), pid) = of_part_id(d, r)? else {
+        let Geometry::Pieces(pieces) = of_part(d, r)? else {
             return None;
         };
-        if pid == 0
-            || pieces.fidelity == FIDELITY_BOX
+        if pieces.fidelity == FIDELITY_BOX
             || explicit_fidelity.is_some_and(|f| f != pieces.fidelity)
         {
             return None;
@@ -650,6 +683,9 @@ pub struct ClientSim {
     /// replicated parts (including streamed arrivals and client-moved parts) without
     /// constructing a full mirror Rapier world.
     broadphase: ClientBroadphase,
+    /// The parts (client refs) a client script hears touches of. None: every part's
+    /// are reported (nobody says).
+    heard: Option<HashSet<Ref>>,
 }
 
 /// Read in place (a missing Anchored is the class default, false): the
@@ -724,6 +760,25 @@ impl ClientSim {
         self.physics.as_ref()
     }
 
+    /// The part's handlers went away since: the next one is a first one.
+    pub fn forget_touch_interest(&mut self, r: Ref) {
+        if let Some(heard) = &mut self.heard {
+            heard.remove(&r);
+        }
+    }
+
+    /// The parts a client script hears touches of (`Physics::set_touch_interest`).
+    /// Returns those heard before, None the first time.
+    pub fn set_touch_interest(&mut self, parts: HashSet<Ref>) -> Option<HashSet<Ref>> {
+        if let Some(p) = &mut self.physics {
+            if let Some(old) = &self.heard {
+                p.note_heard(parts.difference(old).copied());
+            }
+            p.set_touch_interest(parts.clone());
+        }
+        self.heard.replace(parts)
+    }
+
     pub fn physics_mut(&mut self) -> Option<&mut Physics> {
         self.physics.as_mut()
     }
@@ -744,6 +799,7 @@ impl ClientSim {
     ) -> &mut Physics {
         self.broadphase.sync(cd);
         let local_unanchored = &mut self.local_unanchored;
+        let heard = self.heard.as_ref();
         let p = self.physics.get_or_insert_with(|| {
             let mut skip: HashSet<Ref> = HashSet::default();
             if let Some(ws) = cd.workspace() {
@@ -760,6 +816,9 @@ impl ClientSim {
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());
             p.follower_eps = (FOLLOWER_EPS_POS, FOLLOWER_EPS_ROT);
+            if let Some(heard) = heard {
+                p.set_touch_interest(heard.clone());
+            }
             p
         });
         p.enable_prediction_surfaces();
@@ -820,7 +879,7 @@ impl ClientSim {
                 f.retain(|r| !(c2s.contains_key(r) && !self.local_unanchored.contains(r) && self.near.contains_key(r)));
             }
             if !p.parts.is_empty() {
-                p.world.detect_collisions(&(), &());
+                p.detect_between_steps();
                 p.broadphase_dirty = false;
             }
         }
@@ -1174,6 +1233,7 @@ impl ClientSim {
             return StepResult::default();
         }
         let local_unanchored = &mut self.local_unanchored;
+        let heard = self.heard.as_ref();
         let p = self.physics.get_or_insert_with(|| {
             // Everything replicated stays out until a client body comes near,
             // except parts locally unanchored on the client while anchored on server.
@@ -1200,6 +1260,9 @@ impl ClientSim {
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());
             p.follower_eps = (FOLLOWER_EPS_POS, FOLLOWER_EPS_ROT);
+            if let Some(heard) = heard {
+                p.set_touch_interest(heard.clone());
+            }
             p
         });
         p.char_group = server.char_group.clone();
@@ -1509,7 +1572,7 @@ impl ClientSim {
         if let Some(p) = self.physics.as_mut() {
             if p.broadphase_dirty && !p.parts.is_empty() {
                 let _b = rustudio_core::bench::scope("pc_broad");
-                p.world.detect_collisions(&(), &());
+                p.detect_between_steps();
                 p.broadphase_dirty = false;
             }
         }
@@ -1793,7 +1856,9 @@ mod tests {
             (d, floor, part)
         };
         for (teleport, initial) in [(true, false), (false, false), (false, true)] {
-            let (x, y) = if teleport { (30., 19.1) } else { (0., 27.) };
+            // (From exactly 27 at 120 studs/s the part touches the floor at depth 0 and is
+            // next centred in it: Studio 0.751 lets it through in half the launches too.)
+            let (x, y) = if teleport { (30., 19.1) } else { (0., 26.75) };
             let (mut mirror, floor, part) = scene(x, y);
             let (mut client, cf, cp) = scene(x, y);
             let s2c = [(floor, cf), (part, cp)].into_iter().collect();
@@ -1825,6 +1890,53 @@ mod tests {
             }
             let (xf, velocity, _) = guest.physics().unwrap().remote_root_state(cp).unwrap();
             assert!(xf.pos.y > 18.85 && velocity.y > -1., "fell through floor at {:?}, {velocity:?}", xf.pos);
+        }
+    }
+
+    /// The client that owns a part throws it from rest at a floor 1 thick: it lands,
+    /// as on the server (a_part_thrown_from_rest_lands_on_a_thin_floor).
+    #[test]
+    fn a_part_its_client_throws_from_rest_lands_on_a_thin_floor() {
+        use rbx_dom_weak::types::Vector3;
+        let pose = |y| Xform { pos: Vec3::Y * y, rot: Mat3::IDENTITY }.to_cframe();
+        let scene = |y| {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            d.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.));
+            let floor = d.dom.insert(ws, InstanceBuilder::new("Part")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(20., 1., 20.))
+                .with_property("CFrame", pose(0.)));
+            let part = d.dom.insert(ws, InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(1., 1., 1.))
+                .with_property("CFrame", pose(y)));
+            (d, floor, part)
+        };
+        for (moved, speed) in [false, true].into_iter().flat_map(|m| [80f32, 100., 120.].map(|v| (m, v))) {
+            for i in 0..8 {
+                let at = 1.1 + i as f32 * 0.2;
+                let (mut mirror, floor, part) = scene(if moved { at + 30. } else { at });
+                let (mut client, cf, cp) = scene(if moved { at + 30. } else { at });
+                let s2c = [(floor, cf), (part, cp)].into_iter().collect();
+                let c2s = [(cf, floor), (cp, part)].into_iter().collect();
+                let mut server = Physics::new(&mut mirror);
+                server.sync_guest_colliders(&mut mirror);
+                let mut owner = ClientSim::default();
+                owner.delegate(cp, Some((Vec3::ZERO, Vec3::ZERO)));
+                let mut frames = |client: &mut Document, n: usize, writes: &[(Ref, Vec3)]| {
+                    for _ in 0..n {
+                        owner.step(&server, &mirror, client, &s2c, &c2s, writes, 1. / 60.);
+                    }
+                    owner.physics().unwrap().remote_root_state(cp).unwrap().0.pos.y
+                };
+                frames(&mut client, 5, &[]);
+                if moved {
+                    client.set_prop_live(cp, ustr("CFrame"), Variant::CFrame(pose(at)));
+                }
+                frames(&mut client, 1, &[(cp, Vec3::NEG_Y * speed)]);
+                let y = frames(&mut client, 5, &[]);
+                assert!(y > 0.9, "thrown from {at} at {speed}, moved there first: {moved}: at y = {y}");
+            }
         }
     }
 
@@ -2366,5 +2478,249 @@ mod tests {
         let mut nan_hits = HashSet::default();
         bp.query_aabb(&doc, ws, Vec3::NAN, Vec3::splat(10.0), &mut nan_hits);
         assert!(nan_hits.is_empty());
+    }
+
+    /// The client's character looks for the ground around itself: a mesh's
+    /// collision is found where it is, also outside the part's Size box, and
+    /// after the part turned or got the mesh's data later.
+    #[test]
+    fn client_broadphase_finds_an_off_centre_mesh_where_its_collision_is() {
+        use rbx_dom_weak::types::{CFrame, Vector3};
+        // A floor 40 x 2 x 40 whose middle is 100 studs from the CFrame.
+        let corners: Vec<Vec3> = (0..8)
+            .map(|i| Vec3::new(if i & 1 == 0 { 80. } else { 120. }, if i & 2 == 0 { -1. } else { 1. }, if i & 4 == 0 { -20. } else { 20. }))
+            .collect();
+        let floor = [0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5]
+            .map(|i: usize| corners[i]);
+        let size = Vec3::new(40., 2., 40.);
+        let data = crate::physics_mesh::build_physical_config_in_part_space(&floor, &[], size, crate::physics_mesh::FIDELITY_HULL);
+        let mut cd = Document::new_place();
+        let ws = cd.workspace().unwrap();
+        let v = |v: Vec3| Variant::Vector3(Vector3::new(v.x, v.y, v.z));
+        let part = cd.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", v(size * Vec3::new(2., 1., 1.)))
+                .with_property("InitialSize", v(size))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0., 50., 0.), CFrame::identity().orientation))),
+        );
+        let mut bp = ClientBroadphase::default();
+        let mut found = |cd: &Document, at: Vec3| {
+            bp.sync(cd);
+            let mut out = HashSet::default();
+            bp.query_aabb(cd, ws, at - Vec3::splat(2.), at + Vec3::splat(2.), &mut out);
+            out.contains(&part)
+        };
+        assert!(found(&cd, Vec3::new(0., 50., 0.)), "a box around the CFrame until its data is here");
+        for (key, value) in data.dom_properties() {
+            cd.set_prop_live(part, key, value);
+        }
+        // (stretched twice along X about the CFrame)
+        assert!(found(&cd, Vec3::new(200., 50., 0.)));
+        assert!(!found(&cd, Vec3::new(0., 50., 0.)));
+        let turned = Xform { pos: Vec3::new(0., 50., 0.), rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) };
+        cd.set_prop_live(part, ustr("CFrame"), Variant::CFrame(turned.to_cframe()));
+        assert!(found(&cd, Vec3::new(0., 50., -200.)));
+        assert!(!found(&cd, Vec3::new(200., 50., 0.)));
+    }
+
+    /// A client world whose character drifts from `HERE` at `DRIFT` without a
+    /// running state machine. Each of `HERE` and `THERE` has an anchored replicated
+    /// part 5 studs below it, so whatever is put `THERE` meets a neighbour the
+    /// client's world doesn't hold yet.
+    struct WriteScene {
+        cd: Document,
+        c2s: rustudio_core::RefMap,
+        sim: ClientSim,
+        model: Ref,
+    }
+
+    impl WriteScene {
+        const HERE: Vec3 = Vec3::new(0., 100., 0.);
+        const THERE: Vec3 = Vec3::new(300., 100., 0.);
+        const DRIFT: Vec3 = Vec3::new(0., 0., 30.);
+        /// How far `DRIFT` goes in one step.
+        const DRIFTED: Vec3 = Vec3::new(0., 0., 0.5);
+
+        fn new(add: impl FnOnce(&mut Document, &mut rustudio_core::RefMap, &mut ClientSim)) -> Self {
+            use rbx_dom_weak::types::Vector3;
+            let mut cd = Document::new_place();
+            let ws = cd.workspace().unwrap();
+            cd.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.));
+            let mut c2s = rustudio_core::RefMap::default();
+            for at in [Self::HERE, Self::THERE] {
+                let part = cd.dom.insert(ws, InstanceBuilder::new("Part")
+                    .with_property("Anchored", true)
+                    .with_property("Size", Vector3::new(2., 2., 2.))
+                    .with_property("CFrame", Self::at(at - Vec3::Y * 5.).to_cframe()));
+                c2s.insert(part, Ref::new());
+            }
+            let (model, root, parts) = insert_test_character(&mut cd, Self::HERE);
+            for (r, _) in &parts {
+                c2s.insert(*r, Ref::new());
+            }
+            let mut sim = ClientSim::default();
+            add(&mut cd, &mut c2s, &mut sim);
+            let p = sim.ensure_world_for_character(&mut cd, &c2s, rustudio_core::collision_groups::shared(), None);
+            p.skip.extend(parts.iter().map(|(r, _)| *r));
+            p.add_humanoid(&cd, model, root, &parts);
+            p.set_humanoid_velocity(model, Some(Self::DRIFT), None);
+            WriteScene { cd, c2s, sim, model }
+        }
+
+        fn at(pos: Vec3) -> Xform {
+            Xform { pos, rot: Mat3::IDENTITY }
+        }
+
+        fn step(&mut self) {
+            self.step_with(&[]);
+        }
+
+        fn step_with(&mut self, velocities: &[(Ref, Vec3)]) {
+            self.sim.step_with_surfaces(None, &mut self.cd, &self.c2s, velocities, &HashMap::default(), 1. / 60.);
+        }
+
+        fn physics(&mut self) -> &mut Physics {
+            self.sim.physics_mut().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_character_put_among_new_neighbours_steps_on_from_there() {
+        let to = Xform { pos: WriteScene::THERE, rot: Mat3::from_rotation_y(1.) };
+        for written in [None, Some(Vec3::ZERO), Some(Vec3::X * 60.)] {
+            let mut scene = WriteScene::new(|_, _, _| {});
+            let model = scene.model;
+            scene.step();
+            scene.physics().teleport_humanoid(model, &to);
+            scene.physics().set_humanoid_velocity(model, written, None);
+            scene.step();
+            let v = written.unwrap_or(WriteScene::DRIFT);
+            let (xf, after, _) = scene.physics().humanoid_root(model).unwrap();
+            assert!((xf.pos - (to.pos + v / 60.)).length() < 0.01, "velocity {written:?}: at {}", xf.pos);
+            assert!(xf.rot.abs_diff_eq(to.rot, 1e-3), "velocity {written:?}: turned {:?}", xf.rot);
+            assert!((after - v).length() < 0.01, "velocity {written:?}: became {after}");
+        }
+    }
+
+    #[test]
+    fn a_character_anchored_among_new_neighbours_stops_there() {
+        let mut scene = WriteScene::new(|_, _, _| {});
+        let model = scene.model;
+        scene.step();
+        scene.physics().anchor_humanoid(model, Some(WriteScene::at(WriteScene::THERE)));
+        scene.step();
+        let (xf, ..) = scene.physics().humanoid_root(model).unwrap();
+        assert!((xf.pos - WriteScene::THERE).length() < 1e-3, "at {}", xf.pos);
+    }
+
+    /// A query between two steps (the client's parts near the character, for the
+    /// host) must leave a script's write to the next step.
+    #[test]
+    fn a_character_write_outlives_a_query_before_the_step() {
+        let mut scene = WriteScene::new(|_, _, _| {});
+        let (model, to) = (scene.model, WriteScene::at(WriteScene::HERE + Vec3::X * 12.));
+        scene.step();
+        scene.physics().teleport_humanoid(model, &to);
+        scene.physics().broadphase_dirty = true;
+        scene.sim.ensure_broadphase();
+        scene.step();
+        let (xf, ..) = scene.physics().humanoid_root(model).unwrap();
+        assert!((xf.pos - (to.pos + WriteScene::DRIFTED)).length() < 0.01, "at {}", xf.pos);
+    }
+
+    /// A script that turns a loose part by its CFrame and drives it by its
+    /// velocity every frame doesn't hold it back, at any frame rate and through
+    /// either part of a welded assembly. It gets a little further, by the solves
+    /// a write cuts short (Studio 0.751: 3.5 % at 32 studs/s). The turn eases
+    /// out, as a Lerp does.
+    #[test]
+    fn a_part_turned_every_frame_keeps_its_speed() {
+        for hz in [60, 144, 240] {
+            for written in [0, 1] {
+                let start = WriteScene::HERE + Vec3::X * 12.;
+                let mut parts = Vec::new();
+                let mut scene = WriteScene::new(|cd, _, _| {
+                    let ws = cd.workspace().unwrap();
+                    let mut part = |pos, priority: i32| cd.dom.insert(ws, InstanceBuilder::new("Part")
+                        .with_property("RootPriority", priority)
+                        .with_property("CFrame", WriteScene::at(pos).to_cframe()));
+                    parts.extend([part(start, 100), part(start + Vec3::Y * 4., 0)]);
+                    cd.dom.insert(parts[0], InstanceBuilder::new("Weld")
+                        .with_property("Part0", parts[0])
+                        .with_property("Part1", parts[1])
+                        .with_property("C0", WriteScene::at(Vec3::Y * 4.).to_cframe()));
+                });
+                let dt = 1. / hz as f32;
+                scene.step();
+                let from = xform_of(&scene.cd, parts[written]).unwrap().pos;
+                for _ in 0..hz {
+                    // As the engine writes it: the whole assembly goes with the part.
+                    let old = parts.iter().map(|&r| xform_of(&scene.cd, r).unwrap()).collect::<Vec<_>>();
+                    let angle = glam::Quat::from_mat3(&old[written].rot).to_scaled_axis().z;
+                    let turn = Mat3::from_rotation_z((0.3 - angle) * 6. * dt);
+                    for (&r, at) in parts.iter().zip(&old) {
+                        let xf = Xform { pos: old[written].pos + turn * (at.pos - old[written].pos), rot: turn * at.rot };
+                        scene.cd.set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
+                    }
+                    let v = [(parts[0], Vec3::Z * 32.)];
+                    scene.sim.step_with_surfaces(None, &mut scene.cd, &scene.c2s, &v, &HashMap::default(), dt);
+                }
+                let to = xform_of(&scene.cd, parts[written]).unwrap();
+                let moved = to.pos - from;
+                assert!(moved.with_z(0.).length() < 0.1 && (31.4..33.7).contains(&moved.z), "{hz} Hz, part {written}: moved {moved}");
+                let turned = glam::Quat::from_mat3(&to.rot).to_scaled_axis().z;
+                assert!((turned - 0.3).abs() < 0.02, "{hz} Hz, part {written}: turned {turned}");
+            }
+        }
+    }
+
+    /// The CFrame of a loose part the client simulates, moved along with its
+    /// character: one only the client has, a welded assembly written through
+    /// either part, and a replicated part it owns.
+    #[test]
+    fn a_loose_part_put_among_new_neighbours_steps_on_from_there() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Kind { Local, WeldRoot, WeldMember, Owned }
+        for kind in [Kind::Local, Kind::WeldRoot, Kind::WeldMember, Kind::Owned] {
+            let start = WriteScene::HERE + Vec3::X * 12.;
+            let offset = Vec3::Z * 3.;
+            let mut parts = Vec::new();
+            let mut scene = WriteScene::new(|cd, c2s, sim| {
+                let ws = cd.workspace().unwrap();
+                let mut part = |pos, priority: i32| cd.dom.insert(ws, InstanceBuilder::new("Part")
+                    .with_property("RootPriority", priority)
+                    .with_property("CFrame", WriteScene::at(pos).to_cframe()));
+                let root = part(start, 100);
+                parts.push(root);
+                if matches!(kind, Kind::WeldRoot | Kind::WeldMember) {
+                    let member = part(start + offset, 0);
+                    parts.push(member);
+                    cd.dom.insert(root, InstanceBuilder::new("Weld")
+                        .with_property("Part0", root)
+                        .with_property("Part1", member)
+                        .with_property("C0", WriteScene::at(offset).to_cframe()));
+                }
+                if kind == Kind::Owned {
+                    c2s.insert(root, Ref::new());
+                    sim.delegate(root, Some((Vec3::ZERO, Vec3::ZERO)));
+                }
+            });
+            scene.step();
+            scene.step_with(&[(parts[0], WriteScene::DRIFT)]);
+            let (written, others) = if kind == Kind::WeldMember { (parts[1], -offset) } else { (parts[0], offset) };
+            scene.cd.set_prop_live(written, ustr("CFrame"), Variant::CFrame(WriteScene::at(WriteScene::THERE).to_cframe()));
+            let model = scene.model;
+            scene.physics().teleport_humanoid(model, &WriteScene::at(WriteScene::THERE + Vec3::Y * 20.));
+            scene.step();
+            for &r in &parts {
+                let want = WriteScene::THERE + WriteScene::DRIFTED + if r == written { Vec3::ZERO } else { others };
+                let solved = scene.physics().remote_root_state(r).unwrap().0.pos;
+                assert!((solved - want).length() < 0.01, "{kind:?}: the body is at {solved}, not {want}");
+                let shown = xform_of(&scene.cd, r).unwrap().pos;
+                assert!((shown - want).length() < 0.01, "{kind:?}: scripts read {shown}, not {want}");
+            }
+        }
     }
 }

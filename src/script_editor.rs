@@ -13,7 +13,7 @@ use crate::addons::host::EditorCursorStyle;
 use crate::app::Editor;
 
 pub mod analysis;
-mod autocomplete;
+pub(crate) mod autocomplete;
 pub mod code_assist;
 pub mod color_swatches;
 pub mod decor;
@@ -60,6 +60,20 @@ pub(crate) fn script_bottom_toolbar_split(avail: egui::Rect) -> (egui::Rect, egu
 
 fn clipboard_bar_fits(rect: egui::Rect) -> bool {
     rect.min.y + 38.0 <= rect.max.y - 38.0
+}
+
+fn should_show_desktop_touch_bar(
+    desktop_touch_chrome: bool,
+    web_dom_mode: bool,
+    ime_h: f32,
+    script_owns_keyboard: bool,
+    bottom_toolbar_enabled: bool,
+) -> bool {
+    desktop_touch_chrome
+        && !web_dom_mode
+        && ime_h > 0.0
+        && script_owns_keyboard
+        && bottom_toolbar_enabled
 }
 
 fn script_selection_bar(
@@ -1940,6 +1954,8 @@ pub struct ScriptBuf {
     checked: Option<String>,
     checked_dom_rev: u64,
     #[cfg(not(target_arch = "wasm32"))]
+    pending_local: Option<PendingLocalAnalysis>,
+    #[cfg(not(target_arch = "wasm32"))]
     pending_types: Option<luau::Pending>,
     edited: Instant,
     /// Plugins' ScriptEditorService analysis results (line, message) and
@@ -1970,6 +1986,10 @@ pub struct ScriptBuf {
     last_content_size: egui::Vec2,
     last_code_height: f32,
     pending_scroll_y: Option<f32>,
+    /// Accrued log-zoom from Ctrl+scroll / pinch, in font points pending:
+    /// egui spreads one wheel notch over ~10 smoothed frames, so stepping
+    /// per frame by sign alone zoomed ~10pt per notch.
+    font_zoom_accum: f64,
     touch_select_scroll: TouchSelectScrollState,
     cached_galley: Option<(u64, Arc<egui::Galley>)>,
     cached_gutter: Option<(u64, Arc<egui::Galley>)>,
@@ -1995,8 +2015,277 @@ pub struct ScriptBuf {
     top_right_pill_rect: Option<egui::Rect>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DOM_SNAPSHOT_NODES: usize = 2048;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DomAnalysisSnapshot {
+    dom: rbx_dom_weak::WeakDom,
+    script_ref: Option<Ref>,
+    snap_to_orig: HashMap<Ref, Ref>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_dom_for_analysis(
+    dom: &rbx_dom_weak::WeakDom,
+    script_ref: Ref,
+) -> DomAnalysisSnapshot {
+    fn insert_node(
+        dom: &rbx_dom_weak::WeakDom,
+        snap: &mut rbx_dom_weak::WeakDom,
+        orig_to_snap: &mut HashMap<Ref, Ref>,
+        snap_to_orig: &mut HashMap<Ref, Ref>,
+        orig_parent: Ref,
+        orig_child: Ref,
+    ) -> Option<Ref> {
+        if let Some(&existing) = orig_to_snap.get(&orig_child) {
+            return Some(existing);
+        }
+        let snap_parent = *orig_to_snap.get(&orig_parent)?;
+        let inst = dom.get_by_ref(orig_child)?;
+        let snap_child = snap.insert(
+            snap_parent,
+            rbx_dom_weak::InstanceBuilder::new(inst.class.as_str())
+                .with_name(inst.name.as_str()),
+        );
+        orig_to_snap.insert(orig_child, snap_child);
+        snap_to_orig.insert(snap_child, orig_child);
+        Some(snap_child)
+    }
+
+    let orig_root = dom.root_ref();
+    let root_inst = dom.root();
+    let mut snap = rbx_dom_weak::WeakDom::new(
+        rbx_dom_weak::InstanceBuilder::new(root_inst.class.as_str())
+            .with_name(root_inst.name.as_str()),
+    );
+    let snap_root = snap.root_ref();
+    let mut orig_to_snap: HashMap<Ref, Ref> = HashMap::new();
+    let mut snap_to_orig: HashMap<Ref, Ref> = HashMap::new();
+    orig_to_snap.insert(orig_root, snap_root);
+    snap_to_orig.insert(snap_root, orig_root);
+
+    // Guarantee the script itself and its full ancestor chain exist in the snapshot.
+    let mut chain = Vec::new();
+    let mut cur = script_ref;
+    while cur != orig_root && cur.is_some() {
+        let Some(inst) = dom.get_by_ref(cur) else {
+            break;
+        };
+        chain.push((inst.parent(), cur));
+        cur = inst.parent();
+        if chain.len() >= 128 {
+            break;
+        }
+    }
+    for (orig_parent, orig_child) in chain.into_iter().rev() {
+        let _ = insert_node(
+            dom,
+            &mut snap,
+            &mut orig_to_snap,
+            &mut snap_to_orig,
+            orig_parent,
+            orig_child,
+        );
+    }
+
+    // Prioritise siblings/children of the script, then BFS from DataModel root
+    // (services and shallow children) up to `MAX_DOM_SNAPSHOT_NODES`.
+    let mut queue = std::collections::VecDeque::new();
+    if let Some(inst) = dom.get_by_ref(script_ref) {
+        let parent = inst.parent();
+        if orig_to_snap.contains_key(&parent) {
+            queue.push_back(parent);
+        }
+        if orig_to_snap.contains_key(&script_ref) {
+            queue.push_back(script_ref);
+        }
+    }
+    queue.push_back(orig_root);
+
+    let mut expanded = std::collections::HashSet::new();
+    while let Some(orig_parent) = queue.pop_front() {
+        if !expanded.insert(orig_parent) {
+            continue;
+        }
+        let Some(inst) = dom.get_by_ref(orig_parent) else {
+            continue;
+        };
+        for &child in inst.children() {
+            if orig_to_snap.len() >= MAX_DOM_SNAPSHOT_NODES {
+                break;
+            }
+            if insert_node(
+                dom,
+                &mut snap,
+                &mut orig_to_snap,
+                &mut snap_to_orig,
+                orig_parent,
+                child,
+            )
+            .is_some()
+            {
+                queue.push_back(child);
+            }
+        }
+        if orig_to_snap.len() >= MAX_DOM_SNAPSHOT_NODES {
+            break;
+        }
+    }
+
+    let snap_script_ref = orig_to_snap.get(&script_ref).copied();
+    DomAnalysisSnapshot {
+        dom: snap,
+        script_ref: snap_script_ref,
+        snap_to_orig,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LocalAnalysisJob {
+    source: std::sync::Weak<str>,
+    full_name: String,
+    dom_snap: Option<DomAnalysisSnapshot>,
+    reply: std::sync::mpsc::Sender<analysis::AnalysisResult>,
+    ctx: Option<egui::Context>,
+}
+
+/// Runs `analysis::analyze_local` (including C++ `luau_parse_errors` and
+/// compile checks in a Luau state) on a single reusable background thread so
+/// typing in large scripts never stalls the UI / Android main thread.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct LocalAnalysisWorker {
+    sender: Option<std::sync::mpsc::Sender<LocalAnalysisJob>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalAnalysisWorker {
+    fn release(&mut self) {
+        self.sender = None;
+    }
+
+    fn start(
+        &mut self,
+        src: &str,
+        full_name: String,
+        dom_rev: u64,
+        dom_snap: Option<DomAnalysisSnapshot>,
+        ctx: Option<egui::Context>,
+    ) -> Option<PendingLocalAnalysis> {
+        if self.sender.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<LocalAnalysisJob>();
+            std::thread::Builder::new()
+                .name("Script local analysis".into())
+                .stack_size(rustudio_core::mech::SCRIPT_ANALYSIS_STACK)
+                .spawn(move || {
+                    for job in rx {
+                        let Some(source) = job.source.upgrade() else {
+                            continue;
+                        };
+                        let mut res = match &job.dom_snap {
+                            Some(snap) => analysis::analyze_local(
+                                &source,
+                                &job.full_name,
+                                Some(&snap.dom),
+                                snap.script_ref,
+                            ),
+                            None => analysis::analyze_local(&source, &job.full_name, None, None),
+                        };
+                        if let Some(snap) = &job.dom_snap {
+                            for (_, hover) in &mut res.hovers {
+                                match &mut hover.goto {
+                                    Some(analysis::GotoTarget::Instance(r))
+                                    | Some(analysis::GotoTarget::Script(r)) => {
+                                        if let Some(&orig) = snap.snap_to_orig.get(r) {
+                                            *r = orig;
+                                        } else {
+                                            hover.goto = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let _ = job.reply.send(res);
+                        if let Some(ctx) = job.ctx {
+                            ctx.request_repaint();
+                        }
+                    }
+                    rustudio_core::heap::trim();
+                })
+                .ok()?;
+            self.sender = Some(tx);
+        }
+        let source = Arc::<str>::from(src);
+        let (tx, reply) = std::sync::mpsc::channel();
+        let job = LocalAnalysisJob {
+            source: Arc::downgrade(&source),
+            full_name,
+            dom_snap,
+            reply: tx,
+            ctx,
+        };
+        if self.sender.as_ref()?.send(job).is_err() {
+            self.sender = None;
+            return None;
+        }
+        Some(PendingLocalAnalysis {
+            source,
+            dom_rev,
+            reply,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingLocalAnalysis {
+    source: Arc<str>,
+    dom_rev: u64,
+    reply: std::sync::mpsc::Receiver<analysis::AnalysisResult>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingLocalAnalysis {
+    fn poll(
+        slot: &mut Option<Self>,
+        source: &str,
+        dom_rev: u64,
+    ) -> Option<analysis::AnalysisResult> {
+        let pending = slot.take()?;
+        if pending.source.as_ref() != source || pending.dom_rev != dom_rev {
+            return None;
+        }
+        match pending.reply.try_recv() {
+            Ok(res) => Some(res),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                *slot = Some(pending);
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn wait(self) -> Option<analysis::AnalysisResult> {
+        self.reply.recv().ok()
+    }
+}
+
+fn doc_source_str(dom: &rbx_dom_weak::WeakDom, r: Ref) -> &str {
+    dom.get_by_ref(r)
+        .and_then(|inst| inst.properties.get(&rbx_dom_weak::ustr("Source")))
+        .and_then(|v| match v {
+            Variant::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+}
+
 #[derive(Default)]
 pub struct ScriptTabs {
+    #[cfg(not(target_arch = "wasm32"))]
+    local_analysis: LocalAnalysisWorker,
     #[cfg(not(target_arch = "wasm32"))]
     luau: luau::Worker,
     pub bufs: HashMap<Ref, ScriptBuf>,
@@ -2023,6 +2312,17 @@ pub struct ScriptTabs {
 }
 
 impl ScriptTabs {
+    /// Open tabs show `doc`'s Source. A tab with the focus doesn't follow the
+    /// document by itself, and typing in it writes its whole text back.
+    pub(crate) fn follow_document(&mut self, doc: &rustudio_core::doc::Document) {
+        for (r, buf) in &mut self.bufs {
+            let source = doc_source_str(&doc.dom, *r);
+            if buf.text != source {
+                buf.text = source.to_owned();
+            }
+        }
+    }
+
     /// Retains open script buffers (including inactive and detached tabs) and
     /// releases the native Luau worker only when all tabs close or the setting
     /// changes.
@@ -2032,12 +2332,16 @@ impl ScriptTabs {
         let _ = enabled;
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.bufs.is_empty() {
+                self.local_analysis.release();
+            }
             if self.bufs.is_empty() || self.luau.enabled != enabled {
                 self.luau.release();
             }
             if self.luau.enabled != enabled {
                 self.luau.enabled = enabled;
                 for buf in self.bufs.values_mut() {
+                    buf.pending_local = None;
                     buf.pending_types = None;
                     buf.autocomplete.dismiss();
                     buf.analysis = analysis::AnalysisResult::default();
@@ -2360,6 +2664,8 @@ impl Editor {
             checked: None,
             checked_dom_rev: u64::MAX,
             #[cfg(not(target_arch = "wasm32"))]
+            pending_local: None,
+            #[cfg(not(target_arch = "wasm32"))]
             pending_types: None,
             edited: Instant::now(),
             plugin_diags: Vec::new(),
@@ -2387,6 +2693,7 @@ impl Editor {
             last_content_size: egui::Vec2::ZERO,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            font_zoom_accum: 0.0,
             touch_select_scroll: TouchSelectScrollState::default(),
             cached_galley: None,
             cached_gutter: None,
@@ -2865,10 +3172,6 @@ impl Editor {
             return;
         };
         let remote_cursors = self.live_script_remote_cursors(r);
-        let source = match self.game.doc.prop(r, "Source") {
-            Some(Variant::String(s)) => s,
-            _ => String::new(),
-        };
         let full_name = self.full_name(r);
         let follow_live_source = self.live_script_has_draft(r) == Some(false);
         let base_source = self.live_script_base_source(r);
@@ -2889,12 +3192,15 @@ impl Editor {
         if !crate::plugin_host::script_docs::is_open(r) {
             crate::plugin_host::script_docs::open(r, None, true);
         }
+        let dom = &self.game.doc.dom;
         self.scripts.bufs.entry(r).or_insert_with(|| ScriptBuf {
-            text: source.clone(),
+            text: doc_source_str(dom, r).to_owned(),
             analysis: analysis::AnalysisResult::default(),
             show_diags: false,
             checked: None,
             checked_dom_rev: u64::MAX,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_local: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_types: None,
             edited: Instant::now()
@@ -2925,6 +3231,7 @@ impl Editor {
             last_content_size: egui::Vec2::ZERO,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            font_zoom_accum: 0.0,
             touch_select_scroll: TouchSelectScrollState::default(),
             cached_galley: None,
             cached_gutter: None,
@@ -2940,20 +3247,10 @@ impl Editor {
         let web_dom_mode = self.uses_script_dom();
         let web_dom_active = web_dom_mode && !web_dom::is_occluded();
         // Drain edits queued just before an addon took over keyboard input.
-        let web_dom_edited = if web_dom_mode || web_dom::active_script() == Some(r) {
+        if web_dom_mode || web_dom::active_script() == Some(r) {
             web_dom::ensure_wakeup(ui.ctx());
-            self.apply_web_dom_events(ui.ctx(), r, editor_id)
-        } else {
-            false
-        };
-        let source = if web_dom_edited {
-            match self.game.doc.prop(r, "Source") {
-                Some(Variant::String(s)) => s,
-                _ => source,
-            }
-        } else {
-            source
-        };
+            let _ = self.apply_web_dom_events(ui.ctx(), r, editor_id);
+        }
         let Some(buf) = self.scripts.bufs.get_mut(&r) else { return };
         let mut goto = self.scripts.goto.get(&r).copied();
         let mut jump_range: Option<std::ops::Range<usize>> = None;
@@ -2975,9 +3272,10 @@ impl Editor {
         let dom_focused = web_dom_mode && web_dom::is_focused();
         // Undo/redo or a script change elsewhere: follow the document, transforming
         // the caret/selection across the diff so remote updates never scramble typing.
-        if ((!focused && !dom_focused) || follow_live_source) && buf.text != source {
-            let atoms = rustudio_net::jupiter::diff_to_char_atoms(&buf.text, &source);
-            buf.text = source.clone();
+        let doc_src = doc_source_str(&self.game.doc.dom, r);
+        if ((!focused && !dom_focused) || follow_live_source) && buf.text != doc_src {
+            let atoms = rustudio_net::jupiter::diff_to_char_atoms(&buf.text, doc_src);
+            buf.text = doc_src.to_owned();
             buf.checked = None;
             buf.autocomplete.dismiss();
             buf.code_assist.clear_all();
@@ -3072,16 +3370,42 @@ impl Editor {
         if need_analyze && buf.edited.elapsed() > Duration::from_millis(rustudio_core::mech::SCRIPT_ANALYSIS_MS) {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                let dom_snap = Some(snapshot_dom_for_analysis(&self.game.doc.dom, r));
+                buf.pending_local = self.scripts.local_analysis.start(
+                    &buf.text,
+                    full_name.clone(),
+                    dom_rev,
+                    dom_snap,
+                    Some(ui.ctx().clone()),
+                );
                 buf.pending_types = self.scripts.luau.start(&buf.text, None, Some(ui.ctx().clone()));
             }
-            buf.analysis =
-                analysis::analyze_local(&buf.text, &full_name, Some(&self.game.doc.dom), Some(r));
+            #[cfg(target_arch = "wasm32")]
+            {
+                buf.analysis =
+                    analysis::analyze_local(&buf.text, &full_name, Some(&self.game.doc.dom), Some(r));
+            }
             buf.checked = Some(buf.text.clone());
             buf.checked_dom_rev = dom_rev;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(items) = luau::Pending::poll(&mut buf.pending_types, &buf.text) {
-            buf.analysis.merge_luau(&buf.text, items);
+        {
+            if let Some(res) = PendingLocalAnalysis::poll(&mut buf.pending_local, &buf.text, dom_rev) {
+                buf.analysis = res;
+                buf.cached_galley = None;
+                buf.cached_gutter = None;
+                buf.cached_sig_help = None;
+            }
+            // Wait until the background local pass lands before merging `pending_types`
+            // so a faster Luau type-checker reply cannot be overwritten by `pending_local`.
+            if buf.pending_local.is_none() {
+                if let Some(items) = luau::Pending::poll(&mut buf.pending_types, &buf.text) {
+                    buf.analysis.merge_luau(&buf.text, items);
+                    buf.cached_galley = None;
+                    buf.cached_gutter = None;
+                    buf.cached_sig_help = None;
+                }
+            }
         }
         if buf.fn_spans_for.as_deref() != Some(buf.text.as_str()) {
             buf.fn_spans = decor::function_spans(&buf.text);
@@ -3510,7 +3834,8 @@ impl Editor {
                 .or_insert(d.severity);
         }
         let mut changed = addon_key_changed;
-        let pre_ca_text = buf.text.clone();
+        let pre_ca_text = (ca_cfg.enabled && buf.code_assist.cache.is_some())
+            .then(|| buf.text.clone());
         let mut ca_footer_trigger = false;
 
         // Normalize mobile OS smart punctuation (iOS curly quotes “” / ‘’ and
@@ -3908,7 +4233,18 @@ impl Editor {
         } else if header_touched && !header_toggle_find && !header_toggle_select {
             ui.ctx().memory_mut(|m| m.request_focus(editor_id));
             self.scripts.last_focused = Some(r);
-            if ime_h > 0.0 {
+            let header_mutates_text = matches!(
+                header_toolbar_action,
+                Some(
+                    ScriptToolbarAction::Undo
+                        | ScriptToolbarAction::Redo
+                        | ScriptToolbarAction::SelectAll
+                        | ScriptToolbarAction::Cut
+                        | ScriptToolbarAction::Paste
+                        | ScriptToolbarAction::FormatDocument
+                )
+            );
+            if ime_h > 0.0 && header_mutates_text {
                 crate::android_bridge::keep_keyboard_alive();
             }
         }
@@ -3921,8 +4257,13 @@ impl Editor {
         let script_owns_keyboard = self.scripts.ime_focus_script == Some(r)
             || ui.ctx().memory(|m| m.focused())
                 .map_or(self.scripts.last_focused == Some(r), |id| id == editor_id);
-        let show_desktop_touch_bar = desktop_touch_chrome && !web_dom_mode && ime_h > 0.0
-            && script_owns_keyboard;
+        let show_desktop_touch_bar = should_show_desktop_touch_bar(
+            desktop_touch_chrome,
+            web_dom_mode,
+            ime_h,
+            script_owns_keyboard,
+            rustudio_core::rustudio_settings::script_bottom_toolbar(),
+        );
         let desktop_touch_bar_rect = if show_desktop_touch_bar {
             let (ed_rect, bar_rect) = script_bottom_toolbar_split(full_avail);
             full_avail = ed_rect;
@@ -4014,8 +4355,16 @@ impl Editor {
         if pointer_in_code && !(touch_editor && self.mobile_ui.script_touch_select) {
             let z = ui.input(|i| i.zoom_delta());
             if (z - 1.0).abs() > 1e-3 {
-                let steps = if z > 1.0 { 1.0 } else { -1.0 };
-                crate::studio_settings::adjust_script_font_pt(steps);
+                // Accumulate log-zoom across egui's smoothed frames and
+                // step 1pt per 0.2 accrued (≈ one wheel notch: 40pt line
+                // delta at egui's 1/200 scroll_zoom_speed). Pinch gestures
+                // arrive as continuous zoom_delta and accrue the same way.
+                buf.font_zoom_accum += (z as f64).ln();
+                let steps = (buf.font_zoom_accum / 0.2).trunc();
+                if steps != 0.0 {
+                    buf.font_zoom_accum -= steps * 0.2;
+                    crate::studio_settings::adjust_script_font_pt(steps);
+                }
             }
         }
         if focused {
@@ -4152,7 +4501,6 @@ impl Editor {
                     let caret_line = Some(buf.last_cursor.0);
                     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
                     let atlas_gen = ui.ctx().fonts(|f| f.font_atlas_generation());
-                    let font_pack_rev = rustudio_engine::ti::font_pack_rev();
                     let gutter_key = {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -4161,7 +4509,6 @@ impl Editor {
                         font.size.to_bits().hash(&mut h);
                         ppp_bits.hash(&mut h);
                         atlas_gen.hash(&mut h);
-                        font_pack_rev.hash(&mut h);
                         script_theme.gutter_fg.to_array().hash(&mut h);
                         script_theme.gutter_active_fg.to_array().hash(&mut h);
                         script_theme.error.to_array().hash(&mut h);
@@ -4271,7 +4618,6 @@ impl Editor {
                         font.size.to_bits().hash(&mut h);
                         ppp_bits.hash(&mut h);
                         atlas_gen.hash(&mut h);
-                        font_pack_rev.hash(&mut h);
                         swatch_slot_w.to_bits().hash(&mut h);
                         script_theme.background.to_array().hash(&mut h);
                         let mut palette = script_theme;
@@ -4395,6 +4741,13 @@ impl Editor {
                         cursor.stroke = Stroke::NONE;
                         cursor.blink = false;
                     }
+                    if touch_editor || !cfg!(target_os = "ios") {
+                        crate::touch_text_menu::suppress_for(ui.ctx(), editor_id);
+                    }
+                    // Reserve a painter slot strictly behind TextEdit's text galley so
+                    // active-line highlights (including opaque theme colors), indent
+                    // guides, and word-occurrence rects never paint over the code.
+                    let backdrop_idx = ui.painter().add(egui::Shape::Noop);
                     let out = egui::TextEdit::multiline(&mut buf.text)
                         .id(editor_id)
                         .code_editor()
@@ -4689,8 +5042,9 @@ impl Editor {
                     } else {
                         (Some(buf.last_cursor.0), None)
                     };
+                    let mut backdrop = decor::BackdropSink::new(ui.painter().clip_rect());
                     decor::paint_editor_guides(
-                        ui.painter(),
+                        &mut backdrop,
                         out.galley_pos,
                         guide_rect,
                         &out.galley,
@@ -4713,7 +5067,7 @@ impl Editor {
                                 buf.multiline_index.as_ref(),
                             ) {
                                 decor::paint_word_occurrences(
-                                    ui.painter(),
+                                    &mut backdrop,
                                     out.galley_pos,
                                     &out.galley,
                                     &buf.text,
@@ -4724,6 +5078,7 @@ impl Editor {
                             }
                         }
                     }
+                    ui.painter().set(backdrop_idx, backdrop.into_shape());
 
                     // Paint Team Create remote collaborator selections, carets, and name pills.
                     if !remote_cursors.is_empty() {
@@ -5488,7 +5843,7 @@ impl Editor {
                     Some(VimCommand::Format) => req_format_document = true,
                     Some(VimCommand::Write { all, close }) => {
                         // Other tabs already apply edits as they type. Never replay a stale inactive buffer.
-                        changed |= buf.text != source;
+                        changed |= buf.text != doc_source_str(&self.game.doc.dom, r);
                         if !close {
                             let message = if all { "All scripts applied to open place" } else { "Script applied to open place" };
                             buf.vim_applied = Some((Instant::now(), message));
@@ -5864,7 +6219,9 @@ impl Editor {
                 ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                 self.scripts.last_focused = Some(r);
                 if !self.mobile_ui.script_touch_select && !self.mobile_ui.script_ime_suppressed {
-                    crate::android_bridge::keep_keyboard_alive();
+                    if outcome.mutated {
+                        crate::android_bridge::keep_keyboard_alive();
+                    }
                     let ime_r = caret_rect.unwrap_or(code_rect);
                     ui.ctx().output_mut(|o| {
                         if o.ime.is_none() {
@@ -6001,7 +6358,8 @@ impl Editor {
                 .map(|b| b.text.clone())
                 .unwrap_or_default();
             if changed {
-                if let Some(c) = crate::plugin_host::script_docs::diff(&source, &text) {
+                let prev_source = doc_source_str(&self.game.doc.dom, r);
+                if let Some(c) = crate::plugin_host::script_docs::diff(prev_source, &text) {
                     crate::plugin_host::script_docs::changed(r, vec![c]);
                 }
                 self.game.doc.set_props(
@@ -6252,9 +6610,11 @@ impl Editor {
                         // Touching/clicking down on a completion row fires TextEdit's
                         // `clicked_elsewhere()` before pointer-up triggers `clicked`.
                         // Keep focus AND `PlatformOutput::ime` alive on this exact frame
-                        // so `eframe` never blurs the hidden input and closes the OS keyboard.
+                        // so `eframe` never blurs the hidden input and closes the OS keyboard
+                        // (do NOT call `keep_keyboard_alive()` here — holding/scrolling the
+                        // popup would flood Android `imm.restartInput` at 60-120Hz; accepting
+                        // an item already resets IME composition once).
                         let ime_r = caret_rect.unwrap_or(code_rect);
-                        crate::android_bridge::keep_keyboard_alive();
                         ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                         ui.ctx().output_mut(|o| {
                             if o.ime.is_none() {
@@ -6314,9 +6674,11 @@ impl Editor {
                     }
                 } else if changed {
                     let mut cache_kept = false;
-                    if let Some(cache) = b.code_assist.cache.as_mut() {
+                    if let (Some(pre), Some(cache)) =
+                        (pre_ca_text.as_deref(), b.code_assist.cache.as_mut())
+                    {
                         if let Some((start, removed, inserted)) =
-                            code_assist::single_span_diff(&pre_ca_text, &b.text)
+                            code_assist::single_span_diff(pre, &b.text)
                         {
                             let ok = if removed.is_empty() && !inserted.is_empty() {
                                 cache.update_by_inserting(start, inserted)
@@ -6366,7 +6728,9 @@ impl Editor {
                     }
                 }
 
-                b.code_assist.last_text = Some(b.text.clone());
+                if changed || b.code_assist.last_text.is_none() {
+                    b.code_assist.last_text = Some(b.text.clone());
+                }
                 b.code_assist.last_cursor_byte = cursor_byte;
 
                 // Check if pending debounce is ready to dispatch.
@@ -7052,15 +7416,78 @@ mod tests {
                 egui::Pos2::ZERO,
                 egui::vec2(600.0, 200.0),
             ));
-            decor::paint_word_occurrences(&painter, egui::Pos2::ZERO, &galley, src, "foo", theme.word_bg, None);
+            let mut backdrop = decor::BackdropSink::new(painter.clip_rect());
+            decor::paint_word_occurrences(&mut backdrop, egui::Pos2::ZERO, &galley, src, "foo", theme.word_bg, None);
+            painter.add(backdrop.into_shape());
         });
         out.textures_delta.clear();
-        let count = out
+        fn count_word_rects(shape: &egui::Shape, fill: Color32) -> usize {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == fill => 1,
+                egui::Shape::Vec(v) => v.iter().map(|s| count_word_rects(s, fill)).sum(),
+                _ => 0,
+            }
+        }
+        let count: usize = out
             .shapes
             .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == theme.word_bg))
-            .count();
+            .map(|s| count_word_rects(&s.shape, theme.word_bg))
+            .sum();
         assert_eq!(count, 2, "expected exactly 2 occurrence rects for `foo`");
+    }
+
+    #[test]
+    fn active_line_highlight_paints_behind_text_galley() {
+        let ctx = egui::Context::default();
+        let mut text = "line one\nline two\nline three".to_string();
+        let active_bg = Color32::from_rgb(0x2c, 0x31, 0x3c); // opaque (One Dark)
+        let mut colors = decor::DecorColors::default();
+        colors.active_line_bg = active_bg;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let backdrop_idx = ui.painter().add(egui::Shape::Noop);
+                let te = egui::TextEdit::multiline(&mut text)
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .show(ui);
+                let mut backdrop = decor::BackdropSink::new(ui.painter().clip_rect());
+                let row_h = te.galley.rows.first().map_or(16.0, |r| r.rect().height());
+                decor::paint_editor_guides(
+                    &mut backdrop,
+                    te.galley_pos,
+                    te.response.rect,
+                    &te.galley,
+                    &text,
+                    row_h,
+                    8.0,
+                    4,
+                    Some(2),
+                    None,
+                    &colors,
+                );
+                ui.painter().set(backdrop_idx, backdrop.into_shape());
+            });
+        });
+        out.textures_delta.clear();
+        fn contains_fill(shape: &egui::Shape, fill: Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => r.fill == fill,
+                egui::Shape::Vec(v) => v.iter().any(|s| contains_fill(s, fill)),
+                _ => false,
+            }
+        }
+        fn contains_text(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(_) => true,
+                egui::Shape::Vec(v) => v.iter().any(contains_text),
+                _ => false,
+            }
+        }
+        let bg_pos = out.shapes.iter().position(|s| contains_fill(&s.shape, active_bg));
+        let text_pos = out.shapes.iter().position(|s| contains_text(&s.shape));
+        assert!(bg_pos.is_some(), "expected active-line highlight rect");
+        assert!(text_pos.is_some(), "expected text galley shape");
+        assert!(bg_pos.unwrap() < text_pos.unwrap(), "active-line highlight must paint before text");
     }
 
     #[test]
@@ -7787,6 +8214,16 @@ mod tests {
     }
 
     #[test]
+    fn desktop_touch_bottom_toolbar_respects_setting() {
+        assert!(should_show_desktop_touch_bar(true, false, 260.0, true, true));
+        assert!(!should_show_desktop_touch_bar(true, false, 260.0, true, false));
+        assert!(!should_show_desktop_touch_bar(true, false, 0.0, true, true));
+        assert!(!should_show_desktop_touch_bar(true, false, 260.0, false, true));
+        assert!(!should_show_desktop_touch_bar(false, false, 260.0, true, true));
+        assert!(!should_show_desktop_touch_bar(true, true, 260.0, true, true));
+    }
+
+    #[test]
     fn script_clipboard_limits_during_keyboard_resize() {
         let rect = |h| egui::Rect::from_min_size(egui::pos2(8.0, 16.0), egui::vec2(300.0, h));
         assert!(!clipboard_bar_fits(rect(74.0)));
@@ -7939,8 +8376,24 @@ mod tests {
             full.textures_delta.clear();
         };
 
-        // Let first-frame font discovery settle before measuring cache reuse.
+        // Let first-frame font discovery and background local analysis settle
+        // before measuring cache reuse (otherwise `PendingLocalAnalysis` can
+        // land mid-test and clear `cached_galley` with an unchanged hash key).
         draw_frame(&mut app);
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            draw_frame(&mut app);
+            let pending = app
+                .ed
+                .scripts
+                .bufs
+                .get(&script)
+                .is_some_and(|b| b.pending_local.is_some() || b.pending_types.is_some());
+            if !pending || std::time::Instant::now() >= settle_deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         draw_frame(&mut app);
         let (galley_k1, galley_1) = app
             .ed
@@ -7959,7 +8412,8 @@ mod tests {
             .map(|(k, g)| (*k, Arc::clone(g)))
             .expect("cached_gutter populated");
 
-        // Second unchanged frame reuses both cached galleys.
+        // Installing fonts in another context must not invalidate this atlas.
+        rustudio_engine::ti::install(&egui::Context::default());
         draw_frame(&mut app);
         let (galley_k2, galley_2) = app
             .ed
@@ -8371,6 +8825,48 @@ mod tests {
             app.ed.sync_desktop_script_focus_with_ime(&ctx, 0.0),
             None,
             "closing keyboard must release fullscreen desktop script focus latch"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_analysis_worker_runs_off_thread_and_remaps_dom_refs() {
+        let mut dom = rbx_dom_weak::WeakDom::new(
+            rbx_dom_weak::InstanceBuilder::new("DataModel").with_name("DataModel"),
+        );
+        let root = dom.root_ref();
+        let ws = dom.insert(
+            root,
+            rbx_dom_weak::InstanceBuilder::new("Workspace").with_name("Workspace"),
+        );
+        let part = dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part").with_name("SpawnPad"),
+        );
+        let script = dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script").with_name("Main"),
+        );
+
+        let mut worker = LocalAnalysisWorker::default();
+        let src = "local p = workspace.SpawnPad\nlocal broken = (";
+        let snap = snapshot_dom_for_analysis(&dom, script);
+        let pending = worker
+            .start(src, "Workspace.Main".into(), 1, Some(snap), None)
+            .expect("worker must accept job");
+        let res = pending.wait().expect("worker must return analysis result");
+
+        assert!(
+            res.diags
+                .iter()
+                .any(|d| d.severity == runtime::DiagSeverity::Error),
+            "background local analysis must report syntax errors"
+        );
+        let pad_offset = src.find("SpawnPad").unwrap();
+        assert_eq!(
+            res.goto_at(pad_offset),
+            Some(analysis::GotoTarget::Instance(part)),
+            "GotoTarget::Instance must be remapped back to the real WeakDom Ref"
         );
     }
 }

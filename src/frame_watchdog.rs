@@ -60,14 +60,14 @@ impl Watchdog {
         let stop = Arc::new(AtomicBool::new(false));
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let main_thread = linux_stack::arm_main_thread();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let main_tid = linux_cpu::current_tid();
         let (s, done) = (state.clone(), stop.clone());
         std::thread::Builder::new()
             .name("frame watchdog".into())
             .spawn(move || {
                 let mut reported = false;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 let mut cpu_watch = linux_cpu::CpuSpinWatch::new(main_tid);
                 while !done.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_secs(1));
@@ -83,9 +83,9 @@ impl Watchdog {
                             p.pending.clone(),
                         )
                     };
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     let cpu_spin_secs = cpu_watch.tick(frame_seq);
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
                     let cpu_spin_secs: u32 = 0;
                     let cpu_spinning = cpu_spin_secs >= 3;
                     let stalled = base_stalled || cpu_spinning;
@@ -230,7 +230,7 @@ fn dump_waits() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux_cpu {
     pub fn current_tid() -> i64 {
         unsafe { libc::syscall(libc::SYS_gettid) as i64 }

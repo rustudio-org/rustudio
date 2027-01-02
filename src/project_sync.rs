@@ -597,6 +597,138 @@ mod tests {
         })
     }
 
+    /// A project on disk with one script open in a tab that has the keyboard.
+    /// Gives what a frame runs: the tab drawn with these events, then the tick.
+    struct OpenTab {
+        dir: PathBuf,
+        ctx: egui::Context,
+        app: Box<crate::app::RustudioApp>,
+        script: Ref,
+    }
+
+    impl OpenTab {
+        fn new(tag: &str, text: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rustudio-test-tab-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("default.project.json"),
+                r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Src":{"$path":"src"}}}}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("src/Main.luau"), text).unwrap();
+            let ctx = egui::Context::default();
+            let mut harness = crate::app::Harness::test_empty();
+            harness.no_plugins = true;
+            harness.no_addons = true;
+            let mut app = Box::new(crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false));
+            app.ed.open_project(&dir.join("default.project.json"));
+            let script = app.ed.game.doc.dom.descendants().find(|i| i.name == "Main").unwrap().referent();
+            let mut tab = OpenTab { dir, ctx, app, script };
+            tab.frame(vec![]);
+            tab.caret(text.chars().count());
+            tab.ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script))));
+            tab.frame(vec![]);
+            tab
+        }
+
+        fn caret(&self, at: usize) {
+            let id = egui::Id::new(("script_text", self.script));
+            let mut st = egui::TextEdit::load_state(&self.ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+            st.store(&self.ctx, id);
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let (ed, script) = (&mut self.app.ed, self.script);
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                ed.project_tick();
+                egui::CentralPanel::default().show(ui, |ui| ed.script_tab_ui(ui, script));
+            });
+            out.textures_delta.clear();
+        }
+
+        fn typed(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.into())]);
+        }
+
+        fn place(&self) -> String {
+            match self.app.ed.game.doc.prop(self.script, "Source") {
+                Some(Variant::String(s)) => s,
+                _ => String::new(),
+            }
+        }
+
+        fn file(&self) -> String {
+            std::fs::read_to_string(self.dir.join("src/Main.luau")).unwrap()
+        }
+
+        /// Frames until `done`, at most ten seconds.
+        fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done(self) {
+                assert!(std::time::Instant::now() < end, "{what}: place {:?}, file {:?}", self.place(), self.file());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                self.frame(vec![]);
+            }
+        }
+    }
+
+    impl Drop for OpenTab {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The file changes on disk (another editor, a git pull) while its tab has
+    /// the keyboard: the next key adds to the new text, it doesn't write the
+    /// old one over it.
+    #[test]
+    fn a_focused_script_tab_follows_its_file() {
+        let mut tab = OpenTab::new("follow", "local a = 1\nlocal b = 2");
+        tab.typed("0");
+        tab.until("typing", |t| t.file() == "local a = 1\nlocal b = 20");
+        std::fs::write(tab.dir.join("src/Main.luau"), "-- pulled\nlocal a = 1\nlocal b = 20").unwrap();
+        tab.until("the change on disk", |t| t.place().starts_with("-- pulled"));
+        tab.typed("5");
+        tab.frame(vec![]);
+        assert_eq!(tab.place(), "-- pulled\nlocal a = 1\nlocal b = 205", "the caret stays where it was in the text");
+        assert_eq!(tab.file(), "-- pulled\nlocal a = 1\nlocal b = 205");
+    }
+
+    /// A data file rustudio can't parse (a comment, a half-typed edit) is not
+    /// replaced with just the property that was edited.
+    #[test]
+    fn an_unreadable_data_file_is_left_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("rustudio-test-keep-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Fx":{"$path":"src"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/a.server.luau"), "print(1)").unwrap();
+        let meta = "{\n  // off while it is being fixed\n  \"properties\": {\"Disabled\": true}\n}\n";
+        std::fs::write(dir.join("src/a.meta.json"), meta).unwrap();
+        let (mut doc, mut st) = open(&dir.join("default.project.json")).unwrap();
+        st.warnings.clear();
+        let script = doc.dom.descendants().find(|i| i.name == "a").unwrap().referent();
+        let tags = Variant::Tags(vec!["x".to_string()].into());
+        doc.set_props("Tags", vec![(script, rbx_dom_weak::ustr("Tags"), tags)], None);
+        st.write_back(&mut doc);
+        crate::project_config::set_active(None);
+        let text = std::fs::read_to_string(dir.join("src/a.meta.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, meta);
+        assert!(st.warnings.iter().any(|w| w.contains("a.meta.json")), "{:?}", st.warnings);
+    }
+
     /// RUSTUDIO_PROJECTS=dir1:dir2…: each opened, re-read from disk and
     /// written back without edits — every file must stay byte-identical
     /// (run on /tmp copies of real projects).
@@ -725,6 +857,27 @@ mod tests {
         let a2 = named(&doc2, server2, "A2").unwrap();
         assert_eq!(doc2.prop(a2, "Disabled"), Some(Variant::Bool(true)));
         assert!(named(&doc2, named(&doc2, server2, "Sub").unwrap(), "Box").is_some());
+    }
+
+    #[test]
+    fn every_path_that_gives_nothing_is_warned_about() {
+        let dir = std::env::temp_dir().join(format!("rustudio-test-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["notes.md", "skip.luau", "fine.luau"] {
+            std::fs::write(dir.join(file), "return 1").unwrap();
+        }
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name":"T","globIgnorePaths":["skip.luau"],"tree":{"$className":"DataModel","ReplicatedStorage":{
+                "Kind":{"$path":"notes.md"},"Ignored":{"$path":"skip.luau"},"Missing":{"$path":"nope.luau"},
+                "Optional":{"$path":{"optional":"nope.luau"}},"Fine":{"$path":"fine.luau"}}}}"#,
+        )
+        .unwrap();
+        let (_, st) = open(&dir.join("default.project.json")).unwrap();
+        for (node, warned) in [("Kind", true), ("Ignored", true), ("Missing", true), ("Optional", false), ("Fine", false)] {
+            assert_eq!(st.warnings.iter().any(|w| w.contains(&format!("{node:?} is empty"))), warned, "{node}: {:?}", st.warnings);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `$path` that leaves the project folder (`..`, an absolute path, or a

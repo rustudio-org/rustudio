@@ -26,8 +26,6 @@ use crate::physics::part_mass;
 pub struct HumPart {
     pub part: Ref,
     pub collider: rp::ColliderHandle,
-    /// The part's own friction (restored after Freefall).
-    friction: f32,
     /// The shape's own offset inside the part (cylinders, off-centre unions).
     offset: rp::Pose,
     /// The part's mass, centre and inertia in the collider's frame. The
@@ -345,7 +343,7 @@ impl rp::PhysicsHooks for OwnerHooks<'_> {
 }
 
 /// State of a living character whose limbs are temporarily articulated as
-/// separate dynamic bodies (`State::Ragdoll` / `State::Physics` / loose-joint `FallingDown`).
+/// separate dynamic bodies (`State::Ragdoll`, or a rig a script took apart).
 pub struct ArticulatedHum {
     pub root: Ref,
     pub parts: Vec<Ref>,
@@ -856,7 +854,7 @@ impl Physics {
             self.hums.of_part.insert(*r, model);
             let size = sig.size.max(Vec3::splat(0.05));
             let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
-            list.push(HumPart { part: *r, collider: c, offset, friction: props.friction, mp, size, volume });
+            list.push(HumPart { part: *r, collider: c, offset, mp, size, volume });
         }
         if let Some(ov) = client {
             for &(cr, local_xf) in ov.extra_parts {
@@ -888,7 +886,7 @@ impl Physics {
                 self.hums.of_part.insert(cr, model);
                 let size = sig.size.max(Vec3::splat(0.05));
                 let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
-                list.push(HumPart { part: cr, collider: c, offset, friction: props.friction, mp, size, volume });
+                list.push(HumPart { part: cr, collider: c, offset, mp, size, volume });
             }
         }
         let total = list
@@ -1009,7 +1007,7 @@ impl Physics {
             if inst.class == "MeshPart" && inst.name == "Head" {
                 let id = mesh_id(*r);
                 if !id.is_empty() {
-                    let fid = enum_u32(doc.prop(*r, "CollisionFidelity")).unwrap_or(col::FIDELITY_DEFAULT);
+                    let fid = set_fidelity(doc, *r);
                     if !matches!(col::hulls(&id, fid), Lookup::Ready(_)) {
                         return false;
                     }
@@ -1021,7 +1019,7 @@ impl Physics {
                 continue;
             }
             // Stored pieces (PhysicalConfigData) and a Box fidelity don't wait.
-            if sig.pieces != 0 || sig.fidelity == col::FIDELITY_BOX {
+            if sig.pieces.is_some() || sig.fidelity == col::FIDELITY_BOX {
                 continue;
             }
             if inst.class != "MeshPart" {
@@ -1354,24 +1352,6 @@ impl Physics {
         }
     }
 
-    /// Freefall (enter Studio) zeroes the friction (primitive,
-    /// setter Studio) of the Head and the RootPart and restores it
-    /// on leaving: `zero` = in Freefall.
-    pub fn humanoid_air_friction(&mut self, model: Ref, parts: &[Ref], zero: bool) {
-        let Some(h) = self.hums.by_model.get(&model) else { return };
-        for p in &h.parts {
-            if !parts.contains(&p.part) {
-                continue;
-            }
-            if let Some(c) = self.world.colliders.get_mut(p.collider) {
-                let f = if zero { 0.0 } else { p.friction };
-                if c.friction() != f {
-                    c.set_friction(f);
-                }
-            }
-        }
-    }
-
     /// Each part's CanCollide as the document has it now: a collider
     /// collides or only senses accordingly.
     pub fn sync_humanoid_collide(&mut self, model: Ref, collide: &std::collections::HashMap<Ref, bool>) {
@@ -1428,7 +1408,7 @@ impl Physics {
     }
 
     /// Whether `model` is currently articulated as separate dynamic limb bodies
-    /// (`State::Ragdoll` / `State::Physics`).
+    /// (`ArticulatedHum`).
     pub fn is_humanoid_articulated(&self, model: Ref) -> bool {
         self.hums.articulated.contains_key(&model)
     }
@@ -1456,7 +1436,7 @@ impl Physics {
     }
 
     /// Switches a living character between a single rigid compound `HumBody`
-    /// and articulated multi-body limb simulation (`Ragdoll` / `Physics`).
+    /// and articulated multi-body limb simulation (`ArticulatedHum`).
     ///
     /// - When `articulate == true`: releases the character's parts from `skip`
     ///   into general physics so any enabled `BallSocketConstraint`s / `HingeConstraint`s
@@ -2278,8 +2258,31 @@ impl Physics {
         Some(self.world.bodies.get(h.body)?.mass())
     }
 
+    /// Turns a body shown part-way along its last solve, and that solve with
+    /// it, so the pose shown is the turned one. False: it is shown as it is.
+    fn turn_mid_solve(&mut self, model: Ref, turn: Mat3) -> bool {
+        let Some(h) = self.hums.by_model.get_mut(&model).filter(|h| !h.remote_owned) else { return false };
+        let (Some(b), Some(sv)) = (self.world.bodies.get_mut(h.body), self.studio.as_mut()) else { return false };
+        let mut xf = xform(b.position());
+        if sv.shown_pose(h.body, xf.pos, glam::Quat::from_mat3(&xf.rot).normalize()).is_none() {
+            return false;
+        }
+        xf.rot = turn * xf.rot;
+        b.set_position(pose(&xf), true);
+        h.shown = None;
+        sv.turn_span(h.body, glam::Quat::from_mat3(&turn).normalize(), Vec3::ZERO);
+        true
+    }
+
     /// A script moved the root (PivotTo, CFrame): the body goes there,
     /// keeping its velocity (Roblox moves the assembly).
+    ///
+    /// A write at the position scripts read is a turn: a script that turns
+    /// the character each RenderStepped (a shift lock). Between two solves that
+    /// position is only part-way along the last one (`humanoid_root_shown`),
+    /// and a body put back there loses the rest of the solve each time.
+    /// Measured with such a script and a turning camera, WalkSpeed 16, on
+    /// a 100 Hz display: 12 to 13 studs/s. So it turns where it is.
     pub fn teleport_humanoid(&mut self, model: Ref, root: &Xform) {
         // (loose limbs go along, each as it lies)
         if let Some(art) = self.hums.articulated.get(&model) {
@@ -2293,6 +2296,11 @@ impl Physics {
                 }
             }
             return;
+        }
+        if let Some((shown, _, _)) = self.humanoid_root_shown(model) {
+            if (root.pos - shown.pos).length() <= 1e-4 && self.turn_mid_solve(model, root.rot * shown.rot.transpose()) {
+                return;
+            }
         }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         h.shown = None;
@@ -3103,6 +3111,7 @@ impl Physics {
                 if own.contains(&hd) {
                     continue;
                 }
+                let sensor = sensor || !c.collision_groups().test(other.collision_groups());
                 let poses = [pose_bits(c.position()), pose_bits(other.position())];
                 let memo = touch_memo.get_mut(&(p.collider, hd)).filter(|m| {
                     m.poses == poses

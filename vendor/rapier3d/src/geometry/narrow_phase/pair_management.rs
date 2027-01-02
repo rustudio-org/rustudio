@@ -332,39 +332,41 @@ impl NarrowPhase {
                         }
                     }
 
-                    // For each collider which had their sensor status modified, we need
-                    // to transfer their contact/intersection graph edges to the intersection/contact graph.
+                    // For each collider which had their sensor status or (rustudio) groups
+                    // modified (`Collider::only_senses`), we need to transfer their
+                    // contact/intersection graph edges to the intersection/contact graph.
                     // To achieve this we will remove the relevant contact/intersection pairs form the
                     // contact/intersection graphs, and then add them into the other graph.
-                    if co.changes.intersects(ColliderChanges::TYPE) {
-                        if co.is_sensor() {
-                            // Find the contact pairs for this collider and
-                            // push them to `pairs_to_remove`.
-                            for inter in self
-                                .contact_graph
-                                .interactions_with(gid.contact_graph_index)
-                            {
-                                pairs_to_remove.push((
-                                    ColliderPair::new(inter.0, inter.1),
-                                    PairRemovalMode::FromContactGraph,
-                                ));
-                            }
-                        } else {
-                            // Find the contact pairs for this collider and
-                            // push them to `pairs_to_remove` if both involved
-                            // colliders are not sensors.
-                            for inter in self
-                                .intersection_graph
-                                .interactions_with(gid.intersection_graph_index)
-                                .filter(|(h1, h2, _)| {
-                                    !colliders[*h1].is_sensor() && !colliders[*h2].is_sensor()
-                                })
-                            {
-                                pairs_to_remove.push((
-                                    ColliderPair::new(inter.0, inter.1),
-                                    PairRemovalMode::FromIntersectionGraph,
-                                ));
-                            }
+                    // (A pair whose two colliders changed is met twice.)
+                    if co
+                        .changes
+                        .intersects(ColliderChanges::TYPE | ColliderChanges::GROUPS)
+                    {
+                        let moves = |h1: ColliderHandle, h2: ColliderHandle, senses: bool| {
+                            matches!(
+                                (colliders.get(h1), colliders.get(h2)),
+                                (Some(c1), Some(c2)) if c1.only_senses(c2) == senses
+                            )
+                        };
+                        for inter in self
+                            .contact_graph
+                            .interactions_with(gid.contact_graph_index)
+                            .filter(|inter| moves(inter.0, inter.1, true))
+                        {
+                            pairs_to_remove.push((
+                                ColliderPair::new(inter.0, inter.1),
+                                PairRemovalMode::FromContactGraph,
+                            ));
+                        }
+                        for inter in self
+                            .intersection_graph
+                            .interactions_with(gid.intersection_graph_index)
+                            .filter(|inter| moves(inter.0, inter.1, false))
+                        {
+                            pairs_to_remove.push((
+                                ColliderPair::new(inter.0, inter.1),
+                                PairRemovalMode::FromIntersectionGraph,
+                            ));
                         }
                     }
 
@@ -415,7 +417,7 @@ impl NarrowPhase {
                 self.graph_indices.get(pair.collider2.0),
             ) {
                 if mode == PairRemovalMode::FromIntersectionGraph
-                    || (mode == PairRemovalMode::Auto && (co1.is_sensor() || co2.is_sensor()))
+                    || (mode == PairRemovalMode::Auto && co1.only_senses(co2))
                 {
                     let intersection = self
                         .intersection_graph
@@ -598,7 +600,7 @@ impl NarrowPhase {
                 ColliderGraphIndices::invalid(),
             );
 
-            if co1.is_sensor() || co2.is_sensor() {
+            if co1.only_senses(co2) {
                 // NOTE: the collider won't have a graph index as long
                 // as it does not interact with anything.
                 if !InteractionGraph::<(), ()>::is_graph_index_valid(gid1.intersection_graph_index)

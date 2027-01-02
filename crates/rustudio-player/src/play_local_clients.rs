@@ -20,7 +20,7 @@ use rbx_dom_weak::types::Ref;
 use rustudio_core::log::LogLine;
 use rustudio_engine::{
     gui::{GuiBox, GuiEvent},
-    runtime::Side,
+    runtime::{ext, Side},
 };
 use rustudio_render::snapshot::{RenderSnapshot, SnapshotSource};
 
@@ -141,6 +141,7 @@ pub(super) struct ClientInitCfg {
     /// waits for the place).
     pub early: Option<crate::play::network::EarlyPlace>,
     pub place_path: Option<std::path::PathBuf>,
+    pub session: rustudio_core::play_session::Session,
 }
 
 pub(super) struct ClientInputFrame {
@@ -592,6 +593,7 @@ impl PendingClientInput {
                 .into_iter()
                 .filter_map(|(p, btn)| game.resolve_play_pointer(p).click.map(|(r, at)| (r, at, btn)))
                 .collect::<Vec<_>>();
+            let detector_buttons = game.resolve_detector_buttons(frame.events.detector_buttons);
             let s = game.play.as_mut().unwrap();
             let p = &mut s.game;
             if pointer.is_some() {
@@ -599,6 +601,7 @@ impl PendingClientInput {
             }
             p.input.clicks.extend(frame.events.clicks);
             p.input.clicks.extend(ray_clicks);
+            p.input.detector_buttons.extend(detector_buttons);
             p.input.buttons.extend(frame.events.buttons);
             p.input.chat.extend(frame.events.chat);
             p.input.slots.extend(frame.events.slots);
@@ -649,15 +652,16 @@ fn capture_client_frame(
 ) -> Option<ClientPublishedFrame> {
     game.play.as_ref()?;
     let (chat_on, topbar_inset) = game.play_topbar();
-    let (backpack_on, emotes_on, settings) = game
+    let (backpack_on, emotes_on, settings, reset_off) = game
         .with_play_side(Side::Client, |rt, _, _| {
             let (backpack_on, emotes_on) = rt.world_mut().map_or((true, true), |w| {
                 (!w.core_gui_off.contains("Backpack"), !w.core_gui_off.contains("EmotesMenu"))
             });
             let settings = crate::play::game::game_menu::user_game_settings(&rt.lua);
-            (backpack_on, emotes_on, settings)
+            let reset_off = ext::reset_button(&rt.lua) == ext::ResetButton::Off;
+            (backpack_on, emotes_on, settings, reset_off)
         })
-        .unwrap_or((true, true, None));
+        .unwrap_or((true, true, None, false));
     let status = game.play_status().unwrap_or_default();
     let has_character = game.play_has_character();
     let hotbar = game.play_hotbar();
@@ -672,6 +676,7 @@ fn capture_client_frame(
         hotbar,
         status,
         settings,
+        reset_off,
         // Guest clients do not own server simulation physics; keep `None` so
         // applying a parallel client frame never overwrites the server's count.
         sim_steps: None,
@@ -691,7 +696,14 @@ fn capture_client_frame(
             .and_then(|c| c.world.as_ref())
             .is_some_and(|w| w.shutdown_requested);
     let (snapshot, styled) = if capture_snapshot {
-        let snap = source.capture(&mut game.doc, &game.cam);
+        let mut snap = source.capture(&mut game.doc, &game.cam);
+        if snap.replaces_document() {
+            // (the view showed the server's copy until now: what the client
+            // has of it stays drawn, `apply_main_client_frame`)
+            if let Some(refs) = &s.server_refs {
+                snap = snap.with_rekey(refs.clone());
+            }
+        }
         let styled = rustudio_engine::gui::capture_styled_snapshot(snap.source_document_id());
         (Some(snap), styled)
     } else {
@@ -894,6 +906,7 @@ fn run_client_thread(
 ) {
     let mut game = Game::new(None);
     game.is_play_worker_game = true;
+    game.session = cfg.session.clone();
     game.doc.path = cfg.place_path.clone();
     game.viewport_rect = cfg.viewport_rect;
     game.native_safe_insets = cfg.native_safe_insets;
@@ -916,7 +929,7 @@ fn run_client_thread(
     game.account = cfg.account;
     game.assets.set_client(game.account.shared_client());
     let mut joined = false;
-    if let Some(place) = cfg.early {
+    if let Some(place) = cfg.early.filter(|_| !game.session.is_cancelled()) {
         guest.start_early(&mut game, place);
     }
     let mut last_step = Instant::now();
@@ -1031,7 +1044,8 @@ fn run_client_thread(
             &name,
         );
         cmds_drained += extra_cmds;
-        if stopped {
+        // (a cancelled start's: the step below may start the place's scripts)
+        if stopped || game.session.is_cancelled() {
             break 'outer;
         }
         if game.frame_no != before_drain_frame {
@@ -1128,6 +1142,7 @@ fn run_client_thread(
                                         hotbar: Default::default(),
                                         status: Default::default(),
                                         settings: None,
+                                        reset_off: false,
                                         sim_steps: None,
                                     },
                                     mouse_behavior: 0,
@@ -1393,6 +1408,7 @@ mod tests {
             early: None,
             account: crate::account::Account::new(),
             place_path: None,
+            session: Default::default(),
         }
     }
 
@@ -1563,6 +1579,7 @@ mod tests {
                 hotbar: Default::default(),
                 status: Default::default(),
                 settings: None,
+                reset_off: false,
                 sim_steps: None,
             },
             mouse_behavior: 0,

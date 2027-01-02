@@ -79,6 +79,10 @@ fn effects(d: &Document, r: Ref) -> Vec<Effect> {
                         .iter()
                         .map(|(k, v)| number(d, *child, k, *v))
                         .collect(),
+                    side: match d.prop(*child, "SideChain") {
+                        Some(Variant::Ref(from)) if from.is_some() && c == "CompressorSoundEffect" => Some(key(from)),
+                        _ => None,
+                    },
                 },
             ));
         }
@@ -217,6 +221,7 @@ pub fn settings(
                 gain: number(d, group, "Volume", 1.).clamp(0., 10.),
                 pan: None,
                 effects: effects(d, group),
+                meter: Some(key(group)),
             },
         ));
         group = d
@@ -240,12 +245,14 @@ pub fn settings(
                     gain: 1.0,
                     pan: None,
                     effects: vec![reverb],
+                    meter: None,
                 },
             ),
         );
     }
     let mut s = Settings {
         effects: effects(d, r),
+        meter: Some(key(r)),
         ..Settings::default()
     };
     let parent = d
@@ -311,6 +318,7 @@ pub fn ambient_reverb_effect(reverb_type: u32) -> Option<Effect> {
         id: AMBIENT_REVERB_FX_ID,
         kind: "ReverbSoundEffect".to_string(),
         p: params.to_vec(),
+        side: None,
     })
 }
 
@@ -405,6 +413,7 @@ pub fn apply_occlusion(settings: &mut Settings, occlusion: f32) {
         id: OCCLUSION_EQ_FX_ID,
         kind: "EqualizerSoundEffect".to_string(),
         p: vec![0.0, -6.0 * occ, -22.0 * occ],
+        side: None,
     });
 }
 

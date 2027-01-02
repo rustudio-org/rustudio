@@ -135,9 +135,8 @@ fn shape_of_str(doc: &Document, r: Ref) -> Result<Shape, String> {
         // An empty MeshPart is its box.
         return Ok(Shape::Block);
     };
-    let off = rustudio_core::mesh_bvh::union_offset(&id);
     match rustudio_core::assets::mesh_triangles(&id) {
-        Some(t) => Ok(Shape::Mesh(t, off)),
+        Some(t) => Ok(Shape::Mesh(t, rustudio_core::mesh_bvh::union_offset(&id))),
         None => Err("CSG: Improperly formed or stored Union. Missing child data. (error -6)".into()),
     }
 }
@@ -190,6 +189,19 @@ pub struct Piece {
     pub phys: PhysicalConfig,
 }
 
+impl Piece {
+    /// Its CollisionFidelity when `fid` is asked for: Box around geometry that
+    /// isn't centred reads as Hull.
+    fn collision(&self, fid: &Fid) -> u32 {
+        if fid.collision == physics_mesh::FIDELITY_BOX { self.phys.fidelity() } else { fid.collision }
+    }
+}
+
+/// `src`'s FluidFidelity, with the mesh it stores for it.
+fn airflow_props(d: &Document, src: Ref) -> impl Iterator<Item = (&'static str, Variant)> + '_ {
+    ["FluidFidelity", "FluidFidelityInternal", "AeroMeshData"].into_iter().filter_map(move |k| d.prop(src, k).map(|v| (k, v)))
+}
+
 fn piece_in_str(
     tris: &[([DVec3; 3], [f32; 3])],
     frame: Xform,
@@ -227,9 +239,19 @@ fn piece_in_str(
     for (tri, _) in &out {
         positions.extend_from_slice(tri);
     }
-    let phys = physics_mesh::build_physical_config_in_part_space(&positions, &[], size, collision_fidelity);
+    let phys = physics_mesh::build_union_config(&positions, size, collision_fidelity);
+    let pos = if centred {
+        let p = (rot.as_dmat3() * center).as_vec3();
+        Vec3::new(
+            if p.x.abs() < 1e-6 { 0.0 } else { p.x },
+            if p.y.abs() < 1e-6 { 0.0 } else { p.y },
+            if p.z.abs() < 1e-6 { 0.0 } else { p.z },
+        )
+    } else {
+        frame.pos
+    };
     Ok(Piece {
-        xf: if centred { Xform { pos: (rot.as_dmat3() * center).as_vec3(), rot } } else { frame },
+        xf: Xform { pos, rot },
         size,
         mesh,
         tris: out.len(),
@@ -309,10 +331,9 @@ fn build_result_from_snapshot(
         .with_property("UsePartColor", Variant::Bool(false))
         .with_property("SmoothingAngle", Variant::Float32(snap.smoothing_angle))
         .with_property("TriangleCount", Variant::Int32(p.tris as i32))
-        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
+        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(p.collision(fid))))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
-        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
-        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)));
+        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)));
     b = match &p.mesh {
         UnionMeshBlob::SolidMesh(bytes) => {
             b.with_property("SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(bytes.clone())))
@@ -873,10 +894,9 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         .with_property("Size", sv.clone())
         .with_property("InitialSize", sv.clone())
         .with_property("MeshSize", sv)
-        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
+        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(p.collision(fid))))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
         .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
-        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)))
         .with_property("MeshId", Variant::ContentId(id.clone().into()))
         .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(id)));
     for (k, v) in p.phys.dom_properties() {
@@ -1136,7 +1156,6 @@ const MESH_PROPS: &[&str] = &[
     "UnscaledVolInertiaOffDiags",
     "CollisionFidelity",
     "RenderFidelity",
-    "FluidFidelity",
     "SmoothingAngle",
     "AssetId",
     "ChildData",
@@ -1182,6 +1201,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                     if let Some(v) = d.prop(src, "Size") {
                         props.push(("Size".into(), v));
                     }
+                    props.extend(airflow_props(d, src).map(|(k, v)| (k.to_string(), v)));
                     (props, None)
                 } else {
                     let (polys, xf) = polys_of(d, src)?;
@@ -1210,6 +1230,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 store_prop(lua, this, "InitialSize", sv)?;
                 for (k, v) in p.phys.dom_properties() {
                     store_prop(lua, this, k.as_str(), v)?;
+                }
+                // (Its airflow mesh was the old shape's.)
+                let fluid = world(lua)?.d().prop(this, "FluidFidelity");
+                if let Some(precise) = fluid.filter(|v| *v == Variant::Enum(Enum::from_u32(2))) {
+                    store_prop(lua, this, "FluidFidelityInternal", Variant::Enum(Enum::from_u32(0)))?;
+                    store_prop(lua, this, "AeroMeshData", Variant::SharedString(SharedString::new(Vec::new())))?;
+                    store_prop(lua, this, "FluidFidelity", precise)?;
                 }
             }
             Ok(MultiValue::new())
@@ -1245,6 +1272,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 ]
                     .into_iter()
                     .filter_map(|k| d.prop(src, k).map(|v| (k, v)))
+                    .chain(airflow_props(d, src))
                     .collect();
                 // Keep MeshId populated alongside MeshContent for URI meshes
                 // (storing MeshContent alone clears legacy MeshId in store_prop),
@@ -1309,9 +1337,10 @@ fn ops_begin(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
     }
 }
 
-/// `__geo_ops_poll(id)`: returns `(false)` while the worker is still running,
-/// `(true, true, result)` on completion, or `(true, false, err)` on failure.
-fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
+/// `__geo_ops_poll(id)` / `__geo_ops_wait(id)`: returns `(false)` while the
+/// worker is still running (when `wait_sync` is false), `(true, true, result)`
+/// on completion, or `(true, false, err)` on failure.
+fn ops_poll(lua: &Lua, id: u64, wait_sync: bool) -> mlua::Result<MultiValue> {
     let outcome = {
         let mut jobs = lua.app_data_mut::<CsgJobs>().unwrap();
         let Some(job) = jobs.pending.get(&id) else {
@@ -1321,7 +1350,7 @@ fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
                 Value::String(lua.create_string("CSG job not found")?),
             ]));
         };
-        let polled = if cfg!(test) {
+        let polled = if wait_sync || cfg!(test) {
             match job.rx.recv() {
                 Ok(v) => Some(v),
                 Err(_) => Some(Err("CSG worker exited unexpectedly".into())),
@@ -1423,19 +1452,36 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "__geo_ops_poll",
-        lua.create_function(|lua, id: f64| ops_poll(lua, id as u64))?,
+        lua.create_function(|lua, id: f64| ops_poll(lua, id as u64, false))?,
+    )?;
+    g.set(
+        "__geo_ops_wait",
+        lua.create_function(|lua, id: f64| ops_poll(lua, id as u64, true))?,
+    )?;
+    g.set(
+        "__geo_ops_sync_allowed",
+        lua.create_function(|_, ()| Ok(super::super::world::procedural_model::is_evaluating()))?,
     )?;
     lua.load(
         r#"
 local M = __rs_lua_methods
 local begin_op = __geo_ops_begin
 local poll_op = __geo_ops_poll
+local wait_op = __geo_ops_wait
+local sync_allowed = __geo_ops_sync_allowed
 for _, name in {"UnionAsync", "SubtractAsync", "IntersectAsync", "FragmentAsync", "SweepPartAsync", "BakeToMeshAsync", "GetSurfaceSlotsAsync"} do
     M[name] = function(self, ...)
         local ok, id_or_err = begin_op(name, self, ...)
         if not ok then
-            task.wait()
+            if coroutine.isyieldable() and not sync_allowed() then
+                task.wait()
+            end
             error(id_or_err, 0)
+        end
+        if sync_allowed() then
+            local _, rok, res = wait_op(id_or_err)
+            if not rok then error(res, 0) end
+            return res
         end
         if not coroutine.isyieldable() then
             error("thread is not yieldable", 0)

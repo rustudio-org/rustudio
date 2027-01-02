@@ -420,8 +420,50 @@ fn with_ruler_columns(value: &str, mut f: impl FnMut(usize)) {
     });
 }
 
+/// Collects background overlay shapes (active-line highlight, indent guides,
+/// whitespace markers, word occurrences) so they can be inserted into a
+/// pre-allocated painter slot behind `TextEdit`'s text galley.
+pub struct BackdropSink {
+    clip_rect: Rect,
+    shapes: Vec<egui::Shape>,
+}
+
+impl BackdropSink {
+    pub fn new(clip_rect: Rect) -> Self {
+        Self { clip_rect, shapes: Vec::new() }
+    }
+
+    pub fn clip_rect(&self) -> Rect {
+        self.clip_rect
+    }
+
+    pub fn rect_filled(&mut self, rect: Rect, rounding: impl Into<egui::CornerRadius>, fill: Color32) {
+        self.shapes.push(egui::Shape::rect_filled(rect, rounding, fill));
+    }
+
+    pub fn circle_filled(&mut self, center: Pos2, radius: f32, fill: Color32) {
+        self.shapes.push(egui::Shape::circle_filled(center, radius, fill));
+    }
+
+    pub fn line_segment(&mut self, points: [Pos2; 2], stroke: impl Into<Stroke>) {
+        self.shapes.push(egui::Shape::line_segment(points, stroke));
+    }
+
+    pub fn vline(&mut self, x: f32, y: egui::Rangef, stroke: impl Into<Stroke>) {
+        self.shapes.push(egui::Shape::line_segment([Pos2::new(x, y.min), Pos2::new(x, y.max)], stroke));
+    }
+
+    pub fn into_shape(self) -> egui::Shape {
+        if self.shapes.is_empty() {
+            egui::Shape::Noop
+        } else {
+            egui::Shape::Vec(self.shapes)
+        }
+    }
+}
+
 // Use the laid-out glyphs so tabs, wrapping and horizontal scrolling stay aligned.
-fn paint_whitespace(painter: &egui::Painter, origin: Pos2, galley: &egui::Galley, color: Color32) {
+fn paint_whitespace(painter: &mut BackdropSink, origin: Pos2, galley: &egui::Galley, color: Color32) {
     let clip = painter.clip_rect().translate(-origin.to_vec2());
     let start = galley.rows.partition_point(|row| row.rect().bottom() < clip.top());
     for row in &galley.rows[start..] {
@@ -457,11 +499,11 @@ fn paint_whitespace(painter: &egui::Painter, origin: Pos2, galley: &egui::Galley
     }
 }
 
-/// Paints matching-word occurrence highlight rectangles directly over the
+/// Paints matching-word occurrence highlight rectangles behind the
 /// already-laid-out `galley` rows inside `painter.clip_rect()`, avoiding
 /// `LayoutJob` / `Galley` rebuilds when moving the caret.
 pub(super) fn paint_word_occurrences(
-    painter: &egui::Painter,
+    painter: &mut BackdropSink,
     origin: Pos2,
     galley: &egui::Galley,
     src: &str,
@@ -580,7 +622,7 @@ pub(super) fn paint_word_occurrences(
 /// Paints active-line highlight and crisp vertical indent guides behind the code.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_editor_guides(
-    painter: &egui::Painter,
+    painter: &mut BackdropSink,
     galley_pos: Pos2,
     editor_rect: Rect,
     galley: &egui::Galley,
@@ -1392,18 +1434,20 @@ mod tests {
     #[test]
     fn whitespace_marks_only_spaces_and_tabs_in_visible_rows() {
         let ctx = egui::Context::default();
+        let mut count = 0usize;
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let painter = ui.painter().with_clip_rect(Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0)));
             let galley = painter.layout_no_wrap("a b\tc".into(), FontId::monospace(14.0), Color32::WHITE);
-            paint_whitespace(&painter, Pos2::ZERO, &galley, Color32::RED);
-            paint_whitespace(&painter, Pos2::new(0.0, 300.0), &galley, Color32::RED);
+            let mut backdrop = BackdropSink::new(painter.clip_rect());
+            paint_whitespace(&mut backdrop, Pos2::ZERO, &galley, Color32::RED);
+            paint_whitespace(&mut backdrop, Pos2::new(0.0, 300.0), &galley, Color32::RED);
+            count = backdrop.shapes.iter().filter(|s| match s {
+                egui::Shape::Circle(c) => c.fill == Color32::RED,
+                egui::Shape::LineSegment { stroke, .. } => stroke.color == Color32::RED,
+                _ => false,
+            }).count();
         });
         out.textures_delta.clear();
-        let count = out.shapes.iter().filter(|s| match &s.shape {
-            egui::Shape::Circle(c) => c.fill == Color32::RED,
-            egui::Shape::LineSegment { stroke, .. } => stroke.color == Color32::RED,
-            _ => false,
-        }).count();
         assert_eq!(count, 4, "one dot and three arrow segments");
     }
 

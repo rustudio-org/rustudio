@@ -63,7 +63,7 @@ impl AppData {
     }
 
     pub(crate) fn try_insert<T: MaybeSend + 'static>(&self, data: T) -> StdResult<Option<T>, T> {
-        if self.borrow.get() != 0 {
+        if self.borrow.get() != 0 || self.slot_in_use() {
             return Err(data);
         }
         self.forget_recent();
@@ -165,7 +165,8 @@ impl AppData {
     }
 
     /// rustudio: scoped immutable access skipping `Ref::filter_map`, `Any::downcast_ref` vtable,
-    /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`.
+    /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`, and
+    /// `insert` / `remove` refuse while the slot is borrowed (`slot_in_use`).
     #[inline]
     pub(crate) fn try_with_ref<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         let slot = self.slot::<T>()?;
@@ -175,7 +176,8 @@ impl AppData {
     }
 
     /// rustudio: scoped mutable access skipping `RefMut::filter_map`, `Any::downcast_mut` vtable,
-    /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`.
+    /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`, and
+    /// `insert` / `remove` refuse while the slot is borrowed (`slot_in_use`).
     #[inline]
     pub(crate) fn try_with_mut<T: 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let slot = self.slot::<T>()?;
@@ -224,9 +226,20 @@ impl AppData {
         Some(f(unsafe { &mut *ptr }))
     }
 
+    /// rustudio: whether any slot is borrowed right now. The scoped accessors
+    /// (`try_with_*`) hold their slot's `RefCell` borrow but not `borrow`
+    /// (it would cost every hot access), so `insert` / `remove` look here
+    /// before they move or free slots, which would leave the closure's
+    /// reference dangling.
+    fn slot_in_use(&self) -> bool {
+        // SAFETY: a shared look at the map; the values' contents live in
+        // their own boxes, which scoped references point into.
+        unsafe { &*self.container.get() }.values().any(|c| c.try_borrow_mut().is_err())
+    }
+
     #[track_caller]
     pub(crate) fn remove<T: 'static>(&self) -> Option<T> {
-        if self.borrow.get() != 0 {
+        if self.borrow.get() != 0 || self.slot_in_use() {
             panic!("cannot mutably borrow app data container");
         }
         self.forget_recent();

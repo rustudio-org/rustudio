@@ -92,6 +92,26 @@ pub fn contact_manifolds_composite_shape_shape<ManifoldData, ContactData>(
     // Traverse bvh1 first.
     let ls_aabb2_1 = shape2.compute_aabb(&pos12).loosened(prediction);
     let mut old_manifolds = core::mem::take(manifolds);
+    manifolds.reserve(old_manifolds.len());
+
+    // `ls_aabb2_1` is loose around a shape that is turned against the composite: a wide floor
+    // reaches every leaf of a tilted compound. The leaf's box in the shape's own space tells
+    // most of those apart. They are farther than the prediction, so their manifolds would be
+    // empty.
+    let ls_aabb2 = shape2.compute_local_aabb().loosened(prediction);
+    let near = |leaf1: &u32| {
+        let leaf = composite1.bvh().leaf_node(*leaf1);
+        if leaf.is_some_and(|l| !l.aabb().transform_by(&pos21).intersects(&ls_aabb2)) {
+            return false;
+        }
+        let mut near = true;
+        composite1.map_part_at(*leaf1, &mut |part_pos1, part_shape1, _| {
+            near = part_shape1
+                .compute_aabb(&part_pos1.prepend_to(&pos21))
+                .intersects(&ls_aabb2);
+        });
+        near
+    };
 
     // The manifold of a leaf: the one kept from the last query, or a fresh one (its sub-shape
     // ids and pose set by the first computation), pushed in leaf order.
@@ -167,7 +187,11 @@ pub fn contact_manifolds_composite_shape_shape<ManifoldData, ContactData>(
 
     #[cfg(feature = "parallel")]
     {
-        let leaves: Vec<u32> = composite1.bvh().intersect_aabb(&ls_aabb2_1).collect();
+        let leaves: Vec<u32> = composite1
+            .bvh()
+            .intersect_aabb(&ls_aabb2_1)
+            .filter(near)
+            .collect();
         if leaves.len() >= PARALLEL_LEAVES {
             use rayon::prelude::*;
             let fresh: Vec<bool> = leaves
@@ -187,7 +211,7 @@ pub fn contact_manifolds_composite_shape_shape<ManifoldData, ContactData>(
         }
     }
     #[cfg(not(feature = "parallel"))]
-    for leaf1 in composite1.bvh().intersect_aabb(&ls_aabb2_1) {
+    for leaf1 in composite1.bvh().intersect_aabb(&ls_aabb2_1).filter(near) {
         let fresh = bookkeep(leaf1, manifolds);
         compute(leaf1, fresh, manifolds.last_mut().unwrap());
     }

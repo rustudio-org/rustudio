@@ -14,6 +14,7 @@ pub mod game;
 pub mod game_view;
 pub mod keys;
 pub mod luau_eval;
+mod microphone_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;
 pub mod pixel_inspect;

@@ -10,6 +10,7 @@
 use egui::{Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::*;
+use rustudio_engine::runtime::ext::{reset_button, ResetButton};
 
 /// The hub's tabs, in SettingsHub's AddPage order, and its confirmation
 /// pages (ResetCharacter / LeaveGame).
@@ -250,18 +251,60 @@ hub:ToggleVisibility()"#,
         }
     }
 
+    /// Takes a reset confirmed in the menu and does what the client's scripts
+    /// made of it (SetCore ResetButtonCallback). True when the character
+    /// should die. False when they turned the reset off, or when their
+    /// BindableEvent fired instead, with or without a character (as in
+    /// ResetCharacter.lua). A guest asks its own scripts before it sends a
+    /// reset, so its proxy on the server isn't asked. (With `server_front`.)
+    pub(crate) fn take_menu_reset(&mut self) -> bool {
+        let Some(s) = self.play.as_mut() else { return false };
+        if !std::mem::take(&mut s.game.reset_request) {
+            return false;
+        }
+        if s.network_proxy() {
+            return true;
+        }
+        let reset = self.with_side(Side::Client, |rt, _, _| {
+            let reset = reset_button(&rt.lua);
+            if let ResetButton::Fire(event) = reset {
+                rt.fire(event, "Event", vec![]);
+            }
+            reset
+        });
+        reset.unwrap_or_default() == ResetButton::Kill
+    }
+
+    /// Whether a script turned the menu's reset off. If its question is up,
+    /// the menu goes back to the tab it came from (ResetCharacter.lua's
+    /// SetResetCallback).
+    fn menu_reset_off(&mut self) -> bool {
+        let off = match self.active_client_view() {
+            Some(view) => view.reset_off,
+            None => self.with_play_side(Side::Client, |rt, _, _| reset_button(&rt.lua)) == Some(ResetButton::Off),
+        };
+        if let Some(g) = self.play.as_mut().map(|s| &mut s.game) {
+            if off && g.menu_open && g.menu.page == MenuPage::ConfirmReset {
+                g.menu.page = g.menu.back.take().unwrap_or_default();
+            }
+        }
+        off
+    }
+
     /// Keys while the menu is open: R and L open Reset Character / Leave
     /// (the bottom bar's hotkeys, bound only while it shows). True when the
     /// menu has the keyboard: the game hears none of these keys.
     pub fn game_menu_keys(&mut self, taps: &[egui::Key]) -> bool {
         let now = self.menu_clock();
-        let Some(g) = self.play.as_mut().map(|s| &mut s.game).filter(|g| g.menu_open) else {
+        if !self.play.as_ref().is_some_and(|s| s.game.menu_open) {
             return false;
-        };
+        }
+        let reset_off = self.menu_reset_off();
+        let Some(g) = self.play.as_mut().map(|s| &mut s.game) else { return false };
         let on_tab = g.menu.back.is_none();
         for k in taps {
             match k {
-                egui::Key::R if on_tab => {
+                egui::Key::R if on_tab && !reset_off => {
                     g.menu.back = Some(g.menu.page);
                     g.menu.page = MenuPage::ConfirmReset;
                 }
@@ -432,6 +475,7 @@ hub:ToggleVisibility()"#,
         painter.rect_filled(rect, 0.0, Color32::from_black_alpha((DARKEN_ALPHA * dark * 255.0) as u8));
         let dy = (1.0 - k) * (rect.height() + 36.0);
 
+        let reset_off = self.menu_reset_off();
         let page = self.play.as_ref().map(|s| s.game.menu.page).unwrap_or_default();
         let confirm = matches!(page, MenuPage::ConfirmReset | MenuPage::ConfirmLeave);
         // SettingsHub's sizes: the page view is as tall as the screen allows
@@ -500,7 +544,7 @@ hub:ToggleVisibility()"#,
                 Pos2::new(inner.min.x, view.max.y),
                 Vec2::new(inner.width(), bottom_h),
             );
-            self.menu_bottom(ui, &painter, bottom, interactive, &mut asked, &mut rects);
+            self.menu_bottom(ui, &painter, bottom, interactive, reset_off, &mut asked, &mut rects);
         }
         self.menu_apply(&ctx, asked, rects);
     }
@@ -604,7 +648,8 @@ hub:ToggleVisibility()"#,
     }
 
     /// A Utility:MakeStyledButton: clear, a 1 px White 0.3 stroke, 8 px
-    /// corners, IGM_ButtonHover under the pointer.
+    /// corners, IGM_ButtonHover under the pointer. A disabled one is fainter
+    /// and ignores the pointer.
     #[allow(clippy::too_many_arguments)]
     fn menu_button(
         &mut self,
@@ -615,9 +660,12 @@ hub:ToggleVisibility()"#,
         label: &str,
         hint: Option<&str>,
         text_px: f32,
+        off: bool,
         interactive: bool,
         rects: &mut HashMap<&'static str, Rect>,
     ) -> bool {
+        let interactive = interactive && !off;
+        let tint = white(if off { SECONDARY_A * mech::MENU_DISABLED_ALPHA } else { SECONDARY_A });
         let ctx = ui.ctx().clone();
         let resp = ui.interact(r, ui.id().with(("game_menu", id)), Sense::click());
         rects.insert(id, r);
@@ -628,7 +676,7 @@ hub:ToggleVisibility()"#,
         painter.rect_stroke(
             r,
             CornerRadius::same(RADIUS as u8),
-            Stroke::new(1.0, white(SECONDARY_A)),
+            Stroke::new(1.0, tint),
             egui::StrokeKind::Inside,
         );
         let mut text_rect = r;
@@ -644,7 +692,7 @@ hub:ToggleVisibility()"#,
                     tex,
                     ir,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    white(SECONDARY_A),
+                    tint,
                 );
             }
             text_rect.min.x = ir.max.x;
@@ -656,7 +704,7 @@ hub:ToggleVisibility()"#,
             egui::Align2::CENTER_CENTER,
             label,
             font(&ctx, text_px, Weight::Medium),
-            white(SECONDARY_A),
+            tint,
         );
         interactive && resp.clicked()
     }
@@ -753,12 +801,14 @@ hub:ToggleVisibility()"#,
     }
 
     /// BottomButtonFrame: Reset Character (R), Leave (L), Resume (Esc).
+    #[allow(clippy::too_many_arguments)]
     fn menu_bottom(
         &mut self,
         ui: &mut egui::Ui,
         painter: &egui::Painter,
         bottom: Rect,
         interactive: bool,
+        reset_off: bool,
         asked: &mut Asked,
         rects: &mut HashMap<&'static str, Rect>,
     ) {
@@ -779,7 +829,8 @@ hub:ToggleVisibility()"#,
         ] {
             let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, bh));
             let hint = show_hints.then_some(icon);
-            if self.menu_button(ui, painter, r, id, label, hint, px, interactive, rects) {
+            let off = id == "reset" && reset_off;
+            if self.menu_button(ui, painter, r, id, label, hint, px, off, interactive, rects) {
                 match id {
                     "reset" => asked.page = Some(MenuPage::ConfirmReset),
                     "leave" => asked.page = Some(MenuPage::ConfirmLeave),
@@ -822,14 +873,14 @@ hub:ToggleVisibility()"#,
         let a = Rect::from_min_size(Pos2::new(x, y), Vec2::new(200.0, 50.0));
         let b = Rect::from_min_size(Pos2::new(x + 220.0, y), Vec2::new(200.0, 50.0));
         let px = 22.0 * NOMINAL;
-        if self.menu_button(ui, painter, a, "confirm", yes, None, px, interactive, rects) {
+        if self.menu_button(ui, painter, a, "confirm", yes, None, px, false, interactive, rects) {
             if page == MenuPage::ConfirmReset {
                 asked.reset = true;
             } else {
                 asked.leave = true;
             }
         }
-        if self.menu_button(ui, painter, b, "cancel", no, None, px, interactive, rects) {
+        if self.menu_button(ui, painter, b, "cancel", no, None, px, false, interactive, rects) {
             let back = self
                 .play
                 .as_ref()
@@ -1292,7 +1343,7 @@ hub:ToggleVisibility()"#,
         }
         let y = top.y + 50.0 * rows.len() as f32 + 20.0;
         let r = Rect::from_min_size(Pos2::new(view.center().x - 100.0, y), Vec2::new(200.0, 48.0));
-        self.menu_button(ui, p, r, "submit", "Submit", None, 22.0 * NOMINAL, interactive, rects);
+        self.menu_button(ui, p, r, "submit", "Submit", None, 22.0 * NOMINAL, false, interactive, rects);
         y + 48.0 - top.y
     }
 
@@ -1646,6 +1697,58 @@ mod tests {
                 "keyboard Help container {container:?} must fit inside {rect:?}"
             );
         }
+    }
+
+    /// Esc, R, Enter with each SetCore ResetButtonCallback, as measured in
+    /// Studio 0.751. With false, R does nothing. A BindableEvent fires and the
+    /// character lives, and it fires with no character too. With true, the
+    /// character dies.
+    #[test]
+    fn a_solo_reset_does_what_the_games_scripts_set() {
+        let ctx = egui::Context::default();
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        open_menu_on_help(&mut game);
+        let spawned = (0..60).find(|_| {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.play_has_character()
+        });
+        assert!(spawned.is_some(), "no character");
+        let reset = |game: &mut Game, code: &str| {
+            assert_eq!(game.run_luau(Side::Client, code), None);
+            let g = &mut game.play.as_mut().unwrap().game;
+            g.menu_open = true;
+            g.menu.page = MenuPage::People;
+            g.menu.back = None;
+            game.game_menu_keys(&[egui::Key::R]);
+            let asked = game.play.as_ref().unwrap().game.menu.page == MenuPage::ConfirmReset;
+            game.game_menu_keys(&[egui::Key::Enter]);
+            for _ in 0..5 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            let fired = (0..9).find(|n| game.run_luau(Side::Client, &format!("assert(_G.resets == {n})")).is_none());
+            (asked, fired, game.play_has_character())
+        };
+        let event = "_G.resets = 0
+            _G.event = Instance.new('BindableEvent')
+            _G.event.Event:Connect(function() _G.resets += 1 end)
+            game.StarterGui:SetCore('ResetButtonCallback', _G.event)";
+        let set = |value: &str| format!("game.StarterGui:SetCore('ResetButtonCallback', {value})");
+        assert_eq!(reset(&mut game, event), (true, Some(1), true));
+        assert_eq!(reset(&mut game, &set("false")), (false, Some(1), true));
+        assert_eq!(reset(&mut game, &set("_G.event")), (true, Some(2), true));
+        assert_eq!(reset(&mut game, &set("true")), (true, Some(2), false));
+
+        let no_character = "local player = game.Players:GetPlayers()[1]
+            player.Character:Destroy()
+            player.Character = nil";
+        assert_eq!(game.run_luau(Side::Server, no_character), None);
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(game.run_luau(Side::Client, "assert(not game.Players.LocalPlayer.Character)"), None);
+        assert!(game.play.as_ref().unwrap().character.is_none());
+        assert_eq!(reset(&mut game, &set("_G.event")), (true, Some(3), false));
     }
 
     #[test]

@@ -2221,6 +2221,30 @@ fn in_dead_character(d: &Document, r: Ref) -> bool {
 
 // ------------------------------------------------------------------ hooks
 
+/// `Workspace:CalculateJumpHeight(gravity, jumpPower)` (RobloxScriptSecurity):
+/// the apex of a jump leaving at JumpPower × `mech::JUMP_TAKEOFF_FACTOR`
+/// (Studio's 1.06 take-off factor, also what the Humanoid's own jump uses).
+/// Measured in Studio: CalculateJumpHeight(196.2, 50) = 7.1585116386414
+/// (f32-rounded 53² / (2 × 196.2)).
+const JUMP_TAKEOFF_F64: f64 = 1.06;
+
+fn jump_height(gravity: f64, jump_power: f64) -> f64 {
+    let v = jump_power * JUMP_TAKEOFF_F64;
+    v * v / (2.0 * gravity)
+}
+
+/// `Workspace:CalculateJumpPower(gravity, jumpHeight)`: the inverse.
+fn jump_power_for_height(gravity: f64, jump_height: f64) -> f64 {
+    (2.0 * gravity * jump_height).sqrt() / JUMP_TAKEOFF_F64
+}
+
+/// `Workspace:CalculateJumpDistance(gravity, jumpPower, walkSpeed)`:
+/// horizontal distance at walkSpeed over the jump's full airtime
+/// (2 × take-off velocity / gravity).
+fn jump_distance(gravity: f64, jump_power: f64, walk_speed: f64) -> f64 {
+    walk_speed * 2.0 * jump_power * JUMP_TAKEOFF_F64 / gravity
+}
+
 pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
     let part = doc::is_a(class, "BasePart");
     Some(match name {
@@ -2231,6 +2255,28 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 with_graph(d, |g| eff_mass(d, g, this))
             };
             one(Value::Number(m as f64))
+        }
+        "CalculateJumpHeight" | "CalculateJumpPower" | "CalculateJumpDistance" if class == "Workspace" => {
+            (|| {
+                let num = |idx: usize| -> mlua::Result<f64> {
+                    match arg(args, idx) {
+                        Value::Number(n) => Ok(n),
+                        Value::Integer(n) => Ok(n as f64),
+                        Value::Nil => Err(missing(idx)),
+                        other => Err(rt_err(format!(
+                            "Unable to cast {} to double",
+                            crate::runtime::ext::cast_type_name(&other)
+                        ))),
+                    }
+                };
+                let gravity = num(1)?;
+                let out = match name {
+                    "CalculateJumpHeight" => jump_height(gravity, num(2)?),
+                    "CalculateJumpPower" => jump_power_for_height(gravity, num(2)?),
+                    _ => jump_distance(gravity, num(2)?, num(3)?),
+                };
+                one(Value::Number(out))
+            })()
         }
         "AngularAccelerationToTorque" | "TorqueToAngularAcceleration" if part => {
             (|| {
@@ -2634,12 +2680,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let c = assembly_mass(world(lua)?.d(), r).1;
                 vec3(lua, c)?
             }
+            // (relative to the part, unlike AssemblyCenterOfMass: Studio 0.751)
             "CenterOfMass" => {
-                let w = world(lua)?;
-                let d = w.d();
-                let p = rustudio_physics::physics::part_mass(d, r);
-                let x = xf(d, r, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                vec3(lua, x.apply(p.com))?
+                let com = rustudio_physics::physics::part_mass(world(lua)?.d(), r).com;
+                vec3(lua, com)?
             }
             "AssemblyRootPart" => {
                 let root = {
@@ -2978,7 +3022,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 
 // ------------------------------------------------------------------ Model
 
-/// Model:ScaleTo(s): parts' sizes and offsets from the pivot, attachments,
+/// Model:ScaleTo(s): parts' sizes, offsets from the pivot and own pivots
+/// (so the model's stays where it was), attachments,
 /// joint offsets and the rest scaled by s / GetScale() (Studio: s must be
 /// positive; NaN warns and is ignored).
 fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -3010,6 +3055,9 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
                     let pos = pivot.pos + (x.pos - pivot.pos) * k;
                     writes.push((r, "Size", v3(size * k)));
                     writes.push((r, "CFrame", Variant::CFrame(Xform { pos, rot: x.rot }.to_cframe())));
+                }
+                if let Some(x) = xf(d, r, "PivotOffset").filter(|x| x.pos != Vec3::ZERO) {
+                    writes.push((r, "PivotOffset", Variant::CFrame(scale_xf(x).to_cframe())));
                 }
             } else if c == "Attachment" || c == "Bone" {
                 if let Some(x) = xf(d, r, "CFrame") {
@@ -3460,7 +3508,9 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
     if !d.dom.instances().any(joins) {
         return;
     }
-    let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
+    let mut all_parts = Vec::new();
+    let mut bounds = Vec::new();
+    let mut joinable_indices = Vec::new();
     let mut existing: HashSet<(Ref, Ref)> = HashSet::new();
     for inst in d.dom.descendants_of(ws) {
         let r = inst.referent();
@@ -3480,7 +3530,7 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
                 let s = if curved {
                     0
                 } else {
-                    rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0)
+                    rustudio_render::scene::enum_u32(d.prop_key(r, surfaces[f])).unwrap_or(0)
                 };
                 surfs[f] = s;
                 if is_joinable(s) {
@@ -3491,7 +3541,11 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
             let h = obb.1 * 0.5;
             let r_abs = obb.0.rot.abs();
             let ext = r_abs * h + Vec3::splat(0.1);
-            all_parts.push((r, obb, obb.0.pos - ext, obb.0.pos + ext, surfs, has_joinable));
+            if has_joinable {
+                joinable_indices.push(all_parts.len());
+            }
+            bounds.push((obb.0.pos - ext, obb.0.pos + ext));
+            all_parts.push((r, obb, surfs, has_joinable));
         } else if doc::is_a(&inst.class, "JointInstance") || inst.class == "WeldConstraint" {
             let p0 = match d.prop(r, "Part0") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
             let p1 = match d.prop(r, "Part1") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
@@ -3511,32 +3565,35 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
             }
         }
     }
-    let joinable_indices: Vec<usize> = all_parts
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, p)| p.5.then_some(idx))
-        .collect();
     if joinable_indices.is_empty() {
         return;
     }
-    let mut specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = Vec::new();
-    let n = all_parts.len();
+    // A few linear scans cost less than building a tree over the entire place.
+    let tree = (joinable_indices.len() > bounds.len().ilog2() as usize)
+        .then(|| rustudio_physics::physics_mesh::PieceBvh::build(&bounds));
+    let mut candidates = Vec::new();
     for &i in &joinable_indices {
-        let (b, ob, b_min, b_max, sb_arr, _) = &all_parts[i];
-        for j in 0..n {
-            if j == i {
-                continue;
-            }
-            let (a, oa, a_min, a_max, sa_arr, a_joinable) = &all_parts[j];
-            if *a_joinable && j < i {
-                continue;
-            }
-            if b_max.x < a_min.x || a_max.x < b_min.x
-                || b_max.y < a_min.y || a_max.y < b_min.y
-                || b_max.z < a_min.z || a_max.z < b_min.z
-            {
-                continue;
-            }
+        let (b, ob, sb_arr, _) = &all_parts[i];
+        let (lo, hi) = bounds[i];
+        candidates.clear();
+        let candidate = |j: usize| {
+            let (min, max) = bounds[j];
+            j != i && (j > i || !all_parts[j].3) && !hi.cmplt(min).any() && !max.cmplt(lo).any()
+        };
+        if let Some(tree) = &tree {
+            tree.walk_aabb(lo, hi, |j| {
+                if candidate(j) {
+                    candidates.push(j);
+                }
+                false
+            });
+            // Joint insertion order breaks assembly ties; keep Workspace order.
+            candidates.sort_unstable();
+        } else {
+            candidates.extend((0..bounds.len()).filter(|&j| candidate(j)));
+        }
+        for &j in &candidates {
+            let (a, oa, sa_arr, _) = &all_parts[j];
             if existing.contains(&(*b, *a)) {
                 continue;
             }
@@ -3547,8 +3604,8 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
                 continue;
             }
             let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-            existing.insert((*b, *a));
-            existing.insert((*a, *b));
+            // Each pair is visited once. Insert directly without retaining specs
+            // or two extra hash entries per new joint for the entire startup.
             let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
                 let (c0, c1, hu, hv) = contact_joint_frames(oa, fa, ob, fb);
                 (*a, *b, c0, c1, hu, hv)
@@ -3556,25 +3613,22 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
                 let (c0, c1, hu, hv) = contact_joint_frames(ob, fb, oa, fa);
                 (*b, *a, c0, c1, hu, hv)
             };
-            specs.push((cls, p0, p1, c0, c1, hu, hv));
+            let mut ib = rbx_dom_weak::InstanceBuilder::new(cls)
+                .with_name(cls)
+                .with_property("Part0", Variant::Ref(p0))
+                .with_property("Part1", Variant::Ref(p1))
+                .with_property("C0", Variant::CFrame(c0.to_cframe()))
+                .with_property("C1", Variant::CFrame(c1.to_cframe()));
+            if cls == "Glue" {
+                let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
+                ib = ib
+                    .with_property("F0", v3(-hu, -hv))
+                    .with_property("F1", v3(-hu, hv))
+                    .with_property("F2", v3(hu, hv))
+                    .with_property("F3", v3(hu, -hv));
+            }
+            d.dom.insert(p0, ib);
         }
-    }
-    for (cls, p0, p1, c0, c1, hu, hv) in specs {
-        let mut ib = rbx_dom_weak::InstanceBuilder::new(cls)
-            .with_name(cls)
-            .with_property("Part0", Variant::Ref(p0))
-            .with_property("Part1", Variant::Ref(p1))
-            .with_property("C0", Variant::CFrame(c0.to_cframe()))
-            .with_property("C1", Variant::CFrame(c1.to_cframe()));
-        if cls == "Glue" {
-            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
-            ib = ib
-                .with_property("F0", v3(-hu, -hv))
-                .with_property("F1", v3(-hu, hv))
-                .with_property("F2", v3(hu, hv))
-                .with_property("F3", v3(hu, -hv));
-        }
-        d.dom.insert(p0, ib);
     }
 }
 
@@ -4424,6 +4478,83 @@ mod tests {
     use crate::runtime::{RunMode, Runtime, World};
 
     #[test]
+    fn surface_joints_keep_workspace_order_and_skip_existing_pairs() {
+        check_surface_joints(0);
+        check_surface_joints(2);
+    }
+
+    fn check_surface_joints(distant_surface: u32) {
+        use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Enum, Matrix3, Vector3}};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = |x, y, width, top| InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(width, 2.0, 2.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(x, y, 0.0), Matrix3::identity()))
+            .with_property("TopSurface", Enum::from_u32(top))
+            .with_property("BottomSurface", Enum::from_u32(0));
+        let first = d.dom.insert(ws, part(12.0, 102.0, 2.0, 0));
+        let base = d.dom.insert(ws, part(0.0, 100.0, 40.0, 2));
+        let linked = d.dom.insert(ws, part(0.0, 102.0, 2.0, 0));
+        d.dom.insert(ws, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", linked).with_property("Part1", base));
+        let last = d.dom.insert(ws, part(-12.0, 102.0, 2.0, 2));
+        for i in 0..64 {
+            d.dom.insert(ws, part(i as f32 * 5.0, 200.0, 2.0, distant_surface));
+        }
+        make_explicit_surface_joints_in_doc(&mut d);
+        make_explicit_surface_joints_in_doc(&mut d);
+        let welds: Vec<_> = d.dom.descendants_of(ws).filter(|i| i.class == "Weld")
+            .map(|i| (i.parent(), d.prop(i.referent(), "Part1"))).collect();
+        assert_eq!(welds, [(base, Some(Variant::Ref(first))), (base, Some(Variant::Ref(last)))]);
+    }
+
+    /// Measured in Studio 0.751: ScaleTo scales each part's PivotOffset too, so the
+    /// model's pivot stays where it was, with a PrimaryPart or without.
+    #[test]
+    fn scale_to_keeps_the_pivot() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local function near(a, b, what) assert((a - b).Magnitude < 1e-3, `{what}: {a}, not {b}`) end
+            for _, primary in { true, false } do
+                local m = Instance.new("Model")
+                local a, b = Instance.new("Part"), Instance.new("Part")
+                a.Size, a.CFrame = Vector3.new(4, 4, 4), CFrame.new(300, 50, 300) * CFrame.Angles(0, 0.5, 0)
+                b.CFrame = CFrame.new(305, 52, 300)
+                a.PivotOffset, b.PivotOffset = CFrame.new(1, -2, 3) * CFrame.Angles(0.3, 0, 0), CFrame.new(0, 1, 0)
+                a.Parent, b.Parent = m, m
+                if primary then m.PrimaryPart = a end
+                m.Parent = workspace
+                local pivot, look = m:GetPivot(), a.PivotOffset.LookVector
+                for _, s in { 0.32, 2, 1 } do
+                    m:ScaleTo(s)
+                    near(m:GetPivot().Position, pivot.Position, "pivot at " .. s)
+                    near(a.PivotOffset.Position, Vector3.new(1, -2, 3) * s, "offset at " .. s)
+                    near(b.PivotOffset.Position, Vector3.new(0, 1, 0) * s, "other offset at " .. s)
+                    near(a.PivotOffset.LookVector, look, "turn at " .. s)
+                end
+                near(a.Position, Vector3.new(300, 50, 300), "back at 1")
+                m:ScaleTo(0.32) m:PivotTo(CFrame.new(10, 60, 10)) m:ScaleTo(1)
+                near(m:GetPivot().Position, Vector3.new(10, 60, 10), "moved while small")
+                m:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn calculate_jump_formulas_match_studio() {
+        // Measured in Studio: workspace:CalculateJumpHeight(196.2, 50) is
+        // 7.1585116386414 (f32-rounded 53² / (2 × 196.2): JumpPower leaves at 1.06×).
+        assert!((jump_height(196.2, 50.0) - 7.1585116386414).abs() < 1e-6);
+        assert!((jump_power_for_height(196.2, 7.1585116386414) - 50.0).abs() < 1e-6);
+        // Distance: walkSpeed × airtime, airtime = 2 × 53 / 196.2.
+        assert!((jump_distance(196.2, 50.0, 16.0) - 16.0 * 2.0 * 53.0 / 196.2).abs() < 1e-9);
+        // Round trip at another gravity.
+        assert!((jump_power_for_height(50.0, jump_height(50.0, 30.0)) - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn moving_a_joint_changes_member_order_and_the_anchored_root() {
         use rbx_dom_weak::InstanceBuilder;
         let mut d = Document::new_place();
@@ -4522,6 +4653,48 @@ mod tests {
             let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
             assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
         }
+    }
+
+    /// As observed in Studio 0.751: CenterOfMass is relative to the part,
+    /// AssemblyCenterOfMass is in the world.
+    #[test]
+    fn center_of_mass_is_relative_to_the_part() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local turned = CFrame.new(10, 40, -5) * CFrame.Angles(0.5, 1.1, -0.4)
+            local function near(got, want, what)
+                assert((got - want).Magnitude < 1e-3, what .. ": " .. tostring(got))
+            end
+            local function make(class, size, cf, density)
+                local p = Instance.new(class)
+                p.Anchored, p.Size, p.CFrame = true, size, cf
+                if density then p.CustomPhysicalProperties = PhysicalProperties.new(density, 0.3, 0.5) end
+                p.Parent = workspace
+                return p
+            end
+            for class, com in {
+                Part = Vector3.zero,
+                WedgePart = Vector3.new(0, -0.5, 1),
+                CornerWedgePart = Vector3.new(0.25, -0.75, -0.75),
+            } do
+                for _, density in { 0.7, 5 } do
+                    local p = make(class, Vector3.new(2, 3, 6), turned, density)
+                    near(p.CenterOfMass, com, class)
+                    near(p.AssemblyCenterOfMass, turned:PointToWorldSpace(com), class .. " in the world")
+                end
+            end
+            -- a welded assembly: each part keeps its own, the world has one
+            local a = make("Part", Vector3.new(4, 1, 2), CFrame.new(100, 40, 0) * CFrame.Angles(0, 0.7, 0), 5)
+            local b = make("WedgePart", Vector3.new(2, 3, 6), CFrame.new(104, 41, 1) * CFrame.Angles(0.5, 0, 0.3))
+            local w = Instance.new("WeldConstraint")
+            w.Part0, w.Part1, w.Parent = a, b, a
+            b.Anchored = false
+            near(a.CenterOfMass, Vector3.zero, "welded block")
+            near(b.CenterOfMass, Vector3.new(0, -0.5, 1), "welded wedge")
+            for _, p in { a, b } do near(p.AssemblyCenterOfMass, Vector3.new(100.9936, 40.0243, 0.3949), "assembly") end
+        "#).exec().unwrap();
     }
 
     /// AssemblyMass keeps each part's own mass between reads; every change

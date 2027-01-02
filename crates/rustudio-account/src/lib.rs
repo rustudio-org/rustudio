@@ -45,6 +45,7 @@ pub mod plugins;
 pub mod quick_login;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod session;
+pub mod speech;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod store;
 #[cfg(not(target_arch = "wasm32"))]

@@ -65,21 +65,101 @@ pub(super) fn state_machine_off(doc: &Document, humanoid: Ref) -> bool {
     matches!(doc.prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false)))
 }
 
+/// Whether an arm, a leg, the head or the torso of `model` hangs on no enabled
+/// joint that leads to `root` (a ragdoll script that destroys the Motor6Ds).
+fn has_unjointed_limb(doc: &Document, model: Ref, root: Ref) -> bool {
+    let joints: Vec<(Ref, Ref)> = doc
+        .dom
+        .descendants_of(model)
+        .filter(|i| rustudio_core::body::is_rigid_joint(&i.class) && rustudio_core::body::joint_enabled(doc, i.referent()))
+        .filter_map(|i| rustudio_core::body::joint_parts(doc, i.referent()))
+        .collect();
+    let mut held = HashSet::from([root]);
+    loop {
+        let before = held.len();
+        for &(a, b) in &joints {
+            if held.contains(&a) || held.contains(&b) {
+                held.extend([a, b]);
+            }
+        }
+        if held.len() == before {
+            break;
+        }
+    }
+    doc.dom.get_by_ref(model).is_some_and(|m| {
+        m.children().iter().any(|&c| {
+            !held.contains(&c)
+                && doc
+                    .dom
+                    .get_by_ref(c)
+                    .is_some_and(|i| doc::is_a(&i.class, "BasePart") && rustudio_core::body::limb_of(&i.name).is_some())
+        })
+    })
+}
+
+/// Whether a character's limbs are bodies of their own in `state`: always in
+/// Ragdoll, and in Physics, in PlatformStanding or with the state machine off
+/// (`evaluating` false) once a script took its rig apart. The Physics state by
+/// itself leaves the body in one piece that the Animator goes on posing (as
+/// observed in Studio 0.751).
+pub(super) fn limbs_loose(doc: &Document, model: Ref, root: Ref, state: State, evaluating: bool) -> bool {
+    match state {
+        State::Ragdoll => true,
+        State::Dead => false,
+        State::Physics => has_disabled_rig_joint_in_doc(doc, model, root) || has_unjointed_limb(doc, model, root),
+        State::PlatformStanding => has_disabled_rig_joint_in_doc(doc, model, root),
+        _ => !evaluating && has_disabled_rig_joint_in_doc(doc, model, root),
+    }
+}
+
+/// On a state change the Humanoid sets its torso's and limbs' CanCollide for
+/// the new state (`humanoid_state_can_collide`; Studio probe T17: a limb a
+/// script made collide stays so until the next state change; the Head and the
+/// HumanoidRootPart are never reset). A limb that hangs loose outside the
+/// states that make limbs collide keeps what the script gave it. Returns the
+/// parts it changed.
+pub(super) fn set_state_collide(doc: &mut Document, model: Ref, state: State, loose: bool) -> Vec<Ref> {
+    if loose && !state.limbs_collide() {
+        return Vec::new();
+    }
+    let changed: Vec<(Ref, bool)> = doc
+        .dom
+        .get_by_ref(model)
+        .into_iter()
+        .flat_map(|m| m.children())
+        .filter_map(|&c| doc.dom.get_by_ref(c))
+        .filter(|i| doc::is_a(&i.class, "BasePart"))
+        .filter_map(|i| {
+            let want = rustudio_core::body::humanoid_state_can_collide(&i.name, state)?;
+            let cur = !matches!(doc.prop(i.referent(), "CanCollide"), Some(Variant::Bool(false)));
+            (cur != want).then_some((i.referent(), want))
+        })
+        .collect();
+    let key = ustr("CanCollide");
+    changed
+        .into_iter()
+        .map(|(r, want)| {
+            if let Some(inst) = doc.dom.get_by_ref_mut(r) {
+                inst.properties.insert(key, Variant::Bool(want));
+            }
+            doc.mark_prop(r, key);
+            r
+        })
+        .collect()
+}
+
 /// Splits a character's limbs into bodies of their own, or puts them back into
-/// one, as its state and rig joints ask. Returns whether they are loose.
+/// one, as its state and rig joints ask (`limbs_loose`).
 pub(super) fn sync_loose_limbs(
     doc: &mut Document,
     physics: &mut rustudio_physics::physics::Physics,
     model: Ref,
     root: Ref,
     state: State,
-    evaluating: bool,
-) -> bool {
-    let disabled_rig_joint = (!evaluating || matches!(state, State::Ragdoll | State::PlatformStanding))
-        && has_disabled_rig_joint_in_doc(doc, model, root);
-    let loose = matches!(state, State::Ragdoll | State::Physics) || disabled_rig_joint;
+    loose: bool,
+) {
     if loose {
-        let ragdoll_synth = state == State::Ragdoll && !disabled_rig_joint;
+        let ragdoll_synth = state == State::Ragdoll && !has_disabled_rig_joint_in_doc(doc, model, root);
         let _ = physics.set_humanoid_articulated(doc, model, root, true, ragdoll_synth);
     } else if physics.is_humanoid_articulated(model) {
         if let Some((rxf, v_avg)) = physics.set_humanoid_articulated(doc, model, root, false, false) {
@@ -97,13 +177,11 @@ pub(super) fn sync_loose_limbs(
             physics.set_velocity(root, v_avg);
         }
     }
-    loose
 }
 
 /// Collects character models in `cd` whose limbs are articulated by physics
-/// (`Ragdoll`, `Physics`, or a disabled non-root rig joint in
-/// `PlatformStanding` or with the state machine off) so `ClientJoints` does not
-/// overwrite their replicated limb CFrames.
+/// (`limbs_loose`) so `ClientJoints` does not overwrite their replicated limb
+/// CFrames.
 pub(super) fn collect_articulated_rigs(
     cd: &Document,
     humanoid_states: &HashMap<Ref, &'static str>,
@@ -113,18 +191,17 @@ pub(super) fn collect_articulated_rigs(
         let Some(model) = cd.dom.get_by_ref(h).map(|i| i.parent()).filter(|m| m.is_some()) else {
             continue;
         };
-        if matches!(st, "Ragdoll" | "Physics") {
+        let off = state_machine_off(cd, h);
+        if !off && !matches!(st, "Ragdoll" | "Physics" | "PlatformStanding") {
+            continue;
+        }
+        let state = State::from_name(st).unwrap_or(State::Running);
+        let root = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
+            Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+            _ => None,
+        });
+        if root.map_or(state == State::Ragdoll, |root| limbs_loose(cd, model, root, state, !off)) {
             out.insert(model);
-        } else if st == "PlatformStanding" || (st != "Dead" && state_machine_off(cd, h)) {
-            let root = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
-                Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
-                _ => None,
-            });
-            if let Some(root) = root {
-                if has_disabled_rig_joint_in_doc(cd, model, root) {
-                    out.insert(model);
-                }
-            }
         }
     }
     out
@@ -248,7 +325,7 @@ pub(super) struct HumFrameOut {
     pub floor_changed: Option<u32>,
     /// Documents whose local FloorMaterial changed during this frame.
     pub floor_notifications: Vec<u64>,
-    /// A state change: the Humanoid sets its limbs' CanCollide false again.
+    /// A state change: the Humanoid sets its limbs' CanCollide again.
     pub limbs_off: bool,
     /// This batch advances a local movement or jump request.
     pub active_input: bool,
@@ -448,12 +525,8 @@ impl HumDyn {
             accel_scale: 1.0,
             ceiling,
         };
-        let state_after = self.hum.state;
         let ctl = HumCtl { hum: self.hum.clone(), step, floor_part: self.floor_part, hrp: root, last: Default::default(), level };
         physics.set_humanoid_ctl(model, Some(ctl));
-        // Freefall's contact friction rule: Head and RootPart.
-        let air_parts: Vec<Ref> = [doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-        physics.humanoid_air_friction(model, &air_parts, state_after == State::Freefall);
         change
     }
 }
@@ -1601,18 +1674,9 @@ impl Game {
                 // Classic Humanoid forces are off; `physics::Physics::controllers`
                 // steps any `ControllerManager` on this character at 240 Hz.
                 s.physics.set_humanoid_ctl(model, None);
-                let air_parts: Vec<Ref> = [self.doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-                s.physics.humanoid_air_friction(model, &air_parts, false);
             }
             self.sync_client_controller_manager(model);
-            let loose = self
-                .play
-                .as_mut()
-                .is_some_and(|s| sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, false));
-            if out.limbs_off && !loose {
-                self.hum_state_collide(model, state_after);
-            }
-            self.hum_sync_collide(model);
+            self.hum_state_limbs(model, root, state_after, false, out.limbs_off);
             return out;
         }
         let requires_neck = !matches!(
@@ -1723,6 +1787,9 @@ impl Game {
         s.physics.seat_humanoid(model, hold);
         let died = matches!(change, Some((_, State::Dead)));
         ch.dynamic = hd;
+        if change.is_some() {
+            self.spend_player_jump(humanoid);
+        }
         if died {
             // Dead (event 0): the server's Health follows and the assembly
             // splits (BreakJointsOnDeath).
@@ -1730,18 +1797,39 @@ impl Game {
             self.kill_character();
             return out;
         }
-        // Live Ragdoll / Physics limb articulation (and PlatformStanding when a
-        // ragdoll script has disabled non-root rig joints): split the character
-        // into articulated dynamic limb bodies and re-couple on exit.
-        let loose = self
-            .play
-            .as_mut()
-            .is_some_and(|s| sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, true));
-        if out.limbs_off && !loose {
-            self.hum_state_collide(model, state_after);
+        self.hum_state_limbs(model, root, state_after, true, out.limbs_off);
+        out
+    }
+
+    /// The limbs of a character simulated here follow its state: their
+    /// CanCollide when it `changed`, and whether they are bodies of their own.
+    fn hum_state_limbs(&mut self, model: Ref, root: Ref, state: State, evaluating: bool, changed: bool) {
+        let loose = limbs_loose(&self.doc, model, root, state, evaluating);
+        if changed {
+            self.hum_state_collide(model, state, loose);
+        }
+        if let Some(s) = self.play.as_mut() {
+            sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state, loose);
         }
         self.hum_sync_collide(model);
-        out
+    }
+
+    /// The player's Humanoid changed state here: Jump goes false on the server
+    /// and on a client that has no simulation of its own (`spend_jump`).
+    fn spend_player_jump(&mut self, humanoid: Ref) {
+        let set = |d: &Document, h: Ref| matches!(d.prop(h, "Jump"), Some(Variant::Bool(true)));
+        let on_server = set(&self.doc, humanoid);
+        let on_client = self.play.as_ref().and_then(|s| {
+            let h = *s.map.s2c.get(&humanoid)?;
+            s.other_doc.as_ref().filter(|cd| set(cd, h)).map(|_| h)
+        });
+        if on_server {
+            // (not sent on: the client that jumped cleared its own)
+            self.with_side(Side::Server, |rt, _, _| rt.apply_prop_from_client(humanoid, "Jump", Variant::Bool(false)));
+        }
+        if let Some(h) = on_client {
+            self.with_side(Side::Client, |rt, _, _| spend_jump(rt, h));
+        }
     }
 
     /// Revokes `ClientOwned` authority back to `ServerOwned` for a networked
@@ -1931,6 +2019,7 @@ impl Game {
                 }
             }
         }
+        let mut state_changed = None;
         if let Some(pose) = applied_pose {
             let s = self.play.as_mut().expect("playing");
             s.physics
@@ -1952,12 +2041,19 @@ impl Game {
                 s.state_sim_gen = s.state_sim_gen.wrapping_add(1);
                 ch.state_sim_gen = s.state_sim_gen;
                 ch.dynamic.hum.state = pose.state;
+                state_changed = Some(pose.state);
             }
             out.running_speed = pose.running_speed;
             out.move_event = pose.move_event.map(|(st, sp)| (st.enum_name(), sp));
             out.remote_sub_positions = sub_positions;
             out.remote_limb_poses = pose.limb_poses;
             died_now = pose.died;
+        }
+        if let Some(state) = state_changed.filter(|&st| st != State::Dead) {
+            // (the owner's Humanoid sets its own copy; this is the server's)
+            let loose = !out.remote_limb_poses.is_empty();
+            self.hum_state_collide(model, state, loose);
+            self.hum_sync_collide(model);
         }
         let server_health = self.humanoid_f32(humanoid, "Health", 100.0);
         if died_now || server_health <= 0.0 {
@@ -2266,50 +2362,12 @@ impl Game {
         }
     }
 
-    /// On a state change the Humanoid sets its limbs' CanCollide according to
-    /// the new state (true in Swimming so all body parts participate in water
-    /// buoyancy and drag; false in Running / Freefall / Jumping / GettingUp;
-    /// Studio probe T17: a limb a script made collide stays so until the next
-    /// state change; the HumanoidRootPart is never reset), on both copies.
-    /// The torso collides again in every state but Jumping (measured in
-    /// Studio, where Jumping turns it off for its one step; left as it is
-    /// here). The Head keeps its own, like the HumanoidRootPart.
-    fn hum_state_collide(&mut self, model: Ref, state: State) {
-        let limbs: Vec<(Ref, bool)> = self
-            .doc
-            .dom
-            .get_by_ref(model)
-            .into_iter()
-            .flat_map(|m| m.children())
-            .filter_map(|&c| self.doc.dom.get_by_ref(c))
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter_map(|i| {
-                let want = match rustudio_core::body::humanoid_can_collide(&i.name)? {
-                    true if state == State::Jumping => return None,
-                    true => true,
-                    false => state == State::Swimming,
-                };
-                Some((i.referent(), want))
-            })
-            .collect();
-        for (r, want) in limbs {
-            let cur = !matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
-            if cur != want {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
-                    inst.properties.insert(ustr("CanCollide"), Variant::Bool(want));
-                }
-                self.doc.mark_prop(r, ustr("CanCollide"));
-            }
-            if let Some(s) = self.play.as_mut() {
-                if let (Some(c), Some(cd)) = (s.map.s2c.get(&r).copied(), s.other_doc.as_mut()) {
-                    let cur = !matches!(cd.prop(c, "CanCollide"), Some(Variant::Bool(false)));
-                    if cur != want {
-                        if let Some(inst) = cd.dom.get_by_ref_mut(c) {
-                            inst.properties.insert(ustr("CanCollide"), Variant::Bool(want));
-                        }
-                        cd.mark_prop(c, ustr("CanCollide"));
-                    }
-                }
+    /// `set_state_collide` on both copies of the character.
+    fn hum_state_collide(&mut self, model: Ref, state: State, loose: bool) {
+        set_state_collide(&mut self.doc, model, state, loose);
+        if let Some(s) = self.play.as_mut() {
+            if let (Some(&cm), Some(cd)) = (s.map.s2c.get(&model), s.other_doc.as_mut()) {
+                set_state_collide(cd, cm, state, loose);
             }
         }
     }
@@ -5778,4 +5836,63 @@ mod floor_material_tests {
         assert_eq!(game.run_luau(Side::Server, check), None);
         game.stop_play(&mut ());
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shift_lock_script_tests {
+    use crate::game::Game;
+    use rustudio_engine::runtime::Side;
+
+    /// A script that turns the character each RenderStepped (a shift lock,
+    /// here facing a camera that yaws 1.5 rad/s) by writing its root's
+    /// CFrame where it is. It walks as fast as without, at a display
+    /// rate whose frames end between two solves too (100 and 144 Hz: it
+    /// walked 13.33 and 11.20 studs/s), and faces the camera.
+    #[test]
+    fn a_shift_lock_script_does_not_slow_the_walk() {
+        for fps in [60.0f32, 100.0, 144.0] {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / fps);
+            game.start_play_joined();
+            assert!(game.is_playing());
+            let ctx = egui::Context::default();
+            let tick = |game: &mut Game, seconds: f32| {
+                for _ in 0..(fps * seconds) as usize {
+                    game.play_tick(&ctx, 1.0 / fps, &mut (), true, false);
+                }
+            };
+            let root = |game: &mut Game| {
+                let read = r#"local ch = game.Players.LocalPlayer.Character
+                    local at, look = ch.HumanoidRootPart.CFrame, ch:GetAttribute("Look")
+                    error(`RES[{at.Z},{at.LookVector:Dot(look)}]`, 0)"#;
+                let err = game.run_luau(Side::Client, read).unwrap_or_default();
+                let res = err.split("RES[").nth(1).and_then(|s| s.split(']').next()).unwrap_or_else(|| panic!("{err}"));
+                let (z, facing) = res.split_once(',').unwrap();
+                (z.parse::<f32>().unwrap(), facing.parse::<f32>().unwrap())
+            };
+            tick(&mut game, 1.0);
+            assert_eq!(game.run_luau(Side::Client, SCRIPT), None);
+            tick(&mut game, 0.5);
+            let (z0, _) = root(&mut game);
+            tick(&mut game, 1.0);
+            let (z1, facing) = root(&mut game);
+            assert!((z0 - z1 - 16.0).abs() < 0.3, "{fps} fps: {} studs/s at WalkSpeed 16", z0 - z1);
+            assert!(facing > 0.999, "{fps} fps: faces {facing} of the camera's way");
+        }
+    }
+
+    const SCRIPT: &str = r#"
+        local run = game:GetService("RunService")
+        local ch = game.Players.LocalPlayer.Character
+        local hum, hrp = ch:FindFirstChildOfClass("Humanoid"), ch.HumanoidRootPart
+        run.PreAnimation:Connect(function() hum:Move(Vector3.new(0, 0, -1)) end)
+        hum.AutoRotate = false
+        local yaw = 0
+        run.RenderStepped:Connect(function(dt)
+            yaw += 1.5 * dt
+            local look = Vector3.new(math.cos(yaw), 0, math.sin(yaw))
+            ch:SetAttribute("Look", look)
+            hrp.CFrame = CFrame.new(hrp.Position, hrp.Position + look)
+        end)
+    "#;
 }

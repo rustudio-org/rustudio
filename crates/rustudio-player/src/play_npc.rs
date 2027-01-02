@@ -97,7 +97,6 @@ struct NpcView {
     stale: bool,
     /// Collider settings already applied to this body.
     applied_collide: Option<rapier3d::prelude::RigidBodyHandle>,
-    applied_freefall: Option<(rapier3d::prelude::RigidBodyHandle, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -783,7 +782,8 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.physics.set_humanoid_ctl(model, None);
                     if let Some(state) = s.npcs.by_model.get(&model).map(|n| n.hum.state) {
-                        super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state, false);
+                        let loose = super::hum_glue::limbs_loose(&self.doc, model, root, state, false);
+                        super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state, loose);
                     }
                 }
                 continue;
@@ -1036,6 +1036,8 @@ impl Game {
         };
         // Humanoids whose Jump latch the state machine used up this frame.
         let mut jump_spent: Vec<Ref> = Vec::new();
+        // Limbs whose CanCollide a state change set.
+        let mut collide_set: Vec<Ref> = Vec::new();
         let mut sit_spent: Vec<Ref> = Vec::new();
         let mut ps_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
@@ -1071,6 +1073,8 @@ impl Game {
                 Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
                 _ => Vec3::ZERO,
             };
+            let scaled = |w: &World| w.scaled_move(humanoid, move_dir);
+            let move_dir = self.play.as_ref().and_then(|s| s.server.as_ref()?.with_world(scaled)).unwrap_or(move_dir);
             let move_dir = if move_dir.is_finite() { move_dir.clamp_length_max(1.0) } else { Vec3::ZERO };
             let (is_off_seated, had_seat, seat_jump) = {
                 let s = self.play.as_ref().expect("playing");
@@ -1302,20 +1306,16 @@ impl Game {
             let state_after = n.hum.state;
             s.physics.seat_humanoid(model, active_seat.zip(seat_root));
             let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level };
-            let freefall = state_after == State::Freefall;
             s.npcs.events.extend(ev);
             s.physics.set_humanoid_ctl(model, Some(ctl));
-            if let (Some(body), Some(view)) = (
-                s.physics.humanoid_body_handle(model),
-                n.view.as_mut(),
-            ) {
-                if view.applied_freefall != Some((body, freefall)) {
-                    let parts = [root, view.head.unwrap_or(root)];
-                    s.physics.humanoid_air_friction(model, &parts, freefall);
-                    view.applied_freefall = Some((body, freefall));
-                }
+            let loose = super::hum_glue::limbs_loose(&self.doc, model, root, state_after, true);
+            if change.is_some() {
+                collide_set.extend(super::hum_glue::set_state_collide(&mut self.doc, model, state_after, loose));
             }
-            super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, true);
+            super::hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, root, state_after, loose);
+        }
+        for part in collide_set {
+            self.record(RepOp::Prop(part, "CanCollide".into()));
         }
         for humanoid in jump_spent {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
@@ -1743,7 +1743,7 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
     let own: std::collections::HashSet<Ref, rustc_hash::FxBuildHasher> = parts.iter().copied().collect();
     let collide: HashMap<Ref, bool> = parts.iter().map(|r| (*r, !matches!(doc.prop(*r, "CanCollide"), Some(Variant::Bool(false))))).collect();
     let head = doc.find_named(model, "Head");
-    n.view = Some(NpcView { parts, own, collide, legs, head, members, verified: None, stale: false, applied_collide: None, applied_freefall: None });
+    n.view = Some(NpcView { parts, own, collide, legs, head, members, verified: None, stale: false, applied_collide: None });
 }
 
 
@@ -1751,6 +1751,291 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
 mod tests {
     use crate::game::Game;
     use rustudio_engine::runtime::{RunMode, Side};
+
+    /// A server's Humanoid:Move with a short vector walks its NPC slower, and its own
+    /// client's a player on a single thread (Studio 0.751: 8 of 16 studs/s at 0.5).
+    #[test]
+    fn a_short_move_walks_slower() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part")
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(400.0, 2.0, 400.0))
+            .with_property("Anchored", true));
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let mut tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local m = Instance.new("Model")
+            local root = Instance.new("Part")
+            root.Name, root.Size, root.CFrame = "HumanoidRootPart", Vector3.new(2, 2, 1), CFrame.new(0, 5, 60)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.HipHeight = 2
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            _G.h, _G.root = h, root
+        "#), None);
+        tick(&mut game, 60);
+        for len in [1.0, 0.5, 0.3] {
+            assert_eq!(game.run_luau(Side::Server, &format!("_G.h:Move(Vector3.new({len}, 0, 0))")), None);
+            assert_eq!(game.run_luau(Side::Client, &format!(r#"
+                local h = game.Players.LocalPlayer.Character.Humanoid
+                if _G.move then _G.move:Disconnect() end
+                _G.move = game:GetService("RunService").RenderStepped:Connect(function() h:Move(Vector3.new({len}, 0, 0)) end)
+            "#)), None);
+            tick(&mut game, 60);
+            let check = |who: &str, h: &str, root: &str| format!(r#"
+                local v = {root}.AssemblyLinearVelocity.X
+                assert(math.abs(v - 16 * {len}) < 0.3, `{who}: {{v}} studs/s at {len}`)
+                assert(math.abs({h}.MoveDirection.X - 1) < 1e-3, "{who}: MoveDirection")
+            "#);
+            assert_eq!(game.run_luau(Side::Server, &check("npc", "_G.h", "_G.root")), None);
+            let ch = "game.Players:GetPlayers()[1].Character";
+            assert_eq!(game.run_luau(Side::Server, &check("player", &format!("{ch}.Humanoid"), &format!("{ch}.HumanoidRootPart"))), None);
+        }
+        // MoveTo takes over from the short vector at full speed.
+        assert_eq!(game.run_luau(Side::Server, "_G.h:MoveTo(Vector3.new(-150, 5, 60))"), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            _G.move:Disconnect()
+            game.Players.LocalPlayer.Character.Humanoid:MoveTo(Vector3.new(-150, 5, 0))
+        "#), None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            for who, root in { npc = _G.root, player = game.Players:GetPlayers()[1].Character.HumanoidRootPart } do
+                local v = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
+                assert(v.X < 0 and math.abs(v.Magnitude - 16) < 0.3, `{who}: {v} studs/s after MoveTo`)
+            end
+        "#), None);
+    }
+
+    /// A character that hits a slope in Freefall loses speed along it by the friction
+    /// of the two materials, 0.3 of what the slope pushes back (as observed in Studio
+    /// 0.751, for the root, the head and the torso alike), wherever between two steps
+    /// it gets there: a server's NPC and a client's own character.
+    #[test]
+    fn a_slope_hit_in_freefall_brakes_by_its_friction() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part")
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(400.0, 2.0, 400.0))
+            .with_property("Anchored", true));
+        for (i, deg) in [30.0f32, 45.0].into_iter().enumerate() {
+            // (its middle at a height of 200)
+            let long = 80.0 / deg.to_radians().tan();
+            game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("WedgePart")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(40.0, 80.0, long))
+                .with_property("CFrame", rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(60.0 * i as f32, 200.0, 0.0), rbx_dom_weak::types::CFrame::identity().orientation))
+                .with_property("Anchored", true));
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let mut tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        let npc = r#"
+            local m = Instance.new("Model")
+            local root = Instance.new("Part")
+            root.Name, root.Size, root.CFrame = "HumanoidRootPart", Vector3.new(2, 2, 1), CFrame.new(0, 5, 60)
+            root.Parent = m
+            -- (limbs' worth of inertia, so that it doesn't tumble off its corner)
+            local limbs = Instance.new("Part")
+            limbs.Size, limbs.CFrame, limbs.CanCollide = Vector3.new(6, 6, 6), root.CFrame, false
+            limbs.Parent = m
+            local w = Instance.new("WeldConstraint")
+            w.Part0, w.Part1, w.Parent = root, limbs, root
+            local h = Instance.new("Humanoid")
+            h.HipHeight = 2
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+        "#;
+        let own = r#"
+            local h = game.Players.LocalPlayer.Character.Humanoid
+            local root = h.Parent.HumanoidRootPart
+            for _, p in h.Parent:GetDescendants() do
+                if p:IsA("BasePart") then p.Material = Enum.Material.Plastic end
+            end
+        "#;
+        let throw = r#"
+            _G.throw = function(x, deg, late)
+                local a = math.rad(deg)
+                local up, along = Vector3.new(0, math.cos(a), -math.sin(a)), Vector3.new(0, math.sin(a), math.cos(a))
+                -- still rising, so that it doesn't land first
+                local last = Vector3.new(0, 45, 200)
+                h:ChangeState(Enum.HumanoidStateType.Freefall)
+                root.CFrame = CFrame.lookAlong(Vector3.new(x, 200, 0) + up * 3 - last * (0.06 + late), Vector3.zAxis)
+                root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = last, Vector3.zero
+                _G.hit = nil
+                local c
+                c = game:GetService("RunService").PostSimulation:Connect(function(dt)
+                    local v = root.AssemblyLinearVelocity
+                    local by = v - last + Vector3.yAxis * workspace.Gravity * dt
+                    last = v
+                    if by.Magnitude > 40 then
+                        c:Disconnect()
+                        _G.hit = { state = h:GetState().Name, back = by:Dot(up), brake = -by:Dot(along) }
+                    end
+                end)
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, &format!("{npc}{throw}")), None);
+        assert_eq!(game.run_luau(Side::Client, &format!("{own}{throw}")), None);
+        tick(&mut game, 30);
+        for (i, deg) in [30, 45].into_iter().enumerate() {
+            for phase in 0..8 {
+                for (side, x) in [(Side::Server, -10), (Side::Client, 10)] {
+                    assert_eq!(game.run_luau(side, &format!("_G.throw({}, {deg}, {})", 60 * i as i32 + x, phase as f32 * 0.0011)), None);
+                }
+                tick(&mut game, 14);
+                for (side, who) in [(Side::Server, "npc"), (Side::Client, "player")] {
+                    assert_eq!(game.run_luau(side, &format!(r#"
+                        local hit = _G.hit
+                        assert(hit, "{who} at {deg} degrees, phase {phase}: no hit")
+                        local share = hit.brake / hit.back
+                        assert(hit.state == "Freefall" and math.abs(share - 0.3) < 0.03,
+                            `{who} at {deg} degrees, phase {phase}: braked by {{share}} of {{hit.back}} in {{hit.state}}`)
+                    "#)), None);
+                }
+            }
+        }
+    }
+
+    /// Bodies that push against a wall and turn round, as observed in Studio 0.751: with a
+    /// limit on the force a LinearVelocity takes them off within 2 frames, however long
+    /// they pushed (here an NPC and a block take 3 at a limit of 1e6). With unlimited
+    /// force the push has built up and unwinds first: an AlignPosition's block stays for
+    /// 9 to 17 frames. A server's block and NPC, and a client's own block and character.
+    /// (Every push has new blocks, so new ids.)
+    #[test]
+    fn drives_leave_a_wall_as_in_studio() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let ws = game.doc.workspace().unwrap();
+        for (name, size, at) in [
+            ("Floor", Vector3::new(400.0, 2.0, 400.0), Vector3::new(0.0, -1.0, 0.0)),
+            ("Wall", Vector3::new(4.0, 20.0, 200.0), Vector3::new(40.0, 10.0, 0.0)),
+        ] {
+            game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("Size", size)
+                .with_property("CFrame", CFrame::new(at, Matrix3::identity()))
+                .with_property("CustomPhysicalProperties", rbx_dom_weak::types::PhysicalProperties::Custom(
+                    rbx_dom_weak::types::CustomPhysicalProperties::new(0.7, 0.0, 0.0, 100.0, 100.0, 1.0)))
+                .with_property("Anchored", true));
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let mut tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        let npc = r#"
+            local m = Instance.new("Model")
+            local root = Instance.new("Part")
+            root.Name, root.Size, root.CFrame = "HumanoidRootPart", Vector3.new(2, 2, 1), CFrame.new(20, 3, -20)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.HipHeight, h.Parent, m.PrimaryPart, m.Parent = 2, m, root, workspace
+            local z = -20
+        "#;
+        let own = r#"
+            local h = game.Players.LocalPlayer.Character.Humanoid
+            local root = h.Parent.HumanoidRootPart
+            local z = 20
+        "#;
+        let drives = r#"
+            local RunService = game:GetService("RunService")
+            local stand = h.HipHeight + root.Size.Y / 2
+            h.WalkSpeed, h.AutoRotate = 0, false
+            local made = {}
+            local function make(class, parent, props)
+                local i = Instance.new(class)
+                for k, v in props do i[k] = v end
+                i.Parent = parent
+                made[#made + 1] = i
+                return i
+            end
+            local dir, bodies = 1, {}
+            local function drive(name, body, y, z, force)
+                body.CFrame = CFrame.new(35.7, y, z)
+                body.AssemblyLinearVelocity, body.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+                local att = make("Attachment", body, {})
+                make("AlignOrientation", body, { Mode = Enum.OrientationAlignmentMode.OneAttachment, Attachment0 = att, RigidityEnabled = true })
+                local set
+                if force then
+                    local lv = make("LinearVelocity", body, { Attachment0 = att, VelocityConstraintMode = Enum.VelocityConstraintMode.Plane,
+                        PrimaryTangentAxis = Vector3.xAxis, SecondaryTangentAxis = Vector3.zAxis, MaxForce = force })
+                    set = function() lv.PlaneVelocity = Vector2.new(20 * dir, 0) end
+                else
+                    local ap = make("AlignPosition", body, { Mode = Enum.PositionAlignmentMode.OneAttachment, Attachment0 = att,
+                        MaxForce = math.huge, MaxVelocity = 20, Responsiveness = 50, Position = body.Position })
+                    set = function() ap.Position = Vector3.new(36 + 6 * dir, y, z) end
+                end
+                bodies[name] = { body = body, set = set }
+            end
+            RunService.PreSimulation:Connect(function() for _, b in bodies do b.set() end end)
+            RunService.PostSimulation:Connect(function()
+                for _, b in bodies do
+                    local x = b.body.Position.X
+                    if dir > 0 then
+                        b.from = x
+                    elseif not b.off then
+                        b.frames = (b.frames or 0) + 1
+                        if x < b.from - 0.1 then b.off = b.frames end
+                    end
+                end
+            end)
+            _G.push = function(force)
+                bodies, dir = {}, 1
+                for _, i in made do i:Destroy() end
+                made = {}
+                local block = { Size = Vector3.new(2, 2, 1), CustomPhysicalProperties = PhysicalProperties.new(0.7, 0, 0, 100, 100) }
+                drive("character", root, stand, z, force)
+                drive("block", make("Part", workspace, block), 1.02, z + 8, force)
+                drive("unlimited block", make("Part", workspace, block), 1.02, z + 16, nil)
+            end
+            _G.turn = function() dir = -1 end
+            _G.told = function(most)
+                for name, b in bodies do
+                    local lo, hi = 1, most
+                    if name == "unlimited block" then lo, hi = 9, 17 end
+                    assert(b.from > 36.9 and b.from < 37.3, `{name} at {b.from}, not at the wall`)
+                    assert(b.off and b.off >= lo and b.off <= hi, `{name} off after {b.off} frames`)
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, &format!("{npc}{drives}")), None);
+        assert_eq!(game.run_luau(Side::Client, &format!("{own}{drives}")), None);
+        for (force, most) in [("1e5", 2), ("1e6", 3)] {
+            for push in [15, 30, 45, 120] {
+                for side in [Side::Server, Side::Client] {
+                    assert_eq!(game.run_luau(side, &format!("_G.push({force})")), None);
+                }
+                tick(&mut game, push);
+                for side in [Side::Server, Side::Client] {
+                    assert_eq!(game.run_luau(side, "_G.turn()"), None);
+                }
+                tick(&mut game, 20);
+                for side in [Side::Server, Side::Client] {
+                    assert_eq!(game.run_luau(side, &format!("_G.told({most})")), None, "{side:?}, force {force}, pushed for {push} frames");
+                }
+            }
+        }
+    }
 
     /// Humanoid.Jump on a server NPC is a latch (Studio 0.747, server NPC on
     /// a Baseplate): set once it jumps once and reads false from the jump on;
@@ -1794,7 +2079,14 @@ mod tests {
         };
         // Settle on the floor, then one Jump.
         tick(&mut game, 120);
-        assert_eq!(game.run_luau(Side::Server, "assert(_G.latch.jumps == 0, _G.latch.jumps); _G.latch.h.Jump = true"), None);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            assert(_G.latch.jumps == 0, _G.latch.jumps)
+            _G.told = ""
+            _G.latch.h:GetPropertyChangedSignal("Jump"):Connect(function() _G.told ..= tostring(_G.latch.h.Jump) .. " " end)
+            _G.latch.h.Jump = true
+        "#), None);
+        tick(&mut game, 2);
+        assert_eq!(game.run_luau(Side::Server, "assert(_G.told == 'true false ', _G.told)"), None);
         tick(&mut game, 240);
         assert_eq!(
             game.run_luau(Side::Server, "local l = _G.latch; assert(l.jumps == 1, 'jumps ' .. l.jumps); assert(l.h.Jump == false, 'Jump still set')"),
@@ -2100,6 +2392,108 @@ mod tests {
             local far = (r.head.Position - r.torso.Position).Magnitude
             assert(math.abs(far - 1.5) < 0.1, "the head is not back on: " .. far)
         "#, 0);
+    }
+
+    /// The Physics state on characters the server simulates, an NPC and a player's
+    /// in a single thread: in one piece on colliding limbs, posed by their joints.
+    /// A limb whose joint is destroyed comes off. As observed in Studio 0.751.
+    #[test]
+    fn a_body_left_to_physics_stands_on_its_limbs() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 20);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored, floor.Size, floor.CFrame = true, Vector3.new(100, 1, 100), CFrame.new(0, 499.5, 0)
+            floor.Parent = workspace
+            local m = Instance.new("Model")
+            m.Name = "Npc"
+            local function part(name, size, x, y)
+                local p = Instance.new("Part")
+                p.Name, p.Size, p.CFrame, p.Parent = name, size, CFrame.new(x, 503 + y, 0), m
+                return p
+            end
+            local function joint(a, b, c0, c1)
+                local j = Instance.new("Motor6D")
+                j.Name, j.Part0, j.Part1, j.C0, j.C1, j.Parent = b.Name, a, b, c0, c1 or CFrame.identity, a
+                return j
+            end
+            local root = part("HumanoidRootPart", Vector3.new(2, 2, 1), 0, 0)
+            local torso = part("Torso", Vector3.new(2, 2, 1), 0, 0)
+            joint(root, torso, CFrame.identity)
+            joint(torso, part("Head", Vector3.new(1, 1, 1), 0, 1.5), CFrame.new(0, 1.5, 0))
+            joint(torso, part("Right Arm", Vector3.new(1, 2, 1), 1.5, 0), CFrame.new(1.5, 0, 0))
+            joint(torso, part("Left Leg", Vector3.new(1, 2, 1), -0.5, -2), CFrame.new(-0.5, -2, 0))
+            joint(torso, part("Right Leg", Vector3.new(1, 2, 1), 0.5, -2), CFrame.new(0.5, -2, 0))
+            local arm = part("Left Arm", Vector3.new(1, 2, 1), -1.5, 0)
+            local shoulder = joint(torso, arm, CFrame.new(-1.5, 0.5, 0), CFrame.new(0, 0.5, 0))
+            local h = Instance.new("Humanoid")
+            h.RigType = Enum.HumanoidRigType.R6
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            root:SetNetworkOwner(nil)
+            _G.npc = { h = h, root = root, arm = arm, shoulder = shoulder }
+        "#), None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            _G.npc.shoulder.Transform = CFrame.Angles(math.rad(90), 0, 0)
+            _G.npc.h:ChangeState(Enum.HumanoidStateType.Physics)
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local h = game.Players.LocalPlayer.Character.Humanoid
+            _G.y = h.RootPart.Position.Y
+            h:ChangeState(Enum.HumanoidStateType.Physics)
+        "#), None);
+        tick(&mut game, 30);
+        let limbs = r#"
+            local function limbs(model, want)
+                for _, p in model:GetChildren() do
+                    if p.Name:find("^Left") or p.Name:find("^Right") then
+                        assert(p.CanCollide == want, `{model.Name}: {p.Name} is {p.CanCollide}`)
+                    end
+                end
+            end
+        "#;
+        let mut check = |game: &mut Game, side, code: &str| assert_eq!(game.run_luau(side, &format!("{limbs}{code}")), None);
+        check(&mut game, Side::Server, r#"
+            local n = _G.npc
+            assert(n.h:GetState().Name == "Physics", n.h:GetState().Name)
+            limbs(workspace.Npc, true)
+            limbs(game.Players:GetPlayers()[1].Character, true)
+            assert(math.abs(n.root.Position.Y - 503) < 0.2, `on its legs: {n.root.Position.Y}`)
+            local hand = n.root.CFrame:PointToObjectSpace(n.arm.Position)
+            assert(hand.Z < -0.4 and hand.Y > 0.3, `the arm's pose: {hand}`)
+        "#);
+        check(&mut game, Side::Client, r#"
+            limbs(workspace.Npc, true)
+            local ch = game.Players.LocalPlayer.Character
+            limbs(ch, true)
+            local y = ch.HumanoidRootPart.Position.Y
+            assert(math.abs(y - _G.y) < 0.2, `on its feet: {y} from {_G.y}`)
+        "#);
+        // The arm comes off with its joint.
+        check(&mut game, Side::Server, "_G.npc.shoulder:Destroy()");
+        tick(&mut game, 1);
+        check(&mut game, Side::Server, "_G.npc.arm.AssemblyLinearVelocity = Vector3.new(-20, 10, 0)");
+        tick(&mut game, 30);
+        check(&mut game, Side::Server, r#"
+            local far = (_G.npc.arm.Position - _G.npc.root.Position).Magnitude
+            assert(far > 4, `the arm is {far} studs away`)
+            workspace.Npc:Destroy()
+            game.Players:GetPlayers()[1].Character.Humanoid:ChangeState(Enum.HumanoidStateType.Running)
+        "#);
+        assert_eq!(game.run_luau(Side::Client, "game.Players.LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.Running)"), None);
+        tick(&mut game, 5);
+        check(&mut game, Side::Client, "limbs(game.Players.LocalPlayer.Character, false)");
+        check(&mut game, Side::Server, "limbs(game.Players:GetPlayers()[1].Character, false)");
     }
 
     /// A timed knockdown ragdoll using `Humanoid.PlatformStand = true` plus
@@ -2596,6 +2990,90 @@ mod tests {
                     end
                     assert(anim_count > 0, "expected upgraded AnimationConstraints on R15 character")
                     assert(bs_count > 0, "expected BallSocketConstraints on R15 character")
+                "#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn layered_clothing_accessory_keeps_can_collide_false_on_death_ragdoll() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sp = game
+            .doc
+            .find_child(root, "StarterPlayer")
+            .expect("StarterPlayer");
+        game.doc
+            .dom
+            .get_by_ref_mut(sp)
+            .unwrap()
+            .properties
+            .insert(
+                rbx_dom_weak::ustr("CharacterBreakJointsOnDeath"),
+                rbx_dom_weak::types::Variant::Bool(false),
+            );
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        for _ in 0..90 {
+            if game.play_has_character() {
+                break;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert!(game.play_has_character());
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local torso = ch:WaitForChild("UpperTorso")
+                    local bodyAtt = torso:FindFirstChildOfClass("Attachment") or Instance.new("Attachment", torso)
+
+                    local acc = Instance.new("Accessory")
+                    acc.Name = "Outline3DClothing"
+                    local handle = Instance.new("MeshPart")
+                    handle.Name = "Handle"
+                    handle.Size = Vector3.new(4, 5, 2)
+                    handle.CanCollide = false
+                    handle.CFrame = torso.CFrame
+                    handle.Parent = acc
+                    local wl = Instance.new("WrapLayer")
+                    wl.Parent = handle
+                    local hatAtt = Instance.new("Attachment")
+                    hatAtt.Name = bodyAtt.Name
+                    hatAtt.Parent = handle
+                    local rc = Instance.new("RigidConstraint")
+                    rc.Name = "AccessoryRigidConstraint"
+                    rc.Attachment0 = hatAtt
+                    rc.Attachment1 = bodyAtt
+                    rc.Parent = handle
+                    acc.Parent = ch
+
+                    ch.HumanoidRootPart.CanCollide = false
+                    local h = ch:FindFirstChildOfClass("Humanoid")
+                    h.Health = 0
+                "#
+            ),
+            None
+        );
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local handle = ch.Outline3DClothing.Handle
+                    assert(handle.CanCollide == false, "3D clothing Accessory Handle must stay CanCollide=false on death ragdoll")
+                    assert(ch.UpperTorso.CanCollide == true, "UpperTorso must collide on death ragdoll")
+                    assert(ch.LeftUpperArm.CanCollide == true, "LeftUpperArm must collide on death ragdoll")
+                    assert(ch.HumanoidRootPart.CanCollide == false, "HumanoidRootPart must keep its own CanCollide when BreakJointsOnDeath=false")
                 "#
             ),
             None

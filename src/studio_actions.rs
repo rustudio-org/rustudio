@@ -291,10 +291,11 @@ impl Editor {
                 },
                 None,
             ),
-            "cut" | "copy" => (sel || self.has_active_edit_script(), None),
-            "duplicate" | "delete" => (sel, None),
+            "cut" | "copy" => (sel || self.has_active_edit_script() || self.terrain_region_owns_edit(), None),
+            "duplicate" | "delete" => (sel || self.terrain_region_owns_edit(), None),
             "paste" => (
                 self.has_paste_data()
+                    || (self.terrain_region_owns_edit() && self.terrain_ed.has_clipboard())
                     || (self.has_active_edit_script()
                         && crate::script_editor::can_paste_text_clipboard()),
                 None,
@@ -1523,8 +1524,21 @@ impl Editor {
         self.plugin_store.ui.publish = Some(crate::plugin_store::ui::PublishDialog { name, description: String::new(), creator, overwrite: String::new(), rbxm, error: None });
     }
 
-    /// Starts the selected kind of test session (Studio's Play button).
+    /// The person's press of Play (Studio's Play button), which ends what a
+    /// program's calls switched off (rustudio-core's speech.rs).
     pub fn start_run(&mut self, t: RunType) {
+        if self.game.play.is_none()
+            && !self.game.is_play_starting()
+            && self.mcp.idle()
+            && self.assistant.idle()
+        {
+            rustudio_core::speech::person_plays();
+        }
+        self.start_session(t);
+    }
+
+    /// Starts the selected kind of test session.
+    pub(crate) fn start_session(&mut self, t: RunType) {
         use rustudio_engine::runtime::RunMode;
         if self.game.play.is_some() || !t.available() {
             return;
@@ -2178,11 +2192,16 @@ impl Editor {
                                 ui.label(RichText::new("Credits").small().strong().color(theme::text_dim()));
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new("Third-party notices & licenses in CREDITS.md").small().color(theme::text()));
-                                    ui.collapsing("Font licenses", |ui| {
-                                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                                            ui.label(rustudio_engine::fallback::FONT_NOTICES);
+                                    for (title, notices) in [
+                                        ("Font licenses", rustudio_engine::fallback::FONT_NOTICES),
+                                        ("Collision licenses", rustudio_physics::COLLISION_NOTICES),
+                                    ] {
+                                        ui.collapsing(title, |ui| {
+                                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                                ui.label(notices);
+                                            });
                                         });
-                                    });
+                                    }
                                 });
                                 ui.end_row();
                             });

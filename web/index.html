@@ -533,27 +533,40 @@
       const opts = { capture: true, passive: true };
       const getCanvas = () => document.getElementById("rustudio_canvas");
       let held = 0; // the canvas's buttons, as in `buttons`
+      let synthesizing = false;
       window.addEventListener("pointerdown", (e) => {
-        if (e.pointerType === "mouse") held = e.target === getCanvas() ? e.buttons : 0;
+        if (!synthesizing && e.pointerType === "mouse") held = e.target === getCanvas() ? e.buttons : 0;
       }, opts);
       window.addEventListener("pointerup", (e) => {
+        if (!synthesizing && e.pointerType === "mouse") held = 0;
+      }, opts);
+      window.addEventListener("pointercancel", (e) => {
         if (e.pointerType === "mouse") held = 0;
       }, opts);
+      window.addEventListener("blur", () => { held = 0; });
       window.addEventListener("pointermove", (e) => {
+        if (e.pointerType !== "mouse") return;
+        if (e.buttons === 0) { held = 0; return; }
         const bit = BUTTON_BITS[e.button];
-        if (!bit || !held || e.pointerType !== "mouse") return;
+        if (!bit || !held) return;
         const canvas = getCanvas();
         const pressed = (e.buttons & bit) !== 0;
         if (pressed ? e.target !== canvas : !(held & bit)) return;
-        const next = pressed ? held | bit : held & ~bit;
-        canvas?.dispatchEvent(new PointerEvent(pressed ? "pointerdown" : "pointerup", e));
-        held = next; // (the listeners above heard that event too)
+        held = pressed ? held | bit : held & ~bit;
+        synthesizing = true;
+        try {
+          canvas?.dispatchEvent(new PointerEvent(pressed ? "pointerdown" : "pointerup", e));
+        } finally {
+          synthesizing = false;
+        }
       }, opts);
     })();
 
-    // Web Audio API backend for Roblox Sound playback (OGG/MP3/WAV/FLAC decoded
-    // natively by the browser off the main thread, with 3D spatial gain/pan,
-    // looping/regions, pause/resume/seek, and SoundGroup mixing).
+    // Web Audio API backend (crates/rustudio-engine/src/audio_web.rs): Roblox
+    // Sounds without effects (OGG/MP3/WAV/FLAC decoded natively by the browser
+    // off the main thread, with 3D spatial gain/pan, looping/regions,
+    // pause/resume/seek, and SoundGroup mixing), and streams of samples made in
+    // WASM (Sounds with effects, the Audio* graph).
     (() => {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       let ctx = null;
@@ -562,7 +575,7 @@
       let studioMain = 1.0;
       let muted = false;
 
-      // Decoded AudioBuffer cache by content hash -> { buf, promise, duration, bytes }
+      // Decoded AudioBuffer cache by content hash -> { buf, promise, bytes }
       const bufferCache = new Map();
       let bufferCacheBytes = 0;
       const maxAudioCacheBytes = () =>
@@ -584,6 +597,8 @@
       // Pre-configured spatial/group settings by String(key) -> { gain, pan }
       const configs = new Map();
       const finishedKeys = [];
+      // Voices whose file the browser can't decode; WASM plays them instead.
+      const failedKeys = [];
       const loopCounts = new Map();
 
       const updateMaster = () => {
@@ -596,7 +611,12 @@
         if (!AudioCtx) return null;
         if (!ctx) {
           try {
-            ctx = new AudioCtx();
+            // The rate Roblox mixes at; the browser fits it to the device's.
+            try {
+              ctx = new AudioCtx({ sampleRate: 48000 });
+            } catch {
+              ctx = new AudioCtx();
+            }
             masterGain = ctx.createGain();
             masterGain.connect(ctx.destination);
             updateMaster();
@@ -604,20 +624,71 @@
             return null;
           }
         }
-        if (ctx.state === "suspended") {
-          ctx.resume().catch(() => {});
-        }
+        unlock();
         return ctx;
       };
 
-      const unlockOnGesture = () => {
-        if (ctx && ctx.state === "suspended") {
+      // Browsers start a context suspended until the user clicks or types, and
+      // iOS interrupts it for a call or a locked screen.
+      const unlock = () => {
+        if (ctx && ctx.state !== "running" && !document.hidden) {
           ctx.resume().catch(() => {});
         }
       };
-      window.addEventListener("pointerdown", unlockOnGesture, { capture: true, passive: true });
-      window.addEventListener("keydown", unlockOnGesture, { capture: true, passive: true });
-      window.addEventListener("touchstart", unlockOnGesture, { capture: true, passive: true });
+      // (A touch counts as a gesture when it ends, a mouse press when it starts.)
+      for (const type of ["pointerdown", "pointerup", "touchend", "keydown"]) {
+        window.addEventListener(type, unlock, { capture: true, passive: true });
+      }
+      // The game stands still in a hidden tab, and its sound with it.
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) ctx?.suspend().catch(() => {});
+        else unlock();
+      }, { passive: true });
+
+      // Plays blocks of interleaved stereo at the frames they are placed at.
+      const STREAM_WORKLET = `registerProcessor("rsw-stream", class extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.blocks = [];
+          this.open = true;
+          this.port.onmessage = (e) => {
+            if (e.data) this.blocks.push(e.data);
+            else this.open = false;
+          };
+        }
+        process(inputs, outputs) {
+          const [left, right] = outputs[0];
+          const end = currentFrame + left.length;
+          while (this.blocks.length) {
+            const { at, data } = this.blocks[0];
+            const blockEnd = at + data.length / 2;
+            for (let f = Math.max(at, currentFrame); f < Math.min(blockEnd, end); f++) {
+              left[f - currentFrame] = data[(f - at) * 2];
+              right[f - currentFrame] = data[(f - at) * 2 + 1];
+            }
+            if (blockEnd > end) break;
+            this.blocks.shift();
+          }
+          return this.open;
+        }
+      });`;
+      let worklet = null; // "loading", "ready" or "none"
+      const streams = new Map(); // id -> its AudioWorkletNode, or null without worklets
+      let lastStream = 0;
+      let clock = { t: 0, moved: -Infinity }; // the audio clock, and when it last moved
+      const loadWorklet = (c) => {
+        // (Only pages on https or localhost have worklets.)
+        if (!c.audioWorklet || typeof AudioWorkletNode === "undefined") {
+          worklet = "none";
+          return;
+        }
+        worklet = "loading";
+        const url = URL.createObjectURL(new Blob([STREAM_WORKLET], { type: "text/javascript" }));
+        c.audioWorklet.addModule(url).then(
+          () => { worklet = "ready"; },
+          () => { worklet = "none"; }
+        ).finally(() => URL.revokeObjectURL(url));
+      };
 
       const getBuffer = (c, bytesU8, hashStr) => {
         const hit = bufferCache.get(hashStr);
@@ -625,12 +696,11 @@
         if (hit && hit.promise) return hit.promise;
         // Slice to an independent ArrayBuffer because decodeAudioData detaches it.
         const ab = bytesU8.buffer.slice(bytesU8.byteOffset, bytesU8.byteOffset + bytesU8.byteLength);
-        const entry = { buf: null, duration: hit ? hit.duration : -1, bytes: 0, promise: null };
+        const entry = { buf: null, bytes: 0, promise: null };
         entry.promise = c.decodeAudioData(ab).then(
           (buf) => {
             entry.promise = null;
             const pcmBytes = (buf.length || 0) * (buf.numberOfChannels || 1) * 4;
-            entry.duration = buf.duration || 0;
             const limit = maxAudioCacheBytes();
             if (pcmBytes <= limit) {
               entry.buf = buf;
@@ -638,10 +708,9 @@
               bufferCacheBytes += pcmBytes;
               evictAudioCache(hashStr);
             } else {
-              // Too large to pin in cache (e.g. long RPG BGM on mobile): keep duration only,
-              // let the active voice hold `buf` and GC it as soon as playback stops.
-              entry.buf = null;
-              entry.bytes = 0;
+              // Too large to pin in cache (e.g. long RPG BGM on mobile): let the
+              // active voice hold `buf` and GC it as soon as playback stops.
+              bufferCache.delete(hashStr);
             }
             return buf;
           },
@@ -773,10 +842,6 @@
         setMaster(v) { masterVol = Math.max(0, Number(v) || 0); updateMaster(); },
         setStudioMain(v) { studioMain = Math.max(0, Number(v) || 0); updateMaster(); },
         setMuted(on) { muted = !!on; updateMaster(); },
-        durationForHash(hashStr) {
-          const hit = bufferCache.get(hashStr);
-          return hit && hit.duration > 0 ? hit.duration : -1;
-        },
         configure(keyStr, gain, pan) {
           configs.set(keyStr, { gain: Number.isFinite(gain) ? gain : 1.0, pan: Number.isFinite(pan) ? pan : 0.0 });
           const v = voices.get(keyStr);
@@ -813,8 +878,8 @@
             const cur = voices.get(keyStr);
             if (!cur || cur.gen !== gen) return;
             if (!buf) {
-              voices.delete(keyStr);
-              finishedKeys.push(keyStr);
+              // Kept where it is until WASM takes it over.
+              failedKeys.push(keyStr);
               return;
             }
             cur.buf = buf;
@@ -848,14 +913,31 @@
           v.playing = true;
           if (v.buf) startSource(v, v.offset);
         },
-        stop(keyStr) {
+        // Stops at once, or with `after` that many seconds from now.
+        stop(keyStr, after) {
           const v = voices.get(keyStr);
           if (v) {
             v.gen += 1;
             v.playing = false;
-            stopNode(v);
-            if (v.gainNode) { try { v.gainNode.disconnect(); } catch {} }
-            if (v.panNode) { try { v.panNode.disconnect(); } catch {} }
+            const src = v.src;
+            const nodes = [v.gainNode, v.panNode].filter(Boolean);
+            const disconnect = () => {
+              if (src) { try { src.disconnect(); } catch {} }
+              for (const n of nodes) { try { n.disconnect(); } catch {} }
+            };
+            if (after > 0 && src) {
+              src.onended = disconnect;
+              v.src = null;
+              try {
+                src.stop(ctx.currentTime + after);
+              } catch {
+                try { src.stop(); } catch {}
+                disconnect();
+              }
+            } else {
+              stopNode(v);
+              disconnect();
+            }
             voices.delete(keyStr);
           }
           configs.delete(keyStr);
@@ -866,6 +948,7 @@
           }
           configs.clear();
           finishedKeys.length = 0;
+          failedKeys.length = 0;
           loopCounts.clear();
           if (typeof window.__rswIsMobile === "function" && window.__rswIsMobile()) {
             bufferCache.clear();
@@ -914,6 +997,9 @@
           if (finishedKeys.length === 0) return [];
           return finishedKeys.splice(0);
         },
+        pollFailed() {
+          return failedKeys.splice(0);
+        },
         pollLooped() {
           // Advance loop tracking for all active looped voices.
           for (const v of voices.values()) {
@@ -924,6 +1010,67 @@
           for (const [k, c] of loopCounts.entries()) out.push([k, c]);
           loopCounts.clear();
           return out;
+        },
+        // A stream's number, or 0 while the page can't open one (yet).
+        streamOpen() {
+          const c = ensureCtx();
+          if (!c) return 0;
+          if (!worklet) loadWorklet(c);
+          if (worklet === "loading") return 0;
+          let node = null;
+          if (worklet === "ready") {
+            try {
+              node = new AudioWorkletNode(c, "rsw-stream", { numberOfInputs: 0, outputChannelCount: [2] });
+              node.connect(c.destination);
+            } catch {
+              worklet = "none";
+              node = null;
+            }
+          }
+          streams.set(++lastStream, node);
+          return lastStream;
+        },
+        streamRate() {
+          return ctx?.sampleRate;
+        },
+        // The audio clock in seconds; nothing while it stands still, which it
+        // can do for a second after the context says it is running. (It moves
+        // in steps of some 10 ms.)
+        streamTime() {
+          const t = ctx.currentTime;
+          if (ctx.state !== "running") {
+            clock = { t, moved: -Infinity };
+          } else if (t !== clock.t) {
+            clock = { t, moved: performance.now() };
+          }
+          return performance.now() - clock.moved < 100 ? t : undefined;
+        },
+        // Interleaved stereo to play from frame `at` of the audio clock.
+        streamPush(id, at, data) {
+          if (!data || data.length < 2) return;
+          const node = streams.get(id);
+          if (node) {
+            node.port.postMessage({ at, data }, [data.buffer]);
+            return;
+          }
+          const frames = data.length / 2;
+          const buf = ctx.createBuffer(2, frames, ctx.sampleRate);
+          for (let ch = 0; ch < 2; ch++) {
+            const out = buf.getChannelData(ch);
+            for (let f = 0; f < frames; f++) out[f] = data[f * 2 + ch];
+          }
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(ctx.destination);
+          src.start(at / ctx.sampleRate);
+        },
+        streamClose(id) {
+          const node = streams.get(id);
+          if (node) {
+            node.port.postMessage(null);
+            node.disconnect();
+          }
+          streams.delete(id);
         },
       };
     })();

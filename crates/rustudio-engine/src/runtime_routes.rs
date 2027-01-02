@@ -2382,6 +2382,9 @@ unsafe fn fast_namecall(
                                     if matches!(inst.properties.get(&arch_key), Some(Variant::Bool(false))) {
                                         return None;
                                     }
+                                    if domains::media::playback::is_playing(inst) {
+                                        return None;
+                                    }
                                     if matches!(
                                         inst.properties.get(&attrs_key),
                                         Some(Variant::Attributes(a)) if a.iter().any(|(_, v)| matches!(v, Variant::Ref(_)))

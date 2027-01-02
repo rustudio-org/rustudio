@@ -2850,6 +2850,13 @@ fn recenter_geometry(g: &fbx::Geometry, centre: Vec3) -> fbx::Geometry {
     }
 }
 
+/// Recenters an FBX mesh geometry around its own bounding-box centre, matching
+/// the local geometry `populate_fbx_model` passes to its mesh URI callback.
+pub fn recenter_fbx_geometry(g: &fbx::Geometry) -> fbx::Geometry {
+    let (centre, _) = bounds_of(&g.positions);
+    recenter_geometry(g, centre)
+}
+
 fn mesh_part_builder(
     name: &str,
     mesh_uri: &str,
@@ -2875,7 +2882,12 @@ fn mesh_part_builder(
         )
         .with_property("Color", Variant::Color3(Color3::new(color[0], color[1], color[2])))
         .with_property("Transparency", Variant::Float32(transparency.clamp(0.0, 1.0)))
-        .with_property("Anchored", Variant::Bool(true));
+        .with_property("Anchored", Variant::Bool(true))
+        // Roblox's 3D importer creates MeshParts at CollisionFidelity.Default (0),
+        // not Box. Without this property, missing PhysicalConfigData falls back to
+        // TriangleMeshPart's class-default BLOCK blob, turning sloped ramps/hulls
+        // into solid axis-aligned bounding boxes for raycasts and overlaps.
+        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(0)));
     if let Some(t) = tex_uri {
         b = b
             .with_property("TextureID", Variant::ContentId(ContentId::from(t)))

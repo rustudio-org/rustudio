@@ -507,7 +507,7 @@ shared.__snapshot_done=true
     }
     #[test]
     fn metadata_is_deep_copied() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let t: Table = lua.load("return {x={a=1}}").eval().unwrap();
         let c = copy_table(&lua, t.clone(), 0).unwrap();
         t.get::<Table>("x").unwrap().set("a", 2).unwrap();
@@ -518,7 +518,7 @@ shared.__snapshot_done=true
     }
     #[test]
     fn local_writes_and_unpublished_errors() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load("__rs_lua_methods={}; game={PlaceId=0}; function warn(...) end; function __rs_nesting() end")
             .exec()
             .unwrap();

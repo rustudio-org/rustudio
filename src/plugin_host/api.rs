@@ -12,6 +12,7 @@
 //!   PluginGui members
 //! - api_menus.rs:   CreatePluginAction, CreatePluginMenu, PluginMenu
 //! - api_mouse.rs:   PluginMouse's properties (MouseState, fed by input)
+//! - api_capture.rs: StudioCaptureService's screenshots
 //! - api_studio.rs:  OpenScript, OpenWikiPage, ribbon tools, CSG, FBX
 //!   import, asset / save prompts, StartDrag, SaveSelectedToRoblox
 //! A member whose behaviour isn't there yet still makes the right object
@@ -37,6 +38,8 @@ pub mod menus;
 pub mod mouse;
 #[path = "api_studio.rs"]
 pub mod studio;
+#[path = "api_capture.rs"]
+pub mod capture;
 #[path = "api_theme.rs"]
 pub mod theme;
 #[path = "api_history.rs"]
@@ -223,6 +226,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetStyleSheetInfo", "StylingService"),
     ("UpdateUnitTestOnly", "StylingService"),
     ("GetScriptFilePath", "CoreScriptSyncService"),
+    // api_capture.rs
+    ("CanCaptureScreenshot", "StudioCaptureService"),
+    ("CaptureScreenshot", "StudioCaptureService"),
+    ("GetBuffer", "StudioScreenshotCapture"),
+    ("GetErrors", "StudioScreenshotCapture"),
     ("GetBinaryContents", "File"),
     ("GetTemporaryId", "File"),
     ("ExportPlace", "PluginManagerInterface"),
@@ -396,6 +404,9 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("PromptForExistingAssetIdAsync", "Plugin"),
     ("PromptSaveSelection", "Plugin"),
     ("PromptSaveSelectionAsync", "Plugin"),
+    // api_capture.rs (the permission prompt; a resized image)
+    ("RequestScreenshotPermissionAsync", "StudioCaptureService"),
+    ("ScaleAsync", "StudioScreenshotCapture"),
     // api_widgets.rs: made at once, return on the next frame (Studio yields)
     ("CreateDockWidgetPluginGui", "Plugin"),
     ("CreateDockWidgetPluginGuiAsync", "Plugin"),
@@ -428,6 +439,7 @@ pub static DOMAIN: rustudio_engine::runtime::domains::Domain = rustudio_engine::
     check_http: crate::plugin_host::permissions::check_http,
     running_plugin: crate::plugin_host::permissions::running_plugin,
     http_decision: crate::plugin_host::permissions::http_decision,
+    create_assets: crate::plugin_host::permissions::create_assets,
     theme_get: theme::studio_theme,
     theme_set: theme::set_theme,
     theme_note: theme::note_theme,
@@ -453,6 +465,7 @@ fn mine(class: &str) -> bool {
             | "PluginPolicyService" | "PackageUIService" | "StudioPublishService"
             | "AssetImportService" | "CollaboratorsService" | "TeamCreateService"
             | "StudioAssetService" | "BrowserService"
+            | "StudioCaptureService" | "StudioScreenshotCapture"
     ) || rustudio_core::doc::is_a(class, "PluginGui")
 }
 
@@ -495,6 +508,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         return Some(r);
     }
     if let Some(r) = text::call(lua, &class, name, this, args) {
+        return Some(r);
+    }
+    if let Some(r) = capture::call(lua, &class, name, this, args) {
         return Some(r);
     }
     if class == "Studio" && name == "GetAvailableThemes" {
@@ -550,6 +566,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     menus::install(lua)?;
     script_editor::install(lua)?;
     studio_service::install(lua)?;
+    capture::install(lua)?;
     widgets::install(lua)?;
     builtin::install(lua)?;
     testing::install(lua)

@@ -209,7 +209,7 @@ fn download_model_with_retry(
     #[cfg(test)]
     let delays: &[u64] = &[];
     #[cfg(not(test))]
-    let delays: &[u64] = &[150, 350, 750];
+    let delays: &[u64] = &[150, 350, 750, 1500];
     for attempt in 0..=delays.len() {
         if let Ok((bytes, _)) = api.download(asset_id, None) {
             if try_resolve(&bytes) {
@@ -249,7 +249,6 @@ fn publish_with_cancel(
     if !row.current() {
         return Err("File changed. Refresh Local Assets and review it again.".into());
     }
-    let is_prior = prior.is_some();
     let mut result = match prior {
         Some(saved) => saved,
         None => {
@@ -277,8 +276,11 @@ fn publish_with_cancel(
                 result.resolve_mesh(bytes);
                 result.target.is_some()
             });
-        } else if kind == Kind::Image && is_prior {
-            result.target = api.resolve_decal_image_id(id);
+        } else if kind == Kind::Image {
+            download_model_with_retry(api, id, cancel, |bytes| {
+                result.target = local_assets::decal_image_id(bytes, id);
+                result.target.is_some()
+            });
         }
     }
     Ok(result)
@@ -1224,7 +1226,6 @@ impl Editor {
                             if !row.current() {
                                 return Err("File changed. Refresh Local Assets and review it again.".into());
                             }
-                            let is_prior = prior.is_some();
                             let mut saved = match prior {
                                 Some(saved) => saved,
                                 None => {
@@ -1255,8 +1256,13 @@ impl Editor {
                                     if let Ok((bytes, _)) = api.download_place_async(id, None).await {
                                         saved.resolve_mesh(&bytes);
                                     }
-                                } else if kind == Kind::Image && is_prior {
-                                    saved.target = api.resolve_decal_image_id_async(id).await;
+                                } else if kind == Kind::Image {
+                                    if let Ok((bytes, _)) = api.download_place_async(id, None).await {
+                                        saved.target = local_assets::decal_image_id(&bytes, id);
+                                    }
+                                    if saved.target.is_none() {
+                                        saved.target = api.resolve_decal_image_id_async(id).await;
+                                    }
                                 }
                             }
                             Ok(saved)

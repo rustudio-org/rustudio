@@ -1,3 +1,4 @@
+use crate::cloud::send_upload;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -133,7 +134,9 @@ const S3_TIMEOUT: Duration = Duration::from_secs(120);
 ///    POST `…/{operationPath}:multipartUploadChunkComplete` `{chunkNum, etag}`
 ///    with the ETag S3 answered;
 /// 3. POST `…/{operationPath}:multipartUploadComplete` `{}` returns the
-///    operation, polled like a single-part upload.
+///    operation, polled like a single-part upload. Nothing exists on Roblox
+///    before it: its answer goes to `commit`, which tells a refusal from an
+///    upload that may have gone through.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn multipart_upload<E>(
     session: &crate::session::Session,
@@ -145,6 +148,7 @@ pub(crate) fn multipart_upload<E>(
     bytes: &[u8],
     error: impl Fn(String) -> E,
     check_reply: impl Fn(u16, String) -> Result<String, E>,
+    commit: impl FnOnce(crate::Result<(u16, String)>) -> Result<String, E>,
 ) -> Result<String, E> {
     multipart_upload_chunks(
         session,
@@ -157,6 +161,7 @@ pub(crate) fn multipart_upload<E>(
         MULTIPART_CHUNK,
         error,
         check_reply,
+        commit,
     )
 }
 
@@ -172,6 +177,7 @@ pub(crate) fn multipart_upload_chunks<E>(
     chunk_size: usize,
     error: impl Fn(String) -> E,
     check_reply: impl Fn(u16, String) -> Result<String, E>,
+    commit: impl FnOnce(crate::Result<(u16, String)>) -> Result<String, E>,
 ) -> Result<String, E> {
     multipart_upload_chunks_with_params(
         session,
@@ -185,6 +191,7 @@ pub(crate) fn multipart_upload_chunks<E>(
         chunk_size,
         error,
         check_reply,
+        commit,
     )
 }
 
@@ -201,6 +208,7 @@ pub(crate) fn multipart_upload_chunks_with_params<E>(
     chunk_size: usize,
     error: impl Fn(String) -> E,
     check_reply: impl Fn(u16, String) -> Result<String, E>,
+    commit: impl FnOnce(crate::Result<(u16, String)>) -> Result<String, E>,
 ) -> Result<String, E> {
     use md5::{Digest, Md5};
     let md5: String = Md5::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
@@ -225,8 +233,7 @@ pub(crate) fn multipart_upload_chunks_with_params<E>(
     }
     let start = Value::Object(start_obj);
     let call = |method: &str, url: &str, body: &[u8]| -> Result<String, E> {
-        let (status, text) = session
-            .send_csrf_with_timeout(method, url, "application/json", body, Some(Duration::from_secs(60)))
+        let (status, text) = send_upload(session, method, url, "application/json", body, Duration::from_secs(60))
             .map_err(|e| error(e.0))?;
         check_reply(status, text)
     };
@@ -292,7 +299,14 @@ pub(crate) fn multipart_upload_chunks_with_params<E>(
         let done = serde_json::json!({ "chunkNum": chunk, "etag": etag });
         call("POST", &format!("{base}:multipartUploadChunkComplete"), done.to_string().as_bytes())?;
     }
-    call("POST", &format!("{base}:multipartUploadComplete"), b"{}")
+    commit(send_upload(
+        session,
+        "POST",
+        &format!("{base}:multipartUploadComplete"),
+        "application/json",
+        b"{}",
+        Duration::from_secs(60),
+    ))
 }
 
 fn allowed_storage_url(u: &str) -> bool {

@@ -36,6 +36,7 @@ const GUI_DECODES_IN_FLIGHT: usize = 16;
 #[path = "gui_input.rs"]
 mod input;
 pub use input::InlineEditResult;
+pub(crate) use input::surface_studs_canvas;
 #[path = "gui_message.rs"]
 mod message;
 #[path = "gui_walk.rs"]
@@ -49,6 +50,8 @@ mod canvas_gpu;
 mod adorn;
 #[path = "gui_textbox.rs"]
 pub mod textbox;
+#[path = "gui_names.rs"]
+mod names;
 
 /// Fast map type for GUI layout readbacks (`AbsolutePosition`/`AbsoluteSize`/etc.).
 pub type GuiLayoutMap = rustc_hash::FxHashMap<Ref, GuiBox>;
@@ -366,6 +369,11 @@ pub struct GuiShare {
     /// Mouse/touch drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,
+    /// Fingers whose touch stopped being the pressed object's: a
+    /// ScrollingFrame or UIPageLayout scrolls with it, or a Draggable object
+    /// / UIDragDetector follows it (what took it, touch id). Their gestures
+    /// end for GuiObjects (domains/gui_input.luau `gui_gesture`).
+    pub touch_taken: Vec<(Ref, u32)>,
     /// Automatic viewport detail. None uses the manual detail setting.
     pub blur_detail: Option<u8>,
     /// ParticleEmitter2D:Emit(n) / Clear() from the scripts (n = 0: clear).
@@ -1606,6 +1614,9 @@ pub struct Gui {
     /// nameplates and health bars.
     humanoid_roots: Vec<Ref>,
     humanoid_roots_set: HashSet<Ref>,
+    /// Which overhead names are in the camera's sight (gui_names.rs); None
+    /// until a view casts for them, and then no name is hidden.
+    name_sight: Option<names::NameSight>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
     /// Projected 2D screen bounding boxes of visible adornments drawn this
@@ -1680,8 +1691,9 @@ pub struct Gui {
     walk_kids: Vec<Ref>,
     /// Each root's last walk's item, hit and box counts: its next walk's
     /// lists start that large (a lobby GUI walked every frame grew its
-    /// replayed items by doubling, copying them about twice more).
-    walk_sizes: rustc_hash::FxHashMap<Ref, [usize; 3]>,
+    /// replayed items by doubling, copying them about twice more). And the
+    /// canvas size it was laid out in.
+    walk_sizes: rustc_hash::FxHashMap<Ref, ([usize; 3], egui::Vec2)>,
     /// Active rotated clip half-planes (`[nx, ny, d]`, canvas space) while walking
     /// inside a rotated `ClipsDescendants` / `CanvasGroup` / `ScrollingFrame`.
     rot_clips: Vec<[f32; 3]>,
@@ -1713,6 +1725,10 @@ pub struct Gui {
     memo_frames: u32,
     /// RUSTUDIO_GUI_CACHE_VERIFY's second walk: no memo is used.
     memo_off: bool,
+    /// The root being walked has another canvas size than at its last walk (a
+    /// dock widget being resized): objects laid out anew keep the memo they
+    /// have (`Walk::object_memo`).
+    memo_hold: bool,
     /// This frame's objects drawn from memos / walked (bench).
     memo_hits: u64,
     memo_walks: u64,
@@ -1791,6 +1807,17 @@ pub struct DrawIn<'a> {
     pub roots: Roots,
 }
 
+/// A tool on the native Backpack hotbar (`Gui::draw_hotbar`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HotbarSlot {
+    pub name: String,
+    /// Tool.TextureId.
+    pub texture: String,
+    /// Tool.ToolTip.
+    pub tip: String,
+    pub equipped: bool,
+}
+
 /// The GUIs a `Gui` draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Roots {
@@ -1824,8 +1851,11 @@ fn udim(d: &Document, r: Ref, name: &str) -> [f32; 2] {
 /// A UISizeConstraint bound times the UIScale above it. MaxSize defaults to
 /// infinity, and infinity × a UIScale of 0 (a GUI tweened in from nothing)
 /// is NaN, which `f32::clamp` panics on: an infinite bound stays infinite.
+/// A Scale below 0 or not a number (a file or the Properties panel can give
+/// one; a script's is held to 1e-7 and up) counts as 0: a negative one put
+/// MaxSize below MinSize, the other panic of `clamp`.
 pub(crate) fn constraint_bound(bound: f32, scale: f32) -> f32 {
-    if bound.is_infinite() { bound } else { bound * scale }
+    if bound.is_infinite() { bound } else { bound * scale.max(0.0) }
 }
 
 fn vec2(d: &Document, r: Ref, name: &str, default: [f32; 2]) -> [f32; 2] {
@@ -5184,6 +5214,32 @@ impl Gui {
         Some(std::mem::take(&mut self.layout_delta))
     }
 
+    /// The tooltip of a native hotbar slot, as BackpackScript.lua draws it:
+    /// the tool's ToolTip, SourceSans 14 white on Color3(0.4, 0.4, 0.4), 16 px
+    /// high (TOOLTIP_HEIGHT), 6 px wider than its text (TOOLTIP_BUFFER) and
+    /// 25 px above the slot's top (TOOLTIP_OFFSET). An empty one shows nothing.
+    pub fn draw_hotbar_tip(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        store: &mut AssetStore,
+        slot: Rect,
+        tip: &str,
+    ) {
+        if tip.is_empty() {
+            return;
+        }
+        let font = self.core_font(ctx, store, "SourceSans", 14.0);
+        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(tip.to_string(), font, Color32::WHITE));
+        let width = galley.size().x + 6.0;
+        let bar = Rect::from_min_size(
+            Pos2::new(slot.center().x - width / 2.0, slot.min.y - 25.0),
+            egui::vec2(width, 16.0),
+        );
+        painter.rect_filled(bar, 0.0, Color32::from_rgb(102, 102, 102));
+        painter.galley(Pos2::new(bar.min.x + 3.0, bar.min.y), galley, Color32::WHITE);
+    }
+
     /// The Backpack hotbar as Roblox's CoreScript draws it (Studio 0.744
     /// ExtraContent/scripts/CoreScripts/Modules/BackpackScript.lua): ICON_SIZE
     /// 60 slots ICON_BUFFER 5 apart, centred in a 70 px bar on the bottom
@@ -5219,7 +5275,7 @@ impl Gui {
     /// wrapped) only when TextureId is empty; the slot number (SourceSans 14
     /// in a 15 % box at the top left); the equipped slot's four edge frames,
     /// SLOT_EQUIP_THICKNESS 0.1 of the slot, SLOT_EQUIP_COLOR 90,142,233, over
-    /// the number. Slots are (name, TextureId, equipped); returns their rects.
+    /// the number. Returns the slots' rects.
     pub fn draw_hotbar(
         &mut self,
         ctx: &egui::Context,
@@ -5227,11 +5283,11 @@ impl Gui {
         store: &mut AssetStore,
         doc_dir: Option<&std::path::Path>,
         view: Rect,
-        slots: &[(String, String, bool)],
+        slots: &[HotbarSlot],
     ) -> Vec<Rect> {
         const ICON: f32 = 60.0;
         let rects = Self::hotbar_rects(view, slots.len());
-        for (i, ((name, texture, equipped), &r)) in slots.iter().zip(&rects).enumerate() {
+        for (i, (HotbarSlot { name, texture, equipped, .. }, &r)) in slots.iter().zip(&rects).enumerate() {
             painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(31, 31, 31, 128));
             let icon = (!texture.is_empty())
                 .then(|| self.texture(ctx, store, doc_dir, texture))
@@ -6595,7 +6651,7 @@ mod tests {
     fn editable_image_resample_modes_are_lazy_and_filtered() {
         use crate::runtime::editable;
 
-        let lua = mlua::Lua::new();
+        let lua = crate::runtime::new_lua();
         editable::install(&lua).expect("install editable source");
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
@@ -7980,10 +8036,12 @@ impl walk::AutoText for FaceText {
     }
 }
 
-/// Slots in a single list or grid, in coordinates relative to the parent content origin.
+/// Slots in a single list or grid, in coordinates relative to the content
+/// origin of `holder`: `parent`, or the GUI object the Folder `parent` is in.
 pub(crate) fn layout_slots(
     d: &Document,
     parent: Ref,
+    holder: Ref,
     size: [f32; 2],
     scale: f32,
 ) -> (rustc_hash::FxHashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
@@ -8006,7 +8064,7 @@ pub(crate) fn layout_slots(
     // (the content's local size, as the walk carries it, where the document
     // gives it; else at scale 1 the content's size: lists and grids are laid
     // out in float32 in it as the walk lays them out, `place_children`)
-    let basis = walk::read_content_basis(d, parent).or_else(|| (scale == 1.0).then_some(rect.size()));
+    let basis = walk::read_content_basis(d, holder).or_else(|| (scale == 1.0).then_some(rect.size()));
     let slots = walk.place_children(parent, rect, scale, true, basis);
     (slots, walk.boxes)
 }

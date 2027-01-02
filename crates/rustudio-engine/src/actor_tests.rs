@@ -428,6 +428,43 @@ fn actor_parallel_destroy_retires_worker_before_parked_write() {
     });
 }
 
+/// The menu asks the client's own VM what its reset does, so that VM has to
+/// see a SetCore of ResetButtonCallback made in an Actor's. The BindableEvent
+/// has to outlive the script that made it.
+#[test]
+fn a_reset_callback_set_in_an_actor_reaches_the_menu() {
+    use crate::runtime::ext::{reset_button, ResetButton};
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let set = |d: &mut Document, name: &str, value: &str| {
+            let code = format!("game:GetService('StarterGui'):SetCore('ResetButtonCallback', {value})");
+            let ws = d.workspace().unwrap();
+            let actor = d.dom.insert(ws, InstanceBuilder::new("Actor").with_name(name));
+            d.dom.insert(actor, InstanceBuilder::new("LocalScript").with_property("Source", code))
+        };
+        let off = set(&mut d, "Off", "false");
+        let event = set(&mut d, "Event", "Instance.new('BindableEvent')");
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(off);
+        rt.step(1.0 / 60.0);
+        assert_eq!(reset_button(&rt.lua), ResetButton::Off);
+        rt.run_script(event);
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        let ResetButton::Fire(event) = reset_button(&rt.lua) else { panic!("no event") };
+        rt.lua.load("game.Workspace.Event:Destroy()").exec().unwrap();
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.collect(&|_| false, 1000);
+        assert!(rt.world_mut().unwrap().d().dom.get_by_ref(event).is_some(), "the event was freed");
+        rt.leave();
+    });
+}
+
 /// An engine panic inside one Actor's VM stops that Actor only: the side's
 /// DataModel comes back, the failure is reported, the worker is dropped
 /// (its thread joined), and other Actors and the side's VM keep running.

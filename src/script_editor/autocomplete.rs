@@ -548,6 +548,32 @@ impl State {
         self.items.get(self.selected)
     }
 
+    /// Refreshes local completions without invoking the script-editor Luau
+    /// analysis worker (used by single-field inputs like the Command Bar).
+    pub fn refresh_local(
+        &mut self,
+        src: &str,
+        cursor: usize,
+        doc: Option<&Document>,
+        script_ref: Option<Ref>,
+        plugin_items: &[(String, String)],
+        cfg: &Cfg,
+        manual: bool,
+    ) {
+        if !cfg.enabled {
+            self.dismiss();
+            return;
+        }
+        let dom = doc.map(|doc| &doc.dom);
+        let Some((span, raw, _member)) =
+            complete_local(src, cursor, dom, script_ref, plugin_items, cfg, manual)
+        else {
+            self.dismiss();
+            return;
+        };
+        self.show_matches(span, raw);
+    }
+
     pub fn refresh(
         &mut self,
         #[cfg(not(target_arch = "wasm32"))] worker: &mut super::luau::Worker,

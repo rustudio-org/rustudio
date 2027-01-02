@@ -63,6 +63,55 @@ pub struct Garment {
     pub parts: Vec<(Ref, Xform)>,
     /// A key for the GPU skinning source (unique per fitting and layer).
     pub key: String,
+    /// The mesh as it was before the fit, for `on_material`.
+    rest: Arc<Rest>,
+}
+
+/// A garment's mesh before the fit.
+struct Rest {
+    /// Its corners and size, in the mesh file's units.
+    positions: Vec<Vec3>,
+    size: Vec3,
+    /// The mesh `Garment::on_material` made last and the scale it is for.
+    material: Mutex<Option<(Vec3, Arc<crate::skin::Base>)>>,
+}
+
+impl Garment {
+    /// The garment with UVs that lay its Material out in studs, for one with
+    /// no texture. Studio 0.751 lays the pattern on the mesh as it was before
+    /// the fit and follows the Handle's Size while the garment is worn. Its
+    /// `base` stays the same one until that Size changes.
+    pub fn on_material(&self, doc: &Document) -> Garment {
+        let size = vec3_of(doc.prop(self.handle, "Size")).unwrap_or(Vec3::ONE);
+        let scale = fit_scale(size, crate::skin::initial_size_of(doc, self.handle), self.rest.size);
+        let mut made = self.rest.material.lock().unwrap_or_else(|e| e.into_inner());
+        if made.as_ref().is_none_or(|(s, _)| *s != scale) {
+            let uvs = material_uvs(&self.rest.positions, scale);
+            *made = Some((scale, Arc::new(crate::skin::Base { uvs, ..(*self.base).clone() })));
+        }
+        Garment {
+            handle: self.handle,
+            owner: self.owner,
+            base: made.as_ref().map_or_else(|| self.base.clone(), |(_, b)| b.clone()),
+            parts: self.parts.clone(),
+            // (the scale isn't part of it, because the same vertices are
+            // shared at every scale, see `material_uvs`)
+            key: format!("{}:material", self.key),
+            rest: self.rest.clone(),
+        }
+    }
+}
+
+/// How many tiles a built-in material is shifted by on the garment `handle`.
+/// In Studio 0.751 two garments on one body have different shifts, and a
+/// Handle's shift changes with its Size. (`uv_offset` lists the materials where
+/// the Size doesn't matter.)
+pub fn material_shift(doc: &Document, handle: Ref, material: u32) -> [f32; 2] {
+    let size = vec3_of(doc.prop(handle, "Size")).unwrap_or(Vec3::ONE);
+    let id = u64::from_str_radix(&handle.to_string()[16..], 16).unwrap_or(0);
+    // A negative `PartDraw::uvt` w means other UVs, so this moves the shift up
+    // to 0..64. The layout of wangIndex.dds repeats every 32 tiles.
+    crate::matpack::uv_offset(size, material, id).map(|t| t.rem_euclid(64.0))
 }
 
 /// Everything fitted on one character.
@@ -185,10 +234,30 @@ pub fn draws_garment(doc: &Document, model: Ref, part: Ref) -> bool {
     if m.class != "Model" {
         return false;
     }
+    let has_wrap_target = |p: Ref| {
+        doc.dom.get_by_ref(p).is_some_and(|i| {
+            i.children()
+                .iter()
+                .any(|c| doc.class_of(*c).is_some_and(|k| k == "WrapTarget"))
+        })
+    };
+    if !has_wrap_target(part) {
+        return false;
+    }
     m.children().iter().any(|c| {
         doc.class_of(*c).is_some_and(|k| rustudio_core::doc::is_a(&k, "Accoutrement"))
-            && rustudio_core::default_scripts::child_named(doc, *c, "Handle")
-                .is_some_and(|h| is_layered_handle(doc, h) && attached_part(doc, h) == Some(part))
+            && rustudio_core::default_scripts::child_named(doc, *c, "Handle").is_some_and(|h| {
+                if !is_layered_handle(doc, h) {
+                    return false;
+                }
+                match attached_part(doc, h) {
+                    Some(att) if has_wrap_target(att) => att == part,
+                    // A garment attached to a non-WrapTarget part (e.g.
+                    // HumanoidRootPart via RootAttachment) or unattached falls
+                    // back in `fit()` to the highest-weight WrapTarget part.
+                    _ => true,
+                }
+            })
     })
 }
 
@@ -447,8 +516,8 @@ fn place(xf: &Xform, origin: &Xform, fit: Vec3, p: Vec3) -> Vec3 {
     xf.apply(origin.apply(p * fit))
 }
 
-fn fit_scale(size: Vec3, initial_size: Option<Vec3>, m: &rustudio_core::mesh::MeshData) -> Vec3 {
-    let base = initial_size.unwrap_or_else(|| m.max - m.min);
+fn fit_scale(size: Vec3, initial_size: Option<Vec3>, mesh_size: Vec3) -> Vec3 {
+    let base = initial_size.unwrap_or(mesh_size);
     size / base.max(Vec3::splat(1e-4))
 }
 
@@ -504,7 +573,7 @@ fn fit(job: &Job) -> Result<Fitted, String> {
     for (ti, t) in job.targets.iter().enumerate() {
         let render = mesh(&t.mesh)?;
         let cage = mesh(&t.cage)?;
-        let s = fit_scale(t.size, t.initial_size, &render);
+        let s = fit_scale(t.size, t.initial_size, render.max - render.min);
         for (p, uv) in cage_points(&cage) {
             surface.points.push(place(&t.xf, &t.origin, s, p));
             surface.uvs.push(uv);
@@ -527,7 +596,7 @@ fn fit(job: &Job) -> Result<Fitted, String> {
         let render = mesh(&l.mesh)?;
         let inner = mesh(&l.inner)?;
         let outer = mesh(&l.outer)?;
-        let s = fit_scale(l.size, l.initial_size, &render);
+        let s = fit_scale(l.size, l.initial_size, render.max - render.min);
         // Inner cage: where it is, and where its template point is on the target.
         let inner_pts = cage_points(&inner);
         let mut rest = Vec::with_capacity(inner_pts.len());
@@ -823,6 +892,11 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                 base: Arc::new(base),
                 parts: used.iter().map(|&i| parts[i]).collect(),
                 key: format!("wrap:{}:{:?}", GENERATION.load(Ordering::Relaxed), l.handle),
+                rest: Arc::new(Rest {
+                    size: render.max - render.min,
+                    positions: render.positions,
+                    material: Mutex::default(),
+                }),
             });
         }
         // Advance only the template vertices covered by this layer's outer cage
@@ -840,6 +914,34 @@ fn fit(job: &Job) -> Result<Fitted, String> {
         }
     }
     Ok(Fitted { pieces, garments, matched })
+}
+
+/// Where a garment's Material goes, in studs for each corner of its triangles:
+/// the side of the mesh a triangle faces most, before the fit. So the pattern
+/// stretches with the cloth, and a larger Handle has more of it.
+fn material_uvs(positions: &[Vec3], scale: Vec3) -> Vec<Vec2> {
+    // In studs, and too small to see. Corners with equal UVs share a vertex on
+    // the GPU, and which ones do is only worked out at the first scale. This
+    // stops two sides from sharing one there and drifting apart at another.
+    const APART: f32 = 1.0 / 4096.0;
+    positions
+        .chunks(3)
+        .flat_map(|t| {
+            let normal = if let [a, b, c] = *t { (b - a).cross(c - a) } else { Vec3::ZERO };
+            let axis = normal.abs().max_position();
+            let turn = if normal[axis] < 0.0 { -1.0 } else { 1.0 };
+            // (each side's axes as in shader.wgsl `part_out`)
+            t.iter().map(move |p| {
+                let p = *p * scale;
+                let uv = match axis {
+                    0 => Vec2::new(-p.z * turn, -p.y),
+                    1 => Vec2::new(-p.x * turn, -p.z),
+                    _ => Vec2::new(p.x * turn, -p.y),
+                };
+                uv + Vec2::new(axis as f32 * APART, 0.0)
+            })
+        })
+        .collect()
 }
 
 /// Recomputes vertex normals after non-rigid RBF cage deformation by rotating
@@ -1132,6 +1234,51 @@ mod tests {
         );
     }
 
+    /// The GPU keeps sharing a garment's vertices the way it did at the first
+    /// Size, so a corner between two sides can't have equal UVs on both.
+    #[test]
+    fn material_uvs_differ_between_the_sides_that_meet_at_a_corner() {
+        let at = Vec3::ONE;
+        let sides = [(Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X), (Vec3::X, Vec3::Y)];
+        let corners: Vec<Vec3> = sides.iter().flat_map(|&(a, b)| [at, at - a, at - b, at, at - b, at - a]).collect();
+        for scale in [Vec3::ONE, Vec3::new(2.0, 1.0, 1.0)] {
+            let uvs = material_uvs(&corners, scale);
+            let here: Vec<Vec2> = uvs.iter().step_by(3).copied().collect();
+            for (i, uv) in here.iter().enumerate() {
+                assert!(!here[..i].contains(uv), "{here:?} at {scale}");
+            }
+        }
+    }
+
+    /// Wood's shift depends on the Handle's Size, and can be negative.
+    #[test]
+    fn a_garments_material_shift_follows_its_handles_size() {
+        use rbx_dom_weak::types::Vector3;
+        const WOOD: u32 = 512;
+        let mut below_zero = 0;
+        for id in 1..=8u64 {
+            let mut shifts = Vec::new();
+            for size in [Vec3::new(4.0, 6.0, 4.0), Vec3::new(4.0, 9.0, 4.0)] {
+                let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+                let root = dom.root_ref();
+                let handle = InstanceBuilder::new("MeshPart")
+                    .with_referent(format!("{id:032x}").parse::<Ref>().unwrap())
+                    .with_property("Size", Vector3::new(size.x, size.y, size.z));
+                let handle = dom.insert(root, handle);
+                let shift = material_shift(&Document::from_play_dom(dom, "garment_shift".into()), handle, WOOD);
+                let own = crate::matpack::uv_offset(size, WOOD, id);
+                for (got, own) in shift.into_iter().zip(own) {
+                    let turns = (got - own) / 64.0;
+                    assert!(got >= 0.0 && (turns - turns.round()).abs() < 1e-5, "{got} for {own}");
+                    below_zero += (own < 0.0) as usize;
+                }
+                shifts.push(shift);
+            }
+            assert_ne!(shifts[0], shifts[1]);
+        }
+        assert!(below_zero > 0);
+    }
+
     #[test]
     fn garment_palette_falls_back_detached_limbs_to_identity_while_keeping_ragdoll_limbs_skinned() {
         use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
@@ -1171,6 +1318,7 @@ mod tests {
         let fit_arm = Xform { pos: Vec3::new(-1.5, 4.0, 0.0), rot: glam::Mat3::IDENTITY };
         let fit_leg = Xform { pos: Vec3::new(-0.5, 2.0, 0.0), rot: glam::Mat3::IDENTITY };
         let garment = Garment {
+            rest: Arc::new(Rest { positions: Vec::new(), size: Vec3::ONE, material: Mutex::default() }),
             handle: torso,
             owner: torso,
             base: Arc::new(crate::skin::Base {

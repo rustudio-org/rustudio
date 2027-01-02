@@ -4835,6 +4835,7 @@ impl Editor {
                 self.warn("The server has not confirmed the script commit; the local draft is retained");
             }
         }
+        live.live_scripting.prune_deleted_tabless(|r| self.game.doc.exists(r));
         if let Some(service) = live.script_service {
             let session = &live.session;
             let refused = live.live_scripting.run_sessions(rustudio_core::time::Instant::now(), |name, args| {

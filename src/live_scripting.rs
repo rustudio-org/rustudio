@@ -429,10 +429,27 @@ impl LiveScriptingState {
     /// server has. False when the script is gone.
     fn deliver_by_session(&mut self, script: Option<(Ref, String)>, base: String, text: String) -> bool {
         let Some((reference, guid)) = script else { return false };
+        if self.ot_sessions.contains_key(&reference) {
+            return false;
+        }
         let client = JupiterClient::new_waiting_to_join(guid, base, Some(text));
         self.ot_sessions.insert(reference, client);
         self.tabless.insert(reference, 0);
         true
+    }
+
+    /// Drops tabless sessions whose scripts were removed from the document so
+    /// they stop retrying and don't leak memory or emit false refusal warnings.
+    pub fn prune_deleted_tabless(&mut self, exists: impl Fn(Ref) -> bool) {
+        let gone: Vec<Ref> = self.tabless.keys().copied().filter(|&r| !exists(r)).collect();
+        for r in gone {
+            self.tabless.remove(&r);
+            self.ot_retry_after.remove(&r);
+            self.unreached_sources.remove(&r);
+            if let Some(client) = self.ot_sessions.remove(&r) {
+                self.ot_by_session_id.remove(&client.session_id);
+            }
+        }
     }
 
     /// Keeps a server text the session of `reference` has not reached, if it has not.
@@ -484,20 +501,23 @@ impl LiveScriptingState {
             if now < deadline || committing.contains(&reference) {
                 continue;
             }
-            if let Some(joins) = self.tabless.get_mut(&reference) {
+            let exhausted = if let Some(joins) = self.tabless.get_mut(&reference) {
                 if *joins == LIVE_SCRIPT_JOIN_TRIES {
                     refused.push(reference);
                 }
                 *joins = joins.saturating_add(1);
-                if *joins > LIVE_SCRIPT_JOIN_TRIES {
-                    continue;
-                }
-            }
+                *joins > LIVE_SCRIPT_JOIN_TRIES
+            } else {
+                false
+            };
             if !client.is_reopening() {
-                // No answer: join again, which shows what the server has.
+                // No answer: end the stalled session (and mark non-open so unsent_scripts sees it).
                 self.ot_by_session_id.remove(&client.session_id);
                 let _ = send("EndEdit", end_edit(i64::from(client.session_id)));
                 client.on_kicked(None);
+            }
+            if exhausted {
+                continue;
             }
             let sid = self.next_ot_session_id;
             self.next_ot_session_id = sid.saturating_add(1).max(1);

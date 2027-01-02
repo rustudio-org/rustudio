@@ -233,6 +233,7 @@ pub const ATMOS_FOG_DENSITY_POW: f32 = 4.0;
 pub const ATMOS_FOG_MIP: f32 = 5.0; // fog colour = the sky cube along the view ray at mip max(Offset, visibility) × this (DefaultUnified*FS)
 pub const ATMOS_ENV_CUBE_LEVELS: f32 = 8.0; // mips of Studio's prefiltered sky cube the fog reads (estimated: 128 px); rustudio's skybox has more, so the fog lod is offset by the difference
 pub const ENV_PREFILTER_SIZE: u32 = 128; // the face size of that cube (2^(ATMOS_ENV_CUBE_LEVELS − 1)): render::cube_mips GGX-filters the sky's levels below it (Studio's FastConvolutionPS)
+pub const SKY_ENV_WEB_STEP_S: f32 = 0.002; // about how long the web build works on that filter each time it draws a view, because it runs on the page's main thread (rustudio's own number: an eighth of a frame at 60 fps)
 pub const ATMOS_HAZE_K: f32 = 2.65; // haze = skybox irradiance(dir) × Color² × mean irradiance × this (structure from AdvSkyFS +; this factor is Lighting's members, not yet read: measured on two Colors, day and night alike: 2.93-3.12 from the faces in Python, 2.65 once rustudio draws it (its haze read 6 % over Studio at 2.95))
 pub const TONE_CURVE: [f32; 5] = [6.0402, 0.0064675, 2.41386, 0.656391, 1.157207]; // Default tone curve a..e: y = x(ax+b)/(x(ax+c)+d)·e, fitted to 16 Studio screenshots, RMS 0.38 levels
 pub const LIGHT_INTENSITY: f32 = 1.06; // local light = Color² × Brightness × 1.06 × falloff × N·L (fit over 5 configurations)
@@ -250,6 +251,11 @@ pub const SECONDS_PER_HOUR: f32 = 3600.0;
 pub const ENV_SCALE_MAX: f32 = 1.0; // EnvironmentDiffuseScale clamps to [0, 1]
 pub const SHADOW_SOFTNESS: f32 = 0.2; // Lighting.ShadowSoftness when a place saves none (the API's default)
 pub const SHADOW_SOFTNESS_MAX: f32 = 1.0; // ShadowSoftness clamps to [0, 1]
+
+pub const TRAIL_LIFETIME_MIN: f32 = 0.01;
+pub const TRAIL_LIFETIME_MAX: f32 = 20.0;
+pub const RIBBON_TEXTURE_LENGTH_MIN: f32 = 0.1;
+pub const EFFECT_BRIGHTNESS_MAX: f32 = 10_000.0;
 
 /// What Studio's property setters do to a number before storing it, read
 /// as Studio does. None = stored as given (e.g.
@@ -295,6 +301,15 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         ("SurfaceAppearance", "EmissiveStrength") => {
             if v.is_nan() { 0.0 } else { v.max(0.0) }
         }
+        // Trail, Beam, ParticleEmitter (as observed in Studio 0.751): NaN stays in the ones with two
+        // limits and becomes the limit in the ones with only a lower one.
+        ("Trail", "Lifetime") => v.clamp(TRAIL_LIFETIME_MIN, TRAIL_LIFETIME_MAX),
+        ("Trail", "MinLength" | "MaxLength") => v.max(0.0),
+        ("Beam", "Width0" | "Width1") => v.max(0.0),
+        ("Trail" | "Beam", "TextureLength") => v.max(RIBBON_TEXTURE_LENGTH_MIN),
+        ("Trail" | "Beam" | "ParticleEmitter", "Brightness") => v.clamp(0.0, EFFECT_BRIGHTNESS_MAX),
+        ("Trail" | "Beam", "LightEmission" | "LightInfluence") => v.clamp(0.0, 1.0),
+        ("ParticleEmitter", "TimeScale") => v.clamp(0.0, 1.0),
         ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }
@@ -307,6 +322,8 @@ pub fn setter_clamp_i32(class: &str, prop: &str, v: i32) -> Option<i32> {
     Some(match (class, prop) {
         // Sky.StarCount clamps to [0, 5000].
         ("Sky", "StarCount") => v.clamp(0, 5000),
+        // As observed in Studio 0.751.
+        ("Beam", "Segments") => v.clamp(1, FX_BEAM_MAX_SEGMENTS),
         _ => return None,
     })
 }
@@ -578,6 +595,11 @@ pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn
 pub const CSGPHS_MAX_BYTES: usize = 64 << 20; // most it may unpack to (matches Studio)
 pub const CSGPHS_MAX_VERTS: usize = 1 << 18; // corners of all hulls of one part (estimate; the largest seen has 3704)
 pub const CSGPHS_MAX_COORD: f32 = 1_000_000.0; // studs from the part's centre (estimate; past it a float can't place a hull's corners)
+// Splitting a mesh for its CollisionFidelity (rustudio-physics/src/split), in
+// steps of about a nanosecond on one core of a laptop from 2023. Past the bound
+// the mesh collides as one hull.
+pub const SPLIT_MAX_STEPS: u64 = 60_000_000_000; // on a worker thread (measured: a knot of 50,000 triangles takes 18e9, one of 100,000 58e9; at PreciseConvexDecomposition 19e9 and 99e9)
+pub const SPLIT_MAX_STEPS_BROWSER: u64 = 100_000_000; // within a frame, as the browser has no worker thread: about 0.12 s there (measured: 1.2 ms per 1e6)
 
 pub const CLIMB_REACH: f32 = 0.7; // FindLadder caller Studio, (R6; scaled by head size); measured truss face 1.0 accepted, 1.1 rejected. Query length is twice this.
 pub const CLIMB_REACH_R15: f32 = 1.2; // Studio rig branch, constant; both rigs multiply by the character Model's scale (parent).
@@ -624,6 +646,7 @@ pub const DEPTH_BIAS_CLAMP_PER_UNIT: f32 = 1.0 / 524_288.0; // a depth bias's cl
 pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts' draws (meshes, textures, clothing, decals, uploads) for at most this long a frame, nearest the camera first; the rest wait for later frames, in Play a whole new scene too [verified: matches Roblox, its FIntGfxPartInvalidationBudgetMs = 4]; the editor still resolves a whole new scene at once
 pub const DRAW_SYNC_WINDOW: usize = 2048; // parts put off by the draw budget considered each frame: the nearest this many (a linear selection), not a sort of all of them (estimated: about 4 frames' worth at the budget)
 pub const MATERIAL_LAYERS_PER_FRAME: usize = 1; // material packs uploaded into the material texture arrays (14 MB of maps each, and any growth of the arrays) per frame; parts waiting on another try next frame (estimated; measured: a streamed area's packs all uploaded in one frame of 13 s growing + 4.6 s uploading on a busy laptop)
+pub const WEB_PACK_RETRY_MS: [u32; 2] = [500, 2000]; // after a temporary error from Roblox (429, 500, 502, 503 or 504) the browser waits this long before asking for a terrain pack again, because a pack that fails stays flat until the page reloads (estimated)
 pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
 pub const ANIM_CLIP_CACHE_KEYS: usize = 200_000; // parsed animation clips kept for the process's DataModels hold at most this many keys, the last used first (estimate: about 20 MB; a client's 25 default animations are about half of that)
 pub const ANIM_LOD_DISTANCE: [f32; 2] = [100.0, 200.0]; // animation LOD distances (studs): a rig simulated elsewhere is at LOD proportion 1 at the first, 2 at the second, from its squared distance to the camera [verified: matches Roblox, its AnimationLodDistanceMaxLod0/1 fast flags]
@@ -636,6 +659,11 @@ pub const PHYSICS_SERIAL_MAX_AWAKE: usize = 512; // awake bodies up to which a w
 pub const MAX_PHYSICS_STEPS: usize = 12;
 pub const THROTTLED_MAX_PHYSICS_STEPS: usize = 4;
 pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
+/// How deep (studs, each side) two parts overlap before they touch without
+/// colliding and before `GetTouchingParts` lists them. As observed in Studio 0.751,
+/// flush faces don't count and a block at rest on another does. The value is
+/// between the two: such a block sinks in by 0.0034 here, a tick of fall.
+pub const TOUCHING_MIN_DEPTH: f32 = 0.001;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
@@ -646,6 +674,7 @@ pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at
 // ~0.5 ms after the vblank and frames of 5 ms ran every other refresh with
 // winit's 1 (103 fps against 201 offscreen).
 pub const PRESENT_FRAMES_IN_FLIGHT: u8 = 2; // frame callbacks a window may wait on before its next redraw (winit upstream: 1)
+pub const VIEW_RESIZE_DRAG_SETTLE_MS: u64 = 500; // while a panel's edge is dragged, the 3D view keeps its render targets (stretched over the new size) until the size has stood still this long, or the drag ends (rustudio's own: remaking them took 12-14 ms of a frame, at every pause of 75 ms)
 // Child windows (panels, Play clients) while the main window is hidden: how
 // soon after the last frame one's redraw may start the next, and when a redraw
 // that came sooner starts it. In refreshes.
@@ -703,6 +732,7 @@ pub const THUMB_PENDING_RETRIES: u32 = 5; // an rbxthumb:// thumbnail the API re
 pub const THUMB_PENDING_WAIT_S: f32 = 1.0; // first wait before asking again, doubling each time (estimated)
 pub const PLUGIN_ICON_BATCH_WAIT_MS: u64 = 500; // maximum wait for other icon downloads before requesting thumbnails (estimated)
 pub const JOURNAL_READER_LAG: usize = 200_000; // journal entries a reader may fall behind before it must rebuild
+pub const EDIT_SIGNAL_BATCH: usize = 4096; // editor changes whose plugin signals queue before their handlers run (estimated)
 pub const WATER_COLOR_DEFAULT: [u8; 3] = [12, 84, 92]; // Terrain.WaterColor default
 pub const WATER_TRANSPARENCY_DEFAULT: f32 = 0.3; // Terrain.WaterTransparency default
 pub const WATER_REFLECTANCE_DEFAULT: f32 = 1.0; // Terrain.WaterReflectance default
@@ -1802,7 +1832,71 @@ mod tests {
         assert_eq!(setter_clamp_i32("Sky", "StarCount", -10), Some(0));
         assert_eq!(setter_clamp("Clouds", "Cover", 3.0), Some(1.0));
         assert_eq!(setter_clamp("Clouds", "Density", -1.0), Some(0.0));
+        // Trail:
+        for (prop, set, kept) in [
+            ("Lifetime", 0.0, 0.01),
+            ("Lifetime", 0.001, 0.01),
+            ("Lifetime", -1.0, 0.01),
+            ("Lifetime", f32::NEG_INFINITY, 0.01),
+            ("Lifetime", 0.05, 0.05),
+            ("Lifetime", 19.99, 19.99),
+            ("Lifetime", 20.001, 20.0),
+            ("Lifetime", f32::INFINITY, 20.0),
+            ("MinLength", -1.0, 0.0),
+            ("MaxLength", f32::NAN, 0.0),
+            ("MaxLength", f32::INFINITY, f32::INFINITY),
+            ("TextureLength", 0.0, 0.1),
+            ("TextureLength", f32::NAN, 0.1),
+            ("Brightness", 20_000.0, 10_000.0),
+            ("LightEmission", 2.0, 1.0),
+            ("LightInfluence", -1.0, 0.0),
+        ] {
+            assert_eq!(setter_clamp("Trail", prop, set), Some(kept), "{prop} = {set}");
+        }
+        for prop in ["Lifetime", "Brightness", "LightEmission", "LightInfluence"] {
+            assert!(setter_clamp("Trail", prop, f32::NAN).unwrap().is_nan(), "{prop}");
+        }
+        // Beam and ParticleEmitter:
+        for (class, prop, set, kept) in [
+            ("Beam", "Width0", -1.0, 0.0),
+            ("Beam", "Width0", f32::NAN, 0.0),
+            ("Beam", "Width1", -1.0, 0.0),
+            ("Beam", "Width1", f32::NAN, 0.0),
+            ("Beam", "Width1", f32::INFINITY, f32::INFINITY),
+            ("Beam", "TextureLength", 0.05, 0.1),
+            ("Beam", "TextureLength", f32::NAN, 0.1),
+            ("Beam", "TextureLength", f32::INFINITY, f32::INFINITY),
+            ("Beam", "Brightness", -1.0, 0.0),
+            ("Beam", "Brightness", 1e6, 10_000.0),
+            ("Beam", "LightEmission", 1.7, 1.0),
+            ("Beam", "LightInfluence", -1.0, 0.0),
+            ("ParticleEmitter", "Brightness", -1.0, 0.0),
+            ("ParticleEmitter", "Brightness", f32::INFINITY, 10_000.0),
+            ("ParticleEmitter", "TimeScale", -1.0, 0.0),
+            ("ParticleEmitter", "TimeScale", 0.5, 0.5),
+            ("ParticleEmitter", "TimeScale", 1.7, 1.0),
+        ] {
+            assert_eq!(setter_clamp(class, prop, set), Some(kept), "{class}.{prop} = {set}");
+        }
+        for (class, prop) in [
+            ("Beam", "Brightness"),
+            ("Beam", "LightEmission"),
+            ("Beam", "LightInfluence"),
+            ("ParticleEmitter", "Brightness"),
+            ("ParticleEmitter", "TimeScale"),
+        ] {
+            assert!(setter_clamp(class, prop, f32::NAN).unwrap().is_nan(), "{class}.{prop}");
+        }
+        for (set, kept) in [(i32::MIN, 1), (0, 1), (1, 1), (1000, 1000), (1001, 1000)] {
+            assert_eq!(setter_clamp_i32("Beam", "Segments", set), Some(kept), "{set}");
+        }
         // Unclamped in Studio:
+        for prop in ["CurveSize0", "TextureSpeed", "ZOffset"] {
+            assert_eq!(setter_clamp("Beam", prop, -1e6), None, "{prop}");
+        }
+        for prop in ["Rate", "Drag", "LightEmission", "LightInfluence", "VelocityInheritance", "ZOffset"] {
+            assert_eq!(setter_clamp("ParticleEmitter", prop, -1e6), None, "{prop}");
+        }
         assert_eq!(setter_clamp("ColorCorrectionEffect", "Contrast", -2.0), None);
         assert_eq!(setter_clamp("SunRaysEffect", "Spread", 3.0), None);
     }
@@ -1882,6 +1976,10 @@ pub const VOICE_GATE_HOLD_FRAMES: u32 = 20;
 /// distances in studs (Roblox's API reference).
 pub const VOICE_LEGACY_BOUNDS: (f32, f32) = (7.0, 80.0);
 
+/// How long InsertService:LoadAsset waits to hear which version of an asset is
+/// the newest before it takes the cached one (rustudio's own).
+pub const ASSET_VERSION_CHECK_S: f32 = 5.0;
+
 /// How often the microphone's thread collects what it recorded.
 pub const MICROPHONE_POLL_S: f64 = 0.005;
 /// The microphone closes when the game that uses it hasn't run for this long
@@ -1891,3 +1989,15 @@ pub const MICROPHONE_LEASE_S: f64 = 1.0;
 pub const MICROPHONE_RETRY_S: f64 = 1.0;
 /// How often the open microphone is compared with the system's default one.
 pub const MICROPHONE_DEFAULT_CHECK_S: f64 = 2.0;
+
+/// How many purchases the server takes from one player at once, and how many
+/// more each second.
+pub const PURCHASES_BURST: f64 = 10.0;
+pub const PURCHASES_PER_S: f64 = 1.0;
+/// The most receipts kept for a player whose game takes none of them, and for
+/// all who left; the oldest go first (rustudio's own).
+pub const UNHANDLED_RECEIPTS_MAX: usize = 50;
+
+/// How long a headless `--click` holds the button, about as long as a click
+/// sent through Studio's own MCP server.
+pub const HARNESS_CLICK_S: f32 = 0.1;

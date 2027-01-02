@@ -179,6 +179,14 @@ use {
 pub struct Table(pub(crate) ValueRef);
 
 impl Table {
+    /// rustudio: auxiliary ref-thread stack index of this table, for direct
+    /// `lua_rawgeti` / `lua_rawseti` on it there (`Lua::rs_ref_thread`).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn rs_ref_index(&self) -> std::os::raw::c_int {
+        self.0.index
+    }
+
     /// Sets a key-value pair in the table.
     ///
     /// If the value is `nil`, this will effectively remove the pair.

@@ -48,7 +48,7 @@ mod web_http;
 #[path = "web_social_purchase.rs"]
 pub(crate) mod purchase;
 #[cfg(not(target_arch = "wasm32"))]
-pub use purchase::{engine_message, is_engine_msg};
+pub use purchase::engine_message;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod purchase {
     use mlua::{AnyUserData, Function, Lua};
@@ -94,8 +94,6 @@ pub(crate) mod purchase {
         lua.create_userdata(HandlerConnection(live))
     }
 }
-#[cfg(target_arch = "wasm32")]
-pub fn is_engine_msg(_args: &[Xfer]) -> bool { false }
 #[cfg(target_arch = "wasm32")]
 pub fn engine_message(_rt: &Runtime, _inst: Ref, _player: Ref, _args: &[Xfer], _map: &dyn Fn(Ref) -> Option<Ref>) {}
 #[path = "web_social_studio.rs"]
@@ -350,6 +348,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             return Err(rt_err("Can only register ProcessReceipt callback on server"));
         }
         crate::runtime::set_callback(lua, r, key, value.clone())?;
+        state(lua)?.raw_set(key, true)?;
         return Ok(true);
     }
     Ok(false)
@@ -412,7 +411,7 @@ mod tests {
     }
     #[test]
     fn studio_points_and_matchmaking_state() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let r = Ref::new();
         let invoke = |name: &str, values: Vec<Value>| {
             call(&lua, name, r, &MultiValue::from_vec(values)).unwrap()
@@ -449,7 +448,7 @@ mod tests {
     }
     #[test]
     fn notification_permission_uses_backend_only_for_published_universes() -> mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("__rs_lua_methods",lua.create_table()?)?;http::install(&lua)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("__rs_lua_methods",lua.create_table()?)?;http::install(&lua)?;
         lua.load(r#"
 local client=true;local calls=0;local response={canPrompt=true};local failure
 task={wait=function()end}
@@ -472,7 +471,7 @@ client=false;local before=calls;local ok,e=pcall(can,{});assert(not ok and calls
     }
     #[test]
     fn party_locations_merge_local_players_sort_and_throttle() -> mlua::Result<()> {
-        let lua=Lua::new();
+        let lua=crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods",lua.create_table()?)?;
         http::install(&lua)?;
         lua.load(r#"
@@ -512,7 +511,7 @@ clock=61;assert(#get({},id)==0 and calls==121)
     }
     #[test]
     fn social_events_use_native_fields_dates_and_filtering() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)?;
@@ -535,7 +534,7 @@ assert(out[1].HasStarted and not out[1].HasEnded and out[1].UserRsvpStatus=='goi
     }
     #[test]
     fn event_read_ids_edit_context_missing_and_foreign_records()->mlua::Result<()> {
-        let lua=Lua::new();crate::ltypes::install(&lua,&lua.globals())?;
+        let lua=crate::runtime::new_lua();crate::ltypes::install(&lua,&lua.globals())?;
         lua.globals().set("__rs_lua_methods",lua.create_table()?)?;http::install(&lua)?;
         lua.load(r#"
 Enum={ExperienceEventStatus={Active='active',Unknown='unknown'},RsvpStatus={None='none',Going='going',NotGoing='notGoing'}}
@@ -564,13 +563,13 @@ edit=false;ok,e=pcall(m.GetExperienceEventAsync,{},1);assert(not ok and e=='Soci
     }
     #[test]
     fn yielding_wrappers_compile() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)
     }
     #[test]
     fn read_result_conversions_match_studio() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)?;
@@ -612,7 +611,7 @@ local ok,e=pcall(m.GetUserInfosByUserIdsAsync,{},{'bad'});assert(not ok and e=='
     }
     #[test]
     fn group_pages_fetch_only_when_advanced() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         lua.load(super::super::pages::MOCK).exec()?;
         http::install(&lua)?;
@@ -634,7 +633,7 @@ local n=#requests;local ok=pcall(m.AdvanceToNextPageAsync,page);assert(not ok an
     }
     #[test]
     fn studio_variants_reject_cycles_and_duplicate_shared_children() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let shared = lua.create_table()?;
         shared.set("x", 1)?;
         let input = lua.create_table()?;
@@ -654,7 +653,7 @@ local n=#requests;local ok=pcall(m.AdvanceToNextPageAsync,page);assert(not ok an
     }
     #[test]
     fn marketplace_ranking_fetches_metadata_caches_and_throttles() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)?;
@@ -688,7 +687,7 @@ clock=122;fail=true;local ok,e=pcall(m.RecommendTopProductsAsync,{},{infoType.Pr
     }
     #[test]
     fn recommendation_pages_keep_request_context_cursor_and_tracing() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         lua.load(super::super::pages::MOCK).exec()?;
         http::install(&lua)?;
@@ -715,7 +714,7 @@ local ok,e=pcall(m.GenerateItemListAsync,{},{ConfigName='config',LocationId='loc
     }
     #[test]
     fn ad_campaign_lookup_validates_and_reuses_successful_response() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)?;
         lua.load(r#"
@@ -736,7 +735,7 @@ local ok,e=pcall(m.GetCampaignEligibilityAsync,{},'campaign51');assert(not ok an
     }
     #[test]
     fn commerce_product_conversion_and_identifier_validation() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)?;
         lua.load(r#"
@@ -752,7 +751,7 @@ local ok,e=pcall(m.GetCommerceProductInfoAsync,{},'bad');assert(not ok and e=='I
     }
     #[test]
     fn roblox_subscription_resolves_product_key_then_details() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)?;
@@ -776,7 +775,7 @@ subscribed=true;local d=m.GetRobloxSubscriptionDetailsAsync({},player);assert(co
     }
     #[test]
     fn product_batches_and_bundle_shapes_match_online_studio() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)?;
         lua.load(r#"
@@ -797,7 +796,7 @@ local ok,e=pcall(m.GetProductInfoAsync,{},0);assert(not ok and e=='MarketplaceSe
     }
     #[test]
     fn internal_read_results_use_native_tuple_and_recommendation_fields() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods", lua.create_table()?)?;
         http::install(&lua)?;
         lua.load(r#"
@@ -817,7 +816,7 @@ response={};assert(next(__rs_lua_methods.GetRecommendationItemAsync({},'missing'
     }
     #[test]
     fn teleport_variants_copy_on_set_and_get() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let r = Ref::new();
         let data = lua.create_table()?;
         data.set("x", 7)?;

@@ -1617,11 +1617,13 @@ mod tests {
         ctx: egui::Context,
         place: PathBuf,
         time: f64,
+        _cursor: std::sync::MutexGuard<'static, ()>,
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     impl Keyboard {
         fn new(name: &str) -> Self {
+            let cursor = crate::virtual_mouse::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             let ctx = egui::Context::default();
             rustudio_engine::ti::install(&ctx);
             let harness = crate::app::Harness::test_empty();
@@ -1635,7 +1637,7 @@ mod tests {
             ed.ui.shortcuts.overrides = Some(BTreeMap::new());
             let place = std::env::temp_dir().join(format!("rustudio-keys-{name}-{}.rbxl", std::process::id()));
             ed.save_to(place.clone());
-            let mut keyboard = Self { app, ctx, place, time: 0.0 };
+            let mut keyboard = Self { app, ctx, place, time: 0.0, _cursor: cursor };
             keyboard.frame(Vec::new());
             assert!(keyboard.saves(Key::S, Modifiers::COMMAND), "saves in Edit");
             assert!(keyboard.quits(), "quits in Edit");

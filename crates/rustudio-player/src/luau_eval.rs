@@ -54,7 +54,7 @@ pub fn start_with_env(
         // getfenv(0).
         let env = rustudio_engine::globals_parity::new_env(lua, None)?;
         bind(&env)?;
-        let f = lua.load(code).set_name(label).set_environment(env).into_function()?;
+        let f = lua.load(code).set_mode(mlua::chunk::ChunkMode::Text).set_name(label).set_environment(env).into_function()?;
         let sink = lua.create_table()?;
         lua.set_named_registry_value(&key(id), sink.clone())?;
         let wrapper = lua.load(WRAPPER).set_name("=mcp").into_function()?;
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn values_become_json() {
-        let lua = Lua::new();
+        let lua = rustudio_engine::runtime::new_lua();
         let t: Value = lua.load(r#"return { 1, "two", true, { x = 1.5 } }"#).eval().unwrap();
         let j = to_json(&lua, &t, 0, &mut Vec::new());
         assert_eq!(j, json!([1, "two", true, { "x": 1.5 }]));

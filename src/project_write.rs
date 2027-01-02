@@ -336,14 +336,8 @@ impl ProjectState {
     /// .data.json): merged into what's there, keys kept in their order.
     fn write_data_prop(&mut self, doc: &Document, r: Ref, class: &str, prop: &str, data: &Path) {
         let value = doc.prop(r, prop);
-        let mut json: serde_json::Value = std::fs::read(data)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        let obj = match json.as_object_mut() {
-            Some(o) => o,
-            None => return,
-        };
+        let Some(mut json) = self.data_json(data) else { return };
+        let Some(obj) = json.as_object_mut() else { return };
         let (key, val) = match prop {
             "Attributes" | "Tags" => (prop.to_ascii_lowercase(), value.as_ref().and_then(|v| attr_or_tags(v))),
             _ => ("properties".to_string(), None),
@@ -374,6 +368,27 @@ impl ProjectState {
         let text = serde_json::to_string_pretty(&json).unwrap_or_default() + "\n";
         let old = std::fs::read(data).unwrap_or_default();
         self.write(data, with_endings(&text, crlf(&old)));
+    }
+
+    /// A data file's object, to merge an edit into: empty when there is no
+    /// file yet. None (with a warning) for one that can't be read as a JSON
+    /// object, which writing would replace with the edited key alone.
+    fn data_json(&mut self, data: &Path) -> Option<serde_json::Value> {
+        let read = match std::fs::read(data) {
+            Ok(b) if b.iter().all(u8::is_ascii_whitespace) => return Some(serde_json::json!({})),
+            Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
+                .map_err(|e| e.to_string())
+                .and_then(|v| if v.is_object() { Ok(v) } else { Err("not a JSON object".to_string()) }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(serde_json::json!({})),
+            Err(e) => Err(e.to_string()),
+        };
+        match read {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.warnings.push(format!("{}: not written, so its contents aren't lost: {e}", data.display()));
+                None
+            }
+        }
     }
 
     /// A project-file node's `$properties` (Place B keeps whole scripts there).
@@ -614,10 +629,7 @@ impl ProjectState {
     }
 
     fn write_original_name(&mut self, data: &Path, name: &str) {
-        let mut json: serde_json::Value = std::fs::read(data)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
+        let Some(mut json) = self.data_json(data) else { return };
         if let Some(o) = json.as_object_mut() {
             o.insert("originalName".into(), serde_json::json!(name));
         }

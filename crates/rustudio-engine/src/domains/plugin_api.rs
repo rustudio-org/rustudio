@@ -51,6 +51,14 @@ pub fn is_pending(e: &mlua::Error) -> bool {
     e.to_string().contains(PENDING)
 }
 
+/// Why code may not create assets on Roblox: the `Reason` and the message of
+/// CreatePlatformContentAsync's NotAllowed error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateRefusal {
+    pub reason: &'static str,
+    pub message: String,
+}
+
 /// A domain registered by the code that owns it (studio's plugin domain),
 /// filling the slots the built-in domains fill and the callbacks the
 /// engine's own code asks the plugin API for.
@@ -91,6 +99,8 @@ pub struct Domain {
     /// The registered HTTP check's answer for (plugin, url), asked again
     /// each frame by a request that waits (None: no check, allowed).
     pub http_decision: fn(&str, &str) -> Option<Decision>,
+    /// Whether the running code, if it is a plugin's, may create assets.
+    pub create_assets: fn(&Lua) -> Result<(), CreateRefusal>,
     /// settings().Studio.Theme: the StudioTheme object of the chosen theme.
     pub theme_get: fn(&Lua) -> mlua::Result<Value>,
     /// settings().Studio.Theme = theme: true when the theme changed.
@@ -209,6 +219,17 @@ pub fn http_decision(plugin: &str, url: &str) -> Option<Decision> {
         Some(d) => (d.http_decision)(plugin, url),
         None => no_http_decision(plugin, url),
     }
+}
+
+/// Whether the running code may create assets on Roblox.
+pub fn create_assets(lua: &Lua) -> Result<(), CreateRefusal> {
+    if crate::runtime::security::current(lua) == crate::runtime::security::PROGRAM {
+        return Err(CreateRefusal {
+            reason: "Declined",
+            message: "Creating assets (asset:write) isn't allowed for a program: turn on the MCP tool group that uploads assets".into(),
+        });
+    }
+    registered().map_or(Ok(()), |d| (d.create_assets)(lua))
 }
 
 pub fn theme_get(lua: &Lua) -> mlua::Result<Value> {

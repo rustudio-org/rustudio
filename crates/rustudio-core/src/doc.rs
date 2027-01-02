@@ -148,11 +148,13 @@ pub enum Reader {
     PlayNetwork = 32,
     /// Loose Workspace Tools and team SpawnLocations for physics touch interest (play.rs).
     TouchInterest = 33,
+    /// Parts whose collision data the editor makes again (src/collision_data.rs).
+    CollisionData = 34,
 }
 
-const JOURNAL_READERS: usize = Reader::TouchInterest as usize + 1;
+const JOURNAL_READERS: usize = Reader::CollisionData as usize + 1;
 
-const FILTERED_READERS: usize = 11;
+const FILTERED_READERS: usize = 12;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -169,6 +171,7 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::ClientSim => Some(8),
         Reader::PlayersChat => Some(9),
         Reader::TouchInterest => Some(10),
+        Reader::CollisionData => Some(11),
         _ => None,
     }
 }
@@ -1216,6 +1219,10 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
     let mut objects = Vec::new();
     let mut mesh_sizes = Vec::new();
     let mut constrained_values: Vec<(Ref, Variant)> = Vec::new();
+    let mut saved_twins: Vec<(Ref, Vec<(Ustr, Variant)>)> = Vec::new();
+    // (.rbxl leaves this one out by itself. Its saved name is the alias.)
+    let fluid_key = crate::ukey!("FluidFidelity");
+    let mut fluids = Vec::new();
     let dcv_cls = crate::ukey!("DoubleConstrainedValue");
     let icv_cls = crate::ukey!("IntConstrainedValue");
     let value_upper_key = crate::ukey!("Value");
@@ -1323,7 +1330,14 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
                     }
                 }
             }
+            let twins = missing_saved_twins(inst);
+            if !twins.is_empty() {
+                saved_twins.push((cur, twins));
+            }
             if xml {
+                if inst.properties.contains_key(&fluid_key) {
+                    fluids.push(cur);
+                }
                 let found = untyped_text(inst);
                 if !found.is_empty() {
                     texts.push((cur, found));
@@ -1357,6 +1371,8 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
         && objects.is_empty()
         && mesh_sizes.is_empty()
         && constrained_values.is_empty()
+        && saved_twins.is_empty()
+        && fluids.is_empty()
     {
         return None;
     }
@@ -1390,6 +1406,18 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
     for (r, val) in constrained_values {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
             inst.properties.insert(value_lower_key, val);
+        }
+    }
+    for (r, twins) in saved_twins {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            for (name, value) in twins {
+                inst.properties.insert(name, value);
+            }
+        }
+    }
+    for r in fluids {
+        if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
+            inst.properties.remove(&fluid_key);
         }
     }
     for r in physics_data {
@@ -1440,8 +1468,6 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
         let md2_key = crate::ukey!("MeshData2");
         let holder_key = crate::ukey!("SolidMeshHolder");
         let ff_key = crate::ukey!("FormFactor");
-        let fluid_key = crate::ukey!("FluidFidelity");
-        let fluid_int_key = crate::ukey!("FluidFidelityInternal");
         for r in upgrade_unions {
             let Some(&mapped) = map.get(&r) else { continue };
             let Some(inst) = clean.get_by_ref_mut(mapped) else { continue };
@@ -1483,11 +1509,6 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
             if !inst.properties.contains_key(&ff_key) {
                 inst.properties
                     .insert(ff_key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)));
-            }
-            if !inst.properties.contains_key(&fluid_int_key) {
-                if let Some(v) = inst.properties.get(&fluid_key).cloned() {
-                    inst.properties.insert(fluid_int_key, v);
-                }
             }
         }
     }
@@ -1552,6 +1573,27 @@ fn normalize_color3_types_for_refs(dom: &mut WeakDom, refs: &[Ref]) {
 pub fn normalize_color3_types_in_place(dom: &mut WeakDom) {
     let root = dom.root_ref();
     normalize_color3_types_for_refs(dom, &[root]);
+}
+
+/// Trail.Lifetime from a file gets the limits a script's value does (as
+/// observed in Studio 0.751).
+fn limit_trail_lifetimes(dom: &mut WeakDom) {
+    let past: Vec<(Ref, f32)> = dom
+        .descendants()
+        .filter(|i| i.class == "Trail")
+        .filter_map(|i| match i.properties.get(&crate::ukey!("Lifetime")) {
+            Some(Variant::Float32(v)) => {
+                let kept = crate::mech::setter_clamp("Trail", "Lifetime", *v)?;
+                (kept != *v && !v.is_nan()).then_some((i.referent(), kept))
+            }
+            _ => None,
+        })
+        .collect();
+    for (r, kept) in past {
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            i.properties.insert(ustr("Lifetime"), Variant::Float32(kept));
+        }
+    }
 }
 
 /// Serializes `refs` from `dom` to `writer` in Roblox binary format using the
@@ -3167,6 +3209,10 @@ impl Document {
                             | "Orientation"
                             | "Rotation"
                             | "Size"
+                            | "PhysicalConfigData"
+                            | "MeshId"
+                            | "InitialSize"
+                            | "CollisionFidelity"
                             | "Anchored"
                             | "CanCollide"
                             | "CanTouch"
@@ -3201,6 +3247,9 @@ impl Document {
                 }
                 if j.filtered[1].is_some() && s == "Tags" {
                     push_slot(&mut j.filtered[1]);
+                }
+                if j.filtered[11].is_some() && matches!(s, "CollisionFidelity" | "CollisionPrecision" | "FluidFidelity") {
+                    push_slot(&mut j.filtered[11]);
                 }
                 if j.filtered[3].is_some()
                     && matches!(s, "DesiredAngle" | "CurrentAngle" | "Priority")
@@ -4579,6 +4628,7 @@ impl Document {
         }
         crate::asset_import::restore_imports(&mut dom);
         normalize_color3_types_in_place(&mut dom);
+        limit_trail_lifetimes(&mut dom);
         Ok(dom)
     }
 
@@ -5073,6 +5123,24 @@ impl Document {
         self.saved_revision = place_revision;
     }
 
+    /// Ties the place to the one on Roblox it was opened from or saved to:
+    /// what `game.PlaceId`, `GameId`, `CreatorId`, `CreatorType` and
+    /// `PlaceVersion` read. Not an edit of the place.
+    pub fn set_cloud(&mut self, origin: CloudOrigin) {
+        let root = self.dom.root_ref();
+        if let Some(i) = self.dom.get_by_ref_mut(root) {
+            i.properties.insert(ustr("PlaceId"), Variant::Int64(origin.place_id as i64));
+            i.properties.insert(ustr("GameId"), Variant::Int64(origin.universe_id as i64));
+            i.properties.insert(ustr("CreatorId"), Variant::Int64(origin.creator_id as i64));
+            i.properties.insert(
+                ustr("CreatorType"),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(origin.creator_type.enum_value())),
+            );
+            i.properties.insert(ustr("PlaceVersion"), Variant::Int32(origin.version as i32));
+        }
+        self.cloud = Some(origin);
+    }
+
     /// Marks the document as having unsaved changes (used when opening a
     /// crash-recovered auto-save so Ctrl+S saves back to the original file
     /// and closing warns before discarding).
@@ -5278,7 +5346,7 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 25]> = std::sync::OnceLock::new();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 29]> = std::sync::OnceLock::new();
         let [
             k_enabled,
             k_disabled,
@@ -5305,6 +5373,10 @@ impl Document {
             k_value_lower,
             k_constrained_value,
             k_collision,
+            k_collision_fidelity,
+            k_collision_precision,
+            k_fluid,
+            k_fluid_saved,
         ] = *SPECIAL_KEYS.get_or_init(|| {
             [
                 ustr("Enabled"),
@@ -5332,6 +5404,10 @@ impl Document {
                 ustr("value"),
                 ustr("ConstrainedValue"),
                 ustr("PhysicalConfigData"),
+                ustr("CollisionFidelity"),
+                ustr("CollisionPrecision"),
+                ustr("FluidFidelity"),
+                ustr("FluidFidelityInternal"),
             ]
         });
         let inst = self.dom.get_by_ref(r)?;
@@ -5408,6 +5484,21 @@ impl Document {
                 return Some(v.clone());
             }
             if let Some(v) = inst.properties.get(&k_mesh_size).or_else(|| inst.properties.get(&k_initial_size)) {
+                return Some(v.clone());
+            }
+        } else if (key == k_collision_fidelity || key == k_collision_precision) && is_a(&inst.class, "TriangleMeshPart") {
+            // (Set, and its data not made yet.)
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
+            }
+            let (fidelity, precision) = crate::collision_data::stored_fidelity(self, inst);
+            return Some(if key == k_collision_fidelity {
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(fidelity))
+            } else {
+                Variant::Float32(precision)
+            });
+        } else if key == k_fluid && is_a(&inst.class, "TriangleMeshPart") {
+            if let Some(v) = inst.properties.get(&key).or_else(|| inst.properties.get(&k_fluid_saved)) {
                 return Some(v.clone());
             }
         } else if (key == k_use2022 || key == k_use2022_xml) && inst.class == "MaterialService" {
@@ -5539,6 +5630,40 @@ impl Document {
         match &plan.upper {
             Some(u) => self.prop(r, u),
             None => None,
+        }
+    }
+
+    /// What a script reads for a member that isn't the instance's own stored
+    /// value: a part's or attachment's Position, Orientation and Rotation
+    /// come from its CFrame, and an unpublished place's ids are 0.
+    pub fn computed_prop(&self, r: Ref, name: &str) -> Option<Variant> {
+        let inst = self.dom.get_by_ref(r)?;
+        let class = inst.class.as_str();
+        let placed = |xf: Xform, what: &str| {
+            let v = match what {
+                "Position" => xf.pos,
+                "Orientation" => crate::math::cf32::part_degrees(xf.orientation_deg()),
+                _ => crate::math::cf32::part_degrees(xf.rotation_deg()),
+            };
+            Variant::Vector3(crate::math::rv3(v))
+        };
+        match name {
+            "Name" => Some(Variant::String(inst.name.clone())),
+            "ClassName" => Some(Variant::String(class.to_string())),
+            "Parent" => Some(Variant::Ref(inst.parent())),
+            "PlaceId" | "GameId" | "CreatorId" if class == "DataModel" && !inst.properties.contains_key(&ustr(name)) => Some(Variant::Int64(0)),
+            "PlaceVersion" if class == "DataModel" && !inst.properties.contains_key(&ustr(name)) => Some(Variant::Int32(0)),
+            "Position" | "Orientation" | "Rotation" if is_a(class, "BasePart") => {
+                let xf = xform_of(self, r).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+                Some(placed(xf, name))
+            }
+            "Position" | "Orientation" | "Rotation" if is_a(class, "Attachment") => {
+                Some(placed(crate::attachment::local(self, r, false), name))
+            }
+            "WorldPosition" | "WorldOrientation" | "WorldRotation" if is_a(class, "Attachment") => {
+                crate::attachment::world(self, r, false).map(|xf| placed(xf, &name["World".len()..]))
+            }
+            _ => None,
         }
     }
 
@@ -5804,8 +5929,9 @@ impl Document {
     /// Adds properties of `r` to the undo step that gave it its current `cause`
     /// value (what a MeshId brings once downloaded, say), so that both are
     /// undone and redone together. What a later step changed since is left
-    /// alone. A step of its own when that one is no longer in the history.
-    pub fn amend_props(&mut self, label: &str, r: Ref, cause: Ustr, edits: Vec<(Ustr, Variant)>) {
+    /// alone. When that step is no longer in the history they are a step of their
+    /// own called `label`, or without one not in the history at all.
+    pub fn amend_props(&mut self, label: Option<&str>, r: Ref, cause: Ustr, edits: Vec<(Ustr, Variant)>) {
         let sets = |c: &Change, prop: Ustr| matches!(c, Change::Prop { r: cr, name, .. } if *cr == r && *name == prop);
         let current = self.dom.get_by_ref(r).and_then(|i| i.properties.get(&cause)).cloned();
         let Some(step) = self.undo.iter().rposition(|cmd| cmd.changes.iter().any(|c| sets(c, cause)))
@@ -5813,8 +5939,13 @@ impl Document {
                 sets(c, cause) && matches!(c, Change::Prop { new, .. } if *new == current)
             }))
         else {
-            let edits = edits.into_iter().map(|(name, value)| (r, name, value)).collect();
-            self.set_props(label, edits, None);
+            if let Some(label) = label {
+                self.set_props(label, edits.into_iter().map(|(name, value)| (r, name, value)).collect(), None);
+            } else {
+                for (name, value) in edits {
+                    self.set_prop_live(r, name, value);
+                }
+            }
             return;
         };
         for (name, value) in edits {
@@ -6252,6 +6383,7 @@ impl Document {
     pub fn duplicate(&mut self, refs: &[Ref]) -> Vec<Ref> {
         let mut out = Vec::new();
         let mut changes = Vec::new();
+        let mut copied = Vec::new();
         for r in self.top_level(refs) {
             if !self.can_edit_structure(r) {
                 continue;
@@ -6274,12 +6406,52 @@ impl Document {
                 tmp.transfer(nr, &mut self.dom, parent);
                 changes.push(Change::Create { r: nr, parent });
                 out.push(nr);
+                copied.push((r, nr));
             }
         }
+        self.restore_duplicate_refs(copied);
         self.renew_script_guids(&out);
         self.strip_cloned_ids(&out);
         self.push("Duplicate", changes, None);
         out
+    }
+
+    /// A file of one subtree holds no reference that leaves it, so a copy read
+    /// back from one has those empty. Sets them as `Instance:Clone` does: to
+    /// the copy of the target when that was duplicated too, else to the target.
+    /// `roots` pairs each duplicated instance with its copy.
+    fn restore_duplicate_refs(&mut self, roots: Vec<(Ref, Ref)>) {
+        let mut copies = rustc_hash::FxHashMap::default();
+        let mut pending = roots;
+        while let Some((old, new)) = pending.pop() {
+            copies.insert(old, new);
+            let (Some(a), Some(b)) = (self.dom.get_by_ref(old), self.dom.get_by_ref(new)) else {
+                continue;
+            };
+            // (the file left out what isn't Archivable)
+            let kept = a.children().iter().copied().filter(|&c| self.dom.get_by_ref(c).is_some_and(is_archivable));
+            pending.extend(kept.zip(b.children().iter().copied()));
+        }
+        let mut restored = Vec::new();
+        for (&old, &new) in &copies {
+            let Some(inst) = self.dom.get_by_ref(old) else { continue };
+            for (name, value) in &inst.properties {
+                if let Variant::Ref(target) = value {
+                    if self.exists(*target) {
+                        restored.push((new, *name, *copies.get(target).unwrap_or(target)));
+                    }
+                }
+            }
+        }
+        for (r, name, target) in restored {
+            if let Some(i) = self.dom.get_by_ref_mut(r) {
+                let val = Variant::Ref(target);
+                for (twin, tv) in prop_twins(i.class.as_str(), Some(i), name.as_str(), &val) {
+                    i.properties.insert(ustr(twin), tv);
+                }
+                i.properties.insert(name, val);
+            }
+        }
     }
 
     /// Studio `GroupSelectionAction` (`Studio.SystemMenu.Title.GroupAsFrame`):
@@ -7633,6 +7805,83 @@ pub fn prop_twins(
     twins
 }
 
+/// What a script's write of `name` in Edit stores besides it, so that a save
+/// has the value just written: the aliases `inst` already stores and, when
+/// `name` itself is never saved (Humanoid.Health), its saved alias.
+/// `inst` as before the write. Content properties keep their own twins in
+/// step (runtime.rs `store_prop_in_world`), and only the Properties window
+/// sets what goes with Workspace.AuthorityMode.
+pub fn twins_to_store(inst: &rbx_dom_weak::Instance, name: &str, value: &Variant) -> Vec<(&'static str, Variant)> {
+    if inst.class == "Workspace" {
+        return Vec::new();
+    }
+    let mut twins = prop_twins(inst.class.as_str(), Some(inst), name, value);
+    if twins.is_empty() {
+        return twins;
+    }
+    if name.ends_with("Content") || content_twin(name).is_some() {
+        twins.retain(|(twin, _)| twin.starts_with("TexturePack"));
+    } else if !never_saved(inst.class.as_str(), name) {
+        twins.retain(|(twin, _)| inst.properties.contains_key(&ustr(twin)));
+    }
+    twins
+}
+
+/// Whether files leave `name` out, whatever its value. (The reflection
+/// database has Lighting.ClockTime saved; Studio's files hold TimeOfDay.)
+fn never_saved(class: &str, name: &str) -> bool {
+    use rbx_reflection::{PropertyKind, PropertySerialization};
+    if (class, name) == ("Lighting", "ClockTime") {
+        return true;
+    }
+    let db = db();
+    let Some(c) = db.classes.get(class) else { return false };
+    db.superclasses_iter(c).find_map(|c| c.properties.get(name)).is_some_and(|p| {
+        matches!(p.kind, PropertyKind::Canonical { serialization: PropertySerialization::DoesNotSerialize })
+    })
+}
+
+/// Never-saved properties whose value files keep under an alias (`prop_twins`).
+const SAVED_AS_TWIN: [(&str, &str); 18] = [
+    ("Lighting", "ClockTime"),
+    ("Humanoid", "Health"),
+    ("TrussPart", "Style"),
+    ("WeldConstraint", "Enabled"),
+    ("Script", "Enabled"),
+    ("LocalScript", "Enabled"),
+    ("Sound", "Pitch"),
+    ("BodyColors", "HeadColor"),
+    ("BodyColors", "LeftArmColor"),
+    ("BodyColors", "RightArmColor"),
+    ("BodyColors", "LeftLegColor"),
+    ("BodyColors", "RightLegColor"),
+    ("BodyColors", "TorsoColor"),
+    ("MeshPart", "FluidFidelity"),
+    ("PartOperation", "FluidFidelity"),
+    ("UnionOperation", "FluidFidelity"),
+    ("NegateOperation", "FluidFidelity"),
+    ("IntersectOperation", "FluidFidelity"),
+];
+
+/// The saved aliases `inst` lacks though it stores the property they stand
+/// for: one made with it (a project file's `$properties`, `create_instance`)
+/// has only the name it was given.
+fn missing_saved_twins(inst: &rbx_dom_weak::Instance) -> Vec<(Ustr, Variant)> {
+    static KEYS: std::sync::OnceLock<[(Ustr, Ustr); 18]> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| SAVED_AS_TWIN.map(|(class, name)| (ustr(class), ustr(name))));
+    let mut out = Vec::new();
+    for &(_, name) in keys.iter().filter(|(class, _)| *class == inst.class) {
+        let Some(value) = inst.properties.get(&name) else { continue };
+        // (a file without the alias reads the default)
+        if class_default(inst.class.as_str(), name.as_str()).as_ref() == Some(value) {
+            continue;
+        }
+        let twins = prop_twins(inst.class.as_str(), Some(inst), name.as_str(), value);
+        out.extend(twins.into_iter().map(|(twin, v)| (ustr(twin), v)).filter(|(twin, _)| !inst.properties.contains_key(twin)));
+    }
+    out
+}
+
 /// The other names a property's value is also kept under, with that value in
 /// each one's type (BodyColors.HeadColor and HeadColor3).
 pub fn property_aliases(
@@ -7659,6 +7908,12 @@ pub fn property_aliases(
             ("Disabled", Variant::Bool(off)) => return vec![("Enabled", Variant::Bool(!off))],
             _ => {}
         }
+    }
+    // (as observed in Studio 0.751's files. UsePreciseGeometry is stored with
+    // its mesh, by the editor: without it a part gets no air force at all.)
+    if name == "FluidFidelity" && is_a(class, "TriangleMeshPart") {
+        let precise = matches!(value, Variant::Enum(e) if e.to_u32() == 2);
+        return if precise { Vec::new() } else { vec![("FluidFidelityInternal", value.clone())] };
     }
     if class == "WeldConstraint" {
         match (name, value) {
@@ -8212,6 +8467,55 @@ mod lighting_time_tests {
         assert_eq!(d.prop(l, "TimeOfDay"), Some(Variant::String("09:00:00".into())));
     }
 
+    /// A project file or `create_instance` makes an instance with the one
+    /// name it was given, which for these isn't the one files keep.
+    #[test]
+    fn a_property_files_keep_under_another_name_is_saved() {
+        use rbx_dom_weak::types::Enum;
+        let red = rbx_dom_weak::types::BrickColor::BrightRed;
+        for (class, name) in SAVED_AS_TWIN {
+            let value = match name {
+                "ClockTime" => Variant::Float32(14.5),
+                "Health" => Variant::Float32(50.0),
+                "Pitch" => Variant::Float32(2.0),
+                "Style" => Variant::Enum(Enum::from_u32(2)),
+                // (UsePreciseGeometry, 2, isn't saved without its mesh.)
+                "FluidFidelity" => Variant::Enum(Enum::from_u32(1)),
+                "Enabled" => Variant::Bool(false),
+                _ => Variant::BrickColor(red),
+            };
+            assert!(never_saved(class, name), "{class}.{name}");
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            d.dom.insert(root, InstanceBuilder::new(class).with_property(name, value.clone()));
+            for xml in [false, true] {
+                let loaded = Document::from_weak_dom(Document::decode(&d.encode_all(xml).unwrap()).unwrap());
+                let r = loaded.dom.descendants().find(|i| i.class == class).unwrap().referent();
+                assert_eq!(loaded.prop(r, name), Some(value.clone()), "{class}.{name} xml={xml}");
+            }
+        }
+    }
+
+    /// As observed in Studio 0.751, UsePreciseGeometry without its mesh takes
+    /// every air force off a part.
+    #[test]
+    fn precise_airflow_is_not_saved_without_its_mesh() {
+        use rbx_dom_weak::types::Enum;
+        let fluid = |n| Some(Variant::Enum(Enum::from_u32(n)));
+        for class in ["MeshPart", "UnionOperation"] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let r = d.insert(ws, InstanceBuilder::new(class).with_name("P"));
+            d.set_props("Set FluidFidelity", vec![(r, ustr("FluidFidelity"), fluid(2).unwrap())], None);
+            assert_eq!(d.prop(r, "FluidFidelity"), fluid(2));
+            for xml in [false, true] {
+                let saved = Document::from_place_bytes(&d.encode_all(xml).unwrap(), "saved".into()).unwrap();
+                let r = saved.find_named(saved.workspace().unwrap(), "P").unwrap();
+                assert_ne!(saved.prop(r, "FluidFidelity"), fluid(2), "{class} xml={xml}");
+            }
+        }
+    }
+
     #[test]
     fn all_paired_property_twins_stay_in_sync_and_round_trip_save() {
         use rbx_dom_weak::types::{BrickColor, Color3, Color3uint8, Content, ContentId, Enum, UDim};
@@ -8720,6 +9024,33 @@ mod studio_defaults_tests {
             assert_eq!(pkg.class.as_str(), "Folder");
             assert_eq!(child(pkg.referent(), "Dependency").class.as_str(), "ModuleScript");
             assert_eq!(dom.get_by_ref(folder).unwrap().class.as_str(), "Packages");
+        }
+    }
+
+    #[test]
+    fn trail_lifetime_from_a_file_is_limited_and_saves_that_way() {
+        let trails: String = [("a", "0"), ("b", "-3"), ("c", "20"), ("d", "50"), ("e", "INF"), ("f", "NAN"), ("g", "0.5")]
+            .iter()
+            .map(|(name, v)| format!("<Item class=\"Trail\" referent=\"{name}\"><Properties><string name=\"Name\">{name}</string><float name=\"Lifetime\">{v}</float></Properties></Item>"))
+            .collect();
+        let mut dom = Document::decode(format!("<roblox version=\"4\">{trails}</roblox>").as_bytes()).unwrap();
+        for saved_as_xml in [None, Some(false), Some(true)] {
+            if let Some(xml) = saved_as_xml {
+                dom = Document::decode(&Document::from_weak_dom(dom).encode_all(xml).unwrap()).unwrap();
+            }
+            let mut got: Vec<(String, f32)> = dom
+                .descendants()
+                .filter(|i| i.class == "Trail")
+                .map(|i| match i.properties.get(&ustr("Lifetime")) {
+                    Some(Variant::Float32(v)) => (i.name.to_string(), *v),
+                    v => panic!("{}: {v:?}", i.name),
+                })
+                .collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            let nan = got.remove(5);
+            assert!(nan.0 == "f" && nan.1.is_nan(), "{saved_as_xml:?}: {nan:?}");
+            let kept: Vec<f32> = got.iter().map(|g| g.1).collect();
+            assert_eq!(kept, [0.01, 0.01, 20.0, 20.0, 20.0, 0.5], "{saved_as_xml:?}");
         }
     }
 
@@ -12487,6 +12818,57 @@ mod spill_tests {
                 assert_eq!(AsRef::<[u8]>::as_ref(b), crate::terrain::Voxels::EMPTY_PHYSICS_GRID.as_slice());
             }
             other => panic!("expected empty PhysicsGrid after clear, got {other:?}"),
+        }
+    }
+
+    /// Ctrl+D copies as `Instance:Clone` does: a reference to something that
+    /// isn't copied stays, and one between two selected instances follows them
+    /// to their copies.
+    #[test]
+    fn duplicate_keeps_references_out_of_each_copy() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let anchor = doc.insert(ws, InstanceBuilder::new("Part").with_name("Anchor"));
+        let door = doc.insert(ws, InstanceBuilder::new("Part").with_name("Door"));
+        let weld = doc.insert(
+            door,
+            InstanceBuilder::new("WeldConstraint").with_property("Part0", door).with_property("Part1", anchor),
+        );
+        let prop = |doc: &Document, r: Ref, name: &str| match doc.prop(r, name) {
+            Some(Variant::Ref(target)) => target,
+            other => panic!("{name}: {other:?}"),
+        };
+        let weld_of = |doc: &Document, part: Ref| doc.find_child(part, "WeldConstraint").unwrap();
+
+        let copy = doc.duplicate(&[door])[0];
+        assert_eq!(prop(&doc, weld_of(&doc, copy), "Part0"), copy);
+        assert_eq!(prop(&doc, weld_of(&doc, copy), "Part1"), anchor);
+        assert_eq!(prop(&doc, weld, "Part0"), door);
+
+        let copies = doc.duplicate(&[door, anchor]);
+        assert_eq!(prop(&doc, weld_of(&doc, copies[0]), "Part0"), copies[0]);
+        assert_eq!(prop(&doc, weld_of(&doc, copies[0]), "Part1"), copies[1]);
+
+        doc.undo();
+        doc.redo();
+        assert_eq!(prop(&doc, weld_of(&doc, copies[0]), "Part1"), copies[1]);
+
+        let saved = doc.encode_all(false).expect("encode binary place");
+        let mut reopened = Document::new_place();
+        reopened.dom = Document::decode(&saved).expect("decode binary place");
+        let reopened_ws = reopened.workspace().unwrap();
+        let reopened_welds: Vec<Ref> = reopened
+            .dom
+            .get_by_ref(reopened_ws)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|&p| reopened.find_child(p, "WeldConstraint"))
+            .collect();
+        assert_eq!(reopened_welds.len(), 3);
+        for w in reopened_welds {
+            assert!(reopened.exists(prop(&reopened, w, "Part0")));
+            assert!(reopened.exists(prop(&reopened, w, "Part1")));
         }
     }
 

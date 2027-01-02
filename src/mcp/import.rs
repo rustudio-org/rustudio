@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn an_import_that_ends_during_play_is_refused() {
+    fn an_import_that_ends_during_play_lands_in_the_edit_place() {
         let ctx = egui::Context::default();
         let mut app = app(&ctx);
         let ed = &mut app.ed;
@@ -269,8 +269,12 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        assert!(r.is_error && r.summary().contains("Play is running"), "{r:?}");
+        assert!(!r.is_error, "{r:?}");
+        assert!(tree::resolve(&ed.game.doc, "Workspace.Tri").is_err(), "the running game got it");
         ed.stop_play();
+        assert!(tree::resolve(&ed.game.doc, "Workspace.Tri").is_ok());
+        assert!(matches!(ed.mcp_call(&ctx, "undo", &json!({})), Step::Done(r) if !r.is_error));
+        assert!(tree::resolve(&ed.game.doc, "Workspace.Tri").is_err());
     }
 
     #[test]

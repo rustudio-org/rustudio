@@ -89,6 +89,34 @@ and MeshParts (`CSGPHS` versions 3 to 8 and `CSGK` keys) that
 `crates/rustudio-physics/src/csgphs.rs` reads. The reader is rustudio's own;
 no code of rbx_mesh is copied or built in.
 
+## libc++
+
+`crates/rustudio-physics/src/split/select.rs` is `std::nth_element` of
+[libc++](https://github.com/llvm/llvm-project) (LLVM 17), © the LLVM Project's
+contributors, Apache-2.0 with LLVM Exceptions (https://llvm.org/LICENSE.txt),
+rewritten in Rust.
+
+## Bullet and ConvexDecomposition
+
+Both rewritten in Rust from [Bullet](https://github.com/bulletphysics/bullet3)
+2.82, with a notice at the top of each derived file:
+
+| rustudio file | Derived from | Licence |
+|---|---|---|
+| `crates/rustudio-physics/src/split/shells.rs` | ConvexDecomposition by John W. Ratcliff ([`Extras/ConvexDecomposition`](https://github.com/bulletphysics/bullet3/tree/2.82/Extras/ConvexDecomposition)), © 2004 Open Dynamics Framework Group | BSD-3-Clause (`crates/rustudio-physics/LICENSE-CONVEXDECOMPOSITION`) |
+| `crates/rustudio-physics/src/solver/held.rs` | [`btPersistentManifold.cpp`](https://github.com/bulletphysics/bullet3/blob/2.82/src/BulletCollision/NarrowPhaseCollision/btPersistentManifold.cpp), © 2003-2006 Erwin Coumans | zlib (`crates/rustudio-physics/LICENSE-BULLET`) |
+| `crates/rustudio-physics/src/split/whole.rs` | [`btConvexHullComputer.cpp`](https://github.com/bulletphysics/bullet3/blob/2.82/src/LinearMath/btConvexHullComputer.cpp), © 2011 Ole Kniemeyer, MAXON | zlib (`crates/rustudio-physics/LICENSE-BULLET`) |
+
+## HACD
+
+Rewritten in Rust from [HACD](https://sourceforge.net/projects/hacd/) by Khaled
+Mamou, with a notice at the top of each derived file:
+
+| rustudio file | Derived from | Licence |
+|---|---|---|
+| `crates/rustudio-physics/src/split/hacd.rs` | `hacdHACD.cpp`, `hacdGraph.cpp`, © 2011 Khaled Mamou | BSD-3-Clause (`crates/rustudio-physics/LICENSE-HACD`) |
+| `crates/rustudio-physics/src/split/hacd_hull.rs` | `hacdICHull.cpp`, `hacdManifoldMesh.cpp`, `hacdCircularList.h`, © 2011 Khaled Mamou | BSD-3-Clause (`crates/rustudio-physics/LICENSE-HACD`) |
+
 ## ReShade FX language
 
 `crates/rustudio-reshade-fx` compiles ReShade FX effects (`.fx`) to WGSL. Its
@@ -112,7 +140,7 @@ rustudio changed and why:
 | Crate | Licence | Change |
 |---|---|---|
 | `luau0-src` (Luau) | MIT | host hooks, incl. `lua_hostcall` (`vendor/luau0-src/PATCHES.md`) |
-| `mlua` 0.12.2 | MIT | `Lua::with_current_state` for the direct Instance bridge (`vendor/mlua/PATCHES.md`) |
+| `mlua` 0.12.2 | MIT | host hooks, incl. `Lua::with_current_state`, and chunks that load as text unless marked as binary (`vendor/mlua/PATCHES.md`) |
 | `rbx_dom_weak` 4.2.0 (rbx-dom) | MIT | bulk child detach and end-first child removal (`vendor/rbx_dom_weak/PATCHES.md`) |
 | `rustls` 0.23.46 | Apache-2.0 / ISC / MIT | `vendor/rustls/RUSTUDIO-PATCH.md` |
 | `egui` 0.36.2 | MIT / Apache-2.0 | click selection on press (see the root `Cargo.toml`) |

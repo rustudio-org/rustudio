@@ -9,6 +9,8 @@
 //!   resource"; not http(s): "URL must be http"; a GET / HEAD with a Body:
 //!   "Invalid request options, Body should be empty for 'GET' or 'HEAD'
 //!   method"; RequestAsync without Url: "Invalid request options".
+//! - A game script's request to this computer or its network: "Request to
+//!   private/reserved IP addresses is not allowed" (Studio 0.751).
 //! - Get/PostAsync on a non-2xx answer: "HTTP 404 (Not Found)" over
 //!   HTTP/1.1, "HTTP 404" over HTTP/2; transport failures "HttpError:
 //!   ConnectFail" / "DnsResolve"; lower-case or unknown methods "HttpError:
@@ -34,6 +36,32 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
+
+/// Whose request it is, which decides what it may reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    /// A game script: public addresses only.
+    Game,
+    /// A plugin: this computer too (Rojo and other tools serve there).
+    Plugin,
+    /// CoreScripts, built-in plugins, the command bar.
+    Studio,
+}
+
+impl Caller {
+    pub fn of(lua: &mlua::Lua) -> Caller {
+        use crate::runtime::security;
+        match security::current(lua) {
+            security::GAME => Caller::Game,
+            security::PLUGIN_IDENT => Caller::Plugin,
+            _ => Caller::Studio,
+        }
+    }
+}
+
+/// What a game script's request to a private or reserved address fails with
+/// (Studio 0.751's text).
+pub const PRIVATE_ADDRESS: &str = "Request to private/reserved IP addresses is not allowed";
 
 type Done = HashMap<u64, Result<Response, String>>;
 
@@ -66,8 +94,17 @@ pub fn restricted_header(name: &str) -> bool {
 /// httpbin.org/headers): Accept */*, Cache-Control no-cache, Roblox-Id (the
 /// place id), a W3C Traceparent and Studio's User-Agent. (Studio also asks
 /// for deflate / zstd; here only gzip, which the client decodes.)
-pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64) -> Vec<(String, String)> {
+///
+/// A body whose type the script doesn't give is sent as application/json.
+/// ESTIMATE: Roblox's docs only say that RequestAsync doesn't detect the
+/// body's format. That Studio names some type follows from public plugins
+/// that give none and work with servers that read no body without one; which
+/// type is not documented. This is PostAsync's documented default.
+pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64, body: bool) -> Vec<(String, String)> {
     let has = |h: &[(String, String)], k: &str| h.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+    if body && !has(&h, "Content-Type") {
+        h.push(("Content-Type".into(), "application/json".into()));
+    }
     if !has(&h, "Accept") {
         h.push(("Accept".into(), "*/*".into()));
     }
@@ -91,12 +128,12 @@ pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64) -> Vec<(Strin
     h
 }
 
-pub fn start(req: Request, plugin: bool) -> u64 {
+pub fn start(req: Request, caller: Caller) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     #[cfg(target_arch = "wasm32")]
     {
         wasm_bindgen_futures::spawn_local(async move {
-            let r = run_wasm(req, false, plugin).await;
+            let r = run_wasm(req, caller, false).await;
             done().lock().unwrap().insert(id, r);
         });
         return id;
@@ -108,7 +145,7 @@ pub fn start(req: Request, plugin: bool) -> u64 {
         .spawn(move || {
             let r = {
                 let _p = rustudio_core::profiler::scope("http_request", rustudio_core::profiler::Cat::Network);
-                run(req, plugin)
+                run(req, caller)
             };
             done().lock().unwrap().insert(id, r);
         })
@@ -251,7 +288,7 @@ pub fn start_internal(req: Request) -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
         wasm_bindgen_futures::spawn_local(async move {
-            let r = run_wasm(req, true, false).await;
+            let r = run_wasm(req, Caller::Studio, true).await;
             done().lock().unwrap().insert(id, r);
         });
         return id;
@@ -273,7 +310,7 @@ pub fn start_internal(req: Request) -> u64 {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn run_wasm(req: Request, internal: bool, plugin: bool) -> Result<Response, String> {
+async fn run_wasm(req: Request, caller: Caller, internal: bool) -> Result<Response, String> {
     let is_rbx = is_roblox_domain(&req.url);
     if is_rbx {
         let cookie = if internal {
@@ -345,8 +382,12 @@ async fn run_wasm(req: Request, internal: bool, plugin: bool) -> Result<Response
         init.set_redirect(web_sys::RequestRedirect::Error);
         init.set_credentials(web_sys::RequestCredentials::Omit);
         let url = web_sys::Url::new(&req.url).map_err(|_| "HttpError: InvalidUrl")?;
+        // (the browser doesn't say which address a name leads to)
+        if caller == Caller::Game && rustudio_core::public_net::is_private_host(&url.hostname()) {
+            return Err(PRIVATE_ADDRESS.into());
+        }
         if url.origin() == win.location().origin().map_err(|_| "HttpError: InvalidUrl")? {
-            let msg = if plugin {
+            let msg = if caller == Caller::Plugin {
                 "HttpError: Plugins cannot request the editor origin"
             } else {
                 "HttpError: Scripts cannot request the editor origin"
@@ -425,10 +466,10 @@ fn run_internal(req: Request) -> Result<Response, String> {
                 .map_err(|e| format!("HttpError: ConnectFail ({e})"))?;
             Ok(Response { status, status_message, headers, body })
         } else {
-            run(req, false)
+            run(req, Caller::Studio)
         }
     } else {
-        run(req, false)
+        run(req, Caller::Studio)
     };
     if dbg {
         match &res {
@@ -446,21 +487,39 @@ pub fn poll(id: u64) -> Option<Result<Response, String>> {
     done().lock().unwrap().remove(&id)
 }
 
+/// The web client of a script's requests.
 #[cfg(not(target_arch = "wasm32"))]
-fn run(req: Request, plugin: bool) -> Result<Response, String> {
+pub(super) fn agent(config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>, caller: Caller) -> ureq::Agent {
+    let config = config
+        .http_status_as_error(false)
+        .user_agent("RobloxStudio/WinInet RobloxApp/0.746.0.7461269 (GlobalDist; RobloxDirectDownload)");
+    match caller {
+        Caller::Game => public_agent(config, rustudio_core::public_net::is_public),
+        Caller::Plugin | Caller::Studio => config.build().into(),
+    }
+}
+
+/// [`agent`] for a game script. (Tests let one local address through.)
+#[cfg(not(target_arch = "wasm32"))]
+fn public_agent(config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>, allowed: fn(std::net::IpAddr) -> bool) -> ureq::Agent {
+    rustudio_core::public_net::agent(config, allowed, |_, _| PRIVATE_ADDRESS.into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run(req: Request, caller: Caller) -> Result<Response, String> {
+    let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30)));
+    // (a plugin's permission is for one host: it gets the redirect itself)
+    let config = if caller == Caller::Plugin { config.max_redirects(0) } else { config };
+    send(&agent(config, caller), req)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn send(agent: &ureq::Agent, req: Request) -> Result<Response, String> {
     // Studio talks HTTP/2 over TLS where the server offers it, and HTTP/2
     // has no reason phrase (StatusMessage "", "HTTP 404"); plain http is
     // HTTP/1.1 ("Not Found"). This client is HTTP/1.1 only, so https
     // answers are given HTTP/2's empty message.
     let req_https = req.url.starts_with("https://");
-    let config = ureq::Agent::config_builder();
-    let config = if plugin { config.max_redirects(0) } else { config };
-    let agent: ureq::Agent = config
-        .timeout_global(Some(Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .user_agent("RobloxStudio/WinInet RobloxApp/0.746.0.7461269 (GlobalDist; RobloxDirectDownload)")
-        .build()
-        .into();
     let mut b = ureq::http::Request::builder().method(req.method.as_str()).uri(&req.url);
     for (k, v) in &req.headers {
         b = b.header(k.as_str(), v.as_str());
@@ -504,6 +563,7 @@ pub(super) fn describe(e: ureq::Error) -> String {
         ureq::Error::HostNotFound => "HttpError: DnsResolve".into(),
         ureq::Error::Timeout(_) => "HttpError: Timedout".into(),
         ureq::Error::ConnectionFailed => "HttpError: ConnectFail".into(),
+        ureq::Error::Io(e) if e.get_ref().is_some_and(|e| e.to_string() == PRIVATE_ADDRESS) => PRIVATE_ADDRESS.into(),
         ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => "HttpError: ConnectFail".into(),
         // getaddrinfo failures come back as plain io errors.
         ureq::Error::Io(e) if e.to_string().contains("lookup address") || e.to_string().contains("Name or service not known") => {
@@ -529,7 +589,7 @@ mod tests {
     }
     #[test]
     fn studio_adds_its_headers() {
-        let h = studio_headers(vec![("Accept".into(), "text/html".into())], 7);
+        let h = studio_headers(vec![("Accept".into(), "text/html".into())], 7, false);
         let get = |k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(get("Accept").as_deref(), Some("text/html"));
         assert_eq!(get("Roblox-Id").as_deref(), Some("7"));
@@ -537,6 +597,117 @@ mod tests {
         let tp = get("Traceparent").unwrap();
         assert_eq!(tp.len(), 55);
         assert!(tp.starts_with("00-") && tp.ends_with("-00"));
+        assert_eq!(get("Content-Type"), None, "no body, no type");
+    }
+
+    /// What a server gets from scripts that send a body with and without its
+    /// type (as a plugin: those reach this computer).
+    #[test]
+    fn a_body_always_has_one_content_type() {
+        use crate::runtime::*;
+        let server = rustudio_account::mock::MockServer::start(std::sync::Arc::new(|_| rustudio_account::mock::MockReply::json(200, "{}"))).unwrap();
+        let mut d = rustudio_core::doc::Document::new_place();
+        let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let source = format!(
+            r#"
+            local http, url = game:GetService("HttpService"), "{}/"
+            local function put(headers) http:RequestAsync({{ Url = url, Method = "PUT", Body = "hello", Headers = headers }}) end
+            put(nil)
+            put({{ ["content-type"] = "text/plain" }})
+            http:PostAsync(url, "hello")
+            http:PostAsync(url, "hello", Enum.HttpContentType.TextXml)
+            http:PostAsync(url, "hello", nil, false, {{ ["content-type"] = "text/plain" }})
+            http:RequestAsync({{ Url = url, Method = "DELETE" }})
+            "#,
+            server.base
+        );
+        let script = d.dom.insert(parent, rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", source));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Edit));
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, security::PLUGIN_IDENT);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while server.requests().len() < 6 && std::time::Instant::now() < end {
+            rt.step(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let output = rt.leave().output;
+        let types: Vec<Vec<String>> = server
+            .requests()
+            .iter()
+            .map(|r| r.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).collect())
+            .collect();
+        let want: [&[&str]; 6] = [&["application/json"], &["text/plain"], &["application/json"], &["text/xml"], &["text/plain"], &[]];
+        assert_eq!(types, want, "{output:?}");
+    }
+
+    /// What a script gets from a request to `url`, run as `identity`.
+    fn ask_as(identity: u8, url: &str) -> String {
+        use crate::runtime::*;
+        let mut d = rustudio_core::doc::Document::new_place();
+        let root = d.dom.root_ref();
+        let http = d.find_child(root, "HttpService").unwrap_or_else(|| d.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("HttpService")));
+        d.dom.get_by_ref_mut(http).unwrap().properties.insert("HttpEnabled".into(), true.into());
+        let parent = d.find_child(root, "ServerScriptService").unwrap();
+        let source = format!(
+            "local ok, got = pcall(function() return game:GetService('HttpService'):GetAsync('{url}') end)
+             workspace:SetAttribute('Got', tostring(ok) .. ' ' .. tostring(got))"
+        );
+        let script = d.dom.insert(parent, rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", source));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, identity);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            rt.step(1.0 / 60.0);
+            let got: Option<String> = rt.lua.load("return workspace:GetAttribute('Got')").eval().unwrap();
+            match got {
+                Some(got) => return got,
+                None if std::time::Instant::now() > end => panic!("no answer from {url}"),
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    }
+
+    /// A game script can't reach this computer or its network, whatever way
+    /// the address is written; a plugin can (Studio 0.751).
+    #[test]
+    fn game_scripts_reach_public_addresses_only() {
+        use crate::runtime::security::{GAME, PLUGIN_IDENT};
+        use rustudio_account::mock::{MockReply, MockServer};
+        let server = MockServer::start(std::sync::Arc::new(|_| MockReply::json(200, "hello"))).unwrap();
+        let port = server.base.rsplit(':').next().unwrap();
+        for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "[::1]", "10.0.0.1", "192.168.0.1", "169.254.169.254"] {
+            assert_eq!(
+                ask_as(GAME, &format!("http://{host}:{port}/")),
+                "false Request to private/reserved IP addresses is not allowed",
+                "{host}"
+            );
+        }
+        assert!(server.requests().is_empty(), "nobody connected");
+        assert_eq!(ask_as(PLUGIN_IDENT, &format!("{}/", server.base)), "true hello");
+    }
+
+    /// Each hop of a redirect is checked. (127.0.0.1 stands for a public host.)
+    #[test]
+    fn a_redirect_to_a_private_address_is_refused() {
+        use rustudio_account::mock::{MockReply, MockServer};
+        let inner = MockServer::start(std::sync::Arc::new(|_| MockReply::json(200, "secret"))).unwrap();
+        let to = inner.base.replace("127.0.0.1", "127.0.0.2");
+        let outer = MockServer::start(std::sync::Arc::new(move |r| match r.path.as_str() {
+            "/away" => MockReply::json(302, "").with_header("Location", &to),
+            _ => MockReply::json(200, "public"),
+        }))
+        .unwrap();
+        let agent = public_agent(ureq::Agent::config_builder(), |ip| ip == std::net::IpAddr::from([127, 0, 0, 1]));
+        let get = |path: &str| {
+            let req = Request { method: "GET".into(), url: format!("{}{path}", outer.base), headers: Vec::new(), body: None };
+            send(&agent, req).map(|r| r.body)
+        };
+        assert_eq!(get("/here").unwrap(), b"public");
+        assert_eq!(get("/away").unwrap_err(), PRIVATE_ADDRESS);
+        assert!(inner.requests().is_empty());
     }
 
     #[test]

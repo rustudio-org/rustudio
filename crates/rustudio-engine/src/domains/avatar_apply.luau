@@ -14,7 +14,7 @@
 -- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
 -- See checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target = ...
+local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target, hip_from_rig = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -192,28 +192,6 @@ local function rig_att(part, joint)
 	return a and a:IsA("Attachment") and a or nil
 end
 
--- HipHeight from the rig's attachments: root centre down the left leg to the
--- sole, less half the root's height (how Roblox derives it for R15).
-local function hip_from_rig(char)
-	local root = char:FindFirstChild("HumanoidRootPart")
-	local lt, ul, ll, ft = char:FindFirstChild("LowerTorso"), char:FindFirstChild("LeftUpperLeg"), char:FindFirstChild("LeftLowerLeg"), char:FindFirstChild("LeftFoot")
-	local chain = {
-		{ rig_att(root, "Root"), rig_att(lt, "Root") },
-		{ rig_att(lt, "LeftHip"), rig_att(ul, "LeftHip") },
-		{ rig_att(ul, "LeftKnee"), rig_att(ll, "LeftKnee") },
-		{ rig_att(ll, "LeftAnkle"), rig_att(ft, "LeftAnkle") },
-	}
-	local y = 0
-	for _, pair in chain do
-		if pair[1] == nil or pair[2] == nil then
-			return nil
-		end
-		y += pair[1].Position.Y - pair[2].Position.Y
-	end
-	y -= ft.Size.Y / 2
-	return -y - root.Size.Y / 2
-end
-
 local function apply_scales(char, h, d, fresh)
 	local old = values_of(h)
 	for _, s in SCALES do
@@ -252,10 +230,7 @@ local function apply_scales(char, h, d, fresh)
 			end
 		end
 	end
-	local hip1 = hip_from_rig(char)
-	if hip1 and hip1 > 0 then
-		h.HipHeight = hip1
-	end
+	h.HipHeight = hip_from_rig(char) or h.HipHeight
 end
 
 -- A body part's asset id: its BodyPartDescription child's AssetId (how the
@@ -467,21 +442,41 @@ local function attach(char, acc, a)
 		for _, att in handle:GetChildren() do
 			if att:IsA("Attachment") then
 				for _, part in char:GetChildren() do
-					local body = part:IsA("BasePart") and part:FindFirstChild(att.Name)
-					if body and body:IsA("Attachment") then
-						local w = Instance.new("Weld")
-						w.Name = "AccessoryWeld"
-						w.Part0 = handle
-						w.Part1 = part
-						local offset = CFrame.new()
-						if a and not a.IsLayered then
-							offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
+					if part:IsA("BasePart") then
+						-- BFS over direct children then nested Bones at rest, matching only Attachment.
+						local foundAt = nil
+						local queue = { { holder = part, cf = CFrame.new() } }
+						local qi = 1
+						while qi <= #queue do
+							local cur = queue[qi]
+							qi += 1
+							for _, child in cur.holder:GetChildren() do
+								if child.ClassName == "Attachment" and child.Name == att.Name then
+									foundAt = cur.cf * child.CFrame
+									break
+								elseif child.ClassName == "Bone" then
+									table.insert(queue, { holder = child, cf = cur.cf * child.CFrame })
+								end
+							end
+							if foundAt then
+								break
+							end
 						end
-						w.C0 = att.CFrame
-						w.C1 = body.CFrame * offset
-						w.Parent = handle
-						acc.Parent = char
-						return
+						if foundAt then
+							local w = Instance.new("Weld")
+							w.Name = "AccessoryWeld"
+							w.Part0 = handle
+							w.Part1 = part
+							local offset = CFrame.new()
+							if a and not a.IsLayered then
+								offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
+							end
+							w.C0 = att.CFrame
+							w.C1 = foundAt * offset
+							w.Parent = handle
+							acc.Parent = char
+							return
+						end
 					end
 				end
 			end

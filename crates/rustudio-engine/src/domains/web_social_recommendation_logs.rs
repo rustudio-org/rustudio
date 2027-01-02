@@ -124,7 +124,7 @@ mod tests {
     use super::*;
     #[test]
     fn native_log_guards_fields_and_no_dispatch() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         let ctx = lua.create_table()?;
         ctx.set("enum", lua.create_function(enum_name)?)?;

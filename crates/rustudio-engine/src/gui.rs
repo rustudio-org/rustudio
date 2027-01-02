@@ -1691,8 +1691,9 @@ pub struct Gui {
     walk_kids: Vec<Ref>,
     /// Each root's last walk's item, hit and box counts: its next walk's
     /// lists start that large (a lobby GUI walked every frame grew its
-    /// replayed items by doubling, copying them about twice more).
-    walk_sizes: rustc_hash::FxHashMap<Ref, [usize; 3]>,
+    /// replayed items by doubling, copying them about twice more). And the
+    /// canvas size it was laid out in.
+    walk_sizes: rustc_hash::FxHashMap<Ref, ([usize; 3], egui::Vec2)>,
     /// Active rotated clip half-planes (`[nx, ny, d]`, canvas space) while walking
     /// inside a rotated `ClipsDescendants` / `CanvasGroup` / `ScrollingFrame`.
     rot_clips: Vec<[f32; 3]>,
@@ -1724,6 +1725,10 @@ pub struct Gui {
     memo_frames: u32,
     /// RUSTUDIO_GUI_CACHE_VERIFY's second walk: no memo is used.
     memo_off: bool,
+    /// The root being walked has another canvas size than at its last walk (a
+    /// dock widget being resized): objects laid out anew keep the memo they
+    /// have (`Walk::object_memo`).
+    memo_hold: bool,
     /// This frame's objects drawn from memos / walked (bench).
     memo_hits: u64,
     memo_walks: u64,
@@ -6646,7 +6651,7 @@ mod tests {
     fn editable_image_resample_modes_are_lazy_and_filtered() {
         use crate::runtime::editable;
 
-        let lua = mlua::Lua::new();
+        let lua = crate::runtime::new_lua();
         editable::install(&lua).expect("install editable source");
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
@@ -8031,10 +8036,12 @@ impl walk::AutoText for FaceText {
     }
 }
 
-/// Slots in a single list or grid, in coordinates relative to the parent content origin.
+/// Slots in a single list or grid, in coordinates relative to the content
+/// origin of `holder`: `parent`, or the GUI object the Folder `parent` is in.
 pub(crate) fn layout_slots(
     d: &Document,
     parent: Ref,
+    holder: Ref,
     size: [f32; 2],
     scale: f32,
 ) -> (rustc_hash::FxHashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
@@ -8057,7 +8064,7 @@ pub(crate) fn layout_slots(
     // (the content's local size, as the walk carries it, where the document
     // gives it; else at scale 1 the content's size: lists and grids are laid
     // out in float32 in it as the walk lays them out, `place_children`)
-    let basis = walk::read_content_basis(d, parent).or_else(|| (scale == 1.0).then_some(rect.size()));
+    let basis = walk::read_content_basis(d, holder).or_else(|| (scale == 1.0).then_some(rect.size()));
     let slots = walk.place_children(parent, rect, scale, true, basis);
     (slots, walk.boxes)
 }

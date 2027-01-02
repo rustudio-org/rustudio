@@ -35,6 +35,10 @@ use std::sync::OnceLock;
 pub const GAME: u8 = 2;
 /// The command bar (rustudio's harness).
 pub const COMMAND: u8 = 1;
+/// Luau that a program (an MCP client) runs without the person's permission to
+/// upload: the command bar's rights, but it can't create assets on Roblox. An
+/// identity, so that handlers and callbacks the code leaves behind have it too.
+pub const PROGRAM: u8 = 3;
 /// Roblox's own CoreScripts (the in-game menu's Settings writing
 /// UserGameSettings: MasterVolume and friends are RobloxScript members).
 pub const CORE: u8 = 4;
@@ -79,7 +83,7 @@ fn legacy_granted(id: u8) -> u8 {
         // The command bar holds no WritePlayer (REE identity_four "new Player
         // error The current thread cannot create 'Player' (lacking capability
         // WritePlayer)").
-        COMMAND => PLUGIN | LOCAL_USER,
+        COMMAND | PROGRAM => PLUGIN | LOCAL_USER,
         CORE | BUILTIN_PLUGIN => PLUGIN | LOCAL_USER | WRITE_PLAYER | ROBLOX_SCRIPT,
         // Measured for a plugin: settings(), PluginManager, CoreGui,
         // StudioService, RobloxLocked, GetDebugId (Plugin) are granted;
@@ -102,7 +106,7 @@ fn sandbox_denied(id: u8) -> u8 {
     match id {
         // (A plugin reads RunService.RunState: measured; CoreScripts call RunService:IsEdit().)
         // InternalTest and RemoteCommand remain denied even to identity 1/4/5/6 (Studio 0.747).
-        COMMAND | CORE | PLUGIN_IDENT | BUILTIN_PLUGIN => SB_INTERNAL_TEST | SB_REMOTE_COMMAND,
+        COMMAND | PROGRAM | CORE | PLUGIN_IDENT | BUILTIN_PLUGIN => SB_INTERNAL_TEST | SB_REMOTE_COMMAND,
         _ => SB_PLUGIN_OR_OPEN_CLOUD | SB_INTERNAL_TEST | SB_REMOTE_COMMAND,
     }
 }
@@ -538,6 +542,10 @@ fn state_of(th: &Thread) -> *mut ffi::lua_State {
 /// Packed in bit 30 beside the owning-script slot (bits 8..30) and identity
 /// (bits 0..8, `id + 1`) so all three fit in 32-bit `usize` (wasm32).
 const SANDBOXED_BIT: usize = 1 << 30;
+/// Thread data bit: a task.delay came due on this thread once it could no
+/// longer run, which leaves it "delayed" (`Sched::thread_state`). Kept on the
+/// thread, so it ends with it. Never inherited.
+const SPENT_DELAY_BIT: usize = 1 << 31;
 const SLOT_SHIFT: usize = 8;
 const SLOT_MASK: usize = (SCRIPT_SLOT_MAX as usize) << SLOT_SHIFT;
 
@@ -623,6 +631,19 @@ pub fn is_sandboxed(lua: &Lua) -> bool {
 unsafe fn set_sandboxed_bit(l: *mut ffi::lua_State, on: bool) {
     let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
     let next = if on { cur | SANDBOXED_BIT } else { cur & !SANDBOXED_BIT };
+    unsafe { ffi::lua_setthreaddata(l, next as *mut std::ffi::c_void) }
+}
+
+/// Whether a task.delay came due on thread `l` when it could no longer run.
+#[inline(always)]
+pub(crate) unsafe fn spent_delay(l: *mut ffi::lua_State) -> bool {
+    (unsafe { ffi::lua_getthreaddata(l) } as usize & SPENT_DELAY_BIT) != 0
+}
+
+#[inline(always)]
+pub(crate) unsafe fn set_spent_delay(l: *mut ffi::lua_State, on: bool) {
+    let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
+    let next = if on { cur | SPENT_DELAY_BIT } else { cur & !SPENT_DELAY_BIT };
     unsafe { ffi::lua_setthreaddata(l, next as *mut std::ffi::c_void) }
 }
 
@@ -764,7 +785,7 @@ pub fn is_restricted_event(name: &str) -> bool {
 /// and owning script, and coroutine.create / wrap its environment.
 unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut ffi::lua_State) {
     if !parent.is_null() {
-        let data = unsafe { ffi::lua_getthreaddata(parent) } as usize;
+        let data = unsafe { ffi::lua_getthreaddata(parent) } as usize & !SPENT_DELAY_BIT;
         unsafe { ffi::lua_setthreaddata(child, data as *mut std::ffi::c_void) }
         crate::globals_parity::inherit_memory_category(parent as usize, child as usize);
         unsafe { crate::globals_parity::inherit_if_coroutine(parent) }
@@ -1833,7 +1854,8 @@ pub fn install_globals(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "__rs_print_identity",
         lua.create_function(|lua, ()| {
-            let id = current(lua);
+            // (a program's code is the command bar's to a script)
+            let id = if current(lua) == PROGRAM { COMMAND } else { current(lua) };
             if id == COMMAND
                 && lua
                     .app_data_ref::<crate::runtime::World>()
@@ -2028,6 +2050,31 @@ mod tests {
         assert!(out.iter().any(|t| t.starts_with("spawnc false ") && t.ends_with(DENY_SETTINGS)), "{out:#?}");
     }
 
+    /// The command bar holds LocalUser, so it sets what needs it, as
+    /// Studio's does (HttpEnabled, which the reflection database has no write
+    /// for).
+    #[test]
+    fn command_bar_sets_local_user_properties() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Edit));
+        rt.bind_globals().unwrap();
+        harness(
+            &rt,
+            r#"
+            local http = game:GetService("HttpService")
+            http.HttpEnabled = true
+            assert(http.HttpEnabled == true)
+            http.HttpEnabled = false
+            assert(http.HttpEnabled == false)
+        "#,
+        );
+        // Read-only stays read-only.
+        harness(
+            &rt,
+            r#"assert(not pcall(function() game:GetService("Players").MaxPlayers = 12 end))"#,
+        );
+    }
+
     /// The command bar (harness) is identity 1: settings and Plugin /
     /// LocalUser members work, RobloxScript / RobloxEngine ones don't, and
     /// what it spawns keeps 1.
@@ -2172,7 +2219,7 @@ mod tests {
     /// bytes, not `@`'s "..." + tail.
     #[test]
     fn place_chunk_names_show_like_engine_names() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         let long = "Workspace.".to_string() + &"x".repeat(400);
         for name in ["Workspace.Script", long.as_str()] {
             let place: String = lua

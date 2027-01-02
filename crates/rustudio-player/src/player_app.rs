@@ -657,6 +657,7 @@ pub fn run() -> eframe::Result<()> {
                 scale: device_scale.unwrap_or(1.0),
             },
             move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
+            |_, _, _| offscreen::Next::Seen,
             PlayerApp::frame,
             |_| false,
         );

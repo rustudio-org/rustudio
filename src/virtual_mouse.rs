@@ -2308,12 +2308,15 @@ impl VirtualMousePad {
     }
 }
 
+/// Held by each test that reads the cursor or runs the editor's frames: the
+/// process has one cursor, and a frame puts it inside its own window.
+#[cfg(test)]
+pub(crate) static TEST_GUARD: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{RawInput, TouchDeviceId};
-
-    static TEST_GUARD: Mutex<()> = Mutex::new(());
 
     #[allow(dead_code)]
     struct TestEnvGuard<'a>(std::sync::MutexGuard<'a, ()>);

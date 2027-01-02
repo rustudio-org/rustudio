@@ -76,6 +76,8 @@ PAGES = [
             ('Respect Studio shortcuts when game has focus', 'Respect Studio shortcuts when game has focus', 'b'),
             ('Set Pivot of Imported Parts', 'Set Pivot of Imported Parts', 'b'),
             ('Enable Client/Server MDI for Play Solo', 'Enable Client/Server MDI', 'b', True),
+            # (Studio 0.751; off by default in Roblox's reference)
+            ('Allow Local Plugins To Create Assets', 'Allow Local Plugins To Create Assets', 'b', False),
         ]),
         ('PrimaryPart', [
             ('Select/Hover Color', 'Select/Hover Color', 'c'),

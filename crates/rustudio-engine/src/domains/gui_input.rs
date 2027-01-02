@@ -20,6 +20,7 @@ use mlua::{Function, Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant, VariantType};
 use rbx_dom_weak::TreeOrder;
 
+use crate::engine_msg;
 use crate::ltypes::*;
 use crate::runtime::*;
 
@@ -918,7 +919,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             for (added, inst) in crate::runtime::take_class_events(lua, id)? {
                 let e = lua.create_table()?;
                 e.raw_set(1, added)?;
-                e.raw_set(2, inst)?;
+                e.raw_set(2, crate::runtime::inst_value(lua, inst)?)?;
                 out.raw_push(e)?;
             }
             Ok(out)
@@ -3098,12 +3099,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, args: MultiValue| {
             let mut it = args.into_iter();
             let r = it.next().as_ref().and_then(opt_inst).ok_or_else(|| rt_err("send: Instance expected"))?;
-            let mut xs = vec![Xfer::Str(ENGINE_MSG.into())];
+            let mut xs = engine_msg::Reader::GuiInput.message();
             for v in it {
                 xs.push(export(&v)?);
             }
             let mut w = world(lua)?;
             if w.side == Side::Client {
+                let Some(class) = w.d().class_of(r) else { return Ok(()) };
+                if engine_msg::from_client(&class, &xs).is_none() {
+                    return Err(rt_err("send: the server doesn't take this message"));
+                }
                 w.outbox.push(RemoteMsg { inst: r, target: None, kind: RemoteKind::Event, args: xs });
             }
             Ok(())
@@ -3183,16 +3188,6 @@ fn prompt_rules(lua: &Lua, flags: Option<&rustudio_core::client_flags::Flags>) -
         value.unwrap_or_default() as f32
     };
     Ok((improved, timed, enabled, factor("PromptUIScalingFactor"), factor("PromptUIGraceFactor") / 1000.0))
-}
-
-/// First argument marking a client → server message as the engine's own
-/// (not a RemoteEvent's).
-const ENGINE_MSG: &[u8] = b"\x01rustudio.gui_input";
-
-/// Whether a client → server message is one of this domain's (play.rs
-/// hands those to `engine_message` instead of OnServerEvent).
-pub fn is_engine_msg(args: &[Xfer]) -> bool {
-    matches!(args.first(), Some(Xfer::Str(s)) if s.as_ref() == ENGINE_MSG)
 }
 
 /// The server's side of an engine message: the prompt events the client's
@@ -3977,7 +3972,8 @@ mod prompt_ui_tests {
     }
 
     fn deliver(rt: &Runtime, prompt: Ref, player: Ref, kind: &str, expected: &str) {
-        let args = [Xfer::Str(ENGINE_MSG.into()), Xfer::Str(kind.as_bytes().into())];
+        let mut args = engine_msg::Reader::GuiInput.message();
+        args.push(Xfer::Str(kind.as_bytes().into()));
         engine_message(rt, prompt, player, &args, &Some);
         let log: String = rt.lua.load("local s = table.concat(log, ',') log = {} return s").eval().unwrap();
         let w = world(&rt.lua).unwrap();

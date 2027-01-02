@@ -624,8 +624,14 @@ impl<'a> Reader<'a> {
             let full = clean(&project.parent().unwrap_or(Path::new(".")).join(path));
             let inside = self.inside(&full);
             if !inside {
-                self.warnings
-                    .push(format!("{}: $path {} is outside the project's repository (Studio Settings > rustudio > Projects allows it)", project.display(), full.display()));
+                // A link in the project can lead out of it: say where to.
+                let link = std::fs::canonicalize(&full).ok().filter(|to| *to != full);
+                let link = link.map(|to| format!(" (a link to {})", to.display())).unwrap_or_default();
+                self.warnings.push(format!(
+                    "{}: $path {}{link} is outside the project's repository, so {name:?} is empty (Studio Settings > rustudio > Projects, or RUSTUDIO_PROJECT_ANY_PATH=1, allows it)",
+                    project.display(),
+                    full.display()
+                ));
             }
             match inside.then(|| self.snapshot(&full)).flatten() {
                 Some(mut ps) => {
@@ -635,9 +641,20 @@ impl<'a> Reader<'a> {
                     }
                     s = ps;
                 }
-                None if inside && n.get("$path").is_some_and(|p| p.is_string()) && !full.exists() => {
-                    self.warnings
-                        .push(format!("{}: $path {} doesn't exist", project.display(), full.display()));
+                None if inside => {
+                    let optional = n.get("$path").is_some_and(|p| p.is_object());
+                    let why = if self.ignored(&full) {
+                        Some("is left out by the project's ignore patterns")
+                    } else if !full.exists() {
+                        (!optional).then_some("doesn't exist")
+                    } else if classify_at(Some(&full), name_of(&full)).is_none() {
+                        Some("isn't a kind of file a project can hold")
+                    } else {
+                        None // (reading it has said why)
+                    };
+                    if let Some(why) = why {
+                        self.warnings.push(format!("{}: $path {} {why}, so {name:?} is empty", project.display(), full.display()));
+                    }
                 }
                 None => {}
             }

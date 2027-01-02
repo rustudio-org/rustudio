@@ -1196,6 +1196,11 @@ fn copy_subtree_with_index(
         .map(|k| (*k, c))
         .collect();
     while let Some((s, cp)) = queue.pop() {
+        // One the client has already is moved, not copied: into a container made in
+        // the same step it comes with a move of its own, which follows.
+        if map.s2c.contains_key(&s) {
+            continue;
+        }
         if !map.hidden.is_empty() && map.hidden.contains_key(&s) {
             map.reentering.push((s, cp));
             continue;
@@ -1467,10 +1472,10 @@ fn gather_moved(client: &Runtime, map: &RepMap, below: &[(Ref, Ref)], mut subtre
                 .unwrap_or_default();
             for a in ancestors {
                 for &g in &gone {
-                    client.fire(a, "DescendantRemoving", vec![client.inst(g)]);
+                    client.fire_instance(a, rustudio_core::ukey!("DescendantRemoving"), g);
                 }
             }
-            client.fire(old, "ChildRemoved", vec![client.inst(d)]);
+            client.fire_instance(old, rustudio_core::ukey!("ChildRemoved"), d);
         }
         if let Some(mut w) = client.world_mut() {
             w.dm().dom.transfer_within(d, dp);
@@ -3111,12 +3116,23 @@ fn apply_op(
                 }
                 return;
             }
-            let Some(v) = server
-                .dom
-                .get_by_ref(r)
-                .and_then(|i| i.properties.get(&rbx_dom_weak::ustr(&name)).cloned())
-            else {
-                return;
+            let key = ustr(&name);
+            let v = match server.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)) {
+                Some(v) => v.clone(),
+                None => {
+                    // Undo took the stored value away again: the client's
+                    // goes back to what the server reads now.
+                    let has_old = client
+                        .world_mut()
+                        .is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.properties.contains_key(&key)));
+                    if !has_old {
+                        return;
+                    }
+                    match server.prop_key(r, key) {
+                        Some(v) => v,
+                        None => return client.reset_prop_default(c, &name),
+                    }
+                }
             };
             let v = wire_prop_variant(&class_str, &name, v);
             crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
@@ -5272,6 +5288,69 @@ mod tests {
             .filter(|k| d.dom.get_by_ref(*k).is_some_and(|i| i.class == "PlayerGui")).collect();
         assert_eq!(guis, vec![own], "one PlayerGui, the client's");
         assert!(d.find_child(own, "ScreenGui").is_some(), "the server's children came into it");
+    }
+
+    /// The collision groups a server script registers reach the clients, whose own
+    /// parts collide by them. Two solid parts whose groups don't collide are listed
+    /// by GetTouchingParts only if a script hears one of them (Studio 0.751).
+    #[test]
+    fn collision_groups_set_by_a_script_reach_the_clients() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local P = game:GetService("PhysicsService")
+            P:RegisterCollisionGroup("One") P:RegisterCollisionGroup("Two")
+            P:CollisionGroupSetCollidable("One", "Two", false)
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let apart = |c: &Runtime| !c.world_mut().unwrap().groups.lock().unwrap().collidable("One", "Two");
+        assert!(apart(&c));
+        c.lua.load(r#"
+            local function part(group)
+                local p = Instance.new("Part") p.Anchored, p.CFrame, p.CollisionGroup = true, CFrame.new(0, 50, 0), group
+                p.Parent = workspace
+                return p
+            end
+            a, b = part("One"), part("Two")
+            assert(#a:GetTouchingParts() == 0, "unheard")
+            local h = b.Touched:Connect(function() end)
+            assert(#a:GetTouchingParts() == 1, "heard")
+            h:Disconnect()
+        "#).exec().unwrap();
+        s.lua.load(r#"game:GetService("PhysicsService"):CollisionGroupSetCollidable("One", "Two", true)"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert!(!apart(&c));
+        c.lua.load(r#"assert(#a:GetTouchingParts() == 1, "they collide")"#).exec().unwrap();
+    }
+
+    /// An instance the server moves into a container it made in the same step stays
+    /// the one the client has, with what the client changed on it, as observed in
+    /// Studio 0.751. (It arrived a second time with the container.)
+    #[test]
+    fn a_move_into_a_new_container_keeps_the_clients_instance() {
+        for (what, filler) in [("small", 0), ("in pieces", PIECE + 8)] {
+            let (s, c, mut map) = pair();
+            s.lua.load("local p = Instance.new('Part') p.Name = 'Door' p.Parent = workspace").exec().unwrap();
+            sync(&s, &c, &mut map, false);
+            c.lua.load("mine = workspace.Door mine.CanCollide = false").exec().unwrap();
+            s.lua.load(format!(r#"
+                local f = Instance.new('Folder') f.Name = 'New'
+                for i = 1, {filler} do Instance.new('Folder', f) end
+                local inner = Instance.new('Model') inner.Name = 'Inner' inner.Parent = f
+                f.Parent = workspace
+                workspace.Door.Parent = inner
+            "#)).exec().unwrap();
+            for _ in 0..8 {
+                sync(&s, &c, &mut map, true);
+            }
+            let left: String = c.lua.load(r#"
+                local at = {}
+                for _, i in workspace:GetDescendants() do
+                    if i.Name == "Door" then table.insert(at, `{i.Parent.Name} {i.CanCollide} {i == mine}`) end
+                end
+                return table.concat(at, ", ")
+            "#).eval().unwrap();
+            assert_eq!(left, "Inner false true", "{what}");
+        }
     }
 
     /// Attributes replicate one name at a time: client-local attributes

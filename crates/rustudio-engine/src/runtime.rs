@@ -19437,7 +19437,7 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             frames.push((path, line, None));
         }
     }
-    let fallback_script = lua
+    let errored = lua
         .try_app_data_mut::<World>()
         .ok()
         .flatten()
@@ -19499,8 +19499,11 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             combined.push_str("\n    Stack End");
             w.output.push((Level::Error, combined));
         }
-        // ScriptContext.Error(message, stackTrace, script): the script from
-        // the message's "Full.Name:line:" prefix when it resolves.
+        // ScriptContext.Error(message, stackTrace, script): the script whose
+        // thread it was, not the one the code was written in (as observed in
+        // Studio 0.751: a module's handler, another script's function, two
+        // scripts of one name or of one text); without one, the script of the
+        // message's "Full.Name:line:" prefix when it resolves.
         w.doc.as_ref().and_then(|d| {
             let root = d.dom.root_ref();
             let sc = d.find_child(root, "ScriptContext")?;
@@ -19508,13 +19511,16 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
                 rustudio_core::telemetry::fired("Error");
                 return None;
             }
+            if let Some(r) = errored.filter(|&r| d.exists(r)) {
+                return Some((sc, Some(r)));
+            }
             // An engine error has no prefix: the innermost frame's script.
             let path = match error_origin(&msg) {
                 Some((p, _)) => p,
                 None => frames.first().map(|f| f.0.as_str()).unwrap_or(""),
             };
             if path.is_empty() {
-                return Some((sc, fallback_script.filter(|&r| d.exists(r))));
+                return Some((sc, None));
             }
             let mut cur = root;
             let mut found = !path.is_empty();
@@ -20513,6 +20519,39 @@ pub(crate) fn place_chunk_name(full_name: &str) -> String {
     format!("@{}", &full_name[..end])
 }
 
+/// Per VM (its table's address, 0 for the side's own) and text (its hash and
+/// length): the first script that ran it, and the name it ran under.
+#[derive(Default)]
+struct ChunkNames(HashMap<(usize, u64, usize), (Ref, String)>);
+
+/// The name script `r` runs under, `name` or the one of an earlier script of
+/// the same text in its VM, while that one exists: Roblox compiles a text
+/// once, and the chunk keeps its name in debug.info, errors and traces (as
+/// observed in Studio 0.751 for Scripts, LocalScripts and ModuleScripts: kept
+/// long after the first one had ended, given up once it was destroyed).
+fn shared_chunk_name(lua: &Lua, vm: Option<&Table>, r: Ref, source: &str, name: String) -> String {
+    use std::hash::Hasher;
+    // (an empty one has no code to name)
+    if source.is_empty() {
+        return name;
+    }
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(source.as_bytes());
+    let key = (vm.map_or(0, |t| t.to_pointer() as usize), h.finish(), source.len());
+    if lua.app_data_ref::<ChunkNames>().is_none() {
+        lua.set_app_data(ChunkNames::default());
+    }
+    let (Some(w), Some(mut names)) = (lua.app_data_ref::<World>(), lua.app_data_mut::<ChunkNames>()) else { return name };
+    let is_there = |first: Ref| first != r && !w.destroyed.contains(&first) && w.doc.as_ref().is_some_and(|d| d.exists(first));
+    match names.0.get(&key) {
+        Some((first, shared)) if is_there(*first) => shared.clone(),
+        _ => {
+            names.0.insert(key, (r, name.clone()));
+            name
+        }
+    }
+}
+
 /// Whether a source asks for native code (`--!native` among the hot
 /// comments at its top; a rough look at the first lines, for the
 /// `[startup]` summary only).
@@ -20623,42 +20662,7 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     if defer {
         lua.enable_jit(false);
     }
-    // Weak-value per-VM chunk-sharing cache (matches Studio: identical module
-    // source text keeps the first live compiled chunk's name until GC frees it).
-    let chunk_protos: Option<Table> = match vm {
-        Some(vmt) => match vmt.raw_get::<Value>("__chunk_protos") {
-            Ok(Value::Table(t)) => Some(t),
-            _ => {
-                let t = lua.create_table()?;
-                let mt = lua.create_table()?;
-                mt.raw_set("__mode", "v")?;
-                let _ = t.set_metatable(Some(mt));
-                let _ = vmt.raw_set("__chunk_protos", t.clone());
-                Some(t)
-            }
-        },
-        None => match lua.named_registry_value::<Table>("rs_chunk_protos") {
-            Ok(t) => Some(t),
-            Err(_) => {
-                let t = lua.create_table()?;
-                let mt = lua.create_table()?;
-                mt.raw_set("__mode", "v")?;
-                let _ = t.set_metatable(Some(mt));
-                let _ = lua.set_named_registry_value("rs_chunk_protos", t.clone());
-                Some(t)
-            }
-        },
-    };
-    let shared_chunk_name = chunk_protos.as_ref().and_then(|t| {
-        t.raw_get::<Value>(source.as_str()).ok().and_then(|v| match v {
-            Value::Function(prev) => prev.info().short_src,
-            _ => None,
-        })
-    });
-    let chunk_label = match &shared_chunk_name {
-        Some(prev_name) => place_chunk_name(prev_name),
-        None => place_chunk_name(&name),
-    };
+    let chunk_label = place_chunk_name(&shared_chunk_name(lua, vm, r, &source, name));
     let f = match cached {
         Some(b) => lua.load(&b[..]).set_mode(mlua::chunk::ChunkMode::Binary)
             .set_name(chunk_label)
@@ -20685,9 +20689,6 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
             Err(err) => Err(err),
         },
     };
-    if let (Ok(func), None, Some(t)) = (&f, &shared_chunk_name, &chunk_protos) {
-        let _ = t.raw_set(source.as_str(), func.clone());
-    }
     if defer {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         lua.enable_jit(true);
@@ -23803,6 +23804,81 @@ mod tests {
         }
         let said: Option<f64> = rt.lua.globals().get("said").unwrap();
         assert!(said.is_some_and(|s| s >= 5.0), "{said:?}");
+    }
+
+    /// Scripts of one text run under the first one's name while that one
+    /// exists, and ScriptContext.Error names the script whose thread failed,
+    /// wherever the code was written (as observed in Studio 0.751, server and
+    /// client).
+    #[test]
+    fn errors_name_the_chunk_and_the_script_that_ran_it() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let mut add = |class: &str, name: &str, source: &str| {
+            let it = rbx_dom_weak::InstanceBuilder::new(class).with_name(name).with_property("Source", source.to_string());
+            d.dom.insert(sss, it)
+        };
+        let twin = "script:SetAttribute('Is', script.Name)\nerror('twin ' .. debug.info(1, 's'))";
+        let other = "-- another text\nerror('twin ' .. debug.info(1, 's'))";
+        let watch = add(
+            "Script",
+            "Watch",
+            "_G.log = {} game:GetService('ScriptContext').Error:Connect(function(text, trace, from)
+                local ran = string.match(text, 'twin (.*)')
+                if ran then table.insert(_G.log, `{ran} {string.match(trace, '([^,]*),')} {from and (from:GetAttribute('Is') or from.Name)}`) end
+            end)",
+        );
+        add("ModuleScript", "Module", "return function(signal) signal:Connect(function() error('twin ' .. debug.info(1, 's')) end) end");
+        add("ModuleScript", "Bad", "error('twin ' .. debug.info(1, 's'))");
+        let scripts = [
+            add("Script", "First", twin),
+            add("Script", "Second", twin),
+            // (one name, two texts)
+            add("Script", "Same", "script:SetAttribute('Is', 'Same1') error('twin ' .. debug.info(1, 's'))"),
+            add("Script", "Same", "script:SetAttribute('Is', 'Same2') error('twin ' .. debug.info(1, 's'))"),
+            add("Script", "Gone", other),
+            add("Script", "Destroys", "script.Parent.Gone:Destroy()"),
+            add("Script", "Stays", other),
+            add("Script", "Connects", "local b = Instance.new('BindableEvent') require(script.Parent.Module)(b.Event) b:Fire()"),
+            add("Script", "Gives", "_G.given = function() error('twin ' .. debug.info(1, 's')) end"),
+            add("Script", "Takes", "task.spawn(_G.given)"),
+            add("Script", "Requires", "require(script.Parent.Bad)"),
+        ];
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(watch);
+        for s in scripts {
+            rt.run_script(s);
+            rt.step(1.0 / 60.0);
+            rt.lua.gc_collect().unwrap();
+        }
+        let s = add_log_reader(&rt, sss);
+        rt.run_script(s);
+        let out = rt.leave().output;
+        let log: Vec<&str> = out.iter().filter_map(|(_, t)| t.strip_prefix("LOG ")).map(|t| t.split("  —").next().unwrap_or(t)).collect();
+        let p = |s: &str| format!("ServerScriptService.{s} ServerScriptService.{s}");
+        assert_eq!(
+            log,
+            [
+                format!("{} First", p("First")),
+                format!("{} Second", p("First")),
+                format!("{} Same1", p("Same")),
+                format!("{} Same2", p("Same")),
+                format!("{} Gone", p("Gone")),
+                format!("{} Stays", p("Stays")),
+                format!("{} Connects", p("Module")),
+                format!("{} Takes", p("Gives")),
+                format!("{} Bad", p("Bad")),
+            ],
+            "{out:#?}"
+        );
+    }
+
+    /// A script that prints what `errors_name_the_chunk_and_the_script_that_ran_it` noted.
+    fn add_log_reader(rt: &Runtime, parent: Ref) -> Ref {
+        let it = rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", "for _, l in _G.log do print('LOG ' .. l) end");
+        rt.world_mut().unwrap().doc.as_mut().unwrap().dom.insert(parent, it)
     }
 
     /// A BasePart's pivot is CFrame · PivotOffset (Roblox): PivotTo puts that

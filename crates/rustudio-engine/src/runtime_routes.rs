@@ -1541,6 +1541,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                             let d = w.dm();
                             d.dom.transfer_within(r, new_parent);
                             d.mark_tree_detached(r);
+                            ext::note_detached_move(w, r);
                             w.structure_changed = true;
                             true
                         });

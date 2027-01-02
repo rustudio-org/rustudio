@@ -7516,6 +7516,7 @@ fn set_parent_opts(
             && !matches!(class_str, "Camera" | "Plugin")
         {
             w.dm().mark_tree_detached(r);
+            ext::note_detached_move(&mut w, r);
         } else if new_parent.is_none() && !matches!(class_str, "Camera" | "Plugin") {
             w.dm().mark_tree_orphan(r, !flags.has_non_pure_gui);
         } else {

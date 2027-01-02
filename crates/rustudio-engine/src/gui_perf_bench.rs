@@ -22,7 +22,7 @@ use crate::runtime::domains::gui_input;
 use crate::runtime::{RunMode, Runtime, Side, World};
 
 /// Creates a Client play `Runtime` with `Players.LocalPlayer.PlayerGui` ready.
-fn client_runtime() -> (Runtime, Ref) {
+pub(crate) fn client_runtime() -> (Runtime, Ref) {
     let mut doc = Document::new_place();
     let root = doc.dom.root_ref();
     let players = doc
@@ -53,7 +53,7 @@ fn play_doc_with_player_gui() -> (Document, Ref) {
     (doc, pg)
 }
 
-fn draw_frame(
+pub(crate) fn draw_frame(
     ctx: &egui::Context,
     gui: &mut Gui,
     doc: &mut Document,

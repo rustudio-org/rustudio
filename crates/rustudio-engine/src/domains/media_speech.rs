@@ -143,7 +143,7 @@ fn load(lua: &Lua, r: Ref) -> mlua::Result<()> {
         return Ok(());
     }
     let (speech, universe) = request_of(lua, r)?;
-    let pending = speech::speak(speech.clone(), universe);
+    let pending = speech::speak(speech.clone(), universe, &world(lua)?.session);
     with_voice(lua, r, |v| {
         v.of = Some(speech);
         v.load = Some(pending);
@@ -430,6 +430,7 @@ pub fn listens(lua: &Lua, r: Ref, wired: bool) -> mlua::Result<bool> {
         let w = world(lua)?;
         wired
             && w.mode != RunMode::Edit
+            && w.session.may_speak().is_ok()
             && (w.side == Side::Client || !w.has_peer)
             && w.play_peer.is_none()
             && pb(w.d(), r, "Enabled", false)
@@ -488,7 +489,10 @@ pub fn hear(lua: &Lua, r: Ref, input: Option<dsp::Buf>, n: usize) -> mlua::Resul
 }
 
 fn send_and_receive(lua: &Lua, r: Ref) -> mlua::Result<()> {
-    let universe = universe(world(lua)?.d());
+    let (universe, session) = {
+        let w = world(lua)?;
+        (universe(w.d()), w.session.clone())
+    };
     let answer = {
         let mut m = media(lua)?;
         let Some(l) = m.misc.speech.listeners.get_mut(&r) else { return Ok(()) };
@@ -497,7 +501,7 @@ fn send_and_receive(lua: &Lua, r: Ref) -> mlua::Result<()> {
             l.sent = None;
         }
         if l.sent.is_none() && !l.waiting.is_empty() && gate::still(l.epoch) && speech::can_transcribe() {
-            l.sent = l.waiting.pop_front().map(|clip| speech::transcribe(clip, universe, l.epoch));
+            l.sent = l.waiting.pop_front().map(|clip| speech::transcribe(clip, universe, l.epoch, &session));
         }
         answer
     };

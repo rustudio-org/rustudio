@@ -81,7 +81,12 @@ pub struct VirtualPad {
 impl VirtualPad {
     pub fn set_on(&mut self, on: bool) {
         if self.on != on {
-            *self = Self { on, slot: self.slot, heard: self.heard, ..Default::default() };
+            if on {
+                *self = Self { on: true, slot: self.slot, heard: self.heard, ..Default::default() };
+            } else {
+                // Keep held/sticks until the next `take` emits their release events.
+                self.on = false;
+            }
         }
     }
 
@@ -91,7 +96,11 @@ impl VirtualPad {
     /// focused (`typing`) nothing is taken, and what was held lets go.
     pub fn take(&mut self, keys: &mut HashSet<String>, began: &mut Vec<(String, bool)>, ended: &mut Vec<(String, bool)>, typing: bool) -> Vec<Input> {
         if !self.on {
-            return Vec::new();
+            return if self.held.is_empty() && self.sticks == [[0; 2]; 2] {
+                Vec::new()
+            } else {
+                self.release_all()
+            };
         }
         if typing || !self.heard {
             return self.release_all();

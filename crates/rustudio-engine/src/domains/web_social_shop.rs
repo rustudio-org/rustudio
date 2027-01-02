@@ -200,7 +200,7 @@ mod tests {
     use super::*;
     #[test]
     fn shop_prefetch_catalog_cache_search_and_studio_purchase_handoffs()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local p={UserId=1};local jobs={};local reads=0;local products=0;local purchase={};local m;local hook;local owns=false
 local function pump()while #jobs>0 do local run=jobs;jobs={};for _,f in run do f()end end end
@@ -230,7 +230,7 @@ m.close();m.open({},p);pump();assert(reads==1 and products==2)
     }
     #[test]
     fn shop_unpublished_skips_http_and_server_routes_only_to_target()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local p={UserId=1};local other={UserId=2};local guest={UserId=0};local folder={IsA=function()return false end};local logs={};local sends={};local presentations=0;local server=false;local peer=false
 local old=typeof;typeof=function(v)if v==folder then return'Instance'end;return old(v)end

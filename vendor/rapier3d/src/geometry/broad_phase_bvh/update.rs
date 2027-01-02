@@ -400,14 +400,7 @@ impl BroadPhaseBvh {
                         return None;
                     }
 
-                    if !collider1
-                        .flags
-                        .collision_groups
-                        .test(collider2.flags.collision_groups)
-                    {
-                        return None;
-                    }
-
+                    // (rustudio: colliders kept apart by their groups still sense each other)
                     if !collider1.touch_wanted(collider2) {
                         return None;
                     }

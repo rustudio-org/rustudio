@@ -172,6 +172,7 @@ pub fn evaluate(lua: &Lua, this: Ref) -> mlua::Result<bool> {
     let chunk_label = format!("={chunk_name}");
     let loaded = match lua
         .load(&source)
+        .set_mode(mlua::chunk::ChunkMode::Text)
         .set_name(chunk_label.clone())
         .set_environment(env.clone())
         .into_function()

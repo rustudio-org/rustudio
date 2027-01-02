@@ -242,7 +242,7 @@ mod tests {
     use super::*;
     use mlua::{Function, Lua};
     fn setup(local: bool) -> Lua {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load(r#"
 __rs_lua_methods={}; game={PlaceId=0,GetService=function()return {IsServer=function()return true end}end};clock=0;task={wait=function()end};function __rs_nesting()end
 function create(class)return setmetatable({ClassName=class},{__index=function(_,k)return __rs_lua_methods[k]end})end

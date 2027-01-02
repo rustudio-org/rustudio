@@ -2192,11 +2192,16 @@ impl Editor {
                                 ui.label(RichText::new("Credits").small().strong().color(theme::text_dim()));
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new("Third-party notices & licenses in CREDITS.md").small().color(theme::text()));
-                                    ui.collapsing("Font licenses", |ui| {
-                                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                                            ui.label(rustudio_engine::fallback::FONT_NOTICES);
+                                    for (title, notices) in [
+                                        ("Font licenses", rustudio_engine::fallback::FONT_NOTICES),
+                                        ("Collision licenses", rustudio_physics::COLLISION_NOTICES),
+                                    ] {
+                                        ui.collapsing(title, |ui| {
+                                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                                ui.label(notices);
+                                            });
                                         });
-                                    });
+                                    }
                                 });
                                 ui.end_row();
                             });

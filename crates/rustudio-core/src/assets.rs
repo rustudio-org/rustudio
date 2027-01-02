@@ -2223,6 +2223,71 @@ pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
     result
 }
 
+/// [`remote_cached`] in its newest version, for scripts that load an asset by
+/// its id (InsertService:LoadAsset). Roblox is asked which version that is, and
+/// the file is downloaded only if the disk cache holds another one. Without an
+/// answer (no network, signed out) the cached copy has to do.
+pub fn newest_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !offline() && crate::studio_vfs::read_rbx_asset(id).is_none() && refused(id).is_none() {
+        let key = format!("rbxassetid://{id}");
+        content_track(&key, 1);
+        let a = AssetRef { id, version: None };
+        let newest = download_shared(a, || {
+            let limit = Duration::from_secs_f32(crate::mech::ASSET_VERSION_CHECK_S);
+            wait_for_session(limit);
+            let session = session_client().and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.session.downloader())));
+            newest_into(
+                &cache_path(a),
+                || rustudio_account::api::newest_asset(session.as_ref(), id, limit),
+                |location| {
+                    CDN_DOWNLOADS.retry(|| match &session {
+                        Some(s) => s.download_asset_location(id, location),
+                        None => public_download_location(id, location),
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+        });
+        if newest.is_ok() {
+            content_track(&key, 2);
+            return newest;
+        }
+    }
+    // (the cached copy, else the ordinary download with its retries and errors)
+    remote_cached(id)
+}
+
+/// The bytes of an asset's newest version: those in the cache `file` if a note
+/// beside it says that they are, else a download, which leaves both.
+#[cfg(not(target_arch = "wasm32"))]
+fn newest_into(
+    file: &Path,
+    ask: impl FnOnce() -> Result<rustudio_account::api::NewestAsset, AssetDownloadError>,
+    download: impl FnOnce(&str) -> DownloadResult,
+) -> DownloadResult {
+    // The note names the bytes it is about: others write the file too.
+    fn note(version: u64, bytes: &[u8]) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        format!("{version} {:016x}", h.finish())
+    }
+    let note_file = file.with_extension("version");
+    let newest = ask()?;
+    if let (Some(version), Ok(noted)) = (newest.version, std::fs::read_to_string(&note_file)) {
+        if let Some(cached) = read_cache_file(file).filter(|b| noted == note(version, b)) {
+            return Ok(cached);
+        }
+    }
+    let bytes = download(&newest.location)?;
+    let _ = write_cache_file(file, &bytes);
+    if let Some(version) = newest.version {
+        let _ = write_cache_file(&note_file, note(version, &bytes).as_bytes());
+    }
+    Ok(bytes)
+}
+
 fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Ok(b);
@@ -3333,6 +3398,19 @@ pub fn public_prefetch(id: u64) -> Fetch {
     if !matches!(&result,Fetch::Pending){track_fetch(&key,&result);}
     result
 }
+
+/// `--fixed-dt` fetches an asset in the frame that needs it. For one known to
+/// be needed a frame later, this starts the download now: the Animate script's
+/// 25 clips then come together, not each after the one before (4 s to 18 s of
+/// a first Play).
+pub fn fetch_ahead(id: u64) {
+    if crate::sim_clock::on() && !offline() && !cache_path(AssetRef { id, version: None }).exists() {
+        schedule(Priority::Needed, move || {
+            let _ = fetch_cached(id, true);
+        });
+    }
+}
+
 fn public_prefetch_inner(id: u64) -> Fetch {
     sync_place_context();
     if offline() {
@@ -4628,10 +4706,15 @@ fn normalize_mesh(m: mesh::MeshData) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec2>,
     if std::env::var_os("RUSTUDIO_MESH_DENSITY_TRACE").is_some() {
         eprintln!("MESH_BOUNDS {:?}..{:?} extent={:?} authored_uvs={} projection_tags={}", m.min, m.max, extent, m.uvs.len(), m.projection_tags.len());
     }
-    let positions = m.positions.iter().map(|p| (*p - center) / extent).collect();
+    let positions: Vec<Vec3> = m.positions.iter().map(|p| (*p - center) / extent).collect();
     // Normals are pre-scaled by the extent; the shader divides by the drawn size.
     let normals = m.normals.iter().map(|n| *n * extent).collect();
-    let planes = (0..m.positions.len()).map(|i| extent.extend(m.projection_tags.get(i).copied().unwrap_or(0) as f32)).collect();
+    let planes = if m.projection_tags.is_empty() {
+        let plane = |(at, p): (&Vec3, u8)| crate::vertex::mesh_file_projection(*at, center, extent, p);
+        positions.iter().zip(mesh::mesh_file_planes(&m.positions)).map(plane).collect()
+    } else {
+        (0..m.positions.len()).map(|i| extent.extend(m.projection_tags.get(i).copied().unwrap_or(0) as f32)).collect()
+    };
     let colors = m.gpu_colors();
     Ok((positions, normals, m.uvs, extent, colors, planes, center))
 }
@@ -4655,6 +4738,12 @@ struct ParsedMesh {
 }
 type Parsed = Result<ParsedMesh, String>;
 
+/// Whether `id` is a MeshPart that GeometryService made (FragmentAsync,
+/// SweepPartAsync).
+fn geometry_mesh_part(id: &str) -> bool {
+    id.starts_with("rbxtemp://rustudio/geometry/")
+}
+
 fn smooth_angle_from_id(id: &str) -> f32 {
     let Some(pos) = id.find("#smooth=") else {
         return 0.0;
@@ -4665,14 +4754,19 @@ fn smooth_angle_from_id(id: &str) -> f32 {
 }
 
 /// Parses `bytes` for upload; `colors` false drops the per-corner colours.
+/// `mesh_part`: CSG bytes that are a MeshPart's, which takes its material as
+/// a mesh file does.
 /// The corners are laid out (and shared through an index) here, on the
 /// asset workers: done at upload, a large mesh's hashing held the render
 /// thread for tens of ms.
-fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool) -> Parsed {
+fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool, mesh_part: bool) -> Parsed {
     let (mut mesh, lods) = mesh::parse_with_lods(bytes)
         .or_else(|_| mesh::parse(bytes).map(|mesh| (mesh, mesh::MeshLods::default())))?;
     if smooth_deg > 0.0 {
         mesh::apply_smoothing_angle(&mut mesh, smooth_deg);
+    }
+    if mesh_part {
+        mesh.projection_tags.clear();
     }
     let skinned = mesh.skin.is_some();
     let (pos, nrm, uv, extent, mut corner_colors, planes, center) = normalize_mesh(mesh)?;
@@ -4826,12 +4920,13 @@ impl MeshCache {
                 }
                 // (A union with UsePartColor: its own Color, not its children's.)
                 Fetch::Ready(bytes) if sync_decode() => {
-                    parse_for_upload(&bytes, smooth_angle_from_id(id), colors && !id.contains("#partcolor"))
+                    parse_for_upload(&bytes, smooth_angle_from_id(id), colors && !id.contains("#partcolor"), geometry_mesh_part(id))
                 }
                 Fetch::Ready(bytes) => {
                     let smooth = smooth_angle_from_id(id);
                     let colors = colors && !id.contains("#partcolor");
-                    self.parses.start(key, move || parse_for_upload(&bytes, smooth, colors));
+                    let mesh_part = geometry_mesh_part(id);
+                    self.parses.start(key, move || parse_for_upload(&bytes, smooth, colors, mesh_part));
                     return None;
                 }
             },
@@ -7057,6 +7152,34 @@ mod tests {
         assert!((pos[0] - Vec3::new(-0.5, -0.5, -0.5)).length() < 1e-5, "{:?}", pos[0]);
     }
 
+    /// Every corner of a triangle carries the triangle's own material plane,
+    /// whatever way its smoothed normals point, and its place in the file.
+    #[test]
+    fn loaded_mesh_has_one_material_plane_per_triangle() {
+        // Facing +Z, its corners' normals along +X, +Y and +Z.
+        let v1 = b"version 1.01\n1\n[0,0,0][1,0,0][0,0,0][2,0,0][0,1,0][1,0,0][0,3,0.5][0,0,1][0,1,0]";
+        let (_, _, _, extent, _, planes, _) = load_mesh_projected(v1).unwrap();
+        let places = [Vec3::ZERO, Vec3::X * 2.0, Vec3::new(0.0, 3.0, 0.5)];
+        assert_eq!(planes, places.map(|p| (p / extent).extend((crate::vertex::MESH_FILE_PLANE + 3) as f32)));
+    }
+
+    /// A piece that FragmentAsync cut is CSG bytes in a MeshPart, measured
+    /// from the source part's origin like the pieces beside it.
+    #[test]
+    fn a_cut_piece_takes_its_material_as_a_mesh_file_does() {
+        let corners = [Vec3::new(4.0, 1.0, 2.0), Vec3::new(6.0, 1.0, 2.0), Vec3::new(4.0, 3.0, 2.5)];
+        let bytes = mesh::encode_csgmdl_v5(&[(corners, [1.0; 3])]).unwrap();
+        let load = |id: &str| parse_for_upload(&bytes, 0.0, true, geometry_mesh_part(id)).unwrap();
+        let piece = load("rbxtemp://rustudio/geometry/mesh/1");
+        for v in piece.prepared.corner_list().iter() {
+            let at = piece.center + Vec3::from(v.pos) * piece.extent;
+            assert_eq!(v.projection[3], (crate::vertex::MESH_FILE_PLANE + 3) as f32);
+            assert!((Vec3::from_slice(&v.projection) * piece.extent).abs_diff_eq(at, 1e-3), "{at}");
+        }
+        let union = load("rbxtemp://rustudio/union/1");
+        assert!(union.prepared.corner_list().iter().all(|v| v.projection[3] < crate::vertex::MESH_FILE_PLANE as f32));
+    }
+
     fn transient(status: u16, retry_after: Option<&str>) -> AssetDownloadError {
         AssetDownloadError::Transient {
             status,
@@ -7976,6 +8099,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// LoadAsset sees an asset's new version, downloads each version once, and
+    /// has the cached one when Roblox doesn't answer.
+    #[test]
+    fn the_newest_version_is_downloaded_once() {
+        use rustudio_account::api::NewestAsset;
+        let dir = std::env::temp_dir().join(format!("rustudio-newest-{}", std::process::id()));
+        let file = dir.join("7_vlatest.bin");
+        let downloads = std::cell::Cell::new(0);
+        let load = |version: Option<u64>, content: &str| {
+            newest_into(
+                &file,
+                || Ok(NewestAsset { version, location: format!("cdn/{content}") }),
+                |location| {
+                    downloads.set(downloads.get() + 1);
+                    Ok(location.strip_prefix("cdn/").unwrap().as_bytes().to_vec())
+                },
+            )
+            .unwrap()
+        };
+        // A copy from before versions were noted may be of any version.
+        write_cache_file(&file, b"old").unwrap();
+        assert_eq!(load(Some(1), "one"), b"one");
+        assert_eq!(load(Some(1), "one"), b"one");
+        assert_eq!(downloads.get(), 1, "the same version comes from the cache");
+        assert_eq!(load(Some(2), "two"), b"two");
+        assert_eq!(load(Some(2), "two"), b"two");
+        assert_eq!(downloads.get(), 2);
+        // Something else wrote the file: its version isn't the noted one.
+        write_cache_file(&file, b"uploaded").unwrap();
+        assert_eq!(load(Some(2), "two"), b"two");
+        assert_eq!(load(None, "unknown"), b"unknown");
+        assert_eq!(downloads.get(), 4);
+        // No answer, or no file: the cached copy stays as it is.
+        let gone = || AssetDownloadError::Other(rustudio_account::Error::new("no network"));
+        assert!(newest_into(&file, || Err(gone()), |_| unreachable!()).is_err());
+        let newer = NewestAsset { version: Some(3), location: String::new() };
+        assert!(newest_into(&file, || Ok(newer), |_| Err(gone())).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"unknown");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn place_content_policy() {
         for id in ["file:///tmp/a.png", "/tmp/a.png", "a.png", "meshes/a.obj", " /x.wav "] {
@@ -8132,12 +8296,20 @@ mod tests {
     }
 }
 
-/// Keep the normalization scale with the triangles. A second parse can
-/// miss in-memory assets and would block the viewport on a second file read.
-type MeshGeometry = (Arc<Vec<[Vec3; 3]>>, Vec3);
+/// Keep the normalization (the bounds' extent and centre) with the triangles.
+/// A second parse can miss in-memory assets and would block the viewport on a
+/// second file read.
+type MeshGeometry = (Arc<Vec<[Vec3; 3]>>, Vec3, Vec3);
 
 pub fn mesh_extent(id: &str) -> Option<Vec3> {
-    mesh_geometry(id).map(|(_, extent)| extent)
+    mesh_geometry(id).map(|(_, extent, _)| extent)
+}
+
+/// A mesh's own bounds, once its triangles are parsed. Never reads an asset.
+pub fn parsed_mesh_bounds(id: &str) -> Option<(Vec3, Vec3)> {
+    let cache = MESH_TRIANGLES_CACHE.lock().ok()?;
+    let (_, extent, center) = cache.as_ref()?.get(id)?;
+    Some((*center - *extent * 0.5, *center + *extent * 0.5))
 }
 
 static MESH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -8163,7 +8335,7 @@ pub fn mesh_triangles_bytes() -> usize {
         .and_then(|g| {
             g.as_ref().map(|m| {
                 m.values()
-                    .map(|(v, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .map(|(v, _, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
                     .sum()
             })
         })
@@ -8180,7 +8352,7 @@ pub fn clear_mesh_triangles_cache() {
 }
 
 pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
-    mesh_geometry(id).map(|(triangles, _)| triangles)
+    mesh_geometry(id).map(|(triangles, _, _)| triangles)
 }
 
 pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
@@ -8216,7 +8388,7 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
                 .map(|t| [(t[0] - c) / ext, (t[1] - c) / ext, (t[2] - c) / ext])
                 .collect::<Vec<_>>(),
         );
-        (triangles, ext)
+        (triangles, ext, c)
     });
     // A mesh can still be downloading when decals first ask for geometry.
     // Retain successful parses only, so the overlay can follow the mesh once
@@ -8229,7 +8401,7 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
                 const IOS_TRIS_CAP: usize = 16 << 20;
                 let cur: usize = map
                     .values()
-                    .map(|(v, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .map(|(v, _, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
                     .sum();
                 if cur > IOS_TRIS_CAP {
                     map.clear();

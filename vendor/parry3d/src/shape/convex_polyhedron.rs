@@ -173,6 +173,10 @@ pub struct ConvexPolyhedron {
     edges_adj_to_face: Vec<u32>,
     // Vertices adjacent to a face.
     vertices_adj_to_face: Vec<u32>,
+    // rustudio: the closed surface the faces were made from, for rays
+    // (ray_support_map.rs). The faces have nearly coplanar triangles merged,
+    // which a stretch (`scaled`) can bend apart.
+    triangles: Vec<[u32; DIM]>,
 }
 
 impl ConvexPolyhedron {
@@ -619,6 +623,7 @@ impl ConvexPolyhedron {
             edges_adj_to_vertex,
             edges_adj_to_face,
             vertices_adj_to_face,
+            triangles: indices.to_vec(),
         };
 
         // TODO: for debug.
@@ -900,6 +905,12 @@ impl ConvexPolyhedron {
 
         // The vertex is the support feature.
         FeatureId::Vertex(support_pt_id as u32)
+    }
+
+    /// rustudio: the triangles of the surface, counter-clockwise from outside.
+    #[inline]
+    pub fn triangles(&self) -> &[[u32; DIM]] {
+        &self.triangles
     }
 
     /// Computes the ID of the features with a normal that maximize the dot-product with `local_dir`.

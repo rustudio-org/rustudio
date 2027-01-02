@@ -795,6 +795,73 @@ pub fn pieces_pieces_tol(
     false
 }
 
+/// What a part collides with: a primitive (its size and kind), or its own
+/// collision pieces stretched by a scale.
+pub enum Body {
+    Part(Vec3, u8),
+    Pieces(std::sync::Arc<crate::physics_mesh::Pieces>, Vec3),
+}
+
+/// Whether two parts' shapes reach more than `depth` into each other. The
+/// stretched pieces aren't cached: a part being scaled asks with a new scale
+/// each time.
+pub fn overlap_deeper((at_a, a): (Xform, Body), (at_b, b): (Xform, Body), depth: f32) -> bool {
+    let near_b = shapes_near(&b, &at_b.to_local(&at_a), &a);
+    if near_b.is_empty() {
+        return false;
+    }
+    shapes_near(&a, &at_a.to_local(&at_b), &b).iter().any(|(sa, oa)| {
+        let pa = parry_pose(&at_a, *oa);
+        near_b.iter().any(|(sb, ob)| {
+            parry::query::contact(&pa, &**sa, &parry_pose(&at_b, *ob), &**sb, 0.0).map_or(true, |c| c.is_some_and(|c| -c.dist > depth))
+        })
+    })
+}
+
+/// The shapes of `body` that lie near `other` (whose frame in `body`'s space
+/// is `at`), each with its turn inside the part.
+fn shapes_near(body: &Body, at: &Xform, other: &Body) -> Vec<(rp::SharedShape, Mat3)> {
+    let (pieces, scale) = match body {
+        Body::Part(size, kind) => return vec![parry_shape(*kind, *size)],
+        Body::Pieces(p, scale) => (p, *scale),
+    };
+    let (lo, hi) = match other {
+        Body::Part(size, _) => (size * -0.5, size * 0.5),
+        Body::Pieces(p, s) => match p.bounds() {
+            Some((lo, hi)) => (lo * *s, hi * *s),
+            None => return Vec::new(),
+        },
+    };
+    let (centre, half) = (at.apply((lo + hi) * 0.5), (hi - lo) * 0.5);
+    let reach = at.rot.x_axis.abs() * half.x + at.rot.y_axis.abs() * half.y + at.rot.z_axis.abs() * half.z;
+    let (lo, hi) = ((centre - reach) / scale, (centre + reach) / scale);
+    let unit = crate::physics_mesh::overlap_hull_shapes(pieces, Vec3::ONE);
+    let mut out = Vec::new();
+    for (i, h) in pieces.hulls.iter().enumerate() {
+        if h.hi.cmplt(lo).any() || h.lo.cmpgt(hi).any() {
+            continue;
+        }
+        if h.flat {
+            for w in h.points[1..].windows(2) {
+                out.push((rp::SharedShape::triangle(rv(h.points[0] * scale), rv(w[0] * scale), rv(w[1] * scale)), Mat3::IDENTITY));
+            }
+            continue;
+        }
+        let shape = unit
+            .as_ref()
+            .and_then(|u| u[i].as_ref()?.as_convex_polyhedron()?.clone().scaled(rv(scale)))
+            .or_else(|| crate::collision::convex_piece(&h.points.iter().map(|p| rv(*p * scale)).collect::<Vec<_>>()));
+        out.extend(shape.map(|s| (rp::SharedShape::new(s), Mat3::IDENTITY)));
+    }
+    for t in &pieces.tris {
+        if t[0].max(t[1]).max(t[2]).cmplt(lo).any() || t[0].min(t[1]).min(t[2]).cmpgt(hi).any() {
+            continue;
+        }
+        out.push((rp::SharedShape::triangle(rv(t[0] * scale), rv(t[1] * scale), rv(t[2] * scale)), Mat3::IDENTITY));
+    }
+    out
+}
+
 /// A shape (`probe_kind` / `probe_size`, turned by `probe.rot`, starting at
 /// `probe.pos`) swept along unit `dir` for `len` studs against a part's true
 /// shape: (distance, the touching point on the part, the part's normal there).

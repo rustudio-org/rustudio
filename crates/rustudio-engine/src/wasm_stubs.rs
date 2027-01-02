@@ -3,7 +3,7 @@
 
 /// Smoke-tests the embedded Luau 745 VM + Wasm C++ exception handling (`pcall`/`error`).
 pub fn luau_smoke_test() -> Result<String, String> {
-    let lua = mlua::Lua::new();
+    let lua = crate::runtime::new_lua();
     let sum: i64 = lua
         .load("return 40 + 2")
         .eval()

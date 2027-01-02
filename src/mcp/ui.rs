@@ -261,11 +261,17 @@ impl Editor {
             let port = self.mcp.port().unwrap_or(self.mcp.settings.port);
             format!("http://127.0.0.1:{port}/mcp")
         }
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        #[cfg(target_arch = "wasm32")]
         {
             self.mcp
                 .url()
                 .unwrap_or_else(|| super::web_transport::fallback_mcp_url(&self.mcp.settings.session_id))
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            self.mcp
+                .url()
+                .unwrap_or_else(|| super::web_transport::fallback_mcp_url_for(&self.mcp.settings.session_id, &self.mcp.settings.relay_url))
         }
     }
 
@@ -796,6 +802,78 @@ impl Editor {
                 });
             });
             #[cfg(any(target_os = "ios", target_os = "android"))]
+            ui.add_space(8.0);
+        }
+
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let draft_id = egui::Id::new("mcp_relay_url_draft");
+            let err_id = egui::Id::new("mcp_relay_url_error");
+            let mut draft = ui
+                .ctx()
+                .data(|d| d.get_temp::<String>(draft_id))
+                .unwrap_or_else(|| self.mcp.settings.relay_url.clone());
+            let mut relay_err = ui.ctx().data(|d| d.get_temp::<Option<String>>(err_id)).flatten();
+            setting_row(ui, narrow, "Relay URL", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft)
+                        .hint_text("https://web.rustudio.org (default)")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if secondary_small_btn(ui, "Apply Relay", touch_sized).clicked() {
+                        let trimmed = draft.trim();
+                        if trimmed.is_empty() {
+                            self.mcp.settings.relay_url.clear();
+                            draft.clear();
+                            relay_err = None;
+                            changed = true;
+                            self.mcp.retry();
+                        } else if let Some(origin) = super::native_relay::normalize_relay_origin(trimmed) {
+                            self.mcp.settings.relay_url = origin.clone();
+                            draft = origin;
+                            relay_err = None;
+                            changed = true;
+                            self.mcp.retry();
+                        } else {
+                            relay_err = Some("Enter a valid public URL, e.g. https://your-relay.onrender.com".into());
+                        }
+                    }
+                    if (!self.mcp.settings.relay_url.is_empty() || !draft.is_empty())
+                        && secondary_small_btn(ui, "Default", touch_sized).clicked()
+                    {
+                        self.mcp.settings.relay_url.clear();
+                        draft.clear();
+                        relay_err = None;
+                        changed = true;
+                        self.mcp.retry();
+                    }
+                });
+                if let Some(e) = &relay_err {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(e).size(11.5).color(theme::error()));
+                } else if self.mcp.settings.relay_url.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("Using default https://web.rustudio.org · paste your own public HTTPS relay URL if you get 502.")
+                            .size(11.5)
+                            .color(theme::text_dim()),
+                    );
+                } else {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(format!("Using custom relay: {}", self.mcp.settings.relay_url))
+                            .size(11.5)
+                            .color(STUDIO_GREEN),
+                    );
+                }
+            });
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(draft_id, draft);
+                d.insert_temp(err_id, relay_err);
+            });
             ui.add_space(8.0);
         }
 

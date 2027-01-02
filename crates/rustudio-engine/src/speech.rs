@@ -10,7 +10,7 @@ use rustudio_core::time::{Duration, Instant};
 
 use rustudio_account::speech::Failure;
 pub use rustudio_account::speech::Speech;
-use rustudio_core::{mech, speech as gate};
+use rustudio_core::{mech, play_session, speech as gate};
 
 use crate::audio::Pcm;
 
@@ -98,7 +98,8 @@ impl Limit {
 struct Service {
     /// Least recently used first.
     spoken: Vec<(Speech, Arc<Spoken>)>,
-    under_way: Vec<(Speech, Pending<Arc<Spoken>>)>,
+    /// With the session it is for: another one doesn't share its end.
+    under_way: Vec<(Speech, play_session::Session, Pending<Arc<Spoken>>)>,
     refused: Vec<(Speech, Instant, String)>,
     speaking: Limit,
     listening: Limit,
@@ -121,14 +122,14 @@ impl Service {
         }
     }
 
-    fn known(&mut self, speech: &Speech) -> Option<Pending<Arc<Spoken>>> {
+    fn known(&mut self, speech: &Speech, playing: &play_session::Session) -> Option<Pending<Arc<Spoken>>> {
         if let Some(i) = self.spoken.iter().position(|(s, _)| s == speech) {
             let entry = self.spoken.remove(i);
             let spoken = entry.1.clone();
             self.spoken.push(entry);
             return Some(Pending::done(Ok(spoken)));
         }
-        if let Some((_, p)) = self.under_way.iter().find(|(s, _)| s == speech) {
+        if let Some((.., p)) = self.under_way.iter().find(|(s, of, _)| s == speech && of.is_same(playing)) {
             return Some(p.clone());
         }
         self.refused.retain(|(_, at, _)| at.elapsed().as_secs_f32() < mech::SPEECH_REFUSED_KEEP_S);
@@ -150,9 +151,10 @@ pub fn signed_in() -> Option<bool> {
     Some(rustudio_core::assets::signed_in())
 }
 
-/// `speech` spoken: from memory, or by one request to Roblox.
-pub fn speak(speech: Speech, universe: i64) -> Pending<Arc<Spoken>> {
-    if let Err(why) = gate::text_to_speech() {
+/// `speech` spoken for the session `playing`: from memory, or by one request
+/// to Roblox.
+pub fn speak(speech: Speech, universe: i64, playing: &play_session::Session) -> Pending<Arc<Spoken>> {
+    if let Err(why) = playing.may_speak().and_then(|()| gate::text_to_speech()) {
         return Pending::done(Err(why.into()));
     }
     if speech.text.trim().is_empty() {
@@ -162,7 +164,7 @@ pub fn speak(speech: Speech, universe: i64) -> Pending<Arc<Spoken>> {
         return Pending::done(Err(format!("Text is longer than {} characters", mech::SPEECH_TEXT_MAX_CHARS)));
     }
     let mut s = service();
-    if let Some(known) = s.known(&speech) {
+    if let Some(known) = s.known(&speech, playing) {
         return known;
     }
     if signed_in() == Some(false) {
@@ -172,9 +174,9 @@ pub fn speak(speech: Speech, universe: i64) -> Pending<Arc<Spoken>> {
         return Pending::done(Err(why));
     }
     let pending = Pending::new();
-    s.under_way.push((speech.clone(), pending.clone()));
+    s.under_way.push((speech.clone(), playing.clone(), pending.clone()));
     drop(s);
-    web::speak(speech, universe, pending.clone());
+    web::speak(speech, universe, playing.clone(), pending.clone());
     pending
 }
 
@@ -183,14 +185,17 @@ pub fn can_transcribe() -> bool {
     service().listening.paused(Instant::now()).is_none()
 }
 
-/// The words in `clip` (48 kHz mono), sent only while the person's yes of
-/// `epoch` still holds.
-pub fn transcribe(clip: Vec<f32>, universe: i64, epoch: u64) -> Pending<String> {
+/// The words in `clip` (48 kHz mono), sent only while the session `playing`
+/// goes on and the person's yes of `epoch` still holds.
+pub fn transcribe(clip: Vec<f32>, universe: i64, epoch: u64, playing: &play_session::Session) -> Pending<String> {
+    if let Err(why) = playing.may_speak() {
+        return Pending::done(Err(why.into()));
+    }
     if let Err(why) = service().listening.admit(Instant::now()) {
         return Pending::done(Err(why));
     }
     let pending = Pending::new();
-    web::transcribe(clip, universe, epoch, pending.clone());
+    web::transcribe(clip, universe, epoch, playing.clone(), pending.clone());
     pending
 }
 
@@ -202,12 +207,12 @@ mod web {
     // goes to Roblox alone.
     const NONE: &str = "not available in the web version";
 
-    pub fn speak(speech: Speech, _: i64, pending: Pending<Arc<Spoken>>) {
-        service().under_way.retain(|(s, _)| *s != speech);
+    pub fn speak(speech: Speech, _: i64, _: play_session::Session, pending: Pending<Arc<Spoken>>) {
+        service().under_way.retain(|(s, ..)| *s != speech);
         pending.set(Err(NONE.into()));
     }
 
-    pub fn transcribe(_: Vec<f32>, _: i64, _: u64, pending: Pending<String>) {
+    pub fn transcribe(_: Vec<f32>, _: i64, _: u64, _: play_session::Session, pending: Pending<String>) {
         pending.set(Err(NONE.into()));
     }
 }
@@ -245,7 +250,7 @@ mod web {
         fn drop(&mut self) {
             if !self.done {
                 let mut s = service();
-                s.under_way.retain(|(_, p)| !Arc::ptr_eq(&p.0, &self.pending.0));
+                s.under_way.retain(|(.., p)| !Arc::ptr_eq(&p.0, &self.pending.0));
                 drop(s);
                 self.pending.set(Err("speech synthesis failed unexpectedly".into()));
             }
@@ -265,12 +270,13 @@ mod web {
         }
     }
 
-    pub fn speak(speech: Speech, universe: i64, pending: Pending<Arc<Spoken>>) {
+    pub fn speak(speech: Speech, universe: i64, playing: play_session::Session, pending: Pending<Arc<Spoken>>) {
         spawn_io(move || {
             let mut guard = SpeakGuard { pending, done: false };
             let prep = session().and_then(|pair| {
-                // (turned off while it waited)
-                gate::text_to_speech().map_err(|why| Failure::Refused(why.into()))?;
+                // (stopped or turned off while it waited)
+                let allowed = playing.may_speak().and_then(|()| gate::text_to_speech());
+                allowed.map_err(|why| Failure::Refused(why.into()))?;
                 Ok(pair)
             });
             let answer = match prep {
@@ -292,7 +298,7 @@ mod web {
                 Ok(Arc::new(Spoken { pcm, file }))
             });
             let mut s = service();
-            s.under_way.retain(|(_, p)| !Arc::ptr_eq(&p.0, &guard.pending.0));
+            s.under_way.retain(|(.., p)| !Arc::ptr_eq(&p.0, &guard.pending.0));
             if let Ok(spoken) = &result {
                 s.keep(speech, spoken.clone());
             }
@@ -314,12 +320,18 @@ mod web {
         Ok(pcm)
     }
 
-    pub fn transcribe(clip: Vec<f32>, universe: i64, epoch: u64, pending: Pending<String>) {
+    pub fn transcribe(
+        clip: Vec<f32>,
+        universe: i64,
+        epoch: u64,
+        playing: play_session::Session,
+        pending: Pending<String>,
+    ) {
         spawn_io(move || {
             let mut guard = TranscribeGuard { pending, done: false };
             let prep = crate::opus::to_ogg(&clip).map_err(Failure::Refused).and_then(|file| {
                 let (session, ep) = session()?;
-                if !gate::still(epoch) {
+                if playing.may_speak().is_err() || !gate::still(epoch) {
                     return Err(Failure::Refused("it is no longer allowed".into()));
                 }
                 Ok((session, ep, file))

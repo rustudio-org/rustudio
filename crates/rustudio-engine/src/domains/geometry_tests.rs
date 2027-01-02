@@ -306,6 +306,25 @@ print("invalid sources rejected")
     assert!(out.contains("invalid sources rejected"), "{out}");
 }
 
+/// As observed in Studio 0.751.
+#[test]
+fn box_around_an_off_centre_shape_is_a_hull() {
+    const MESH: &str = "rbxtemp://test-geometry-off-centre";
+    rustudio_core::assets::register_generated(MESH, rustudio_physics::collision::l_prism_obj().into_bytes());
+    let out = run(r#"
+local GS, AS = game:GetService("GeometryService"), game:GetService("AssetService")
+local Box = Enum.CollisionFidelity.Box
+local function part(x) local p = Instance.new("Part") p.Anchored = true p.Size = Vector3.new(4, 4, 4) p.Position = Vector3.new(x, 50, 0) p.Parent = workspace return p end
+print("centred", GS:UnionAsync(part(0), {}, { CollisionFidelity = Box })[1].CollisionFidelity.Name)
+local off = GS:UnionAsync(part(0), { part(3) }, { CollisionFidelity = Box })[1]
+print("off centre", off.CollisionFidelity.Name)
+print("mesh", AS:CreateMeshPartAsync(Content.fromUri("rbxtemp://test-geometry-off-centre"), { CollisionFidelity = Box }).CollisionFidelity.Name)
+"#);
+    for want in ["centred Box", "off centre Hull", "mesh Hull"] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
+}
+
 #[test]
 fn mesh_part_and_substitute() {
     let out = run_with(r#"
@@ -475,6 +494,167 @@ g.Size=g.Size*2 local cf=m:GetBoundingBox() print("scaled",r3(g.Position),r3(cf.
     }
 }
 
+/// A mesh file (version 1.01) of the box `lo`..`hi`, in its own coordinates.
+fn box_mesh_file(lo: glam::Vec3, hi: glam::Vec3) -> Vec<u8> {
+    let corner = |i: usize| glam::Vec3::from_array(std::array::from_fn(|a| if i >> a & 1 == 0 { lo[a] } else { hi[a] }));
+    let mut text = String::from("version 1.01\n12\n");
+    for q in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+        for i in [q[0], q[1], q[2], q[0], q[2], q[3]] {
+            let p = corner(i);
+            text += &format!("[{},{},{}][0,1,0][0,0,0]", p.x, p.y, p.z);
+        }
+    }
+    text.into_bytes()
+}
+
+/// A MeshPart made from a mesh file that isn't centred collides where the
+/// file's own coordinates put it around the CFrame, at every fidelity, and
+/// stretches about the CFrame (as observed in Studio 0.751).
+#[test]
+fn off_centre_mesh_part_collides_in_the_meshs_own_place() {
+    let id = "rbxtemp://rustudio/test/off-centre-box";
+    rustudio_core::assets::register_generated(id, box_mesh_file(glam::Vec3::new(1.0, 0.0, -0.5), glam::Vec3::new(3.0, 1.0, 0.5)));
+    // (The script would wait for the worker that splits the mesh, and its frames pass faster.)
+    for fidelity in [0, 3] {
+        rustudio_physics::collision::wait_ready(id, fidelity, std::time::Duration::from_secs(60));
+    }
+    let out = run_with(&r#"
+local AS = game:GetService("AssetService")
+local function ray(p, x)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Include
+    params.FilterDescendantsInstances = {p}
+    local h = workspace:Raycast(Vector3.new(x, 50, 0), Vector3.new(0, -100, 0), params)
+    return h and string.format("%.2f", h.Position.Y) or "miss"
+end
+local function at(v) return string.format("%.2f,%.2f,%.2f", v.X, v.Y, v.Z) end
+for _, name in {"Box", "Hull", "Default", "PreciseConvexDecomposition"} do
+    local p = AS:CreateMeshPartAsync(Content.fromUri("ID"), {CollisionFidelity = Enum.CollisionFidelity[name]})
+    p.Anchored = true
+    p.CFrame = CFrame.new(0, 10, 0)
+    p.Parent = workspace
+    print(name, "x1", at(p.ExtentsCFrame.Position), ray(p, 0), ray(p, 2.5))
+    p.Size *= Vector3.new(2, 3, 1)
+    print(name, "stretched", at(p.ExtentsCFrame.Position), ray(p, 1.5), ray(p, 5.5))
+end
+"#.replace("ID", id), |_| {}, 30);
+    for name in ["Box", "Hull", "Default", "PreciseConvexDecomposition"] {
+        assert!(out.contains(&format!("{name} x1 2.00,10.50,0.00 miss 11.00")), "{out}");
+        assert!(out.contains(&format!("{name} stretched 4.00,11.50,0.00 miss 13.00")), "{out}");
+    }
+    rustudio_core::assets::unregister_generated(id);
+}
+
+/// Queries find a part whose collision lies partly or wholly outside its Size
+/// box, wherever that is after it was turned, stretched, moved or given
+/// another mesh, and don't find it in the empty part of that box (as observed
+/// in Studio 0.751).
+#[test]
+fn queries_find_an_off_centre_part_where_its_collision_is() {
+    use glam::Vec3;
+    let meshes = [
+        ("WHOLLY", "rbxtemp://rustudio/test/off-centre-wholly", Vec3::new(30.0, -1.0, -1.0), Vec3::new(34.0, 1.0, 1.0)),
+        ("PARTLY", "rbxtemp://rustudio/test/off-centre-partly", Vec3::new(0.0, -1.0, -1.0), Vec3::new(40.0, 1.0, 1.0)),
+        ("CENTRED", "rbxtemp://rustudio/test/off-centre-not", Vec3::new(-2.0, -1.0, -1.0), Vec3::new(2.0, 1.0, 1.0)),
+    ];
+    let mut src = String::from(r#"
+local AS = game:GetService("AssetService")
+for i = 1, 400 do
+    local f = Instance.new("Part")
+    f.Anchored = true
+    f.Position = Vector3.new(i % 20 * 12, -100, i // 20 * 12)
+    f.Parent = workspace
+end
+local cam = workspace.CurrentCamera
+local function found(at, p)
+    local up = p.CFrame.UpVector
+    local cf = p.CFrame.Rotation + at
+    local probe = Instance.new("Part")
+    probe.Size, probe.CFrame = Vector3.one / 2, cf
+    cam.CFrame, cam.Focus = CFrame.new(at + up * 20), CFrame.new(at - up * 20)
+    local function hit(r) return r ~= nil and r.Instance == p end
+    return table.concat({
+        hit(workspace:Raycast(at + up * 10, up * -20)) and "ray" or "-",
+        hit(workspace:Spherecast(at + up * 10, .25, up * -20)) and "sphere" or "-",
+        hit(workspace:Blockcast(cf + up * 10, Vector3.one / 2, up * -20)) and "block" or "-",
+        table.find(workspace:GetPartBoundsInBox(cf, Vector3.one / 2), p) and "box" or "-",
+        table.find(workspace:GetPartBoundsInRadius(at, .25), p) and "radius" or "-",
+        table.find(workspace:GetPartsInPart(probe), p) and "part" or "-",
+        cam:GetLargestCutoffDistance({}) > 0 and "camera" or "-",
+    }, " ")
+end
+local function look(what, p)
+    print(what, "there:", found(p.ExtentsCFrame * Vector3.new(p.ExtentsSize.X * .45, 0, 0), p),
+        "empty:", found(p.CFrame * Vector3.new(p.Size.X * -.45, 0, 0), p))
+end
+local function make(id)
+    local p = AS:CreateMeshPartAsync(Content.fromUri(id), {CollisionFidelity = Enum.CollisionFidelity.Hull})
+    p.Anchored = true
+    p.Parent = workspace
+    return p
+end
+for name, id in {WHOLLY = "ID_WHOLLY", PARTLY = "ID_PARTLY"} do
+    local p = make(id)
+    p.CFrame = CFrame.new(0, 200, 0)
+    look(name .. " made", p)
+    p.CFrame *= CFrame.Angles(math.rad(20), math.rad(70), math.rad(35))
+    look(name .. " turned", p)
+    p.Size *= Vector3.new(2, 3, 1)
+    look(name .. " stretched", p)
+    p.CFrame += Vector3.new(300, 40, -170)
+    look(name .. " moved", p)
+    workspace:BulkMoveTo({p}, {CFrame.new(-90, 300, 55) * CFrame.Angles(0, 0, math.rad(90))})
+    look(name .. " moved in bulk", p)
+    p:Destroy()
+    local c = make("ID_CENTRED")
+    c.CFrame = CFrame.new(0, 200, 0)
+    workspace:Raycast(Vector3.new(0, 210, 0), Vector3.new(0, -20, 0))
+    c:ApplyMesh(make(id))
+    look(name .. " other mesh", c)
+    c:Destroy()
+end
+"#);
+    for (name, id, lo, hi) in meshes {
+        rustudio_core::assets::register_generated(id, box_mesh_file(lo, hi));
+        src = src.replace(&format!("ID_{name}"), id);
+    }
+    let out = run_with(&src, |_| {}, 30);
+    for name in ["WHOLLY", "PARTLY"] {
+        for what in ["made", "turned", "stretched", "moved", "moved in bulk", "other mesh"] {
+            let want = format!("{name} {what} there: ray sphere block box radius part camera empty: - - - - - - -");
+            assert!(out.contains(&want), "missing {want:?} in\n{out}");
+        }
+    }
+    for (_, id, ..) in meshes {
+        rustudio_core::assets::unregister_generated(id);
+    }
+}
+
+/// The same part before its collision data is stored: its hulls sit where
+/// the mesh is, its box around the CFrame.
+#[test]
+fn off_centre_mesh_part_without_collision_data() {
+    use glam::Vec3;
+    use rbx_dom_weak::types::{ContentId, Enum, Variant, Vector3};
+    let id = "rbxtemp://rustudio/test/off-centre-box-no-data";
+    rustudio_core::assets::register_generated(id, box_mesh_file(Vec3::new(1.0, 0.0, -0.5), Vec3::new(3.0, 1.0, 0.5)));
+    assert!(rustudio_core::assets::mesh_triangles(id).is_some());
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let size = Vector3::new(4.0, 1.0, 1.0);
+    let part = doc.dom.insert(ws, InstanceBuilder::new("MeshPart")
+        .with_property("MeshId", ContentId::from(id))
+        .with_property("InitialSize", Vector3::new(2.0, 1.0, 1.0))
+        .with_property("Size", size));
+    for (fidelity, x) in [(1, 4.0), (0, 4.0), (2, 0.0)] {
+        doc.set_prop_live(part, rbx_dom_weak::ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(fidelity)));
+        let (center, extents) = crate::runtime::ext::part_extents_local(&doc, part, "MeshPart", Vec3::new(4.0, 1.0, 1.0));
+        assert!((center.x - x).abs() < 1e-4, "CollisionFidelity {fidelity}: {center}");
+        assert_eq!(extents, Vec3::new(4.0, 1.0, 1.0));
+    }
+    rustudio_core::assets::unregister_generated(id);
+}
+
 /// A GeometryService union (CFrame 0,10,0; geometry x -2..4, top 13 where
 /// x ≥ 0): drawn, ray-tested and collided where its geometry is, also after
 /// a save and reload; a centred union draws at its CFrame as before.
@@ -494,7 +674,8 @@ local function ray(x) local h=workspace:Raycast(Vector3.new(x,50,0),Vector3.new(
 print("ray", ray(3.9), ray(-1.9), ray(-2.5), ray(43.9))
 print("parts", #workspace:GetPartBoundsInBox(CFrame.new(3.5,12.5,0),Vector3.new(0.5,0.5,0.5)))
 "#, 30);
-    assert!(out.contains("ray GS 13.00 GS 12.00 miss BP 13.00"), "{out}");
+    // (At Default a slope fills the step in, as observed in Studio 0.751.)
+    assert!(out.contains("ray GS 13.00 GS 12.05 miss BP 13.00"), "{out}");
     assert!(out.contains("parts 1"), "{out}");
 
     let check = |doc: &mut rustudio_core::doc::Document, label: &str| {
@@ -505,15 +686,17 @@ print("parts", #workspace:GetPartBoundsInBox(CFrame.new(3.5,12.5,0),Vector3.new(
         let draw = |r| rustudio_render::scene::part_draw(doc, doc.dom.get_by_ref(r).unwrap()).unwrap().draw.xf.pos;
         assert!((draw(gs) - Vec3::new(1.0, 10.5, 0.0)).length() < 1e-3, "{label}: drawn at {:?}", draw(gs));
         assert!((draw(bp) - Vec3::new(41.0, 10.5, 0.0)).length() < 1e-3, "{label}: centred union drawn at {:?}", draw(bp));
-        // 1-stud cubes dropped on it: x 2.5 lands on its top (13); x -2.6
-        // has no geometry under it (a collider centred on the CFrame would
-        // catch it at 12); with Box fidelity x 3.4 lands on the box top.
+        // 1-stud cubes: the one at x 2.5 is lowered onto its top (13), as a
+        // block dropped beside the middle tumbles off, as observed in Studio
+        // 0.751; the one dropped at x -2.6 has no geometry under it (a
+        // collider centred on the CFrame would catch it at 12); with Box
+        // fidelity the one dropped at x 3.4 lands on the box top.
         // (Default fidelity is a convex decomposition: it rounds the
         // geometry's outer corners, as for MeshParts.)
-        let drop = |doc: &mut rustudio_core::doc::Document, x: f32| {
+        let cube = |doc: &mut rustudio_core::doc::Document, x: f32, y: f32| {
             doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Drop")
                 .with_property("Size", rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0))
-                .with_property("CFrame", rustudio_core::math::Xform { pos: Vec3::new(x, 16.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe()))
+                .with_property("CFrame", rustudio_core::math::Xform { pos: Vec3::new(x, y, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe()))
         };
         let settle = |doc: &mut rustudio_core::doc::Document, cubes: &[rbx_dom_weak::types::Ref]| -> Vec<f32> {
             let mut p = rustudio_physics::physics::Physics::new(doc);
@@ -525,12 +708,12 @@ print("parts", #workspace:GetPartBoundsInBox(CFrame.new(3.5,12.5,0),Vector3.new(
             doc.remove(cubes);
             ys
         };
-        let (c1, c2) = (drop(doc, 2.5), drop(doc, -2.6));
+        let (c1, c2) = (cube(doc, 2.5, 13.55), cube(doc, -2.6, 16.0));
         let ys = settle(doc, &[c1, c2]);
         assert!((ys[0] - 13.5).abs() < 0.2, "{label}: cube on top at {}", ys[0]);
         assert!(ys[1] < 5.0, "{label}: cube beside the geometry stopped at {}", ys[1]);
         doc.set_prop_live(gs, rbx_dom_weak::ustr("CollisionFidelity"), rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)));
-        let c3 = drop(doc, 3.4);
+        let c3 = cube(doc, 3.4, 16.0);
         let ys = settle(doc, &[c3]);
         assert!((ys[0] - 13.5).abs() < 0.2, "{label}: Box fidelity cube at {}", ys[0]);
         doc.set_prop_live(gs, rbx_dom_weak::ustr("CollisionFidelity"), rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
@@ -1185,4 +1368,110 @@ fn editor_non_manifold_corner_union_falls_back_to_tangent_complete_mesh_data2() 
     let parsed = rustudio_core::mesh::parse(md2.data()).expect("fallback MeshData2 parses");
     assert!(!parsed.positions.is_empty());
     assert!(parsed.projection_tags.iter().all(|&t| (1..=6).contains(&t)));
+}
+
+/// Read/WritePixelsBuffer refuse a position or size that is not a finite
+/// number with the bounds error (a NaN passed the float comparisons and
+/// sliced past the image), and the image is left as it was.
+#[test]
+fn editable_image_buffers_refuse_non_finite_rects() {
+    let out = run(r#"
+local AS=game:GetService("AssetService")
+local img=AS:CreateEditableImage({Size=Vector2.new(1,1)})
+img:WritePixelsBuffer(Vector2.zero,Vector2.one,buffer.create(4))
+local nan=0/0
+for _,c in {{Vector2.new(nan,nan),Vector2.new(2,1)},{Vector2.new(nan,0),Vector2.new(1,1)},{Vector2.new(math.huge,0),Vector2.new(1,1)},{Vector2.new(0,0),Vector2.new(nan,nan)},{Vector2.new(-0.5,0),Vector2.new(1,1)}} do
+    local n=math.max(0,math.floor(c[2].X))*math.max(0,math.floor(c[2].Y))*4
+    local b=buffer.create(n==n and n or 0) buffer.fill(b,0,255)
+    local okw,ew=pcall(img.WritePixelsBuffer,img,c[1],c[2],b)
+    local okr,er=pcall(img.ReadPixelsBuffer,img,c[1],c[2])
+    print("w",okw,ew) print("r",okr,er)
+end
+print("px",buffer.readu32(img:ReadPixelsBuffer(Vector2.zero,Vector2.one),0))
+print(pcall(img.WritePixelsBuffer,img,Vector2.zero,Vector2.new(1e30,1),buffer.create(4)))
+"#);
+    let lines: Vec<&str> = out.lines().collect();
+    for l in &lines[..10] {
+        assert!(l.contains("false") && l.contains("within EditableImage bounds"), "{l}\n{out}");
+    }
+    assert!(lines[10].starts_with("px 0 "), "{out}");
+    assert!(lines[11].starts_with("false") && lines[11].contains("buffer length"), "{out}");
+}
+
+/// Huge coordinates and radii draw only what lies on the image and return
+/// at once (the loops used to walk every row and column of the shape).
+#[test]
+fn editable_image_huge_shapes_return_at_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run(r#"
+local AS=game:GetService("AssetService")
+local function count(img)
+    local b,n=img:ReadPixelsBuffer(Vector2.zero,Vector2.new(4,4)),0
+    for i=3,buffer.len(b)-1,4 do if buffer.readu8(b,i)>0 then n+=1 end end
+    return n
+end
+local white,O=Color3.new(1,1,1),Enum.ImageCombineType.Overwrite
+local a=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+a:DrawLine(Vector2.new(0,0),Vector2.new(1e30,0),white,0,O)
+local b=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+b:DrawLine(Vector2.new(0,0),Vector2.new(1e30,0),white,0,O,Enum.AntiAliasing.Disabled)
+local c=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+c:DrawCircle(Vector2.new(1,1),1e12,white,0,O)
+local d=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+d:DrawCircle(Vector2.new(-1e30,-1e30),1e30,white,0,O)
+local e=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+e:DrawRectangle(Vector2.new(1e30,1e30),Vector2.new(1e30,1e30),white,0,O)
+e:DrawRectangle(Vector2.new(-1e30,-1e30),Vector2.new(1e30,1e30),white,0,O)
+print("counts",count(a),count(b),count(c),count(e))
+"#));
+    });
+    let out = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the draws returned");
+    assert!(out.contains("counts 4 4 16 0"), "{out}");
+}
+
+/// Valid draws give the same pixels as before the bounds above were
+/// added: a checksum of lines (steep, shallow, anti-aliased or not), circles,
+/// rectangles partly off the image and fractional buffer rects (the value
+/// the drawing code gave before those bounds).
+#[test]
+fn editable_image_valid_draws_keep_their_pixels() {
+    let out = run(r#"
+local AS=game:GetService("AssetService")
+local img=AS:CreateEditableImage({Size=Vector2.new(37,23)})
+local B,O,A=Enum.ImageCombineType.BlendSourceOver,Enum.ImageCombineType.Overwrite,Enum.ImageCombineType.AlphaBlend
+local off=Enum.AntiAliasing.Disabled
+img:DrawRectangle(Vector2.new(-5,-3),Vector2.new(20,12),Color3.new(0.2,0.4,0.6),0.1,O)
+img:DrawRectangle(Vector2.new(30.7,18.2),Vector2.new(20,20),Color3.new(0.9,0.1,0.3),0.5,B)
+img:DrawCircle(Vector2.new(18.4,11.6),7.3,Color3.new(1,0.5,0),0.25,B)
+img:DrawCircle(Vector2.new(2,20),5,Color3.new(0,1,0.5),0,O,off)
+img:DrawCircle(Vector2.new(40,-2),9,Color3.new(0.3,0.3,1),0.4,A)
+img:DrawLine(Vector2.new(0,0),Vector2.new(36,22),Color3.new(1,1,1),0,B)
+img:DrawLine(Vector2.new(3,22),Vector2.new(9,0),Color3.new(1,0,1),0.3,B)
+img:DrawLine(Vector2.new(1.5,5.5),Vector2.new(60,9),Color3.new(0,1,1),0,O,off)
+img:DrawLine(Vector2.new(20,1),Vector2.new(22,80),Color3.new(1,1,0),0.2,B,off)
+img:DrawLine(Vector2.new(5,17),Vector2.new(5,17),Color3.new(1,0,0),0,O)
+local b=buffer.create(3*2*4) for i=0,buffer.len(b)-1 do buffer.writeu8(b,i,(i*37)%256) end
+img:WritePixelsBuffer(Vector2.new(10.6,3.2),Vector2.new(3.9,2.5),b)
+local r=img:ReadPixelsBuffer(Vector2.new(0.4,0.3),Vector2.new(36.5,22.6))
+local h=0
+for i=0,buffer.len(r)-1 do h=(h*31+buffer.readu8(r,i))%2147483647 end
+print("hash",buffer.len(r),h)
+"#);
+    assert!(out.contains("hash 3168 2055526165 "), "{out}");
+}
+
+/// A datatype key that is not UTF-8 names no member: it errors as an
+/// unknown member instead of matching one.
+#[test]
+fn non_utf8_datatype_keys_name_no_member() {
+    let out = run(r#"
+print(pcall(function() return Vector3.zero["Magnitude\255"] end))
+print(pcall(function() return CFrame.new()["Position\192"] end))
+"#);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    for l in lines {
+        assert!(l.starts_with("false") && l.contains("valid member"), "{out}");
+    }
 }

@@ -103,6 +103,18 @@ impl TextureManager {
         core::mem::take(&mut self.delta)
     }
 
+    /// rustudio: [`Self::set`] for a change the caller uploads itself:
+    /// [`Self::take_delta`] doesn't send it, nor what a whole image replaces.
+    pub fn set_uploaded(&mut self, id: TextureId, delta: &ImageDelta) {
+        if delta.is_whole() {
+            if let Some(meta) = self.metas.get_mut(&id) {
+                meta.size = delta.image.size();
+                meta.bytes_per_pixel = delta.image.bytes_per_pixel();
+            }
+            self.delta.set.remove(&id);
+        }
+    }
+
     /// Get meta-data about a specific texture.
     pub fn meta(&self, id: TextureId) -> Option<&TextureMeta> {
         self.metas.get(&id)

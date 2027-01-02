@@ -72,10 +72,10 @@ end)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlua::{Function, Lua};
+    use mlua::Function;
     #[test]
     fn testing_snapshots_refresh_and_disabled_services() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load(r#"
 __rs_lua_methods={};task={wait=function()end};events={};errors={}
 function create(class)

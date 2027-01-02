@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: rustudio-mcp-relay
+    runtime: docker
+    dockerfilePath: ./Dockerfile.mcp-relay
+    plan: free
+    healthCheckPath: /__mcp_health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: 8090

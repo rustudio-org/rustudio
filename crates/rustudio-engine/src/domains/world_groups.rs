@@ -636,17 +636,29 @@ fn write_reg<R>(lua: &Lua, owner: Owner, f: impl FnOnce(&mut Registry) -> mlua::
         let reg_clone = lua.app_data_ref::<GroupState>().and_then(|s| s.shared.clone());
         if let Some(r) = reg_clone {
             r.sync_to_core(lua)?;
+            // The clients simulate their own parts with the server's groups, which
+            // reach them as this property (`Runtime::apply_prop`), like a place's own.
+            let ws = world(lua).ok().filter(|w| w.side == Side::Server && w.mode != RunMode::Edit).and_then(|w| w.d().workspace());
+            if let Some(ws) = ws {
+                store_groups(lua, ws, r.encode_data())?;
+            }
         }
     }
     if let Some((id, bytes)) = model_bytes {
-        let mut w = world(lua)?;
-        if let Some(inst) = w.dm().dom.get_by_ref_mut(id) {
-            inst.properties.insert(ustr("CollisionGroupData"), Variant::BinaryString(bytes.into()));
-        }
-        w.dm().mark_prop(id, ustr("CollisionGroupData"));
-        w.record(RepOp::Prop(id, "CollisionGroupData".into()));
+        store_groups(lua, id, bytes)?;
     }
     Ok(res)
+}
+
+/// A WorldRoot's groups as its saved and replicated property.
+fn store_groups(lua: &Lua, root: Ref, bytes: Vec<u8>) -> mlua::Result<()> {
+    let mut w = world(lua)?;
+    if let Some(inst) = w.dm().dom.get_by_ref_mut(root) {
+        inst.properties.insert(ustr("CollisionGroupData"), Variant::BinaryString(bytes.into()));
+    }
+    w.dm().mark_prop(root, ustr("CollisionGroupData"));
+    w.record(RepOp::Prop(root, "CollisionGroupData".into()));
+    Ok(())
 }
 
 fn owner_of(class: &str, this: Ref) -> Owner {

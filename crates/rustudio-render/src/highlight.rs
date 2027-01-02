@@ -759,7 +759,16 @@ impl HighlightPass {
                         view: &tgt.mask_h,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        // Clear the scratch texture for every highlight.  On tiled
+                        // mobile GPUs, retaining texels outside this pass's
+                        // scissor rectangle can leave the previous outline in
+                        // the separable distance transform and composite pass.
+                        // Clear to WHITE (1.0 = distance 255 = no outline hit);
+                        // TRANSPARENT (0.0) represents distance 0 (on the edge).
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                            store: wgpu::StoreOp::Store,
+                        },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,

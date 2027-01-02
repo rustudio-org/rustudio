@@ -36,7 +36,7 @@ local function send(...)if ctx.send then ctx.send(...)else __ws_send(...)end end
 local function is_instance(v,class)return typeof(v)=='Instance' and v:IsA(class)end
 local function finished(s,p)
     ctx.fire(s,'GameInvitePromptClosed',p,{})
-    if not ctx.server() and ctx.peer()then send(s,'__social','closed',p)end
+    if not ctx.server() and ctx.peer()then send(s,'__social','closed')end
 end
 function module.close(token)
     if not active or active.token~=token then return end
@@ -152,7 +152,7 @@ module.methods.PromptLinkSharingAsync=link
 function module.receive(_,sender,verb,p)
     local s=service()
     if ctx.server()then
-        if verb=='closed'and p==sender then ctx.fire(s,'GameInvitePromptClosed',sender,{})end
+        if verb=='closed'then ctx.fire(s,'GameInvitePromptClosed',sender,{})end
     elseif verb=='request'and p==player()then show(s,p)end
 end
 return module
@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     #[test]
     fn link_preparation_returns_native_tuple_without_opening_share_sheet()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local p={UserId=5,IsA=function(_,name)return name=='Player'end};local old=typeof;typeof=function(v)if v==p then return 'Instance'end;return old(v)end
 local server=true;local requests={};local logs={};local failure
@@ -182,7 +182,7 @@ ok,e=pcall(module.methods.PromptLinkSharing,{},nil);assert(not ok and e=='Social
     }
     #[test]
     fn invite_duplicate_cancel_and_replication_match_modal_manager()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local p={IsA=function(_,c)return c=='Player'end};local other={IsA=p.IsA};local options={IsA=function(_,c)return c=='ExperienceInviteOptions'end}
 local oldtypeof=typeof;typeof=function(v)if v==p or v==other or v==options then return 'Instance'end;return oldtypeof(v)end
@@ -192,7 +192,7 @@ game={GetService=function(_,name)if name=='SocialService'then return s end;asser
 warn=function(message)assert(message=='Game Invite failed to send. Cannot send invite to unpublished Place.')end
 local module=assert(loadstring(source))({server=function()return server end,peer=function()return true end,player=function()return p end,place=function()return place end,
  fire=function(s,name,who,recipients)assert(name=='GameInvitePromptClosed'and who==p and next(recipients)==nil);table.insert(log,true)end,
- send=function(_,marker,verb,who)assert(marker=='__social'and who==p);table.insert(sent,verb)end,
+ send=function(_,marker,verb,who)assert(marker=='__social'and who==(verb=='request'and p or nil));table.insert(sent,verb)end,
  present=function(prompt,close)table.insert(shown,{prompt=prompt,close=close})end,destroy=function()destroyed+=1 end,
  defer=function(fn)table.insert(work,fn)end,begin=function(body)posts+=1;return posts end,poll=function()return true,'{}',failure end})
 for _=1,3 do assert(select('#',module.methods.PromptGameInvite(s,p))==0)end
@@ -208,7 +208,7 @@ server=true;ok,e=pcall(module.methods.PromptGameInvite,s,p,options);assert(not o
 module.methods.PromptGameInvite(s,p);assert(sent[#sent]=='request')
 local before=#log;assert(select('#',module.methods.PromptPhoneBook(s,p,''))==0 and #log==before)
 local ok,e=pcall(module.methods.PromptPhoneBook,s,p);assert(not ok and e=='Argument 2 missing or nil')
-module.receive(nil,other,'closed',p);assert(#log==before);module.receive(nil,p,'closed',p);assert(#log==before+1)
+module.receive(nil,p,'closed');assert(#log==before+1)
 "#).exec()
     }
 }

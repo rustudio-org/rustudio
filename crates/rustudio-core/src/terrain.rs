@@ -84,7 +84,75 @@ const MATERIALS: [&str; MATERIAL_SLOTS] = [
 
 /// Enum.Material name for a SmoothGrid material index ("Unknown" past the table).
 pub fn material_name(m: u8) -> &'static str {
-    MATERIALS.get(m as usize).copied().unwrap_or("Unknown")
+    MATERIALS.get(base_slot(m) as usize).copied().unwrap_or("Unknown")
+}
+
+/// Custom terrain materials (`Terrain.Materials`) take slots past the named
+/// ones, up to the 6-bit limit of a voxel's flag byte. Voxels keep their slot,
+/// so saving is lossless; only lookups (look, shape, name) use the base slot.
+static CUSTOM_BASE: [std::sync::atomic::AtomicU8; 64] = [const { std::sync::atomic::AtomicU8::new(0) }; 64];
+
+/// Reads the custom slots of a `Terrain` instance, if it carries any.
+pub fn load_custom_materials(terrain: &rbx_dom_weak::Instance) {
+    match terrain.properties.get(&rbx_dom_weak::ustr("Materials")) {
+        Some(rbx_types::Variant::BinaryString(b)) => set_custom_materials(b.as_ref()),
+        Some(rbx_types::Variant::SharedString(s)) => set_custom_materials(s.data()),
+        _ => {
+            for b in &CUSTOM_BASE {
+                b.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The named slot `m` looks and behaves like (`m` itself when not custom).
+#[inline]
+pub fn base_slot(m: u8) -> u8 {
+    match CUSTOM_BASE.get(m as usize).map(|b| b.load(std::sync::atomic::Ordering::Relaxed)) {
+        Some(b) if b != 0 => b,
+        _ => m,
+    }
+}
+
+/// Reads `Terrain.Materials`: u32 version, u32 count, then per entry
+/// u32 slot, rgb, 4 bytes of settings, u32 name length, name. A custom slot's
+/// base is the named slot with the same settings bytes.
+/// shortcut: one table per process, two open places with different custom
+/// slots would share it; move it into `Voxels` if that matters.
+pub fn set_custom_materials(blob: &[u8]) {
+    let u32_at = |at: usize| {
+        let end = at.checked_add(4)?;
+        Some(u32::from_le_bytes(blob.get(at..end)?.try_into().ok()?) as usize)
+    };
+    if u32_at(0) != Some(1) {
+        return;
+    }
+    let (mut at, mut named, mut custom) = (8usize, Vec::new(), Vec::new());
+    for _ in 0..u32_at(4).unwrap_or(0) {
+        let (Some(s0), Some(s1), Some(l0)) = (at.checked_add(7), at.checked_add(11), at.checked_add(11)) else {
+            return;
+        };
+        let (Some(slot), Some(settings), Some(len)) = (u32_at(at), blob.get(s0..s1), u32_at(l0)) else {
+            return;
+        };
+        let Some(next) = at.checked_add(15).and_then(|n| n.checked_add(len)).filter(|&n| n <= blob.len()) else {
+            return;
+        };
+        if slot < MATERIAL_SLOTS {
+            named.push((slot as u8, settings));
+        } else if slot < 64 {
+            custom.push((slot, settings));
+        }
+        at = next;
+    }
+    for b in &CUSTOM_BASE {
+        b.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    for (slot, settings) in custom {
+        if let Some((m, _)) = named.iter().find(|(_, s)| *s == settings) {
+            CUSTOM_BASE[slot].store(*m, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// SmoothGrid index for an Enum.Material name.
@@ -129,7 +197,7 @@ pub fn material_color(m: u8) -> [u8; 3] {
     if let Some(c) = studio_base_colors().and_then(|t| t.get(material_name(m))) {
         return *c;
     }
-    match m {
+    match base_slot(m) {
         0 => [0, 0, 0],
         1 => [44, 112, 158],   // Water
         2 => [98, 138, 60],    // Grass
@@ -275,9 +343,9 @@ fn same_water_slices(a: Option<&[u16]>, b: Option<&[u16]>) -> bool {
 struct Chunk {
     /// The 32 Y layers, bottom first.
     layers: Box<[Layer]>,
-    /// Bitmask of SmoothGrid material indices (0..32) present in `mat`.
+    /// Bitmask of SmoothGrid material indices (0..64) present in `mat`.
     /// Maintained on write and exact after `recompute_meta` (`finish` / `edit`).
-    mat_mask: u32,
+    mat_mask: u64,
     /// Whether any voxel holds shoreline water (exact after `recompute_meta`).
     water_bytes: bool,
 }
@@ -328,8 +396,9 @@ impl Chunk {
     }
 
     fn write(&mut self, mut i: usize, mut n: usize, mat: u8, occ: u8, water: u16) {
-        if mat != 0 && (mat as u32) < 32 {
-            self.mat_mask |= 1u32 << mat;
+        let mat = mat & 0x3f;
+        if mat != 0 {
+            self.mat_mask |= 1u64 << mat;
         }
         self.water_bytes |= water != 0;
         while n > 0 {
@@ -432,8 +501,8 @@ impl Chunk {
             n -= len;
         }
         if changed {
-            if mat != 0 && (mat as u32) < 32 {
-                self.mat_mask |= 1u32 << mat;
+            if mat != 0 && mat < 64 {
+                self.mat_mask |= 1u64 << mat;
             }
             self.water_bytes |= water != 0;
         }
@@ -443,7 +512,7 @@ impl Chunk {
     /// Recomputes `mat_mask` and `water_bytes`, folds layers that became
     /// uniform back into one value, and returns the number of non-Air voxels.
     fn recompute_meta(&mut self) -> usize {
-        let mut mask = 0u32;
+        let mut mask = 0u64;
         let mut count = 0usize;
         let mut water = false;
         for layer in self.layers.iter_mut() {
@@ -462,21 +531,17 @@ impl Chunk {
             }
             match layer {
                 Layer::Same(m, _, w) => {
-                    if *m != 0 {
+                    if *m != 0 && *m < 64 {
                         count += LAYER;
-                        if (*m as u32) < 32 {
-                            mask |= 1u32 << *m;
-                        }
+                        mask |= 1u64 << *m;
                     }
                     water |= *w != 0;
                 }
                 Layer::Mixed(l) => {
                     for &m in l.mat.iter() {
-                        if m != 0 {
+                        if m != 0 && m < 64 {
                             count += 1;
-                            if (m as u32) < 32 {
-                                mask |= 1u32 << m;
-                            }
+                            mask |= 1u64 << m;
                         }
                     }
                     water |= l.water.is_some();
@@ -502,12 +567,12 @@ impl Chunk {
 
     #[inline]
     fn has_water(&self) -> bool {
-        (self.mat_mask & (1u32 << WATER)) != 0 || self.water_bytes
+        (self.mat_mask & (1u64 << WATER)) != 0 || self.water_bytes
     }
 
     #[inline]
     fn has_solid(&self) -> bool {
-        (self.mat_mask & !((1u32 << 0) | (1u32 << WATER))) != 0
+        (self.mat_mask & !((1u64 << 0) | (1u64 << WATER))) != 0
     }
 
     /// Non-Air voxels (as `recompute_meta` counts them).
@@ -659,7 +724,7 @@ impl Voxels {
             if exp == CHUNK_SHIFT && !out.chunks.contains_key(&cur) {
                 let mut layers: Vec<Layer> = Vec::with_capacity(CS);
                 let mut chunk_count = 0usize;
-                let mut chunk_mask = 0u32;
+                let mut chunk_mask = 0u64;
                 let mut chunk_water_bytes = false;
                 let mut layer_uniform: Option<(u8, u8, u16)> = None;
                 let mut layer_mixed = false;
@@ -670,11 +735,6 @@ impl Voxels {
                     let at = r.pos;
                     let flag = r.byte()?;
                     let mat = flag & 0x3f;
-                    if mat as usize >= MATERIALS.len() {
-                        return Err(format!(
-                            "SmoothGrid: unknown material index {mat} at byte {at}"
-                        ));
-                    }
                     let occ = if flag & 0x40 != 0 { r.byte()? } else { 255 };
                     let mut n = 1usize;
                     let mut water = 0u16;
@@ -739,18 +799,14 @@ impl Voxels {
                                 layers.push(Layer::Same(um, uo, uw));
                                 if um != 0 {
                                     chunk_count += LAYER;
-                                    if (um as u32) < 32 {
-                                        chunk_mask |= 1u32 << um;
-                                    }
+                                    chunk_mask |= 1u64 << um;
                                 }
                                 chunk_water_bytes |= uw != 0;
                             } else {
                                 for &m in &buf_mat {
                                     if m != 0 {
                                         chunk_count += 1;
-                                        if (m as u32) < 32 {
-                                            chunk_mask |= 1u32 << m;
-                                        }
+                                        chunk_mask |= 1u64 << m;
                                     }
                                 }
                                 let water_box = if layer_has_water {
@@ -789,11 +845,6 @@ impl Voxels {
                     let at = r.pos;
                     let flag = r.byte()?;
                     let mat = flag & 0x3f;
-                    if mat as usize >= MATERIALS.len() {
-                        return Err(format!(
-                            "SmoothGrid: unknown material index {mat} at byte {at}"
-                        ));
-                    }
                     let occ = if flag & 0x40 != 0 { r.byte()? } else { 255 };
                     let mut n = 1usize;
                     let mut water = 0u16;
@@ -1345,8 +1396,8 @@ impl Voxels {
             }
         }
         let mut fp = if n > 0 { sum.map(|s| s / n as f32) } else { [0.5; 3] };
-        let shape = if (best_mat.0 as usize) < 32 {
-            shapes[best_mat.0 as usize]
+        let shape = if (base_slot(best_mat.0) as usize) < 32 {
+            shapes[base_slot(best_mat.0) as usize]
         } else {
             Shape::default()
         };
@@ -1656,6 +1707,7 @@ impl Voxels {
             .iter()
             .filter_map(|r| dom.get_by_ref(*r))
             .find(|i| i.class.as_str() == "Terrain")?;
+        load_custom_materials(terrain);
         match terrain.properties.get(&rbx_dom_weak::ustr("SmoothGrid"))? {
             rbx_types::Variant::BinaryString(b) => Some(Ok(b.as_ref())),
             rbx_types::Variant::SharedString(s) => Some(Ok(s.data())),
@@ -1774,7 +1826,7 @@ impl Voxels {
                     if let Layer::Same(m, o, w) = c.layers[y] {
                         let (mat, occ) = (m, if m == 0 { 255 } else { o });
                         let wb = if mat != 0 && mat != WATER && occ != 255 { w } else { 0 };
-                        let flag = mat | if occ != 255 { 0x40 } else { 0 } | 0x80;
+                        let flag = (mat & 0x3f) | if occ != 255 { 0x40 } else { 0 } | 0x80;
                         if wb == 0 {
                             if occ != 255 {
                                 let run = [flag, occ, 255u8];
@@ -1798,7 +1850,7 @@ impl Voxels {
                     }
                 }
                 let (mat, occ, wb) = layer_norm_at(&c.layers[y], s);
-                let mut flag = mat;
+                let mut flag = mat & 0x3f;
                 if occ != 255 {
                     flag |= 0x40;
                 }
@@ -2246,7 +2298,7 @@ impl Voxels {
                         let Some(ch) = self.chunks.get_mut(&key) else {
                             continue;
                         };
-                        if (from as u32) < 32 && (ch.mat_mask & (1u32 << from)) == 0 {
+                        if from < 64 && (ch.mat_mask & (1u64 << from)) == 0 {
                             continue;
                         }
                         let mut touched = false;
@@ -3123,8 +3175,8 @@ impl Grid {
         };
 
         let gc = [0, 1, 2].map(|k| (key[k] << CHUNK_SHIFT) + c[k] as i32 - 1);
-        let shape = if (cell_mat as usize) < 32 {
-            shapes[cell_mat as usize]
+        let shape = if (base_slot(cell_mat) as usize) < 32 {
+            shapes[base_slot(cell_mat) as usize]
         } else {
             Shape::default()
         };
@@ -3272,6 +3324,7 @@ fn build_cube_mask(cube: &dyn Fn(u8) -> bool) -> u32 {
 #[inline]
 fn shape_of(m: u8) -> Shape {
     let shapes = shapes_for_current_mode();
+    let m = base_slot(m);
     if (m as usize) < 32 {
         shapes[m as usize]
     } else {
@@ -4052,7 +4105,9 @@ pub struct TerrainVertex {
 
 /// Palette entry of a material's face (Top 0, Side 1, Bottom 2).
 pub fn palette(material: u8, face: u8) -> u8 {
-    material * 3 + face
+    let m = base_slot(material);
+    let m = if (m as usize) < MATERIAL_SLOTS { m } else { 8 };
+    m * 3 + face
 }
 
 /// Studio's 18 projection axes (its CB2 axisU / axisV tables, 0.7 for the
@@ -4671,6 +4726,7 @@ fn chunk_triangles_with(
     }
     let mut out = Vec::with_capacity(quads.len() * 6);
     let shape_fast = |m: u8| -> Shape {
+        let m = base_slot(m);
         if (m as usize) < 32 {
             shapes[m as usize]
         } else {
@@ -4678,6 +4734,7 @@ fn chunk_triangles_with(
         }
     };
     let is_cube_fast = |m: u8| -> bool {
+        let m = base_slot(m);
         if (m as usize) < 32 {
             (cube_mask & (1u32 << m)) != 0
         } else {
@@ -5827,6 +5884,7 @@ fn downsample_solid_block(
     let slice_area = (step * step) as f32;
 
     let mut add_weight = |m: u8, w: f32| {
+        let m = base_slot(m);
         if (m as usize) >= MATERIAL_SLOTS {
             return;
         }
@@ -6128,6 +6186,7 @@ fn append_coarse_solid_chunk(
         }
 
         let shape_fast = |m: u8| -> Shape {
+            let m = base_slot(m);
             if (m as usize) < 32 {
                 shapes[m as usize]
             } else {
@@ -6135,6 +6194,7 @@ fn append_coarse_solid_chunk(
             }
         };
         let is_cube_fast = |m: u8| -> bool {
+            let m = base_slot(m);
             if (m as usize) < 32 {
                 (cube_mask & (1u32 << m)) != 0
             } else {
@@ -6415,7 +6475,10 @@ impl Voxels {
     /// Whether chunk `key` or any chunk in its 3×3×3 neighborhood holds material `mat`.
     #[inline]
     fn has_mat_near(&self, key: [i32; 3], mat: u8) -> bool {
-        let bit = 1u32 << mat;
+        if mat >= 64 {
+            return false;
+        }
+        let bit = 1u64 << mat;
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
@@ -6433,11 +6496,17 @@ impl Voxels {
 
 /// Which SmoothGrid materials the grid holds.
 pub fn materials_present(v: &Voxels) -> [bool; MATERIAL_SLOTS] {
-    let mut mask = 0u32;
+    let mut mask = 0u64;
     for c in v.chunks.values() {
         mask |= c.mat_mask;
     }
-    std::array::from_fn(|i| (mask & (1u32 << i)) != 0)
+    let mut present = [false; MATERIAL_SLOTS];
+    for m in (0..64).filter(|m| mask & (1u64 << m) != 0) {
+        if let Some(p) = present.get_mut(base_slot(m) as usize) {
+            *p = true;
+        }
+    }
+    present
 }
 
 fn chunk_has_any_water(c: &Chunk) -> bool {
@@ -7208,7 +7277,38 @@ mod tests {
         let mut past = bytes.clone();
         let at = past.iter().position(|&b| b == 0x17).unwrap();
         past[at] = MATERIAL_SLOTS as u8;
-        assert!(Voxels::decode(&past).is_err());
+        assert_eq!(Voxels::decode(&past).unwrap().encode(), past, "an undefined slot survives a save");
+    }
+
+    #[test]
+    fn custom_terrain_materials_keep_their_slot_and_borrow_a_base() {
+        // Slot 2 (Grass) and custom slot 40 share settings; 40 is named "x".
+        let mut blob = vec![1, 0, 0, 0, 2, 0, 0, 0];
+        blob.extend([2, 0, 0, 0, 9, 9, 9, 0, 5, 0, 0, 0, 0, 0, 0]);
+        blob.extend([40, 0, 0, 0, 1, 1, 1, 0, 5, 0, 0, 1, 0, 0, 0, b'x']);
+        set_custom_materials(&blob);
+        let bytes = [&[1u8, 5][..], &[0; 12], &[40 | 0x80, 255].repeat(128)].concat();
+        let v = Voxels::decode(&bytes).unwrap();
+        assert_eq!(v.count(), CV);
+        assert_eq!(v.encode(), bytes, "the saved slot is untouched");
+        assert_eq!(material_name(40), "Grass");
+        assert_eq!(palette(40, 1), palette(2, 1));
+        assert!(materials_present(&v)[2]);
+    }
+
+    /// `RUSTUDIO_TEST_PLACE=place.rbxl cargo test ... real_place -- --ignored`
+    #[test]
+    #[ignore]
+    fn real_place_terrain_loads_and_round_trips() {
+        let file = std::fs::File::open(std::env::var("RUSTUDIO_TEST_PLACE").unwrap()).unwrap();
+        let dom = rbx_binary::from_reader(std::io::BufReader::new(file)).unwrap();
+        let bytes = Voxels::smooth_grid_bytes(&dom).unwrap().unwrap();
+        let v = Voxels::decode(bytes).unwrap();
+        println!("voxels {} unmapped {:?}", v.count(), (31..64).filter(|&m| base_slot(m) == m).collect::<Vec<u8>>());
+        assert!(v.count() > 0);
+        assert_eq!(Voxels::decode(&v.encode()).unwrap().encode(), v.encode());
+        println!("byte-identical re-encode: {}", v.encode() == bytes);
+        println!("40 -> {}, 49 -> {}", material_name(40), material_name(49));
     }
 
     #[test]
@@ -7283,11 +7383,6 @@ mod tests {
         }
         over.extend_from_slice(&[0, 0x80, 255]); // 32513 + 256 > 32768
         assert!(Voxels::decode(&over).unwrap_err().contains("past the end"));
-        let mut unk = b.clone();
-        unk.push(63);
-        assert!(Voxels::decode(&unk)
-            .unwrap_err()
-            .contains("unknown material"));
         // Header + one empty chunk is a valid, empty grid.
         let mut air = b.clone();
         for _ in 0..128 {

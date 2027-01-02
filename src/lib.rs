@@ -37,6 +37,7 @@ pub mod ui_pointer;
 pub mod update;
 pub mod account_ui;
 pub mod char_builder;
+mod clip;
 mod ugc;
 pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
@@ -44,8 +45,10 @@ pub mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cloud_ui;
 pub mod collaborate_ui;
+mod collision_data;
 pub mod game_settings_ui;
 pub mod join_ui;
+pub mod links;
 pub mod app;
 mod viewport_fullscreen;
 #[cfg(not(target_arch = "wasm32"))]
@@ -182,6 +185,7 @@ rustudio — edit Roblox places (.rbxl/.rbxlx) and models (.rbxm/.rbxmx)
 
 usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT.json]
                 [--bench OUT.json [--seconds N]]
+       rustudio FILE --fast-play [--seconds N] [--shots T1,T2 --screenshot OUT.png] [--record OUT.mp4]
 
   FILE                 open a place or model on start
   --demo               start with the sample scene
@@ -203,8 +207,11 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        cursor, the Esc menu); every key goes to the game, F1–F12
                        and Escape included (Escape opens the menu and reaches
                        UserInputService as gameProcessedEvent true); no editor
-                       shortcut (F5, Shift+F5, F8, …) and no --action.
-                       --click/--move/--ldrag/--wheel X,Y are window pixels.
+                       shortcut (F5, Shift+F5, F8, …), and of --action only the
+                       ones that need no panel (device…, controller_emulator,
+                       toolbox:…, plugin-…, undo, redo, delete, …).
+                       --click/--move/--ldrag/--wheel X,Y are window pixels
+                       (with --device: that device's screen, see --click).
                        --shots writes one picture per time, FILE-<t>s.png, the
                        view at the window's size (no FILE-<t>s.view.png; the
                        .frames.json / .cursor.json beside it as in the editor)
@@ -213,6 +220,11 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --play-connect IP:PORT --play-invite FILE
                        join a trusted Rustudio host with its private invite
   --play-only          --no-ui --play
+  --fast-play          play the place as fast as the machine allows, in simulated
+                       time and without a window: --headless --play-only
+                       --from-play --no-plugins --fixed-dt 1/60. With --seconds,
+                       --shots or --record to end it; --fixed-dt DT and
+                       --no-render still choose the step and no pictures
   --playtest-only P    open place P straight into Play Solo in one window with
                        only the game view (no editor UI); the run ends on Leave
                        or window close and never saves P
@@ -253,9 +265,22 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        RUSTUDIO_RTT_MS)
   --screenshot FILE    draw ~120 frames, save the window as PNG, exit
   --self-test FILE     drive the editor with scripted input, write results, exit
+                       (FILE is kept up to date; `complete` is true at the end)
+  --self-test-only STEP  with --self-test: only what STEP needs, then stop
+  --self-test-list     the self-test's steps
   --shot-after S       with --screenshot: take it S seconds after start
   --shots T1,T2,…      with --screenshot: a shot (window and viewport) at each time,
                        the Output log and frame times with each (FILE-<t>s.png …)
+  --record FILE[@START[:SECONDS]]  film the window (with --no-ui: the game) from
+                       START (default 0) for SECONDS (default: to the end of the
+                       run) on the harness clock: .mp4 or .webm (needs ffmpeg on
+                       PATH), .gif, or without an extension a new folder of
+                       0000.png, 0001.png, ... Under --fixed-dt the pictures are
+                       evenly spaced in game time however fast the machine is;
+                       else a late one is preceded by copies of the last
+  --record-fps N       its pictures a second (1 to 60, default 30). Under
+                       --fixed-dt the nearest rate with a whole number of steps
+                       between two pictures
   --from-play          harness times (shots, --luau, --key) count from Play start
   --write-corpus DIR   write the fidelity corpus places (demo, control) and exit
   --plugin FILE        load this Studio plugin (.lua/.luau/.rbxm/.rbxmx) once the place
@@ -286,6 +311,11 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --luau server|client[:N] FILE@S  run the Luau in FILE on that side of Play at S
                        seconds (with --play; see --from-play)
   --action NAME@S      run a Studio menu action by id at S seconds (e.g. panel_output)
+  --action device_controller@S  turn the Controller Emulator on (or off) at S
+                       seconds, also with --no-ui: from then on --key presses a
+                       gamepad's buttons. 9 A, 0 B, 8 X, 7 Y; 1/2/3/4 d-pad up,
+                       left, down, right; W/A/S/D left stick, I/J/K/L right stick,
+                       F L3, H R3; R L1, O R1, E L2, P R2; Q Select, U Start
   --move X,Y@S         move the pointer to view position X,Y (hover)
   --wheel N@S[:X,Y]    turn the mouse wheel N notches over the 3D view's centre
                        (or at view position X,Y)
@@ -294,9 +324,13 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --rhold S:HOLD       hold the right mouse button from S seconds for HOLD seconds
   --ldrag X1,Y1>X2,Y2@S  left-drag in the 3D view between view positions
   --lhold X,Y@S:HOLD   press the left button at X,Y at S seconds, let go HOLD seconds later
-  --click X,Y@S        click the 3D view at X,Y (pixels) S seconds after start
+  --click X,Y@S        click the 3D view at X,Y (pixels) S seconds after start,
+                       held for 0.1 s. View positions (--click, --move, --wheel,
+                       --ldrag, --lhold, --rdrag) count from the 3D view's corner;
+                       with --device, in the points of the device's screen
   --ui-click X,Y@S     click anywhere in the window (panels, menus) at window
-                       pixels X,Y S seconds after start (hover, press, release)
+                       pixels X,Y S seconds after start (hover, press, release);
+                       window pixels with --device too
   --key NAME@S         press a key (egui name, e.g. Enter, B) S seconds after start
   --window WxH         window size for test runs
   --device ID          show the Device Simulator on that device (Studio's ids:
@@ -335,9 +369,12 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --ui-shots DIR       pictures of the ribbon tabs, menus and panels in DIR, exit
 
 tools (no window; each exits when done):
+  ctl TOOL [key=value …]  call an MCP tool of an open window (rustudio ctl help)
   --stats PLACE        counts of what is in a place
   --script PLACE PATTERN  print the scripts whose full name contains PATTERN
   --fetch-assets DIR ID…  download public assets by id into DIR
+  --toolbox-get URL [--out FILE]  read a Toolbox web address as the signed-in
+                       account and print the answer (or write it to FILE)
   --install-studio-content  download Studio's built-in content from Roblox's CDN
   --list-plugins [--json]   the local and installed plugins rustudio would load
   --install-plugin ID       Get (free) + download a Creator Store plugin; --update-plugin ID
@@ -370,10 +407,8 @@ fn rerun_headless() -> Option<i32> {
     use std::os::unix::fs::OpenOptionsExt;
     let argv: Vec<String> = std::env::args().collect();
     let testing = is_test_run(&argv);
-    // (--headless / --no-render need no display at all: src/offscreen.rs)
-    let offscreen = argv.iter().any(|a| a == "--headless" || a == "--no-render");
     if !testing
-        || offscreen
+        || headless_arg(&argv)
         || std::env::var_os("RUSTUDIO_HEADLESS_CHILD").is_some()
         || std::env::var_os("RUSTUDIO_VISIBLE_TESTS").is_some()
     {
@@ -544,19 +579,38 @@ fn restore_parent_fds() {
 #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
 fn restore_parent_fds() {}
 
+/// Opens a project for a command (`--build`, `--sourcemap`): with the
+/// person's saved options, as in the editor (whether paths may leave the
+/// repository), and what couldn't be read said on stderr.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_project(command: &str, file: &std::path::Path) -> Result<(rustudio_core::doc::Document, project_sync::ProjectState), String> {
+    rustudio_core::rustudio_settings::init(true);
+    let (doc, state) = project_sync::open(file)?;
+    for w in &state.warnings {
+        eprintln!("{command}: warning: {w}");
+    }
+    Ok((doc, state))
+}
+
 /// A harness run that ends by itself (pictures, a self-test, a benchmark,
 /// a CI result, or a --no-ui run with --seconds): no window on screen.
 #[cfg(not(target_arch = "wasm32"))]
 fn is_test_run(argv: &[String]) -> bool {
     let has = |f: &str| argv.iter().any(|a| a == f);
-    ["--screenshot", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
-        || ((has("--no-ui") || has("--play-only") || has("--playtest-only")) && has("--seconds"))
+    ["--screenshot", "--record", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
+        || ((has("--no-ui") || has("--play-only") || has("--playtest-only") || has("--fast-play")) && has("--seconds"))
+}
+
+/// A run that needs no display at all (src/offscreen.rs).
+#[cfg(not(target_arch = "wasm32"))]
+fn headless_arg(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "--headless" || a == "--no-render" || a == "--fast-play")
 }
 
 /// A run without a window, or inside the test runs' headless compositor.
 #[cfg(not(target_arch = "wasm32"))]
 fn offscreen_run(argv: &[String]) -> bool {
-    argv.iter().any(|a| a == "--headless" || a == "--no-render") || std::env::var_os("RUSTUDIO_HEADLESS_CHILD").is_some()
+    headless_arg(argv) || std::env::var_os("RUSTUDIO_HEADLESS_CHILD").is_some()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -603,6 +657,10 @@ pub fn run() -> eframe::Result<()> {
         if argv.get(1).is_some_and(|a| a == "mcp") {
             std::process::exit(mcp::bridge::run(&argv[2..]));
         }
+        // `rustudio ctl TOOL …`: one call over the same connection (ctl.rs).
+        if argv.get(1).is_some_and(|a| a == "ctl") {
+            std::process::exit(mcp::ctl::run(&argv[2..]));
+        }
     }
     {
         let argv: Vec<String> = std::env::args().collect();
@@ -624,7 +682,7 @@ pub fn run() -> eframe::Result<()> {
             }
         }
         // Headless runs are silent unless --audio (before any thread starts).
-        let headless = argv.iter().any(|a| a == "--headless" || a == "--no-render");
+        let headless = headless_arg(&argv);
         if headless && !argv.iter().any(|a| a == "--audio") && std::env::var_os("RUSTUDIO_NO_AUDIO").is_none() {
             std::env::set_var("RUSTUDIO_NO_AUDIO", "1");
         }
@@ -797,7 +855,7 @@ pub fn run() -> eframe::Result<()> {
         let all = argv.iter().any(|a| a == "--include-non-scripts");
         let res = file
             .ok_or_else(|| format!("no *.project.json in {}", src.display()))
-            .and_then(|f| project_sync::open(&f))
+            .and_then(|f| open_project("sourcemap", &f))
             .map(|(doc, st)| st.sourcemap_bytes(&doc, all));
         match res {
             Ok(bytes) => {
@@ -836,7 +894,7 @@ pub fn run() -> eframe::Result<()> {
         };
         let res = file
             .ok_or_else(|| format!("no *.project.json in {}", src.display()))
-            .and_then(|f| project_sync::open(&f))
+            .and_then(|f| open_project("build", &f))
             .and_then(|(mut doc, _)| doc.save_to(std::path::Path::new(out)));
         match res {
             Ok(()) => std::process::exit(0),
@@ -858,6 +916,7 @@ pub fn run() -> eframe::Result<()> {
     let mut open: Option<PathBuf> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut selftest: Option<PathBuf> = None;
+    let mut selftest_only: Option<String> = None;
     let mut ui_shots: Option<PathBuf> = None;
     let mut demo = false;
     let mut start_play = false;
@@ -890,6 +949,10 @@ pub fn run() -> eframe::Result<()> {
     let mut show_core_ui: Option<bool> = None;
     let mut seconds_given = false;
     let mut fixed_dt: Option<f64> = None;
+    let mut record: Option<clip::Record> = None;
+    let mut record_fps: Option<f64> = None;
+    let mut mcp_child = false;
+    let mut fast_play = false;
     let mut fail_on_error = false;
     let mut result: Option<PathBuf> = None;
     let mut plugin_files: Vec<PathBuf> = Vec::new();
@@ -925,6 +988,21 @@ pub fn run() -> eframe::Result<()> {
                     .unwrap_or_default()
             }
             "--from-play" => from_play = true,
+            "--record" => match clip::Record::parse(&args.next().unwrap_or_default()) {
+                Ok(r) => record = Some(r),
+                Err(e) => {
+                    eprintln!("--record: {e}");
+                    std::process::exit(2);
+                }
+            },
+            "--record-fps" => {
+                let v = args.next().unwrap_or_default();
+                record_fps = v.parse().ok().filter(|f| (1.0..=60.0).contains(f));
+                if record_fps.is_none() {
+                    eprintln!("--record-fps: can't read {v:?} (1 to 60)");
+                    std::process::exit(2);
+                }
+            }
             "--bench-vsync" => bench_vsync = true,
             "--log" => log_out = args.next().map(PathBuf::from),
             "--ui-click" => {
@@ -1124,6 +1202,19 @@ pub fn run() -> eframe::Result<()> {
             "--with-addons" => with_addons = true,
             "--no-addons" => no_addons = true,
             "--self-test" => selftest = args.next().map(PathBuf::from),
+            "--self-test-only" => {
+                let step = args.next().unwrap_or_default();
+                let steps = selftest::step_names();
+                if !steps.contains(&step.as_str()) {
+                    eprintln!("--self-test-only: no step {step:?}; the steps are: {}", steps.join(", "));
+                    std::process::exit(2);
+                }
+                selftest_only = Some(step);
+            }
+            "--self-test-list" => {
+                println!("{}", selftest::step_names().join("\n"));
+                std::process::exit(0);
+            }
             "--ui-shots" => ui_shots = args.next().map(PathBuf::from),
             "--stats" => {
                 // Counts of what's in a place (no window).
@@ -1333,6 +1424,17 @@ pub fn run() -> eframe::Result<()> {
                 start_play = true;
                 playtest_only = true;
             }
+            "--fast-play" => {
+                fast_play = true;
+                no_ui = true;
+                start_play = true;
+                headless = true;
+                from_play = true;
+                no_plugins = true;
+                fixed_dt.get_or_insert(1.0 / 60.0);
+            }
+            // (the bridge's own runs: src/mcp/child.rs)
+            "--mcp-child" => mcp_child = true,
             "--overlays" => overlays = true,
             "--headless" => headless = true,
             "--no-render" => {
@@ -1353,6 +1455,10 @@ pub fn run() -> eframe::Result<()> {
             }
             _ => open = Some(PathBuf::from(a)),
         }
+    }
+    if selftest_only.is_some() && selftest.is_none() {
+        eprintln!("--self-test-only: only with --self-test FILE, which gets the result");
+        std::process::exit(2);
     }
     if headless && !no_ui {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
@@ -1412,8 +1518,22 @@ pub fn run() -> eframe::Result<()> {
         eprintln!("--no-ui: --self-test and --ui-shots drive the editor's UI; run them without --no-ui");
         std::process::exit(2);
     }
+    if let Some(r) = &mut record {
+        r.fps = record_fps.unwrap_or(r.fps);
+        let problem = if no_render {
+            Err("--no-render draws nothing to record".to_string())
+        } else if r.seconds.is_none() && !(no_ui && seconds_given) && shots.is_empty() {
+            Err("say how long: FILE@START:SECONDS, or end the run with --seconds (with --no-ui) or --shots".into())
+        } else {
+            r.prepare()
+        };
+        if let Err(e) = problem {
+            eprintln!("--record: {e}");
+            std::process::exit(2);
+        }
+    }
     // The screenshot shows the editor with something in it to look at.
-    if screenshot.is_some() && open.is_none() {
+    if (screenshot.is_some() || record.is_some()) && open.is_none() {
         demo = true;
     }
 
@@ -1468,7 +1588,7 @@ pub fn run() -> eframe::Result<()> {
             }),
             profile: profile_capture.map(|out| rustudio_core::profiler::cli::CliCapture::new(out, seconds, start_play, profile_instr)),
         },
-        selftest: selftest.map(selftest::SelfTest::new),
+        selftest: selftest.map(|out| selftest::SelfTest::new(out, selftest_only)),
         ui_shots: ui_shots.map(ui_shots::UiShots::new),
         open_roblox: open_roblox.map(|p| (p, local_copy)),
         team_create,
@@ -1487,6 +1607,10 @@ pub fn run() -> eframe::Result<()> {
         no_addons,
         device: device.map(|id| (id, portrait)),
         start_play_multi,
+        needs_place: playtest_only || fast_play || mcp_child,
+        record,
+        recorded: None,
+        mcp_child,
     };
     // No vsync when measuring, so frame times show the real cost.
     // (--fixed-dt: as fast as the machine allows)
@@ -1581,6 +1705,12 @@ pub fn run() -> eframe::Result<()> {
     studio_settings::apply_graphics_mode(&mut wgpu_options);
     // --headless / --no-render: no window at all (src/offscreen.rs).
     if headless {
+        // (a playtest an agent starts on a new machine: with the default
+        // character and its scripts, not the stand-in)
+        let content = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while mcp_child && rustudio_core::studio_content::is_installing() && std::time::Instant::now() < content {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let px = [size[0].round() as u32, size[1].round() as u32];
         let code = offscreen::run(
             wgpu_options,
@@ -1592,6 +1722,7 @@ pub fn run() -> eframe::Result<()> {
                 scale: device_scale.unwrap_or(1.0),
             },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
+            app::RustudioApp::before_offscreen,
             app::RustudioApp::frame,
             app::RustudioApp::skips_wait,
         );

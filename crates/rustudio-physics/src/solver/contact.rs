@@ -24,6 +24,7 @@ use rapier3d::prelude as rp;
 use rustc_hash::FxHashMap;
 
 use super::body::{self, BodySet, NONE};
+use super::held::Held;
 use super::narrow;
 use glam::Quat;
 
@@ -212,6 +213,7 @@ pub struct ManifoldState {
     pub list_m: u32,
     pub list_tick: u64,
     cached_parry: Option<ParryStamp>,
+    held: Held,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -258,6 +260,8 @@ pub struct ContactList {
     /// The manifold a connector belongs to.
     pub manifold: Vec<u32>,
     pub pairs: u32,
+    /// The piece manifolds read for them.
+    pieces: usize,
     pub overflow: u32,
 }
 
@@ -281,6 +285,7 @@ impl ContactList {
         self.swap.clear();
         self.manifold.clear();
         self.pairs = 0;
+        self.pieces = 0;
         self.overflow = 0;
     }
 
@@ -318,6 +323,7 @@ struct ProjectedManifold {
     frame2: rp::Pose,
     points: [TempPt; MAX_POINTS],
     count: usize,
+    held: Held,
 }
 
 enum PreparedGeometry {
@@ -470,7 +476,7 @@ impl ContactStore {
         let tick = self.tick;
         // Each task returns a full manifold. Keep small working sets inline
         // so their geometry costs less than dispatching and joining the jobs.
-        let parallel = self.list.pairs >= 512 && rapier3d::rayon::current_num_threads() > 1;
+        let parallel = self.list.pairs as usize + 2 * self.list.pieces >= 512 && rapier3d::rayon::current_num_threads() > 1;
         let visit_mode = visit_mode();
         let mut visit = Vec::new();
         self.reuse_rows = true;
@@ -570,11 +576,34 @@ impl ContactStore {
         }
     }
 
+    /// The points of a pair with a part of several pieces (held.rs).
+    fn held_points(&self, pair: &rp::ContactPair, co1: &rp::Collider, co2: &rp::Collider) -> ProjectedManifold {
+        let key = ManifoldKey { c1: cidx(pair.collider1), c2: cidx(pair.collider2), sub1: 0, sub2: 0 };
+        let mut held = self.map.get(&key).map_or_else(Held::default, |&i| self.slots[i as usize].held);
+        held.update(co1.position(), co2.position(), pair.manifolds());
+        let ball = co1.shape().as_ball().is_some() || co2.shape().as_ball().is_some();
+        let mut points = [TempPt::default(); MAX_POINTS];
+        let mut count = 0;
+        for p in held.points().iter().filter(|p| p.sep < 0.0 || (ball && p.sep <= 0.0)) {
+            points[count] = TempPt { kind: KIND_PARRY, id_a: p.id, id_b: 0, a1: true, p: held.place(p, co1.position()), n: p.n, sep: p.sep };
+            count += 1;
+        }
+        ProjectedManifold { frame2: *co2.position(), points, count, held }
+    }
+
     fn prepare_geometry(&self, pair: &rp::ContactPair, bodies: &BodySet, colliders: &rp::ColliderSet, prim_id: &FxHashMap<rp::ColliderHandle, u64>) -> PreparedGeometry {
         let manifolds = pair.manifolds();
         if manifolds.is_empty() {
             return self.geometry_for(pair.collider1, pair.collider2, bodies, colliders, prim_id)
                 .map_or(PreparedGeometry::Deferred, PreparedGeometry::Native);
+        }
+        if let (Some(co1), Some(co2)) = (colliders.get(pair.collider1), colliders.get(pair.collider2)) {
+            if of_pieces(co1, co2) {
+                return match self.retained_slot(pair, (0, 0), co1, co2) {
+                    Some(slot) => PreparedGeometry::Retained(slot),
+                    None => PreparedGeometry::Parry(self.held_points(pair, co1, co2)),
+                };
+            }
         }
         let [m] = manifolds else { return PreparedGeometry::Deferred };
         if m.points.is_empty() || m.points.len() > MAX_POINTS
@@ -585,23 +614,23 @@ impl ContactStore {
         let (Some(co1), Some(co2)) = (colliders.get(pair.collider1), colliders.get(pair.collider2)) else {
             return PreparedGeometry::Deferred;
         };
-        if let Some(slot) = self.retained_slot(pair, m, co1, co2) {
+        if let Some(slot) = self.retained_slot(pair, (m.subshape1, m.subshape2), co1, co2) {
             return PreparedGeometry::Retained(slot);
         }
         let (wp1, wp2) = manifold_frames(m, co1, co2);
         let ball = co1.shape().as_ball().is_some() || co2.shape().as_ball().is_some();
         let mut points = [TempPt::default(); MAX_POINTS];
         let count = project_manifold(m, wp1, wp2, ball, &mut points);
-        PreparedGeometry::Parry(ProjectedManifold { frame2: wp2, points, count })
+        PreparedGeometry::Parry(ProjectedManifold { frame2: wp2, points, count, held: Held::default() })
     }
 
-    /// The slot of a single-manifold Parry pair whose manifold the narrow phase kept
-    /// (same epoch, same poses) since last tick's rows were made from it.
-    fn retained_slot(&self, pair: &rp::ContactPair, m: &rp::ContactManifold, co1: &rp::Collider, co2: &rp::Collider) -> Option<u32> {
+    /// The slot of a Parry pair whose manifolds the narrow phase kept (same epoch, same
+    /// poses) since last tick's rows were made from them.
+    fn retained_slot(&self, pair: &rp::ContactPair, (sub1, sub2): (u32, u32), co1: &rp::Collider, co2: &rp::Collider) -> Option<u32> {
         if !self.reuse_rows || pair.contact_epoch() == 0 {
             return None;
         }
-        let key = ManifoldKey { c1: cidx(pair.collider1), c2: cidx(pair.collider2), sub1: m.subshape1, sub2: m.subshape2 };
+        let key = ManifoldKey { c1: cidx(pair.collider1), c2: cidx(pair.collider2), sub1, sub2 };
         let slot = *self.map.get(&key)?;
         let state = &self.slots[slot as usize];
         (state.stamp + 1 == self.tick && state.list_tick + 1 == self.tick
@@ -611,14 +640,17 @@ impl ContactStore {
 
     /// `retained_slot` for the inline path, with `prepare_geometry`'s conditions.
     fn retained_inline(&self, pair: &rp::ContactPair, colliders: &rp::ColliderSet) -> Option<PreparedGeometry> {
+        let (co1, co2) = (colliders.get(pair.collider1)?, colliders.get(pair.collider2)?);
+        if !pair.manifolds().is_empty() && of_pieces(co1, co2) {
+            return self.retained_slot(pair, (0, 0), co1, co2).map(PreparedGeometry::Retained);
+        }
         let [m] = pair.manifolds() else { return None };
         if m.points.is_empty() || m.points.len() > MAX_POINTS
             || !m.data.solver_flags.contains(rp::SolverFlags::COMPUTE_RIGID_IMPULSES)
         {
             return None;
         }
-        let (co1, co2) = (colliders.get(pair.collider1)?, colliders.get(pair.collider2)?);
-        self.retained_slot(pair, m, co1, co2).map(PreparedGeometry::Retained)
+        self.retained_slot(pair, (m.subshape1, m.subshape2), co1, co2).map(PreparedGeometry::Retained)
     }
 
     fn geometry_for(&self, c1: rp::ColliderHandle, c2: rp::ColliderHandle, bodies: &BodySet, colliders: &rp::ColliderSet, prim_id: &FxHashMap<rp::ColliderHandle, u64>) -> Option<Geometry> {
@@ -728,6 +760,27 @@ impl ContactStore {
             return;
         }
         self.list.pairs += 1;
+        if of_pieces(co1, co2) {
+            let key = ManifoldKey { c1: i1, c2: i2, sub1: 0, sub2: 0 };
+            let known = self.map.get(&key).copied();
+            if known.is_some_and(|i| self.slots[i as usize].stamp == tick) {
+                return; // read this tick already (`read_woken`)
+            }
+            self.list.pieces += manifolds.len();
+            let found = projected.unwrap_or_else(|| self.held_points(pair, co1, co2));
+            if known.is_none() && found.held.points().is_empty() {
+                return;
+            }
+            self.temp.clear();
+            self.temp.extend_from_slice(&found.points[..found.count]);
+            let slot = self.slot_for(key, h1, h2, tick);
+            self.slots[slot as usize].held = found.held;
+            let pkey = || (primitive_id(prim_id, pair.collider1), primitive_id(prim_id, pair.collider2));
+            let frame = found.frame2;
+            self.place(slot, s1, s2, h1, h2, pair, co1, co2, true, false, body::q(frame.rotation), (body::v(frame.translation), body::q(frame.rotation)), pkey);
+            self.slots[slot as usize].cached_parry = self.reuse_rows.then(|| ParryStamp::new(pair, co1, co2));
+            return;
+        }
         for m in manifolds {
             if !m.data.solver_flags.contains(rp::SolverFlags::COMPUTE_RIGID_IMPULSES) {
                 continue;
@@ -841,7 +894,7 @@ impl ContactStore {
             Some(&i) => i,
             None => {
                 self.born += 1;
-                let st = ManifoldState { key, stamp: tick, body1: h1, body2: h2, n: 0, conns: [Conn::default(); MAX_POINTS], geom: Default::default(), born: self.born, external: false, touching: false, col1: None, col2: None, list_m: NONE, list_tick: 0, cached_parry: None };
+                let st = ManifoldState { key, stamp: tick, body1: h1, body2: h2, n: 0, conns: [Conn::default(); MAX_POINTS], geom: Default::default(), born: self.born, external: false, touching: false, col1: None, col2: None, list_m: NONE, list_tick: 0, cached_parry: None, held: Held::default() };
                 let i = if let Some(i) = self.free.pop() {
                     self.slots[i as usize] = st;
                     i
@@ -1221,28 +1274,6 @@ impl ContactStore {
     pub fn external_touching(&self) -> usize {
         self.slots.iter().filter(|m| m.stamp != 0 && m.external && m.touching).count()
     }
-
-    /// Whether collider pair `(c1, c2)` already has an active touching manifold
-    /// this tick (including external pairs that bypass parry manifolds).
-    pub fn has_active_pair(&self, c1: rp::ColliderHandle, c2: rp::ColliderHandle) -> bool {
-        let (i1, i2) = (cidx(c1), cidx(c2));
-        for key in [
-            ManifoldKey { c1: i1, c2: i2, sub1: 0, sub2: 0 },
-            ManifoldKey { c1: i2, c2: i1, sub1: 0, sub2: 0 },
-        ] {
-            if let Some(&slot) = self.map.get(&key) {
-                let st = &self.slots[slot as usize];
-                if st.touching
-                    && st.list_tick == self.tick
-                    && ((st.col1 == Some(c1) && st.col2 == Some(c2))
-                        || (st.col1 == Some(c2) && st.col2 == Some(c1)))
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
 }
 
 /// The order new connectors of one manifold update are created in (their keys).
@@ -1276,6 +1307,14 @@ fn project_manifold(m: &rp::ContactManifold, wp1: rp::Pose, wp2: rp::Pose, ball:
         }
     }
     count
+}
+
+/// A pair with a part of several pieces (held.rs). Terrain keeps its contacts per triangle.
+fn of_pieces(co1: &rp::Collider, co2: &rp::Collider) -> bool {
+    use rp::ShapeType::{Compound, HeightField, TriMesh, Voxels};
+    let (a, b) = (co1.shape().shape_type(), co2.shape().shape_type());
+    let surface = |t| matches!(t, TriMesh | HeightField | Voxels);
+    (a == Compound || b == Compound) && !surface(a) && !surface(b)
 }
 
 fn creation_order(temp: &[TempPt], n: Vec3, frame: glam::Quat, lower: (Vec3, Quat), both_dynamic: bool, out: &mut [u8]) {

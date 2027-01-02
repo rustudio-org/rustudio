@@ -63,6 +63,8 @@ struct Recording {
 #[derive(Debug, Default)]
 pub struct History {
     pending: Vec<Change>,
+    /// Command code (the Command Bar, the MCP server) made some of `pending`.
+    pending_command: bool,
     disabled: bool,
     recording: Option<Recording>,
     events: Vec<HistoryEvent>,
@@ -91,6 +93,11 @@ impl History {
             self.events.remove(0);
         }
         self.events.push(e);
+    }
+
+    fn take_pending(&mut self) -> Vec<Change> {
+        self.pending_command = false;
+        std::mem::take(&mut self.pending)
     }
 }
 
@@ -170,6 +177,14 @@ impl Document {
         }
     }
 
+    /// [`note_script_change`](Self::note_script_change) for a change made by
+    /// command code, which `commit_command_changes` makes a step of.
+    pub fn note_command_change(&mut self, c: Change) {
+        let before = self.history.pending.len();
+        self.note_script_change(c);
+        self.history.pending_command |= self.history.pending.len() > before;
+    }
+
     /// The instance a script just moved out (its last Parent change) was
     /// destroyed: its step can't bring it back.
     pub fn note_script_destroyed(&mut self, r: Ref) {
@@ -184,7 +199,7 @@ impl Document {
 
     /// The pending script changes join a step the person makes.
     pub(super) fn take_pending_for_step(&mut self) -> Vec<Change> {
-        std::mem::take(&mut self.history.pending)
+        self.history.take_pending()
     }
 
     /// Before an undo: what scripts changed since the last waypoint, and an
@@ -193,7 +208,7 @@ impl Document {
         if self.undo.is_empty() {
             return;
         }
-        let mut extra = std::mem::take(&mut self.history.pending);
+        let mut extra = self.history.take_pending();
         if let Some(rec) = &mut self.history.recording {
             extra.append(&mut rec.changes);
         }
@@ -435,8 +450,15 @@ impl Document {
         if self.history.recording.is_some() || self.history.pending.is_empty() {
             return false;
         }
-        let changes = std::mem::take(&mut self.history.pending);
+        let changes = self.history.take_pending();
         self.push_step(label.to_string(), None, changes)
+    }
+
+    /// `commit_pending_script_changes` when command code made any of them.
+    /// Code that only read adds no step: what plugins have pending waits for
+    /// their own waypoint.
+    pub fn commit_command_changes(&mut self, label: &str) -> bool {
+        self.history.pending_command && self.commit_pending_script_changes(label)
     }
 
     // ------------------------------------------- ChangeHistoryService calls
@@ -446,7 +468,7 @@ impl Document {
             return;
         }
         self.redo.clear();
-        let changes = std::mem::take(&mut self.history.pending);
+        let changes = self.history.take_pending();
         self.push_step(name.to_string(), None, changes);
     }
 
@@ -462,7 +484,7 @@ impl Document {
     pub fn chs_reset(&mut self) {
         self.undo.clear();
         self.redo.clear();
-        self.history.pending.clear();
+        self.history.take_pending();
         if let Some(rec) = &mut self.history.recording {
             rec.changes.clear();
         }

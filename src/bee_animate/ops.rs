@@ -1104,7 +1104,7 @@ Clip.Fragments = {}
     // Emit one function per name. The preview enable switch is session-only.
     for (name, source) in clip_fragments(state) {
         let quoted = luau_string(name);
-        mlua::chunk::Compiler::new()
+        rustudio_engine::runtime::new_compiler()
             .compile(source)
             .map_err(|e| format!("Invalid fragment {name:?}: {e}"))?;
         s.push_str(&format!("\nClip.Markers[{quoted}] = {{\n"));
@@ -1125,7 +1125,7 @@ Clip.Fragments = {}
     }
     s.push('\n');
     s.push_str(include_str!("clip_runtime.luau"));
-    mlua::chunk::Compiler::new()
+    rustudio_engine::runtime::new_compiler()
         .compile(&s)
         .map_err(|e| format!("Could not compile clip module: {e}"))?;
     Ok(s)

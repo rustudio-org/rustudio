@@ -13,7 +13,7 @@ use rustudio_core::ios_dialog as rfd;
 
 use egui::RichText;
 use egui_dock::{DockArea, DockState, TabViewer};
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::InstanceBuilder;
 
@@ -180,6 +180,18 @@ pub struct Harness {
     pub device: Option<(String, bool)>,
     /// `--play-multi N`: start Server & Clients with `N` clients right after loading.
     pub start_play_multi: Option<usize>,
+    /// The run is about the place it is given: ending it (exit 2) when that
+    /// doesn't open, not playing an empty one.
+    pub needs_place: bool,
+    /// `--record FILE`: the film being taken, and what became of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub record: Option<crate::clip::Record>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub recorded: Option<Result<serde_json::Value, String>>,
+    /// `--mcp-child`: the stdio bridge started this run and drives it
+    /// (src/mcp/child.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mcp_child: bool,
 }
 
 #[cfg(test)]
@@ -245,6 +257,13 @@ impl Harness {
             no_addons: true,
             device: None,
             start_play_multi: None,
+            needs_place: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            record: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            recorded: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            mcp_child: false,
         }
     }
 }
@@ -359,6 +378,7 @@ pub struct Editor {
     pub(crate) drag_terrain_cache: crate::part_drag::DragTerrainCache,
     pub explorer: ExplorerState,
     pub props: PropertiesState,
+    pub(crate) collision_edits: crate::collision_data::CollisionEdits,
     pub(crate) panel_cache: crate::panel_cache::Panels,
     /// The character builder window (Home / Avatar → Character).
     pub chars: crate::char_builder::CharBuilder,
@@ -396,6 +416,8 @@ pub struct Editor {
     /// True while iOS or Android is suspended (surface destroyed); CPU-only
     /// background ticks (MCP, Team Create, plugins) still run, GPU work does not.
     pub app_suspended: bool,
+    /// This frame draws the game as it is and nothing goes on (`mcp_hold`).
+    pub(crate) still: bool,
     /// When the app last entered `suspended()` on iOS/Android, so `on_resumed()`
     /// knows whether the Team Create QUIC stream likely timed out in the background.
     pub app_suspended_at: Option<Instant>,
@@ -817,6 +839,7 @@ impl RustudioApp {
         if open.is_some() {
             rustudio_player::play::prefetch_for_play();
         }
+        crate::links::install(&cc.egui_ctx);
         let mut app = Self::new_in(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, harness, demo);
         app.ed.plugins.set_repaint_context(cc.egui_ctx.clone());
         app.ed.plugin_store.set_repaint_context(cc.egui_ctx.clone());
@@ -858,6 +881,7 @@ impl RustudioApp {
             no_addons: false,
             device: None,
             start_play_multi: None,
+            needs_place: false,
         };
         Self::new(cc, None, harness, demo)
     }
@@ -953,6 +977,7 @@ impl RustudioApp {
             drag_terrain_cache: Default::default(),
             explorer: ExplorerState::default(),
             props: PropertiesState::default(),
+            collision_edits: Default::default(),
             panel_cache: Default::default(),
             chars: Default::default(),
             cloud: crate::cloud_ui::CloudUi::new(),
@@ -973,6 +998,7 @@ impl RustudioApp {
             control: None,
             mcp: Default::default(),
             app_suspended: false,
+            still: false,
             app_suspended_at: None,
             assistant: Default::default(),
             generator: Default::default(),
@@ -1938,8 +1964,8 @@ impl Editor {
             }
             Err(e) => {
                 // A playtest run has no editor to show the error in: report it on stderr and exit.
-                if self.harness.run.playtest_only {
-                    eprintln!("--playtest-only: could not open {}: {e}", path.display());
+                if self.harness.needs_place {
+                    eprintln!("rustudio: could not open {}: {e}", path.display());
                     std::process::exit(2);
                 }
                 if dropped_previous {
@@ -3786,6 +3812,39 @@ impl Editor {
         let res = found.then_some((lo, hi));
         if !playing {
             self.selection_info_mut().bounds = Some(res);
+        }
+        res
+    }
+
+    /// The box around the extents of the selected parts, and around the
+    /// selected Attachments, along `axes`: (centre, half size).
+    pub(crate) fn selection_extents(&self, axes: Mat3) -> Option<(Vec3, Vec3)> {
+        let playing = self.game.is_playing();
+        if !playing {
+            if let Some((of, found)) = self.selection_info_mut().extents {
+                if of == axes {
+                    return found;
+                }
+            }
+        }
+        let to_box = axes.transpose();
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for p in self.selected_parts_shared().iter().filter_map(|r| self.game.scene.get(*r)) {
+            let solid = self.drag_solid_of(p).0;
+            let (centre, turn, half) = (to_box * solid.xf.pos, to_box * solid.xf.rot, solid.size * 0.5);
+            let reach = turn.x_axis.abs() * half.x + turn.y_axis.abs() * half.y + turn.z_axis.abs() * half.z;
+            lo = lo.min(centre - reach);
+            hi = hi.max(centre + reach);
+        }
+        for r in self.selected_attachments() {
+            if let Some(xf) = rustudio_core::attachment::world(&self.game.doc, r, true) {
+                lo = lo.min(to_box * xf.pos);
+                hi = hi.max(to_box * xf.pos);
+            }
+        }
+        let res = (lo.x <= hi.x).then(|| (axes * ((lo + hi) * 0.5), (hi - lo) * 0.5));
+        if !playing {
+            self.selection_info_mut().extents = Some((axes, res));
         }
         res
     }
@@ -6647,6 +6706,8 @@ impl RustudioApp {
             && ed.harness.plugins_started
             && ed.harness.selftest.is_none()
             && !ed.plugins.has_pending_commands()
+            && !ed.mcp.pending.iter().any(|p| matches!(p.op, crate::mcp::Op::Eval { side: None, done: None, .. }))
+            && !ed.command_evals.iter().any(|(side, _)| side.is_none())
     }
 
     pub fn tick_plugins_between_frames(&mut self, now: Instant) -> Option<Instant> {
@@ -6703,6 +6764,19 @@ impl RustudioApp {
         self.ed.harness.run.skips_waits(&mut self.ed.game, opening)
     }
 
+    /// Before a frame of a run without a window: a run MCP drives may wait
+    /// here for its next call. `wanted`: a picture of the frame is asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn before_offscreen(&mut self, ctx: &egui::Context, wanted: bool) -> crate::offscreen::Next {
+        self.watchdog.hidden();
+        if !self.ed.mcp_hold(ctx) {
+            return crate::offscreen::Next::End;
+        }
+        let seen = wanted || self.ed.next_frame_seen();
+        self.ed.game.unseen = !seen;
+        if seen { crate::offscreen::Next::Seen } else { crate::offscreen::Next::Unseen }
+    }
+
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         // A display frame ends here and the next begins (the profiler gathers
@@ -6712,9 +6786,12 @@ impl RustudioApp {
         }
         // (the whole frame, for --bench: the editor's and --no-ui's alike)
         let _frame_scope = rustudio_core::bench::scope("frame");
-        rustudio_core::sim_clock::advance();
+        crate::clip::deliver(ui.ctx());
+        if !self.ed.still {
+            rustudio_core::sim_clock::advance();
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var_os("RUSTUDIO_GAME_CLOCK").is_none() {
+        if !self.ed.still && std::env::var_os("RUSTUDIO_GAME_CLOCK").is_none() {
             if let Some(sim_dt) = rustudio_core::sim_clock::dt_f64() {
                 rustudio_engine::runtime::advance_sim_clock_frame(sim_dt);
             }
@@ -6992,7 +7069,7 @@ impl RustudioApp {
         let device_tick = ed.tick_device_play(&ctx, dt);
         #[cfg(target_arch = "wasm32")]
         let device_tick = false;
-        if !device_tick && ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
+        if !device_tick && !ed.still && ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             ed.game.pre_capture_focused_client_input(&ctx);
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
@@ -7244,6 +7321,7 @@ impl RustudioApp {
             ed.user_screenshot_tick(&ctx);
             ed.game.show_microphone(&ctx);
             rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
+            ed.plugin_capture_tick(&ctx);
             ed.confirm_ui(&ctx);
             ed.autosave_windows(&ctx);
             ed.account_window(&ctx);
@@ -7722,6 +7800,7 @@ impl RustudioApp {
         ed.user_screenshot_tick(&ctx);
         ed.game.show_microphone(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
+        ed.plugin_capture_tick(&ctx);
         ed.confirm_ui(&ctx);
         ed.autosave_windows(&ctx);
         ed.account_window(&ctx);
@@ -8309,6 +8388,7 @@ impl RustudioApp {
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
             || ed.props.has_pending_decal_replaces()
+            || ed.has_collision_edits()
             || ed.game.textures.decoding()
             || ed.game.materials_busy()
             || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty())
@@ -8398,6 +8478,7 @@ impl RustudioApp {
         ed.user_screenshot_tick(ctx);
         ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
+        ed.plugin_capture_tick(ctx);
         self.watchdog.stage("fullscreen viewport", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
     }
@@ -8443,6 +8524,9 @@ impl RustudioApp {
             } else if a.starts_with("device") {
                 // (the Device Simulator lives in the view: no panel needed)
                 ed.run_action(&a);
+            } else if a == "controller_emulator" {
+                // (keys press its buttons: no panel needed)
+                ed.run_action("device_controller");
             } else {
                 eprintln!("--action {a}: no editor in --no-ui");
             }
@@ -8466,6 +8550,7 @@ impl RustudioApp {
         ed.user_screenshot_tick(ctx);
         ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
+        ed.plugin_capture_tick(ctx);
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
     }
@@ -8481,12 +8566,66 @@ impl Editor {
             return;
         }
         crate::plugin_host::widgets_ui::on_exit();
-        let extras = self.harness.run.result.as_ref().map(|_| [
-            ("plugins", self.plugins.result_json()),
-            ("plugin_toolbars", self.plugin_ui_json()),
-            ("toolbox", self.toolbox.result_json()),
-        ]);
-        self.harness.run.finish_run(&self.game, ctx, reason, extras.into_iter().flatten());
+        if let Some(rec) = self.harness.record.take() {
+            self.recorded(rec);
+        }
+        let mut extras = Vec::new();
+        if self.harness.run.result.is_some() {
+            extras = vec![
+                ("plugins", self.plugins.result_json()),
+                ("plugin_toolbars", self.plugin_ui_json()),
+                ("toolbox", self.toolbox.result_json()),
+            ];
+            if let Some(Ok(film)) = &self.harness.recorded {
+                extras.push(("record", film.clone()));
+            }
+        }
+        self.harness.run.finish_run(&self.game, ctx, reason, extras);
+        if matches!(self.harness.recorded, Some(Err(_))) {
+            EXIT_CODE.fetch_max(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `--record` is over: its file is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recorded(&mut self, rec: crate::clip::Record) {
+        let film = rec.finish();
+        match &film {
+            Ok(film) => {
+                let line = format!("[record] {}", film["path"].as_str().unwrap_or_default());
+                println!("{line}");
+                self.harness.run.shot_lines.push(line);
+            }
+            Err(e) => eprintln!("--record: {e}"),
+        }
+        self.harness.recorded = Some(film);
+    }
+
+    /// `--record`'s frame, and why the run is over if it is. `reason`: the
+    /// shots', which a recording with a length of its own outlasts.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_tick(&mut self, ctx: &egui::Context, reason: Option<&'static str>) -> Option<&'static str> {
+        let Some(mut rec) = self.harness.record.take() else { return reason };
+        rec.ended = rec.ended.or(reason);
+        match self.harness.run.seconds().map_or(Ok(false), |now| rec.tick(ctx, now)) {
+            Ok(false) => {
+                let over = rec.ended.filter(|_| rec.seconds.is_none());
+                self.harness.record = Some(rec);
+                over
+            }
+            Ok(true) => {
+                let run = &self.harness.run;
+                let last = run.screenshot.is_none() && run.end_after.is_none();
+                let over = rec.ended.or(last.then_some("recorded"));
+                self.recorded(rec);
+                over
+            }
+            Err(e) => {
+                eprintln!("--record: {e}");
+                self.harness.recorded = Some(Err(e));
+                Some("record-failed")
+            }
+        }
     }
 }
 
@@ -8555,6 +8694,7 @@ impl Editor {
                 }
             }
         });
+        let reason = self.record_tick(ctx, reason);
         if let Some(reason) = reason {
             self.finish_run(ctx, reason);
         }
@@ -8631,6 +8771,8 @@ pub struct SelectionInfo {
     material: Option<Option<u32>>,
     /// Cached world AABB of the selection while not playing.
     bounds: Option<Option<(Vec3, Vec3)>>,
+    /// The last answer of `Editor::selection_extents` and the axes it was for.
+    extents: Option<(Mat3, Option<(Vec3, Vec3)>)>,
 }
 
 impl SelectionInfo {
@@ -8986,6 +9128,23 @@ mod insert_gui_tests {
         );
         assert!(!ed.live_session_open(), "must not start Team Create join before confirmation");
         assert!(ed.game.doc.dom.get_by_ref(part).is_some(), "unsaved edit must remain intact");
+    }
+
+    /// A run without the editor turns the controller on by either name, and
+    /// the game's keys are a gamepad's buttons then.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_controller_emulator_works_without_the_editor() {
+        for action in ["device_controller", "controller_emulator"] {
+            let ctx = egui::Context::default();
+            rustudio_engine::ti::install(&ctx);
+            let mut app = super::RustudioApp::new_in(&ctx, None, None, None, super::Harness::test_empty(), false);
+            app.ed.harness.ui_due.push(action.into());
+            ctx.run_ui(Default::default(), |ui| app.no_ui_frame(ui, &ctx, rustudio_core::time::Instant::now(), 1.0 / 60.0))
+                .textures_delta
+                .clear();
+            assert!(app.ed.device_sim.controller && app.ed.game.controller_on, "{action}");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

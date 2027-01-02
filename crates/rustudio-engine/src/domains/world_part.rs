@@ -2680,12 +2680,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let c = assembly_mass(world(lua)?.d(), r).1;
                 vec3(lua, c)?
             }
+            // (relative to the part, unlike AssemblyCenterOfMass: Studio 0.751)
             "CenterOfMass" => {
-                let w = world(lua)?;
-                let d = w.d();
-                let p = rustudio_physics::physics::part_mass(d, r);
-                let x = xf(d, r, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                vec3(lua, x.apply(p.com))?
+                let com = rustudio_physics::physics::part_mass(world(lua)?.d(), r).com;
+                vec3(lua, com)?
             }
             "AssemblyRootPart" => {
                 let root = {
@@ -3024,7 +3022,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 
 // ------------------------------------------------------------------ Model
 
-/// Model:ScaleTo(s): parts' sizes and offsets from the pivot, attachments,
+/// Model:ScaleTo(s): parts' sizes, offsets from the pivot and own pivots
+/// (so the model's stays where it was), attachments,
 /// joint offsets and the rest scaled by s / GetScale() (Studio: s must be
 /// positive; NaN warns and is ignored).
 fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -3056,6 +3055,9 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
                     let pos = pivot.pos + (x.pos - pivot.pos) * k;
                     writes.push((r, "Size", v3(size * k)));
                     writes.push((r, "CFrame", Variant::CFrame(Xform { pos, rot: x.rot }.to_cframe())));
+                }
+                if let Some(x) = xf(d, r, "PivotOffset").filter(|x| x.pos != Vec3::ZERO) {
+                    writes.push((r, "PivotOffset", Variant::CFrame(scale_xf(x).to_cframe())));
                 }
             } else if c == "Attachment" || c == "Bone" {
                 if let Some(x) = xf(d, r, "CFrame") {
@@ -4506,6 +4508,40 @@ mod tests {
         assert_eq!(welds, [(base, Some(Variant::Ref(first))), (base, Some(Variant::Ref(last)))]);
     }
 
+    /// Measured in Studio 0.751: ScaleTo scales each part's PivotOffset too, so the
+    /// model's pivot stays where it was, with a PrimaryPart or without.
+    #[test]
+    fn scale_to_keeps_the_pivot() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local function near(a, b, what) assert((a - b).Magnitude < 1e-3, `{what}: {a}, not {b}`) end
+            for _, primary in { true, false } do
+                local m = Instance.new("Model")
+                local a, b = Instance.new("Part"), Instance.new("Part")
+                a.Size, a.CFrame = Vector3.new(4, 4, 4), CFrame.new(300, 50, 300) * CFrame.Angles(0, 0.5, 0)
+                b.CFrame = CFrame.new(305, 52, 300)
+                a.PivotOffset, b.PivotOffset = CFrame.new(1, -2, 3) * CFrame.Angles(0.3, 0, 0), CFrame.new(0, 1, 0)
+                a.Parent, b.Parent = m, m
+                if primary then m.PrimaryPart = a end
+                m.Parent = workspace
+                local pivot, look = m:GetPivot(), a.PivotOffset.LookVector
+                for _, s in { 0.32, 2, 1 } do
+                    m:ScaleTo(s)
+                    near(m:GetPivot().Position, pivot.Position, "pivot at " .. s)
+                    near(a.PivotOffset.Position, Vector3.new(1, -2, 3) * s, "offset at " .. s)
+                    near(b.PivotOffset.Position, Vector3.new(0, 1, 0) * s, "other offset at " .. s)
+                    near(a.PivotOffset.LookVector, look, "turn at " .. s)
+                end
+                near(a.Position, Vector3.new(300, 50, 300), "back at 1")
+                m:ScaleTo(0.32) m:PivotTo(CFrame.new(10, 60, 10)) m:ScaleTo(1)
+                near(m:GetPivot().Position, Vector3.new(10, 60, 10), "moved while small")
+                m:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
     #[test]
     fn calculate_jump_formulas_match_studio() {
         // Measured in Studio: workspace:CalculateJumpHeight(196.2, 50) is
@@ -4617,6 +4653,48 @@ mod tests {
             let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
             assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
         }
+    }
+
+    /// As observed in Studio 0.751: CenterOfMass is relative to the part,
+    /// AssemblyCenterOfMass is in the world.
+    #[test]
+    fn center_of_mass_is_relative_to_the_part() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local turned = CFrame.new(10, 40, -5) * CFrame.Angles(0.5, 1.1, -0.4)
+            local function near(got, want, what)
+                assert((got - want).Magnitude < 1e-3, what .. ": " .. tostring(got))
+            end
+            local function make(class, size, cf, density)
+                local p = Instance.new(class)
+                p.Anchored, p.Size, p.CFrame = true, size, cf
+                if density then p.CustomPhysicalProperties = PhysicalProperties.new(density, 0.3, 0.5) end
+                p.Parent = workspace
+                return p
+            end
+            for class, com in {
+                Part = Vector3.zero,
+                WedgePart = Vector3.new(0, -0.5, 1),
+                CornerWedgePart = Vector3.new(0.25, -0.75, -0.75),
+            } do
+                for _, density in { 0.7, 5 } do
+                    local p = make(class, Vector3.new(2, 3, 6), turned, density)
+                    near(p.CenterOfMass, com, class)
+                    near(p.AssemblyCenterOfMass, turned:PointToWorldSpace(com), class .. " in the world")
+                end
+            end
+            -- a welded assembly: each part keeps its own, the world has one
+            local a = make("Part", Vector3.new(4, 1, 2), CFrame.new(100, 40, 0) * CFrame.Angles(0, 0.7, 0), 5)
+            local b = make("WedgePart", Vector3.new(2, 3, 6), CFrame.new(104, 41, 1) * CFrame.Angles(0.5, 0, 0.3))
+            local w = Instance.new("WeldConstraint")
+            w.Part0, w.Part1, w.Parent = a, b, a
+            b.Anchored = false
+            near(a.CenterOfMass, Vector3.zero, "welded block")
+            near(b.CenterOfMass, Vector3.new(0, -0.5, 1), "welded wedge")
+            for _, p in { a, b } do near(p.AssemblyCenterOfMass, Vector3.new(100.9936, 40.0243, 0.3949), "assembly") end
+        "#).exec().unwrap();
     }
 
     /// AssemblyMass keeps each part's own mass between reads; every change

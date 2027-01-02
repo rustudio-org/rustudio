@@ -54,6 +54,41 @@ impl Default for BodyColors {
     }
 }
 
+/// The body parts a BodyColors paints and their new colours: every limb of the
+/// character it is directly in, a model with a Humanoid [documented: the
+/// BodyColors class reference]. `only`: just the limb of this property.
+pub fn body_color_writes(doc: &Document, colors: Ref, only: Option<&str>) -> Vec<(Ref, Color3uint8)> {
+    let Some(model) = doc.dom.get_by_ref(colors).and_then(|c| doc.dom.get_by_ref(c.parent())) else { return Vec::new() };
+    if doc.find_child(model.referent(), "Humanoid").is_none() {
+        return Vec::new();
+    }
+    model
+        .children()
+        .iter()
+        .filter_map(|&r| {
+            let part = doc.dom.get_by_ref(r).filter(|i| doc::is_a(&i.class, "BasePart"))?;
+            let key = match limb_of(&part.name)? {
+                Limb::Head => "HeadColor3",
+                Limb::Torso => "TorsoColor3",
+                Limb::LeftArm => "LeftArmColor3",
+                Limb::RightArm => "RightArmColor3",
+                Limb::LeftLeg => "LeftLegColor3",
+                Limb::RightLeg => "RightLegColor3",
+                Limb::Root => return None,
+            };
+            // (HeadColor, a BrickColor, is the same colour as HeadColor3)
+            if only.is_some_and(|name| name.trim_end_matches('3') != key.trim_end_matches('3')) {
+                return None;
+            }
+            match doc.prop(colors, key)? {
+                Variant::Color3(c) => Some((r, Color3uint8::from(c))),
+                Variant::Color3uint8(c) => Some((r, c)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// R15 body scales (HumanoidDescription / avatar scales).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scales {
@@ -1327,6 +1362,53 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
     }
 }
 
+/// The HipHeight an R15 rig's attachments give: the root's centre down the left
+/// leg to the sole, less half the root's height (how Roblox derives it). None
+/// without those attachments, or when they give nothing to stand on.
+pub fn hip_from_rig(doc: &Document, model: Ref) -> Option<f32> {
+    let part = |name: &str| {
+        doc.dom.get_by_ref(model)?.children().iter().copied().find(|&c| {
+            doc.dom.get_by_ref(c).is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart"))
+        })
+    };
+    let half = |part: Ref| vec3_of(doc.prop(part, "Size")).map(|s| s.y * 0.5);
+    let at = |part: Ref, joint: &str| {
+        let want = format!("{joint}RigAttachment");
+        // Search direct children first, then attachments nested under Bones at rest.
+        let mut queue = std::collections::VecDeque::from([(
+            part,
+            rustudio_core::math::Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+        )]);
+        while let Some((holder, base)) = queue.pop_front() {
+            let Some(hi) = doc.dom.get_by_ref(holder) else { continue };
+            for &c in hi.children() {
+                let Some(ci) = doc.dom.get_by_ref(c) else { continue };
+                if ci.class == "Attachment" && ci.name == want {
+                    let local = rustudio_core::attachment::local(doc, c, false);
+                    return Some(rustudio_core::attachment::compose(base, local).pos.y);
+                } else if ci.class == "Bone" {
+                    let local = rustudio_core::attachment::local(doc, c, false);
+                    queue.push_back((c, rustudio_core::attachment::compose(base, local)));
+                }
+            }
+        }
+        None
+    };
+    let (root, foot) = (part("HumanoidRootPart")?, part("LeftFoot")?);
+    let mut y = 0.0;
+    let mut upper = root;
+    for (joint, lower) in [
+        ("Root", part("LowerTorso")?),
+        ("LeftHip", part("LeftUpperLeg")?),
+        ("LeftKnee", part("LeftLowerLeg")?),
+        ("LeftAnkle", foot),
+    ] {
+        y += at(upper, joint)? - at(lower, joint)?;
+        upper = lower;
+    }
+    Some(half(foot)? - y - half(root)?).filter(|hip| *hip > 0.0)
+}
+
 /// One Motor6D in a character.
 #[derive(Debug, Clone)]
 pub struct Joint {
@@ -1535,16 +1617,6 @@ fn push_rigid_edge(
     if let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) {
         let held = match ji.class.as_str() {
             "WeldConstraint" => rustudio_core::body::weld_offset(doc, j),
-            "RigidConstraint" => {
-
-                let att = |k: &str| match doc.prop(j, k) {
-                    Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
-                    _ => None,
-                };
-                att("Attachment0")
-                    .zip(att("Attachment1"))
-                    .map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
-            }
             _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
         };
         out.push((a, b, held));
@@ -1775,21 +1847,6 @@ impl Rig {
                     .collect()
             })
             .unwrap_or_default();
-        let mut body_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
-        for p in &body {
-            for c in doc
-                .dom
-                .get_by_ref(*p)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default()
-            {
-                if let Some(i) = doc.dom.get_by_ref(c) {
-                    if i.class == "Attachment" {
-                        body_atts.insert(i.name.clone(), (*p, cf_prop(doc, c, "CFrame")));
-                    }
-                }
-            }
-        }
         let accessories: Vec<Ref> = doc
             .dom
             .get_by_ref(model)
@@ -1826,33 +1883,12 @@ impl Rig {
                     return None;
                 }
                 match i.class.as_str() {
-                    "Weld" | "ManualWeld" => {
+                    "Weld" | "ManualWeld" | "RigidConstraint" => {
                         let (p0, p1, c0, c1) = joint_frames(doc, c)?;
                         if p0 == handle && body.contains(&p1) {
                             Some((p1, cf_mul(&c1, &cf_inv(&c0))))
                         } else if p1 == handle && body.contains(&p0) {
                             Some((p0, cf_mul(&c0, &cf_inv(&c1))))
-                        } else {
-                            None
-                        }
-                    }
-                    "RigidConstraint" => {
-                        let a0 = match doc.prop(c, "Attachment0") {
-                            Some(Variant::Ref(x)) if x.is_some() => x,
-                            _ => return None,
-                        };
-                        let a1 = match doc.prop(c, "Attachment1") {
-                            Some(Variant::Ref(x)) if x.is_some() => x,
-                            _ => return None,
-                        };
-                        let p0 = doc.dom.get_by_ref(a0)?.parent();
-                        let p1 = doc.dom.get_by_ref(a1)?.parent();
-                        let cf0 = cf_prop(doc, a0, "CFrame");
-                        let cf1 = cf_prop(doc, a1, "CFrame");
-                        if p0 == handle && body.contains(&p1) {
-                            Some((p1, cf_mul(&cf1, &cf_inv(&cf0))))
-                        } else if p1 == handle && body.contains(&p0) {
-                            Some((p0, cf_mul(&cf0, &cf_inv(&cf1))))
                         } else {
                             None
                         }
@@ -1867,8 +1903,10 @@ impl Rig {
                     .filter(|c| doc.class_of(**c).is_some_and(|k| k == "Attachment"))
                     .find_map(|a| {
                         let name = doc.dom.get_by_ref(*a)?.name.clone();
-                        let (part, body_cf) = body_atts.get(&name)?;
-                        Some((*part, cf_mul(body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
+                        let (part, body_cf) = body
+                            .iter()
+                            .find_map(|p| rustudio_core::attachment::on_part(&doc.dom, *p, &name).map(|(_, at)| (*p, at)))?;
+                        Some((part, cf_mul(&body_cf, &cf_inv(&cf_prop(doc, *a, "CFrame")))))
                     })
             });
             // 3. Legacy hats without a matching attachment sit on Head via

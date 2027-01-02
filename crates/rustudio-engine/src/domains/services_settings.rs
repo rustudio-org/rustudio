@@ -209,7 +209,7 @@ pub fn is_settings_service_class(class: &str) -> bool {
 
 fn is_plugin_code(lua: &Lua) -> bool {
     let id = security::current(lua);
-    matches!(id, security::COMMAND | security::CORE | security::PLUGIN_IDENT | security::BUILTIN_PLUGIN)
+    matches!(id, security::COMMAND | security::PROGRAM | security::CORE | security::PLUGIN_IDENT | security::BUILTIN_PLUGIN)
 }
 
 fn known_class(name: &str) -> bool {

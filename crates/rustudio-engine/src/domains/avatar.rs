@@ -337,6 +337,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let spawn_effects_enabled = lua.create_function(|lua, ()| {
         Ok(world(lua)?.d().spawn_effects_enabled())
     })?;
+    let hip_from_rig = lua.create_function(|lua, char: Value| {
+        Ok(opt_inst(&char).and_then(|m| crate::rig::hip_from_rig(world(lua).ok()?.d(), m)))
+    })?;
     let refresh: mlua::Function = lua
         .load(include_str!("avatar_apply.luau"))
         .set_name("=rustudio.avatar.apply")
@@ -354,6 +357,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             wrap_prepare,
             wrap_cage,
             wrap_target,
+            hip_from_rig,
         ))?;
     lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
     Ok(())

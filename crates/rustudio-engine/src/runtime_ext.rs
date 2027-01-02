@@ -2528,7 +2528,7 @@ impl QueryGrid {
 
 /// Computes a `BasePart`'s physics-collider extents `(local_center, extents_size)`
 /// in part-local space.
-fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, Vec3) {
+pub fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, Vec3) {
     if class != "MeshPart" && !doc::is_a(class, "PartOperation") {
         return (Vec3::ZERO, size);
     }
@@ -2565,14 +2565,30 @@ fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, V
             }
             return (Vec3::ZERO, size);
         }
-        return (rustudio_core::mesh_bvh::union_offset(&id) * size, size);
+        let boxed = fidelity == Some(rustudio_physics::physics_mesh::FIDELITY_BOX);
+        return (rustudio_core::mesh_bvh::collider_offset(&id, boxed) * size, size);
     }
     (Vec3::ZERO, size)
 }
 
-/// Where a part's Size box sits: its CFrame, shifted by any off-centre union
-/// or EditableMesh collider extents.
-fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xform {
+/// Where a part's Size box sits: its CFrame, shifted by any off-centre mesh,
+/// union or EditableMesh collider extents.
+pub(crate) fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xform {
+    use rustudio_physics::physics_mesh::{of_part, Geometry, FIDELITY_BOX};
+    if class == "Part" || (class != "MeshPart" && !doc::is_a(class, "PartOperation")) {
+        return xf;
+    }
+    // Asked at every move of a part. Most meshes are centred, which their
+    // pieces say at once.
+    let boxed = d.dom.get_by_ref(r).is_some_and(|i| {
+        matches!(i.properties.get(&rustudio_core::ukey!("CollisionFidelity")), Some(Variant::Enum(e)) if e.to_u32() == FIDELITY_BOX)
+    });
+    if !boxed
+        && matches!(of_part(d, r), Some(Geometry::Pieces(p))
+            if p.bounds().is_some_and(|(lo, hi)| (lo + hi).abs().max_element() < 1e-5))
+    {
+        return xf;
+    }
     let (local_center, _) = part_extents_local(d, r, class, size);
     if local_center == Vec3::ZERO {
         xf
@@ -2889,10 +2905,10 @@ pub(crate) fn camera_cutoff_ray(
         if transp > 0.95 {
             return;
         }
-        let Some(xf) = rustudio_render::scene::xform_of(d, r) else { return };
+        let (Some(class), Some(xf)) = (d.class_of(r), rustudio_render::scene::xform_of(d, r)) else { return };
         let size = rustudio_render::scene::vec3_of(d.prop(r, "Size"))
             .unwrap_or(Vec3::new(4.0, 1.0, 2.0));
-        let Some(t) = ray.enter_obb(&xf, size) else { return };
+        let Some(t) = ray.enter_obb(&geometry_box(d, r, &class, xf, size), size) else { return };
         if t < 0.0 || t > len || best.is_some_and(|bt| t >= bt) {
             return;
         }
@@ -2966,6 +2982,7 @@ fn mouse_index_cast(lua: &Lua, origin: Vec3, dir: Vec3, target_filter: Option<Re
         let Some(class) = d.class_of(r) else { return };
         let Some(xf) = rustudio_render::scene::xform_of(d, r) else { return };
         let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+        let xf = geometry_box(d, r, &class, xf, size);
         let kind = rustudio_physics::query_shapes::kind_of(d, r, &class);
         let t = if kind == rustudio_physics::query_shapes::BOX {
             ray.enter_obb(&xf, size)
@@ -4619,6 +4636,17 @@ fn terrain_hits_shape(
     Ok(hit.flatten())
 }
 
+fn can_touch(d: &Document, r: Ref) -> bool {
+    !matches!(d.prop(r, "CanTouch"), Some(Variant::Bool(false)))
+}
+
+/// Whether the part has a TouchTransmitter: a script connected to its touch events.
+fn tests_touch(w: &World, r: Ref) -> bool {
+    let d = w.d();
+    w.touch_refs.contains(&r)
+        || d.dom.get_by_ref(r).is_some_and(|i| i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("TouchTransmitter")))
+}
+
 /// Parts (and optionally Terrain) within `root` (Workspace or WorldModel) whose
 /// bounds overlap `shape` (with `filter.tolerance` outward expansion).
 fn overlap_in(
@@ -5644,7 +5672,7 @@ fn set_tags(lua: &Lua, r: Ref, tags: Vec<String>) -> mlua::Result<()> {
             .insert(ustr("Tags"), Variant::Tags(Tags::from(tags)));
     }
     // (A plugin's tag edit is in the change history: Studio undoes it.)
-    crate::runtime::note_script_prop(&mut w, r, ustr("Tags"), old);
+    crate::runtime::note_script_prop(lua, &mut w, r, ustr("Tags"), old);
     w.dm().mark_prop(r, ustr("Tags"));
     Ok(())
 }
@@ -7924,11 +7952,15 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             csize = [(x2 - x1).abs(), (y2 - y1).abs()];
             basis = csize.map(|v| v / scale);
         }
-        let placed = if d.dom.get_by_ref(x).is_some_and(|i| i.parent() == cur_ref) {
-            parent_layout.resolve(d, cur_ref, csize, scale);
-            parent_layout.slots.get(&x).map(|&rect| (rect, parent_layout.grid))
+        // (a Folder's own layout places what is in it, in the content box of
+        // the GUI object the Folder is in: the walk's `place_folders`)
+        let parent = d.dom.get_by_ref(x).map_or_else(Ref::none, |i| i.parent());
+        let (placed, drawn_only) = if parent == cur_ref || d.class_of(parent).as_deref() == Some("Folder") {
+            let laid_by = ReadLayout::entry(&mut w.read_layout, d, parent);
+            laid_by.resolve(d, parent, cur_ref, csize, scale);
+            (laid_by.slots.get(&x).map(|&rect| (rect, laid_by.grid)), laid_by.drawn_only)
         } else {
-            None
+            (None, false)
         };
         let child_layout = ReadLayout::entry(&mut w.read_layout, d, x);
         if class == "ScrollingFrame" {
@@ -7939,7 +7971,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         }
         let own = child_layout.own_scale;
         // Page and table placement still comes from their drawn boxes.
-        if placed.is_none() && w.read_layout[&cur_ref].drawn_only {
+        if placed.is_none() && drawn_only {
             if let Some(rec) = rec.as_deref_mut() {
                 rec.deps.push((x, drawn(x), w.layout_dirty.contains(&x)));
             }
@@ -8776,11 +8808,13 @@ impl ReadLayout {
         self.extents.clear();
     }
 
-    fn resolve(&mut self, d: &Document, parent: Ref, size: [f32; 2], scale: f32) {
+    /// `holder`: the GUI object whose content box `parent`'s children lay out
+    /// in, `size` big (`parent` itself, or the one above it when it is a Folder).
+    fn resolve(&mut self, d: &Document, parent: Ref, holder: Ref, size: [f32; 2], scale: f32) {
         if self.basis == Some((size, scale)) || !(self.grid || self.list && !self.drawn_only) {
             return;
         }
-        (self.slots, self.extents) = crate::gui::layout_slots(d, parent, size, scale);
+        (self.slots, self.extents) = crate::gui::layout_slots(d, parent, holder, size, scale);
         self.basis = Some((size, scale));
     }
 }
@@ -9461,16 +9495,21 @@ pub(crate) fn layout_box_now(w: &mut World, r: Ref) -> Option<crate::gui::GuiBox
             return Some(*b);
         }
     }
-    let mut size = abs_now(w, parent).size;
-    let scale = layout_scale(w, parent);
-    if w.d().class_of(parent).as_deref() == Some("ScrollingFrame") {
-        size = scroll_geometry_now(w, parent, size, scale).content;
+    // (a layout in a Folder lays out in the GUI object the Folder is in)
+    let mut holder = parent;
+    while let Some(i) = w.d().dom.get_by_ref(holder).filter(|i| i.class == "Folder" && i.parent().is_some()) {
+        holder = i.parent();
+    }
+    let mut size = abs_now(w, holder).size;
+    let scale = layout_scale(w, holder);
+    if w.d().class_of(holder).as_deref() == Some("ScrollingFrame") {
+        size = scroll_geometry_now(w, holder, size, scale).content;
     }
     let d = w.doc.as_ref().expect("checked by World::d");
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
-    let padded = crate::gui::read_padding(d, parent, rect, scale);
+    let padded = crate::gui::read_padding(d, holder, rect, scale);
     let slots = ReadLayout::entry(&mut w.read_layout, d, parent);
-    slots.resolve(d, parent, [padded.width(), padded.height()], scale);
+    slots.resolve(d, parent, holder, [padded.width(), padded.height()], scale);
     Some(slots.extents.iter().find(|(lay, _)| *lay == r).map_or_else(Default::default, |(_, b)| *b))
 }
 
@@ -10305,7 +10344,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if doc::is_a(class, "BasePart")
         && matches!(
             key,
-            "ExtentsCFrame" | "ExtentsSize" | "CenterOfMass" | "AssemblyCenterOfMass"
+            "ExtentsCFrame" | "ExtentsSize"
         )
     {
         let xf = part_xform(lua, r)?;
@@ -10321,7 +10360,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         };
         return Ok(Some(match key {
             "ExtentsSize" => vec3_value(lua, ext_size)?,
-            "CenterOfMass" | "AssemblyCenterOfMass" => vec3_value(lua, ext_xf.pos)?,
             _ => cframe_value(lua, ext_xf)?,
         }));
     }
@@ -10378,8 +10416,24 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 /// in [0, 24], mech::clock_time): writing either sets both.
 pub(crate) fn set_clock(lua: &Lua, r: Ref, hours: f32) -> mlua::Result<()> {
     let t = mech::clock_time(hours);
+    let text = Variant::String(mech::format_time_of_day(t));
+    // (Before the write: a place that stores no TimeOfDay reads it from
+    // ClockTime, so after it the two agree whatever was there.)
+    let changed = world(lua)?.d().prop(r, "TimeOfDay").as_ref() != Some(&text);
     store_prop(lua, r, "ClockTime", Variant::Float32(t))?;
-    store_prop(lua, r, "TimeOfDay", Variant::String(mech::format_time_of_day(t)))
+    if !changed {
+        return Ok(());
+    }
+    let key = ustr("TimeOfDay");
+    let mut w = world(lua)?;
+    let old = w.dm().dom.get_by_ref_mut(r).and_then(|i| i.properties.insert(key, text));
+    super::note_script_prop(lua, &mut w, r, key, old);
+    w.dm().mark_prop(r, key);
+    if w.side == Side::Server && w.has_peer {
+        w.record(RepOp::Prop(r, "TimeOfDay".into()));
+    }
+    drop(w);
+    super::fire_changed(lua, r, "TimeOfDay")
 }
 
 /// Lighting's hours now: ClockTime, else the saved TimeOfDay, else 14.
@@ -11453,7 +11507,7 @@ fn bulk_move_to(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
                 (parent, before_xf)
             };
             if let Some(before_props) = before_props {
-                note_prop_changes(&mut w, r, &before_props);
+                note_prop_changes(lua, &mut w, r, &before_props);
             }
             w.dm().mark_part_cframe(r, parent, k_cf, &mut parent_cache);
             if record_rep {
@@ -11796,22 +11850,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let d = w.d();
                 let root = query_root(d, this);
                 let this_collide = !matches!(d.prop(this, "CanCollide"), Some(Variant::Bool(false)));
-                let has_ti = d.dom.get_by_ref(this).is_some_and(|i| {
-                    i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("TouchTransmitter"))
-                });
+                let has_ti = tests_touch(&w, this);
                 let cls = d.class_of(this).unwrap_or_default();
                 let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
                 let cf = rustudio_render::scene::xform_of(d, this)
                     .unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
                 let kind = rustudio_physics::query_shapes::kind_of(d, this, &cls);
-                (root, this_collide, has_ti, cf, sz, kind)
+                let sz = (sz - Vec3::splat(2.0 * mech::TOUCHING_MIN_DEPTH)).max(Vec3::ZERO);
+                (root, this_collide, has_ti && can_touch(d, this), cf, sz, kind)
             };
             let Some(root) = root else {
                 return one(Value::Table(list(lua, Vec::new())?));
             };
-            if !this_collide && !has_ti {
-                return one(Value::Table(list(lua, Vec::new())?));
-            }
             let probe_part = QPart {
                 r: this,
                 xf,
@@ -11838,6 +11888,16 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let d = w.d();
                 let is_ws = d.workspace() == Some(root);
                 let cache = lua.app_data_ref::<QueryCache>();
+                let groups = w.groups.lock().unwrap_or_else(|e| e.into_inner());
+                let bits = |r: Ref| match d.prop(r, "CollisionGroup") {
+                    Some(Variant::String(s)) if !s.is_empty() => groups.bits(&s),
+                    _ => groups.bits(rustudio_core::collision_groups::DEFAULT),
+                };
+                let mine = bits(this);
+                let groups_collide = |r: Ref| {
+                    let other = bits(r);
+                    mine.0 & other.1 != 0 && other.0 & mine.1 != 0
+                };
                 refs.into_iter()
                     .filter(|&r| {
                         if r == this {
@@ -11851,7 +11911,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             d.class_of(r).and_then(|cls| world_root_part(d, r, &cls))
                         };
                         let Some(q) = q else { return false };
-                        if !q.collide && !has_ti {
+                        // Two parts that collide count, and any two that CanTouch
+                        // lets touch if a script hears one of them.
+                        if !(this_collide && q.collide && groups_collide(r) || can_touch(d, this) && can_touch(d, r) && (has_ti || tests_touch(&w, r))) {
                             return false;
                         }
                         if let Some(q_pieces) = &q.cvx {
@@ -13528,44 +13590,32 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     })
                     .flatten()
             } else if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
-                Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
+                Some(match &parsed_mesh {
+                    Some(m) => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()),
+                    None => rustudio_physics::physics_mesh::build_box_physical_config(size),
+                })
+            } else if matches!(
+                coll_fid,
+                rustudio_physics::physics_mesh::FIDELITY_DEFAULT
+                    | rustudio_physics::physics_mesh::FIDELITY_TUNABLE
+                    | rustudio_physics::physics_mesh::FIDELITY_PRECISE
+            ) {
+                // (Split by now on a worker, which the script waited for.)
+                parsed_mesh.as_ref().map(|m| rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()))
             } else {
-                // On single-threaded wasm32, bake fast single-hull PhysicalConfigData
-                // inline, but skip slow V-HACD for Default/Precise so anchored parts
-                // use instant, triangle-exact `col::trimesh` in physics.rs.
-                #[cfg(target_arch = "wasm32")]
-                let compute_cfg = coll_fid == rustudio_physics::physics_mesh::FIDELITY_HULL;
-                #[cfg(not(target_arch = "wasm32"))]
-                let compute_cfg = true;
-                compute_cfg
-                    .then(|| {
-                        let precise_tris = coll_fid == rustudio_physics::physics_mesh::FIDELITY_PRECISE
-                            && parsed_mesh.as_ref().is_some_and(|m| {
-                                rustudio_physics::physics_mesh::uses_precise_triangles(&m.positions)
-                            });
-                        // Reuse collision.rs's background-decomposed & disk-cached unit
-                        // hulls when ready so CreateMeshPartAsync never re-runs V-HACD
-                        // synchronously on the Lua thread. Open/thin terrain sheets at
-                        // Precise fidelity encode exact 3-vertex triangle hulls instead.
-                        let cached_hulls = if precise_tris {
-                            None
-                        } else {
-                            match rustudio_physics::collision::hulls(&content, coll_fid) {
-                                rustudio_physics::collision::Lookup::Ready(h) => Some(h),
-                                _ => None,
-                            }
-                        };
-                        if let Some(h) = cached_hulls {
-                            Some(rustudio_physics::physics_mesh::build_physical_config_from_hulls(
-                                &h, size, coll_fid,
-                            ))
-                        } else {
-                            parsed_mesh
-                                .as_ref()
-                                .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, coll_fid))
-                        }
-                    })
-                    .flatten()
+                let hull = match rustudio_physics::collision::hulls(&content, coll_fid) {
+                    rustudio_physics::collision::Lookup::Ready(h) => Some(h),
+                    _ => None,
+                };
+                parsed_mesh.as_ref().map(|m| match hull {
+                    Some(h) => rustudio_physics::physics_mesh::stored_config_from_hulls(m, &h, size, coll_fid),
+                    None => rustudio_physics::physics_mesh::stored_config(m, size, coll_fid, Default::default()),
+                })
+            };
+            // (Box around a mesh that isn't centred reads as Hull.)
+            let collision = match &physical_config {
+                Some(config) if collision == Some(rustudio_physics::physics_mesh::FIDELITY_BOX) => Some(config.fidelity()),
+                _ => collision,
             };
             let skinned = match &editable_src {
                 Some(c) => super::editable::content_skinned(c),
@@ -15106,6 +15156,52 @@ mod tests {
         "#);
         assert_eq!(got[0], "Typesetting is not enabled in this DataModel false");
         assert_eq!(got[1], "true true");
+    }
+
+    /// A script reads what a UILayout in a Folder lays out before the frame
+    /// draws it: the Folder's children in the box of the frame above.
+    #[test]
+    fn a_folders_layout_is_in_the_next_read() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(place_with_player(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local screen = Instance.new("ScreenGui", game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui)
+                local frame = Instance.new("Frame", screen)
+                frame.Size = UDim2.fromOffset(200, 100)
+                local own = Instance.new("Frame", frame)
+                own.Position = UDim2.fromOffset(7, 5)
+                local pad = Instance.new("UIPadding", frame)
+                pad.PaddingTop = UDim.new(0, 8)
+                local folder = Instance.new("Folder", frame)
+                local layout = Instance.new("UIListLayout", folder)
+                layout.SortOrder = Enum.SortOrder.LayoutOrder
+                local items = {}
+                for i = 1, 3 do
+                    items[i] = Instance.new("Frame", folder)
+                    items[i].Size = UDim2.new(0.5, 0, 0, 20)
+                    items[i].LayoutOrder = i
+                end
+                local function y(o) return o.AbsolutePosition.Y - frame.AbsolutePosition.Y end
+                assert(y(items[1]) == 8 and y(items[2]) == 28 and y(items[3]) == 48, y(items[3]))
+                assert(items[2].AbsoluteSize == Vector2.new(100, 20), tostring(items[2].AbsoluteSize))
+                assert(y(own) == 13, y(own))
+                assert(layout.AbsoluteContentSize == Vector2.new(100, 60), tostring(layout.AbsoluteContentSize))
+                items[1].Size = UDim2.new(0.5, 0, 0, 30)
+                assert(y(items[3]) == 58, y(items[3]))
+                layout.Padding = UDim.new(0, 2)
+                assert(y(items[3]) == 62, y(items[3]))
+                items[2].Parent = nil
+                assert(y(items[3]) == 40, y(items[3]))
+                "#,
+            )
+            .exec()
+            .unwrap();
     }
 
     /// Box reads and TextBounds of undrawn objects are kept across frames
@@ -16890,7 +16986,7 @@ end
     #[test]
     fn create_mesh_part_async_writes_mesh_content_and_physical_config_data() {
         use rustudio_physics::physics_mesh::{
-            self, Geometry, FIDELITY_BOX, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
+            self, Geometry, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
         };
 
         let mesh_id = "rbxtemp://test-create-meshpart-lprism";
@@ -16948,7 +17044,8 @@ end
 
         let ws = w.d().workspace().unwrap();
         for (name, expected_fid) in [
-            ("MP_Box", FIDELITY_BOX),
+            // (The mesh isn't centred: Studio 0.751 puts the box around it.)
+            ("MP_Box", FIDELITY_HULL),
             ("MP_Hull", FIDELITY_HULL),
             ("MP_Default", FIDELITY_DEFAULT),
             ("MP_Precise", FIDELITY_PRECISE),
@@ -16973,18 +17070,14 @@ end
                 panic!("{name} missing PhysicalConfigData");
             };
             let decoded = physics_mesh::decode(ss.data()).expect("decode CSGPHS v8");
-            if expected_fid == FIDELITY_BOX {
-                assert!(matches!(decoded, Geometry::Block), "{name} should encode Block");
+            let Geometry::Pieces(p) = decoded else {
+                panic!("{name} expected Pieces");
+            };
+            assert_eq!(p.fidelity, expected_fid, "{name} fidelity");
+            if expected_fid == FIDELITY_HULL {
+                assert_eq!((p.hulls.len(), p.hulls[0].points.len() == 8), (1, name == "MP_Box"), "{name}");
             } else {
-                let Geometry::Pieces(p) = decoded else {
-                    panic!("{name} expected Pieces");
-                };
-                assert_eq!(p.fidelity, expected_fid, "{name} fidelity");
-                if expected_fid == FIDELITY_HULL {
-                    assert_eq!(p.hulls.len(), 1);
-                } else {
-                    assert!(p.hulls.len() >= 2, "{name} expected >= 2 hulls, got {}", p.hulls.len());
-                }
+                assert!(p.hulls.len() >= 2, "{name} expected >= 2 hulls, got {}", p.hulls.len());
             }
             assert!(matches!(
                 inst.properties.get(&ustr("UnscaledVolume")),
@@ -17029,6 +17122,8 @@ end
             mp.Size = Vector3.new(20, 20, 10)
             mp.CFrame = CFrame.new(0, 50, 0)
             mp.Parent = workspace
+            -- (the prism's file doesn't centre it)
+            local middle = mp.ExtentsCFrame
 
             local ov = OverlapParams.new()
             ov.FilterType = Enum.RaycastFilterType.Include
@@ -17041,11 +17136,11 @@ end
 
             -- Inside the empty upper-right notch (+5, +5, 0) of the 20x20x10 L-prism:
             -- inside the AABB, outside every convex hull piece.
-            probe.CFrame = CFrame.new(5, 55, 0)
+            probe.CFrame = middle * CFrame.new(5, 5, 0)
             local notchHits = #workspace:GetPartsInPart(probe, ov)
 
             -- Inside the solid lower-left arm (-5, -5, 0): must overlap.
-            probe.CFrame = CFrame.new(-5, 45, 0)
+            probe.CFrame = middle * CFrame.new(-5, -5, 0)
             local solidHits = #workspace:GetPartsInPart(probe, ov)
 
             print("OVERLAP", notchHits, solidHits)
@@ -17394,6 +17489,10 @@ mod editable_mesh_local_origin_parity_tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
 
+    /// `sync_live` takes every mesh's edits in the process, so tests that
+    /// call it hold this.
+    static LIVE_EDITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn run_script(src: &str) -> (crate::runtime::Runtime, Vec<String>) {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
@@ -17597,8 +17696,80 @@ print("ALL_OK")
         );
     }
 
+    /// An EditableMesh edited in place keeps one material plane per
+    /// triangle, the one the mesh loader gives its bytes.
+    #[test]
+    fn live_edit_moves_the_material_plane_of_the_whole_triangle() {
+        let _edits = LIVE_EDITS.lock().unwrap_or_else(|e| e.into_inner());
+        let src = r#"
+local AS = game:GetService("AssetService")
+local em = AS:CreateEditableMesh()
+local v1 = em:AddVertex(Vector3.new(0, 0, 0))
+local v2 = em:AddVertex(Vector3.new(4, 0, 0))
+local v3 = em:AddVertex(Vector3.new(0, 4, 0))
+local v4 = em:AddVertex(Vector3.new(0, 0, 4))
+em:AddTriangle(v1, v2, v3)
+em:AddTriangle(v1, v4, v2)
+-- Y and Z of this one's normal differ in the last bits only.
+local v5 = em:AddVertex(Vector3.new(1, 0, 0))
+local v6 = em:AddVertex(Vector3.new(0, 1.5000006, -1.5000005))
+local close = em:AddTriangle(v1, v5, v6)
+local uvs = { em:AddUV(Vector2.new(0, 0)), em:AddUV(Vector2.new(1, 0)), em:AddUV(Vector2.new(0, 1)) }
+em:SetFaceUVs(close, uvs)
+local mp = AS:CreateMeshPartAsync(Content.fromObject(em))
+mp.Name = "Live"
+mp.Parent = workspace
+shared.lean = function() em:SetPosition(v3, Vector3.new(0, 1, 3)) end
+shared.uv = function() em:SetUV(uvs[1], Vector2.new(0.5, 0.5)) end
+print("READY")
+"#;
+        let (rt, msgs) = run_script(src);
+        assert!(msgs.iter().any(|m| m.contains("READY")), "output: {msgs:?}");
+        let (id, r) = {
+            let w = rt.lua.app_data_ref::<World>().unwrap();
+            let d = w.d();
+            let r = d.find_named(d.workspace().unwrap(), "Live").unwrap();
+            (rustudio_render::scene::content_string(d.prop(r, "MeshId")).unwrap(), r)
+        };
+        let tag = |plane: u8| (rustudio_core::vertex::MESH_FILE_PLANE + plane) as f32;
+        let bytes = rustudio_core::assets::generated(&id).expect("mesh bytes");
+        let loaded = rustudio_core::mesh::mesh_file_planes(&rustudio_core::mesh::parse(&bytes).unwrap().positions);
+        super::editable::live_user(&id, r);
+        let (verts, extent, center) = super::editable::live_build(&id).expect("live_build");
+        for v in &verts {
+            // (measured from the mesh's own origin)
+            let at = center + Vec3::from(v.pos) * extent;
+            assert!((Vec3::from_slice(&v.projection) * extent).abs_diff_eq(at, 1e-4), "{at}");
+        }
+        let live: Vec<f32> = verts.iter().map(|v| v.projection[3]).collect();
+        // The first faces +Z, the second +Y, the third +Z by a hair.
+        assert_eq!(live, [3, 3, 3, 2, 2, 2, 3, 3, 3].map(tag));
+        assert_eq!(live, loaded.iter().map(|p| tag(*p)).collect::<Vec<_>>());
+
+        // One corner moves inside the same bounds, and the first faces -Y.
+        // Then one corner of the third gets another UV and nothing else.
+        let mut now = live.clone();
+        for edit in ["shared.lean()", "shared.uv()"] {
+            rt.lua.load(edit).exec().unwrap();
+            let patches = super::editable::sync_live();
+            let mut wrote = 0;
+            for (_, patch) in patches.iter().filter(|(i, _)| *i == id) {
+                let super::editable::LivePatch::Ranges(runs) = patch else { panic!("{edit}: expected an edit in place") };
+                for (first, run) in runs {
+                    for (k, v) in run.iter().enumerate() {
+                        now[*first as usize + k] = v.projection[3];
+                        wrote += 1;
+                    }
+                }
+            }
+            assert!(wrote > 0, "{edit}: nothing was written");
+            assert_eq!(now, [5, 5, 5, 2, 2, 2, 3, 3, 3].map(tag), "{edit}");
+        }
+    }
+
     #[test]
     fn live_build_tracks_moved_bounds_and_skinned_offset_stays_at_rest() {
+        let _edits = LIVE_EDITS.lock().unwrap_or_else(|e| e.into_inner());
         let src = r#"
 local AS = game:GetService("AssetService")
 local em = AS:CreateEditableMesh()

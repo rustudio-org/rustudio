@@ -339,7 +339,7 @@ mod tests {
     use super::*;
     #[test]
     fn native_bulk_response_mapping_and_cancellation() -> mlua::Result<()> {
-        let lua=mlua::Lua::new();
+        let lua=crate::runtime::new_lua();
         let ctx=lua.create_table()?;
         ctx.set("enum",lua.create_function(|_,(kind,name):(String,String)|Ok(format!("{kind}.{name}")))?)?;
         lua.globals().set("bulk",lua.load(SOURCE).call::<mlua::Table>(ctx)?)?;
@@ -383,7 +383,7 @@ assert(truncated.b==nil and bulk.results(items,truncated).Items[3].status=='Mark
     }
     #[test]
     fn native_bulk_error_reason_matrix() -> mlua::Result<()> {
-        let lua=mlua::Lua::new();let ctx=lua.create_table()?;
+        let lua=crate::runtime::new_lua();let ctx=lua.create_table()?;
         ctx.set("enum",lua.create_function(|_,(_kind,name):(String,String)|Ok(name))?)?;
         lua.globals().set("bulk",lua.load(SOURCE).call::<mlua::Table>(ctx)?)?;
         lua.load(r#"
@@ -396,7 +396,7 @@ assert(bulk.line_status({})=='SystemError')
 
     #[test]
     fn prompt_bulk_purchase_validation_matrix_and_modal_flow() -> mlua::Result<()> {
-        let lua = mlua::Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"

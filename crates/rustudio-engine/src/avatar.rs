@@ -8,6 +8,7 @@ use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
 use rustudio_account::avatar::{parse_avatar, AccessoryMeta, AvatarInfo};
 
 use rustudio_core::assets::SharedClient;
+use rustudio_core::attachment::on_part;
 use rustudio_core::doc;
 use crate::rig::{BodyColors, Scales};
 
@@ -1418,21 +1419,15 @@ pub fn weld_accessory_refined(
         .into_iter()
         .filter(|c| dom.get_by_ref(*c).is_some_and(|i| doc::is_a(&i.class, "BasePart")))
         .collect();
-    let att_named = |dom: &WeakDom, part: Ref, name: &str| {
-        kids(dom, part).into_iter().find(|c| {
-            dom.get_by_ref(*c)
-                .is_some_and(|i| i.class == "Attachment" && i.name == name)
-        })
-    };
     // Identify target body part first so head-attached accessories are scaled
     // by HeadScale and per-accessory adjustment scale BEFORE reading C0 / AttachmentPoint.
-    let matched: Option<(Ref, Option<(Ref, Ref)>)> = kids(dom, handle)
+    let matched: Option<(Ref, Option<(Ref, Xform)>)> = kids(dom, handle)
         .into_iter()
         .filter(|a| dom.get_by_ref(*a).is_some_and(|i| i.class == "Attachment"))
         .find_map(|a| {
             let name = dom.get_by_ref(a)?.name.clone();
             body.iter()
-                .find_map(|p| att_named(dom, *p, &name).map(|b| (*p, Some((a, b)))))
+                .find_map(|p| on_part(dom, *p, &name).map(|(_, at)| (*p, Some((a, at)))))
         })
         .or_else(|| {
             let head = body
@@ -1454,7 +1449,7 @@ pub fn weld_accessory_refined(
         scale_rigid_accessory_factor(dom, acc, handle, refinement_scale(meta.scale));
     }
     let (c0, mut c1) = match att_pair {
-        Some((a, b)) => (cf(dom, a, "CFrame"), cf(dom, b, "CFrame")),
+        Some((a, at)) => (cf(dom, a, "CFrame"), at),
         None => {
             let half = match dom.get_by_ref(part).and_then(|i| i.properties.get(&ustr("Size"))) {
                 Some(Variant::Vector3(s)) => s.y / 2.0,
@@ -1525,14 +1520,9 @@ pub fn hold_accessory_refined(dom: &mut WeakDom, model: Ref, acc: Ref, meta: &Ac
         .filter(|a| dom.get_by_ref(*a).is_some_and(|i| i.class == "Attachment"))
         .find_map(|a| {
             let name = dom.get_by_ref(a)?.name.clone();
-            body.iter().find_map(|p| {
-                kids(dom, *p)
-                    .into_iter()
-                    .find(|b| dom.get_by_ref(*b).is_some_and(|i| i.class == "Attachment" && i.name == name))
-                    .map(|b| (*p, a, b))
-            })
+            body.iter().find_map(|p| on_part(dom, *p, &name).map(|(b, at)| (*p, a, b, at)))
         });
-    let Some((part, a0, a1)) = found else {
+    let Some((part, a0, a1, c1)) = found else {
         let head_scale = head_scale_from_rig(dom, model);
         weld_accessory_refined(dom, model, acc, head_scale, meta);
         return;
@@ -1560,7 +1550,7 @@ pub fn hold_accessory_refined(dom: &mut WeakDom, model: Ref, acc: Ref, meta: &Ac
             i.properties.insert(ustr("CFrame"), Variant::CFrame(c0.to_cframe()));
         }
     }
-    let (c1, part_cf) = (cf(dom, a1, "CFrame"), cf(dom, part, "CFrame"));
+    let part_cf = cf(dom, part, "CFrame");
     let at = part_cf.apply(c1.pos);
     let rot = part_cf.rot * c1.rot * c0.rot.transpose();
     let world = Xform { pos: at - rot * c0.pos, rot };
@@ -2328,6 +2318,35 @@ mod tests {
         let decal_tex = doc::content_string(d.prop(decal_ref, "Texture"))
             .or_else(|| doc::content_string(d.prop(decal_ref, "TextureContent")));
         assert_eq!(decal_tex.as_deref(), Some("rbxassetid://9002"));
+    }
+
+    /// A body attachment under a Bone holds an accessory as one directly in the
+    /// part does, welded (AddAccessory) or by a RigidConstraint, and the rig
+    /// solves both to the same place.
+    #[test]
+    fn accessories_attach_to_attachments_under_bones() {
+        use crate::rig::{build_default, BodyColors, Rig, RigType, Scales};
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let at = |x: f32, y: f32| CFrame::new(Vector3::new(x, y, 0.0), Matrix3::identity());
+        for hold in [weld_accessory, hold_accessory] as [fn(&mut WeakDom, Ref, Ref); 2] {
+            let mut d = doc::Document::new_place();
+            let ws = d.workspace().unwrap();
+            let humanoid = InstanceBuilder::new("Humanoid").with_name("Humanoid");
+            let m = d.dom.insert(ws, build_default("P", RigType::R15, &BodyColors::default(), &Scales::default(), humanoid));
+            let head = d.find_named(m, "Head").unwrap();
+            let bone = d.dom.insert(head, InstanceBuilder::new("Bone").with_name("HeadBase").with_property("CFrame", at(0.0, 0.3)));
+            d.dom.insert(bone, InstanceBuilder::new("Attachment").with_name("TestAttachment").with_property("CFrame", at(0.25, 0.4)));
+            let acc = d.dom.insert(m, InstanceBuilder::new("Accessory").with_name("Hat"));
+            let handle = d.dom.insert(acc, InstanceBuilder::new("Part").with_name("Handle").with_property("Size", Vector3::new(1.0, 1.0, 1.0)));
+            d.dom.insert(handle, InstanceBuilder::new("Attachment").with_name("TestAttachment").with_property("CFrame", at(0.0, -0.5)));
+            hold(&mut d.dom, m, acc);
+            let pos = |r: Ref| rustudio_render::scene::xform_of(&d, r).unwrap().pos;
+            let want = glam::Vec3::new(0.25, 0.3 + 0.4 + 0.5, 0.0);
+            assert!((pos(handle) - pos(head) - want).length() < 1e-4, "placed at {:?}", pos(handle) - pos(head));
+            let root = rustudio_render::scene::xform_of(&d, d.find_named(m, "HumanoidRootPart").unwrap()).unwrap();
+            let pose: std::collections::HashMap<_, _> = Rig::read(&d, m).solve(root, &std::collections::HashMap::new()).into_iter().collect();
+            assert!((pose[&handle].pos - pose[&head].pos - want).length() < 1e-4, "solved at {:?}", pose[&handle].pos - pose[&head].pos);
+        }
     }
 
     #[test]

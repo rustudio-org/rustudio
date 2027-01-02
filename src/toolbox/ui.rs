@@ -116,14 +116,9 @@ pub fn lane_cards(w: f32) -> (usize, f32) {
 }
 
 pub fn open_url(url: &str) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        if let Some(w) = web_sys::window() {
-            let _ = w.open_with_url_and_target(url, "_blank");
-        }
+    if let Err(e) = rustudio_core::platform::open_url(url) {
+        log::warn!("not opening {url:?}: {e}");
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = rustudio_core::platform::open_url(url);
 }
 
 /// Popups drawn in the panel's dark style (Areas take the context's

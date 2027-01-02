@@ -26,11 +26,15 @@ use rustudio_core::math::Xform;
 
 /// A skinned mesh in the renderer's normalized space (unit box), with what
 /// is needed to deform it.
+#[derive(Clone)]
 pub struct Base {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
     pub colors: Vec<Vec4>,
+    /// Each corner's material plane (mesh.rs `mesh_file_planes`), or empty
+    /// for a copy that is never drawn with one.
+    pub planes: Vec<u8>,
     pub extent: Vec3,
     pub center: Vec3,
     pub skin: rustudio_core::mesh::Skin,
@@ -42,6 +46,16 @@ pub struct Base {
     /// Every corner's weights sum to 255/255 (else even the rest pose
     /// moves: Studio pulls the missing weight toward the world origin).
     pub whole: bool,
+}
+
+impl Base {
+    /// Corner `i`'s `Vertex::projection` in a posed copy. Studio 0.751 lays
+    /// the material on in the rest pose, so turning a Bone turns it too.
+    pub fn projection(&self, i: usize) -> Vec4 {
+        self.planes.get(i).map_or(Vec4::ZERO, |p| {
+            rustudio_core::vertex::mesh_file_projection(self.positions[i], self.center, self.extent, *p)
+        })
+    }
 }
 
 /// Parsed skinned meshes by content id (None: not skinned / unreadable).
@@ -135,6 +149,7 @@ fn parse_base(bytes: &[u8]) -> Option<Arc<Base>> {
             normals: m.normals.iter().map(|n| *n * extent).collect(),
             uvs: m.uvs,
             colors,
+            planes: rustudio_core::mesh::mesh_file_planes(&m.positions),
             extent,
             center,
             skin,
@@ -146,8 +161,10 @@ fn parse_base(bytes: &[u8]) -> Option<Arc<Base>> {
 /// The skinned base of a mesh already parsed by `base`, without its bytes.
 /// Drops the skin base of `id` (its bytes changed: a live EditableMesh).
 pub fn forget_base(id: &str) {
-    if let Ok(mut b) = BASES.lock() {
-        b.remove(id);
+    let old = BASES.lock().ok().and_then(|mut b| b.remove(id)).flatten();
+    if let (Some(old), Ok(mut m)) = (old, LAST.lock()) {
+        // (the next base can land at the same address)
+        m.retain(|_, (base, ..)| *base != Arc::as_ptr(&old) as usize);
     }
     if let Ok(mut p) = PARSING.lock() {
         p.1.remove(id);
@@ -195,13 +212,14 @@ pub(crate) fn cache_base(id: &str, base: Base) {
 }
 
 /// A skinned part's triangles as drawn this frame (unit box, like
-/// assets::mesh_triangles), or None at rest / not skinned.
-pub fn posed_triangles(doc: &Document, part: Ref, id: &str) -> Option<Vec<[Vec3; 3]>> {
+/// assets::mesh_triangles) in the draw space `draw_offset` puts its mesh in,
+/// or None at rest / not skinned.
+pub fn posed_triangles(doc: &Document, part: Ref, id: &str, draw_offset: Vec3) -> Option<Vec<[Vec3; 3]>> {
     let base = cached_base(id)?;
     if !lookup(doc, part, &base).any {
         return None;
     }
-    let (mats, scale, origin) = pose(doc, part, &base)?;
+    let (mats, scale, origin) = pose_with_offset(doc, part, &base, draw_offset)?;
     let (p, _) = deform(&base, &mats, scale, origin);
     Some(p.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect())
 }
@@ -1119,7 +1137,7 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
 }
 
 /// `matrices`, shifted into a draw space whose origin is `part.CFrame * draw_offset`
-/// (off-center EditableMesh MeshParts whose `PartDraw.xf.pos` is shifted by
+/// (off-center MeshParts, whose `PartDraw.xf.pos` is shifted by
 /// `base.center * scale` so bones at `b.pos * scale` stay at rest).
 pub fn matrices_with_offset(
     doc: &Document,
@@ -1182,7 +1200,9 @@ pub fn matrices_with_offset(
                         ident
                     } else if let Some(pr) = look.part_rest[i] {
                         let p_xf = rustudio_core::doc::xform_of(doc, p).unwrap_or(ident);
-                        mul(&part_inv, &mul(&p_xf, &pr))
+                        // (`pr` takes part space, not the shifted draw space)
+                        let shift = Xform { pos: draw_offset, rot: Mat3::IDENTITY };
+                        mul(&part_inv, &mul(&p_xf, &mul(&pr, &shift)))
                     } else {
                         ident
                     };
@@ -1375,6 +1395,7 @@ pub fn r15_clothing_base(base: &Base, key: &str, part_name: &str) -> Option<Arc<
             normals: base.normals.clone(),
             uvs,
             colors: Vec::new(),
+            planes: Vec::new(),
             extent: base.extent,
             center: base.center,
             skin: base.skin.clone(),
@@ -1415,6 +1436,12 @@ pub fn slot_of(part: Ref, corners: usize) -> Option<u32> {
     slot_of_tag(part, 0, corners)
 }
 
+/// The part's slot, whatever mesh it was made from. `Renderer::skin_mesh`
+/// makes it again for another one.
+pub fn slot_of_any_mesh(part: Ref) -> Option<u32> {
+    SLOTS.lock().ok()?.get(&(part, 0)).map(|(i, _)| *i)
+}
+
 pub fn set_slot(part: Ref, idx: u32, corners: usize) {
     set_slot_tag(part, 0, idx, corners)
 }
@@ -1450,6 +1477,7 @@ pub fn decal_base(base: &Base, key: &str, face: u32) -> Option<Arc<Base>> {
         normals: Vec::new(),
         uvs: Vec::new(),
         colors: Vec::new(),
+        planes: Vec::new(),
         extent: base.extent,
         center: base.center,
         skin: rustudio_core::mesh::Skin {
@@ -1540,6 +1568,7 @@ mod tests {
             normals: vec![Vec3::Z, Vec3::Z],
             uvs: vec![Vec2::ZERO; 2],
             colors: Vec::new(),
+            planes: Vec::new(),
             extent: Vec3::ONE,
             center: Vec3::ZERO,
             facs: None,
@@ -1558,6 +1587,52 @@ mod tests {
                 vertex_weights: Vec::new(),
             },
         }
+    }
+
+    /// A posed copy lays its material on from the same numbers as the shared
+    /// mesh it replaces, down to the last bit, however far off the mesh is
+    /// from its own origin.
+    #[test]
+    fn a_posed_copy_has_the_loaded_meshs_material_coordinates() {
+        let corners = [Vec3::new(8000.0, 0.0, -31.7), Vec3::new(8001.5, 0.3, -31.7), Vec3::new(8000.125, 7.1, -30.9)];
+        let mesh = rustudio_core::mesh::MeshData {
+            positions: corners.to_vec(),
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![Vec2::ZERO; 3],
+            colors: Vec::new(),
+            colors_tint: false,
+            projection_tags: Vec::new(),
+            min: Vec3::new(8000.0, 0.0, -31.7),
+            max: Vec3::new(8001.5, 7.1, -30.9),
+            skin: None,
+        };
+        let skin = Skin {
+            bones: vec![SkinBone { name: "Root".into(), parent: None, rot: Mat3::IDENTITY, pos: Vec3::ZERO }],
+            corner_bones: vec![[0; 4]; 3],
+            corner_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            corner_vertex: vec![0, 1, 2],
+            vertex_bones: Vec::new(),
+            vertex_weights: Vec::new(),
+        };
+        let bytes = crate::hsr::encode_trimmed_skinned(&mesh, &skin, &[0], None);
+        let base = parse_base(&bytes).expect("a skinned mesh");
+
+        let id = "rbxtemp://rustudio/test/posed-material-coordinates";
+        rustudio_core::assets::register_generated(id, bytes);
+        let mut store = rustudio_core::assets::AssetStore::default();
+        let mut meshes = rustudio_core::assets::MeshCache::default();
+        let mut loaded = Vec::new();
+        let t0 = std::time::Instant::now();
+        while loaded.is_empty() && t0.elapsed().as_secs() < 10 {
+            meshes.poll();
+            meshes.get(id, None, &mut store, &mut |p| {
+                loaded = p.corner_list().iter().map(|v| v.projection).collect();
+                0
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let posed: Vec<[f32; 4]> = (0..base.positions.len()).map(|i| base.projection(i).to_array()).collect();
+        assert_eq!(loaded, posed);
     }
 
     #[test]
@@ -1721,6 +1796,7 @@ mod tests {
             normals: vec![Vec3::Z],
             uvs: vec![Vec2::ZERO],
             colors: Vec::new(),
+            planes: Vec::new(),
             extent: Vec3::ONE,
             center: Vec3::ZERO,
             facs: None,
@@ -1754,6 +1830,12 @@ mod tests {
         let ldeps = &lookup(&doc, lower, &lower_base).deps;
         assert!(ldeps.contains(&lower) && ldeps.contains(&upper), "{ldeps:?}");
 
+        // The same mesh drawn about a centre of its own is at rest there too.
+        let off = Vec3::new(2.0, 0.5, -1.0);
+        let mut off_centre = make_s15_base(Vec3::new(0.2, -0.5, 0.3) - off);
+        off_centre.center = off;
+        assert!(matrices_with_offset(&doc, upper, &off_centre, Vec3::ONE, off).is_none());
+
         // 2. Bend Waist 45° around X + 20° around Z: UpperTorso = LowerTorso * C0 * T * inv(C1).
         let t = Xform { pos: Vec3::ZERO, rot: Mat3::from_euler(glam::EulerRot::XYZ, 0.785, 0.0, 0.35) };
         let upper_now = mul(&mul(&mul(&lower_rest, &c0), &t), &inv(&c1));
@@ -1768,6 +1850,13 @@ mod tests {
         let um = matrices(&doc, upper, &upper_base, Vec3::ONE).expect("upper deforms");
         let (lp, _) = deform(&lower_base, &lm, Vec3::ONE, origin_of(&doc, lower));
         let (up, _) = deform(&upper_base, &um, Vec3::ONE, origin_of(&doc, upper));
+        let (op, _) = deform(
+            &off_centre,
+            &matrices_with_offset(&doc, upper, &off_centre, Vec3::ONE, off).expect("off-centre upper deforms"),
+            Vec3::ONE,
+            origin_of_with_offset(&doc, upper, off),
+        );
+        assert!((op[0] + off).abs_diff_eq(up[0], 1e-4), "{} != {}", op[0] + off, up[0]);
         let l_world = lower_rest.apply(lp[0]);
         let u_world = upper_now.apply(up[0]);
         assert!(
@@ -1836,6 +1925,7 @@ mod tests {
                 normals: vec![Vec3::Z; n],
                 uvs: vec![Vec2::ZERO; n],
                 colors: Vec::new(),
+                planes: Vec::new(),
                 extent: Vec3::ONE,
                 center: Vec3::ZERO,
                 facs: None,
@@ -1961,6 +2051,7 @@ mod tests {
             normals: vec![Vec3::Y; 3],
             uvs: vec![Vec2::ZERO; 3],
             colors: vec![Vec4::ONE; 3],
+            planes: Vec::new(),
             extent: Vec3::new(2.0, 2.0, 1.0),
             center: Vec3::ZERO,
             skin: Skin {
@@ -2041,6 +2132,7 @@ mod tests {
             normals: vec![Vec3::Y; 3],
             uvs: vec![Vec2::ZERO; 3],
             colors: vec![Vec4::ONE; 3],
+            planes: Vec::new(),
             extent: Vec3::splat(2.0),
             center: Vec3::ZERO,
             skin: Skin {
@@ -2162,6 +2254,7 @@ mod tests {
             normals: vec![Vec3::X; 3],
             uvs: vec![Vec2::ZERO; 3],
             colors: vec![Vec4::ONE; 3],
+            planes: Vec::new(),
             extent: Vec3::ONE,
             center: Vec3::ZERO,
             skin: Skin {

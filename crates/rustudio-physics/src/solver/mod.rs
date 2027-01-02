@@ -49,6 +49,7 @@ pub mod body;
 pub mod codec;
 pub mod contact;
 pub mod dual;
+mod held;
 pub mod island;
 pub mod joints;
 pub mod linsys;

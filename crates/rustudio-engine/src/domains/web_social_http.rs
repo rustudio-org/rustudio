@@ -322,6 +322,7 @@ pub(super) fn background(
     lua: &Lua,
     work: impl FnOnce(std::sync::Arc<rustudio_account::Session>, rustudio_account::web_social::CacheScope) -> Result<serde_json::Value,String> + Send + 'static,
 ) -> mlua::Result<u64> {
+    world(lua)?.session.may_send().map_err(rt_err)?;
     let (tx,rx)=mpsc::channel();
     let mut jobs=lua.app_data_mut::<Jobs>().ok_or_else(||rt_err("Web requests unavailable"))?;
     jobs.next+=1;let id=jobs.next;jobs.pending.insert(id,rx);
@@ -1189,7 +1190,7 @@ mod tests {
                 let root = w.d().dom.root_ref();
                 let key = rustudio_core::ukey!("DescendantAdded");
                 for _ in 0..WEB_SOCIAL_EVENT_BACKLOG_LIMIT {
-                    w.events.push((root, key, Vec::new(), 0, 0));
+                    w.events.push((root, key, crate::runtime::EventArgs::none(), 0, 0));
                 }
             } else {
                 remaining2.push(id);

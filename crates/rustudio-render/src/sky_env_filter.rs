@@ -3,9 +3,64 @@
 //! uses it for the first two filtered mips, then SpecularConvFS samples
 //! the preceding filtered mip. Each pass stores R11G11B10 radiance.
 
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+
 use glam::Vec3;
 
 use super::{cube_face_dir, cube_face_st, env_probe_gpu::CONVOLUTION};
+
+/// Stops a filter that runs in steps until it is polled again. It does so
+/// after every row of texels.
+pub(super) async fn pause() {
+    let mut paused = false;
+    std::future::poll_fn(|_| {
+        if std::mem::replace(&mut paused, true) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Runs a filter to its end.
+pub(super) fn finish<T>(filter: impl Future<Output = T>) -> T {
+    let mut filter = std::pin::pin!(filter);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(done) = filter.as_mut().poll(&mut cx) {
+            return done;
+        }
+    }
+}
+
+/// A filter that runs in steps on the page's main thread. It has the
+/// `try_recv` of the channel the desktop's thread uses.
+#[cfg(target_arch = "wasm32")]
+pub(super) struct Steps<T>(std::pin::Pin<Box<dyn Future<Output = T>>>);
+
+#[cfg(target_arch = "wasm32")]
+impl<T> Steps<T> {
+    pub(super) fn new(filter: impl Future<Output = T> + 'static) -> Self {
+        Self(Box::pin(filter))
+    }
+
+    /// Runs the filter for about `SKY_ENV_WEB_STEP_S`. Don't call it again
+    /// after it returns the result.
+    pub(super) fn try_recv(&mut self) -> Result<T, std::sync::mpsc::TryRecvError> {
+        let started = rustudio_core::time::Instant::now();
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(done) = self.0.as_mut().poll(&mut cx) {
+                return Ok(done);
+            }
+            if started.elapsed().as_secs_f32() >= rustudio_core::mech::SKY_ENV_WEB_STEP_S {
+                return Err(std::sync::mpsc::TryRecvError::Empty);
+            }
+        }
+    }
+}
 
 struct CubeLevel {
     width: usize,
@@ -13,15 +68,32 @@ struct CubeLevel {
 }
 
 impl CubeLevel {
-    fn render(width: usize, sample: impl Fn(usize, f32, f32) -> Vec3 + Sync) -> Self {
+    async fn render(
+        width: usize,
+        in_steps: bool,
+        sample: impl Fn(usize, f32, f32) -> Vec3 + Sync,
+    ) -> Self {
+        let render_row = |face: usize, y: usize, pixels: &mut Vec<Vec3>| {
+            for x in 0..width {
+                let u = (x as f32 + 0.5) / width as f32;
+                let v = (y as f32 + 0.5) / width as f32;
+                pixels.push(r11g11b10(sample(face, u, v)));
+            }
+        };
+        if in_steps {
+            let mut pixels = Vec::with_capacity(6 * width * width);
+            for face in 0..6 {
+                for y in 0..width {
+                    render_row(face, y, &mut pixels);
+                    pause().await;
+                }
+            }
+            return Self { width, pixels };
+        }
         let render_face = |face: usize| {
             let mut pixels = Vec::with_capacity(width * width);
             for y in 0..width {
-                for x in 0..width {
-                    let u = (x as f32 + 0.5) / width as f32;
-                    let v = (y as f32 + 0.5) / width as f32;
-                    pixels.push(r11g11b10(sample(face, u, v)));
-                }
+                render_row(face, y, &mut pixels);
             }
             pixels
         };
@@ -71,11 +143,11 @@ impl CubeLevel {
             )
     }
 
-    fn downsample(&self) -> Self {
+    async fn downsample(&self, in_steps: bool) -> Self {
         let width = (self.width / 2).max(1);
         // FastConvDownsamplePS offsets the NDC taps by ±0.75 / width.
         let offset = 0.375 / width as f32;
-        Self::render(width, |face, u, v| {
+        Self::render(width, in_steps, |face, u, v| {
             let mut colors = Vec3::ZERO;
             let mut weighted = Vec3::ZERO;
             let mut total = 0.0;
@@ -96,6 +168,7 @@ impl CubeLevel {
             }
             colors * 0.125 + weighted * (0.5 / total)
         })
+        .await
     }
 }
 
@@ -149,7 +222,7 @@ fn fast_convolution(source: &[CubeLevel], mip: usize, face: usize, u: f32, v: f3
     (color / total).max(Vec3::ZERO)
 }
 
-fn specular_convolution(previous: &CubeLevel, mip: usize) -> CubeLevel {
+async fn specular_convolution(previous: &CubeLevel, mip: usize, in_steps: bool) -> CubeLevel {
     let a2 = (mip as f32 / 5.0).powi(4);
     // SpecularConvFS's 32 Hammersley directions, expressed in its tangent frame.
     let taps: [(Vec3, f32); 32] = std::array::from_fn(|i| {
@@ -163,7 +236,7 @@ fn specular_convolution(previous: &CubeLevel, mip: usize) -> CubeLevel {
         (ray, ray.z.clamp(0.0, 1.0))
     });
     let total: f32 = taps.iter().map(|&(_, weight)| weight).sum();
-    CubeLevel::render((previous.width / 2).max(1), |face, u, v| {
+    CubeLevel::render((previous.width / 2).max(1), in_steps, |face, u, v| {
         let n = cube_face_dir(face, u, v);
         let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
         let t = up.cross(n).normalize();
@@ -176,60 +249,69 @@ fn specular_convolution(previous: &CubeLevel, mip: usize) -> CubeLevel {
         }
         color / total
     })
+    .await
 }
 
 /// Mips 1 and 2 use CB4's coefficients and the downsample pyramid.
 /// Mips 3..5 use the previous filtered level and the mip's roughness.
-pub(super) fn filter(
+/// `in_steps` pauses after each row and gives the same result.
+pub(super) async fn filter(
     base: Vec<[f32; 3]>,
     width: u32,
     levels: usize,
     plain_base: Option<&[u8]>,
+    in_steps: bool,
 ) -> Vec<(u32, Vec<u8>)> {
-    let base = CubeLevel {
-        width: width as usize,
-        pixels: base
-            .into_iter()
-            .map(|c| r11g11b10(Vec3::from_array(c)))
-            .collect(),
-    };
-    let mut source = vec![base];
+    let mut pixels = Vec::with_capacity(base.len());
+    for row in base.chunks_exact(width as usize) {
+        pixels.extend(row.iter().map(|&c| r11g11b10(Vec3::from_array(c))));
+        if in_steps {
+            pause().await;
+        }
+    }
+    let mut source = vec![CubeLevel { width: width as usize, pixels }];
     for mip in 1..levels.min(6) {
-        source.push(source[mip - 1].downsample());
+        let next = source[mip - 1].downsample(in_steps).await;
+        source.push(next);
     }
     let mut filtered = Vec::new();
     for mip in 1..levels {
         let level = if mip <= 2 {
-            CubeLevel::render(source[mip].width, |face, u, v| {
+            CubeLevel::render(source[mip].width, in_steps, |face, u, v| {
                 fast_convolution(&source, mip, face, u, v)
             })
+            .await
         } else {
             let previous = &filtered[mip - 2];
             if mip <= 5 {
-                specular_convolution(previous, mip)
+                specular_convolution(previous, mip, in_steps).await
             } else {
-                previous.downsample()
+                previous.downsample(in_steps).await
             }
         };
         filtered.push(level);
     }
-    std::iter::once(source.remove(0))
-        .chain(filtered)
-        .enumerate()
-        .map(|(mip, level)| {
-            if let (0, Some(raw)) = (mip, plain_base) {
-                return (width, raw.to_vec());
-            }
-            // env_sky_lod decodes plain sky as rgb² and Atmosphere as 4 × rgb².
-            let scale = if plain_base.is_some() { 1.0 } else { 0.25 };
-            let mut bytes = Vec::with_capacity(level.pixels.len() * 4);
-            for c in level.pixels {
+    let mut mips = Vec::with_capacity(levels);
+    for (mip, level) in std::iter::once(source.remove(0)).chain(filtered).enumerate() {
+        if let (0, Some(raw)) = (mip, plain_base) {
+            mips.push((width, raw.to_vec()));
+            continue;
+        }
+        // env_sky_lod decodes plain sky as rgb² and Atmosphere as 4 × rgb².
+        let scale = if plain_base.is_some() { 1.0 } else { 0.25 };
+        let mut bytes = Vec::with_capacity(level.pixels.len() * 4);
+        for row in level.pixels.chunks_exact(level.width) {
+            for c in row {
                 let [r, g, b] = c
                     .to_array()
                     .map(|v| ((v * scale).clamp(0.0, 1.0).sqrt() * 255.0).round() as u8);
                 bytes.extend_from_slice(&[r, g, b, 255]);
             }
-            (level.width as u32, bytes)
-        })
-        .collect()
+            if in_steps {
+                pause().await;
+            }
+        }
+        mips.push((level.width as u32, bytes));
+    }
+    mips
 }

@@ -611,6 +611,7 @@ impl HumPhaseEvents {
                         seated(on);
                         seat_fired = true;
                     }
+                    State::Seated if self.seat_change.is_none() && seatless_changed(rt, h, on) => seated(on),
                     _ => {}
                 }
             }
@@ -619,6 +620,11 @@ impl HumPhaseEvents {
         if let (Some(c), false) = (&self.seat_change, seat_fired) {
             seated(c.active);
         }
+        if self.seat_change.is_some() {
+            if let Some(mut w) = rt.world_mut() {
+                w.seated_without_seat.remove(&h);
+            }
+        }
         if let Some((ev, sp)) = self.move_event {
             rt.fire(h, ev, vec![Value::Number(sp as f64)]);
         }
@@ -626,6 +632,18 @@ impl HumPhaseEvents {
             rt.fire(h, "Running", vec![Value::Number(sp as f64)]);
         }
     }
+}
+
+/// Notes that a Humanoid starts (`on`) or stops sitting without a seat, as it does
+/// when a script sets Sit. False when nothing changes, or when it has a seat: the
+/// seat's own change fires Seated then.
+fn seatless_changed(rt: &Runtime, humanoid: Ref, on: bool) -> bool {
+    let Some(mut w) = rt.world_mut() else { return false };
+    if !on {
+        return w.seated_without_seat.remove(&humanoid);
+    }
+    let has_seat = matches!(w.d().prop(humanoid, "SeatPart"), Some(Variant::Ref(r)) if r.is_some());
+    !has_seat && w.seated_without_seat.insert(humanoid)
 }
 
 /// Humanoid.Jump asks for one jump: it goes false with the next state change (to
@@ -15966,6 +15984,52 @@ mod respawn_gui_tests {
             "#),
             None
         );
+    }
+
+    /// Setting Humanoid.Sit fires Seated(true, nil) and Seated(false, nil), from
+    /// which the Animate script plays and stops its sit animation. A real seat
+    /// taken in between still fires once.
+    #[test]
+    fn sitting_without_a_seat_fires_seated() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let mut run = |side: Side, code: &str, ticks: usize| {
+            assert_eq!(game.run_luau(side, code), None);
+            for _ in 0..ticks {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        run(Side::Client, "", 60);
+        run(Side::Client, r#"
+            _G.hum = game:GetService("Players").LocalPlayer.Character:WaitForChild("Humanoid")
+            _G.heard = {}
+            _G.hum.Seated:Connect(function(on, seat) table.insert(_G.heard, tostring(on) .. " " .. tostring(seat)) end)
+            _G.hum.Sit = true
+        "#, 20);
+        run(Side::Client, "_G.hum.Sit = false", 20);
+        run(Side::Client, "_G.hum.Sit = true", 20);
+        run(Side::Server, r#"
+            local hum = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+            local seat = Instance.new("Seat")
+            seat.Anchored = true
+            seat.Position = hum.RootPart.Position + Vector3.new(0, 0, 12)
+            seat.Parent = workspace
+            seat:Sit(hum)
+        "#, 40);
+        run(Side::Client, "_G.hum.Sit = false", 90);
+        run(Side::Client, r#"
+            local heard = table.concat(_G.heard, ", ")
+            assert(heard == "true nil, false nil, true nil, true Seat, false nil", heard)
+        "#, 0);
     }
 
     /// The driver's client sets its seat's ThrottleFloat / SteerFloat each

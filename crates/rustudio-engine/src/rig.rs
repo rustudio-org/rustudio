@@ -1535,16 +1535,6 @@ fn push_rigid_edge(
     if let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) {
         let held = match ji.class.as_str() {
             "WeldConstraint" => rustudio_core::body::weld_offset(doc, j),
-            "RigidConstraint" => {
-
-                let att = |k: &str| match doc.prop(j, k) {
-                    Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
-                    _ => None,
-                };
-                att("Attachment0")
-                    .zip(att("Attachment1"))
-                    .map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
-            }
             _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
         };
         out.push((a, b, held));

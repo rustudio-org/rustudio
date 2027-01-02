@@ -467,27 +467,41 @@ local function attach(char, acc, a)
 		for _, att in handle:GetChildren() do
 			if att:IsA("Attachment") then
 				for _, part in char:GetChildren() do
-					local body = part:IsA("BasePart") and part:FindFirstChild(att.Name, true)
-					if body and body:IsA("Attachment") then
-						local w = Instance.new("Weld")
-						w.Name = "AccessoryWeld"
-						w.Part0 = handle
-						w.Part1 = part
-						local offset = CFrame.new()
-						if a and not a.IsLayered then
-							offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
+					if part:IsA("BasePart") then
+						-- BFS over direct children then nested Bones at rest, matching only Attachment.
+						local foundAt = nil
+						local queue = { { holder = part, cf = CFrame.new() } }
+						local qi = 1
+						while qi <= #queue do
+							local cur = queue[qi]
+							qi += 1
+							for _, child in cur.holder:GetChildren() do
+								if child.ClassName == "Attachment" and child.Name == att.Name then
+									foundAt = cur.cf * child.CFrame
+									break
+								elseif child.ClassName == "Bone" then
+									table.insert(queue, { holder = child, cf = cur.cf * child.CFrame })
+								end
+							end
+							if foundAt then
+								break
+							end
 						end
-						-- (under a Bone: its place in the part, the Bones at rest)
-						local at, holder = body.CFrame, body.Parent
-						while holder ~= part do
-							at = holder.CFrame * at
-							holder = holder.Parent
+						if foundAt then
+							local w = Instance.new("Weld")
+							w.Name = "AccessoryWeld"
+							w.Part0 = handle
+							w.Part1 = part
+							local offset = CFrame.new()
+							if a and not a.IsLayered then
+								offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
+							end
+							w.C0 = att.CFrame
+							w.C1 = foundAt * offset
+							w.Parent = handle
+							acc.Parent = char
+							return
 						end
-						w.C0 = att.CFrame
-						w.C1 = at * offset
-						w.Parent = handle
-						acc.Parent = char
-						return
 					end
 				end
 			end

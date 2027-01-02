@@ -146,7 +146,7 @@ impl<T> Slab<T> {
     pub fn get(&self, id: u64) -> Option<&T> {
         self.slot(id).and_then(|s| self.items[s].as_ref())
     }
-    fn get_mut(&mut self, id: u64) -> Option<&mut T> {
+    pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut T> {
         let s = self.slot(id)?;
         self.items[s].as_mut()
     }
@@ -454,8 +454,13 @@ impl Mesh {
         if !n.auto {
             return Some(n.v);
         }
+        Some(self.auto_normal(id, self.faces.iter().map(|(_, f)| f)))
+    }
+
+    /// Automatic normal `id`'s value. `faces` has every face that uses it.
+    pub(super) fn auto_normal<'a>(&self, id: u64, faces: impl Iterator<Item = &'a Face>) -> Vec3 {
         let mut s = Vec3::ZERO;
-        for (_, f) in self.faces.iter() {
+        for f in faces {
             if !f.n.contains(&id) {
                 continue;
             }
@@ -466,7 +471,7 @@ impl Mesh {
                 }
             }
         }
-        Some(s.normalize_or_zero())
+        s.normalize_or_zero()
     }
 
     fn face_corner_weight(&self, f: &Face, i: usize) -> f32 {
@@ -513,22 +518,23 @@ impl Mesh {
 
     /// Triangles as (face id, [corner index; 3]) (quads split along shorter diagonal).
     pub fn tris(&self) -> Vec<(u64, &Face, [usize; 3])> {
-        let mut out = Vec::new();
-        for (id, f) in self.faces.iter() {
-            if f.v.len() == 4 {
-                let p = |i: usize| self.pos(f.v[i]).unwrap_or(Vec3::ZERO);
-                if second_diagonal([p(0), p(1), p(2), p(3)]) {
-                    out.push((id, f, [1, 2, 3]));
-                    out.push((id, f, [3, 0, 1]));
-                } else {
-                    out.push((id, f, [0, 1, 2]));
-                    out.push((id, f, [2, 3, 0]));
-                }
-            } else if f.v.len() >= 3 {
-                out.push((id, f, [0, 1, 2]));
+        self.faces.iter().flat_map(|(id, f)| self.split(f).iter().map(move |k| (id, f, *k))).collect()
+    }
+
+    /// Face `f`'s triangles, as `tris` has them.
+    fn split(&self, f: &Face) -> &'static [[usize; 3]] {
+        if f.v.len() == 4 {
+            let p = |i: usize| self.pos(f.v[i]).unwrap_or(Vec3::ZERO);
+            if second_diagonal([p(0), p(1), p(2), p(3)]) {
+                &[[1, 2, 3], [3, 0, 1]]
+            } else {
+                &[[0, 1, 2], [2, 3, 0]]
             }
+        } else if f.v.len() >= 3 {
+            &[[0, 1, 2]]
+        } else {
+            &[]
         }
-        out
     }
 
     /// Query triangles (FindClosestPointOnSurface, RaycastLocal): quad fan from
@@ -720,14 +726,21 @@ impl Mesh {
     /// `corners()` (same order and skips; u64::MAX where a face has none).
     pub fn corner_ids(&self) -> Vec<[u64; 4]> {
         let mut out = Vec::new();
-        for (_, f, k) in self.tris() {
+        for (_, f) in self.faces.iter() {
+            self.face_corner_ids(f, &mut out);
+        }
+        out
+    }
+
+    /// Face `f`'s part of `corner_ids`, added to `out`.
+    pub(super) fn face_corner_ids(&self, f: &Face, out: &mut Vec<[u64; 4]>) {
+        for k in self.split(f) {
             if k.iter().any(|&i| self.pos(f.v[i]).is_none()) {
                 continue;
             }
             let at = |l: &Vec<u64>, i: usize| l.get(i).copied().unwrap_or(u64::MAX);
             out.extend(k.iter().map(|&i| [f.v[i], at(&f.n, i), at(&f.uv, i), at(&f.c, i)]));
         }
-        out
     }
 
     /// A UV's value.

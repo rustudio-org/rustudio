@@ -24,7 +24,7 @@ const E_MESHPARTDETAILLEVEL: &[(&str, u32, &str)] = &[("DistanceBased", 0, "Dist
 const E_GRAPHICSMODE: &[(&str, u32, &str)] = &[("Automatic", 1, "Automatic"), ("Direct3D11", 2, "Direct3D11"), ("OpenGL", 4, "OpenGL"), ("Metal", 5, "Metal"), ("Vulkan", 6, "Vulkan"), ("NoGraphics", 9, "NoGraphics")];
 const E_FRAMERATEMANAGERMODE: &[(&str, u32, &str)] = &[("Automatic", 0, "Automatic"), ("On", 1, "On"), ("Off", 2, "Off")];
 
-/// 223 rows, in the dialog's order.
+/// 224 rows, in the dialog's order.
 pub const DEFS: &[Def] = &[
     Def { page: "Studio", cat: "Camera", label: "Camera Speed", class: "Studio", prop: "Camera Speed", kind: Kind::Float, dflt: Dflt::N(1.5) },
     Def { page: "Studio", cat: "Camera", label: "Pan Speed", class: "Studio", prop: "Camera Pan Speed", kind: Kind::Float, dflt: Dflt::N(1.0) },
@@ -58,6 +58,7 @@ pub const DEFS: &[Def] = &[
     Def { page: "Studio", cat: "Advanced", label: "Respect Studio shortcuts when game has focus", class: "Studio", prop: "Respect Studio shortcuts when game has focus", kind: Kind::Bool, dflt: Dflt::B(true) },
     Def { page: "Studio", cat: "Advanced", label: "Set Pivot of Imported Parts", class: "Studio", prop: "Set Pivot of Imported Parts", kind: Kind::Bool, dflt: Dflt::B(false) },
     Def { page: "Studio", cat: "Advanced", label: "Enable Client/Server MDI for Play Solo", class: "Studio", prop: "Enable Client/Server MDI", kind: Kind::Bool, dflt: Dflt::B(true) },
+    Def { page: "Studio", cat: "Advanced", label: "Allow Local Plugins To Create Assets", class: "Studio", prop: "Allow Local Plugins To Create Assets", kind: Kind::Bool, dflt: Dflt::B(false) },
     Def { page: "Studio", cat: "PrimaryPart", label: "Select/Hover Color", class: "Studio", prop: "Select/Hover Color", kind: Kind::Color, dflt: Dflt::C(0.5, 0.5, 0.5) },
     Def { page: "Studio", cat: "PrimaryPart", label: "Line Thickness", class: "Studio", prop: "Line Thickness", kind: Kind::Float, dflt: Dflt::N(0.03999999910593033) },
     Def { page: "Studio", cat: "Audio", label: "Only Play Audio from Window in Focus", class: "Studio", prop: "Only Play Audio from Window in Focus", kind: Kind::Bool, dflt: Dflt::B(true) },

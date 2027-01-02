@@ -2,7 +2,7 @@
 //! ordinary Script/LocalScript in the shipped Studio; see parity notes.
 use super::*;
 pub const LUA_METHODS:&[(&str,&str)]=&[
-    ("CreateAssetAsync","AssetService"),("CreateAssetVersionAsync","AssetService"),("PromptImportAnimationClipFromVideoAsync","AssetService"),
+    ("CreateAssetAsync","AssetService"),("CreateAssetVersionAsync","AssetService"),("CreatePlatformContentAsync","AssetService"),("PromptImportAnimationClipFromVideoAsync","AssetService"),
     ("CreateSessionAsync","MLService"),("LoadPostProcessModelAsync","MLService"),
     ("SetPostProcessEnabled","MLService"),("IsPostProcessReady","MLService"),("ForwardAsync","MLSession"),
     ("GetSchema","FeatureMatchingTable"),
@@ -66,6 +66,9 @@ end
 -- after this gate.
 M.CreateAssetAsync=disabled('CreateAssetAsync can only be used in the Edit datamodel',true)
 M.CreateAssetVersionAsync=M.CreateAssetAsync
+-- (a Structured Error, as Roblox documents it; assets_cloud_platform.rs has
+-- the method itself, which the browser doesn't)
+M.CreatePlatformContentAsync=disabled({Code='UnsupportedContext',Message='CreatePlatformContentAsync is not available here'},true)
 -- Verified false in StudioAppSettings; the only place override is 14883099012.
 M.PromptImportAnimationClipFromVideoAsync=disabled('AssetService::PromptImportAnimationClipFromVideoAsync feature not enabled.',true)
 M.CreateSessionAsync=disabled('MLService is not enabled',true)
@@ -167,7 +170,7 @@ mod tests {
     use super::*;
     #[test]
     fn disabled_services_preserve_native_errors() {
-        let lua=Lua::new();
+        let lua=crate::runtime::new_lua();
         lua.globals().set("__rs_lua_methods",lua.create_table().unwrap()).unwrap();
         lua.load("task={wait=function() end}").exec().unwrap();
         install(&lua).unwrap();

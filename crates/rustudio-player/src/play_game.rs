@@ -48,10 +48,13 @@ impl Pointer {
 #[derive(Default)]
 pub struct PlayInput {
     pub pointer: Option<Pointer>,
-    /// (part clicked, where the click ray met it, mouse button 1 or 2).
+    /// Finger taps: (part tapped, where the ray met it, mouse button 1 or 2).
     pub clicks: Vec<(Ref, Vec3, u8)>,
     /// (mouse button, pressed).
     pub buttons: Vec<(u8, bool)>,
+    /// The mouse's part of `buttons` in the 3D view, with the pointer where
+    /// each one happened: what presses and clicks ClickDetectors.
+    pub detector_buttons: Vec<(Pointer, u8, bool)>,
     pub chat: Vec<String>,
     /// Hotbar slots toggled (0-based).
     pub slots: Vec<usize>,
@@ -59,7 +62,7 @@ pub struct PlayInput {
     pub slot_moves: Vec<(usize, usize)>,
     /// Backspace pressed to drop the currently equipped Tool (when `CanBeDropped` is true).
     pub drop_tool: bool,
-    /// Clicks whose world hit will be resolved by the gameplay worker.
+    /// Taps whose world hit will be resolved by the gameplay worker.
     pub ray_clicks: Vec<(Pointer, u8)>,
 }
 
@@ -76,7 +79,6 @@ fn playing_sounds(doc: &Document) -> Vec<Ref> {
 #[derive(Default)]
 pub(crate) struct WorldMouseButtons {
     held: [bool; 2],
-    press_pos: [Option<egui::Pos2>; 2],
 }
 
 impl WorldMouseButtons {
@@ -91,23 +93,12 @@ impl WorldMouseButtons {
             self.held[index] = true;
             true
         } else {
-            self.press_pos[index] = None;
             std::mem::take(&mut self.held[index])
         }
     }
 
     pub(crate) fn is_held(&self, button: u8) -> bool {
         button.checked_sub(1).and_then(|index| self.held.get(usize::from(index))).copied().unwrap_or(false)
-    }
-
-    pub(crate) fn set_press_pos(&mut self, button: u8, pos: egui::Pos2) {
-        if let Some(slot) = button.checked_sub(1).and_then(|index| self.press_pos.get_mut(usize::from(index))) {
-            *slot = Some(pos);
-        }
-    }
-
-    pub(crate) fn press_pos(&self, button: u8) -> Option<egui::Pos2> {
-        button.checked_sub(1).and_then(|index| self.press_pos.get(usize::from(index))).copied().flatten()
     }
 }
 
@@ -297,6 +288,8 @@ pub struct GameState {
     pub(crate) world_touch: Option<egui::Pos2>,
     pub(crate) last_pointer: Option<Pointer>,
     hover_detector: Option<(Ref, bool)>,
+    /// The detector each mouse button went down on, until the pointer leaves it.
+    pressed_detector: [Option<(Ref, bool)>; 2],
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
     /// The cursor image of the detector under the mouse or being dragged.
@@ -1299,6 +1292,71 @@ impl Game {
         }
     }
 
+    /// Whether the player's character has a tool in hand, on its client.
+    fn holds_tool(&self) -> bool {
+        self.play
+            .as_ref()
+            .and_then(|s| {
+                let cd = s.other_doc.as_ref()?;
+                let Variant::Ref(model) = cd.prop(*s.map.s2c.get(&s.player)?, "Character")? else { return None };
+                let held = cd.dom.get_by_ref(model)?.children().iter();
+                Some(held.copied().any(|r| cd.class_of(r).is_some_and(|c| doc::is_a(&c, "BackpackItem"))))
+            })
+            .unwrap_or(false)
+    }
+
+    /// The hover and click events of this tick's mouse input, in order, each
+    /// with its detector and whether that lives on the client alone. A button
+    /// clicks a detector when it goes down on it and comes up with the pointer
+    /// never having left it, however far or long that took. Leaving it calls
+    /// the click off, even if the pointer returns. With a tool in hand no
+    /// detector hears the mouse (as observed in Studio 0.751).
+    fn detector_events(
+        &mut self,
+        detector_buttons: Vec<(Pointer, u8, bool)>,
+        buttons: &[(u8, bool)],
+    ) -> Vec<((Ref, bool), &'static str)> {
+        let Some(s) = self.play.as_ref() else { return Vec::new() };
+        let (pointer, mut hover, mut pressed) = (s.game.last_pointer, s.game.hover_detector, s.game.pressed_detector);
+        let holds_tool = self.holds_tool();
+        let detector_at = |p: Pointer| {
+            p.click.filter(|_| !holds_tool).and_then(|(part, at)| self.detector_under(p.side, part, at))
+        };
+        let mut out = Vec::new();
+        let mut move_to = |to: Option<(Ref, bool)>, pressed: &mut [Option<(Ref, bool)>; 2], out: &mut Vec<_>| {
+            if to == hover {
+                return;
+            }
+            out.extend(hover.map(|d| (d, "MouseHoverLeave")));
+            out.extend(to.map(|d| (d, "MouseHoverEnter")));
+            hover = to;
+            *pressed = [None; 2];
+        };
+        for (p, button, down) in detector_buttons {
+            let slot = usize::from(button == 2);
+            let at = detector_at(p);
+            move_to(at, &mut pressed, &mut out);
+            if down {
+                pressed[slot] = at;
+            } else if let Some(d) = pressed[slot].take() {
+                out.push((d, if button == 1 { "MouseClick" } else { "RightMouseClick" }));
+            }
+        }
+        // A button that came up without a pointer (over a GUI, the window lost focus).
+        for (slot, held) in pressed.iter_mut().enumerate() {
+            if buttons.iter().rev().find(|(b, _)| usize::from(*b) == slot + 1).is_some_and(|(_, down)| !down) {
+                *held = None;
+            }
+        }
+        move_to(pointer.and_then(detector_at), &mut pressed, &mut out);
+        if let Some(s) = self.play.as_mut() {
+            s.game.hover_detector = hover;
+            s.game.pressed_detector = pressed;
+            s.game.clickable = hover.is_some();
+        }
+        out
+    }
+
     fn fire_client_with_player(&mut self, det: Ref, event: &str) {
         let Some(cp) = self.play.as_ref().and_then(|p| self.client_of(p.player)) else { return };
         let ev = event.to_string();
@@ -1557,60 +1615,22 @@ impl Game {
             }
         }
 
-        // ClickDetector hover
-        let pointer = self.play.as_ref().and_then(|s| s.game.last_pointer);
-        let hovered = pointer.and_then(|p| p.click.and_then(|(r, at)| self.detector_under(p.side, r, at)));
-        let before = self.play.as_ref().and_then(|s| s.game.hover_detector);
-        if hovered != before {
-            if let Some((old, client_only)) = before {
-                if client_only {
-                    self.fire_client_with_player(old, "MouseHoverLeave");
-                } else {
-                    if let Some(cdet) = self.client_of(old) {
-                        self.fire_client_with_player(cdet, "MouseHoverLeave");
-                    }
-                    out_actions.push(GuestAction::ClickDetector {
-                        det: old,
-                        event: "MouseHoverLeave".to_string(),
-                    });
-                }
-            }
-            if let Some((new_det, client_only)) = hovered {
-                if client_only {
-                    self.fire_client_with_player(new_det, "MouseHoverEnter");
-                } else {
-                    if let Some(cdet) = self.client_of(new_det) {
-                        self.fire_client_with_player(cdet, "MouseHoverEnter");
-                    }
-                    out_actions.push(GuestAction::ClickDetector {
-                        det: new_det,
-                        event: "MouseHoverEnter".to_string(),
-                    });
-                }
-            }
-        }
-        if let Some(s) = self.play.as_mut() {
-            s.game.hover_detector = hovered;
-            s.game.clickable = hovered.is_some();
-        }
-
-        // ClickDetector clicks
-        let side = pointer.map(|p| p.side).unwrap_or(Side::Client);
+        // ClickDetectors
+        let mut detectors = self.detector_events(input.detector_buttons, &input.buttons);
+        let side = self.play.as_ref().and_then(|s| s.game.last_pointer).map_or(Side::Client, |p| p.side);
         for (r, at, button) in input.clicks {
             let ev = if button == 1 { "MouseClick" } else { "RightMouseClick" };
-            match self.detector_under(side, r, at) {
-                Some((det, true)) => self.fire_client_with_player(det, ev),
-                Some((det, false)) => {
-                    if let Some(cdet) = self.client_of(det) {
-                        self.fire_client_with_player(cdet, ev);
-                    }
-                    out_actions.push(GuestAction::ClickDetector {
-                        det,
-                        event: ev.to_string(),
-                    });
-                }
-                None => {}
+            detectors.extend(self.detector_under(side, r, at).map(|d| (d, ev)));
+        }
+        for ((det, client_only), ev) in detectors {
+            if client_only {
+                self.fire_client_with_player(det, ev);
+                continue;
             }
+            if let Some(cdet) = self.client_of(det) {
+                self.fire_client_with_player(cdet, ev);
+            }
+            out_actions.push(GuestAction::ClickDetector { det, event: ev.to_string() });
         }
 
         // DragDetectors
@@ -1969,35 +1989,18 @@ impl Game {
         self.pump_kicks();
         self.fire_idled(now);
 
-        // Hovering a ClickDetector.
-        let pointer = self.play.as_ref().and_then(|s| s.game.last_pointer);
-        let hovered = pointer.and_then(|p| p.click.and_then(|(r, at)| self.detector_under(p.side, r, at)));
-        let before = self.play.as_ref().and_then(|s| s.game.hover_detector);
-        if hovered != before {
-            match before {
-                Some((old, false)) if self.doc.exists(old) => self.fire_with_player(old, "MouseHoverLeave"),
-                Some((old, true)) => self.fire_client_with_player(old, "MouseHoverLeave"),
-                _ => {}
-            }
-            match hovered {
-                Some((new, false)) => self.fire_with_player(new, "MouseHoverEnter"),
-                Some((new, true)) => self.fire_client_with_player(new, "MouseHoverEnter"),
-                None => {}
-            }
-        }
-        if let Some(s) = self.play.as_mut() {
-            s.game.hover_detector = hovered;
-            s.game.clickable = hovered.is_some();
-        }
-
-        // Clicks on ClickDetectors (fired on both sides with the player).
-        let side = pointer.map(|p| p.side).unwrap_or(Side::Server);
+        // ClickDetectors (fired on both sides with the player).
+        let mut detectors = self.detector_events(input.detector_buttons, &input.buttons);
+        let side = self.play.as_ref().and_then(|s| s.game.last_pointer).map_or(Side::Server, |p| p.side);
         for (r, at, button) in input.clicks {
             let ev = if button == 1 { "MouseClick" } else { "RightMouseClick" };
-            match self.detector_under(side, r, at) {
-                Some((det, false)) => self.fire_with_player(det, ev),
-                Some((det, true)) => self.fire_client_with_player(det, ev),
-                None => {}
+            detectors.extend(self.detector_under(side, r, at).map(|d| (d, ev)));
+        }
+        for ((det, client_only), ev) in detectors {
+            if client_only {
+                self.fire_client_with_player(det, ev);
+            } else if self.doc.exists(det) {
+                self.fire_with_player(det, ev);
             }
         }
 
@@ -4988,18 +4991,14 @@ impl Game {
         let mut touch_pointer_override = false;
         let mut clicks = Vec::new();
         let mut ray_clicks = Vec::new();
-        let mut clicked_btns = [false; 3];
-        if !native_touch {
+        // A mouse standing in for a finger taps: dragging it turns the camera
+        // along with the part under it, which is no click.
+        if !native_touch && !allow_mouse && !studio && resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(p) = pointer.filter(|_| !over_gui) {
-                for (btn, id) in [(egui::PointerButton::Primary, 1u8), (egui::PointerButton::Secondary, 2u8)] {
-                    if resp.clicked_by(btn) && !(studio && id == 1) {
-                        clicked_btns[id as usize] = true;
-                        if threaded {
-                            ray_clicks.push((p, id));
-                        } else if let Some((r, at)) = p.click {
-                            clicks.push((r, at, id));
-                        }
-                    }
+                if threaded {
+                    ray_clicks.push((p, 1));
+                } else if let Some((r, at)) = p.click {
+                    clicks.push((r, at, 1));
                 }
             }
         }
@@ -5011,12 +5010,13 @@ impl Game {
             }
         }
         let mut buttons = Vec::new();
+        // (where, button, pressed) of the ones ClickDetectors hear about.
+        let mut detector_at: Vec<(egui::Pos2, u8, bool)> = Vec::new();
         let mut uis = Vec::new();
         let lock_center = self.lock_center_held();
         let grabbed_here = self.game_grab.is_some();
         if !native_touch {
             if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
-                let mut lock_clicks = [false; 3];
                 ctx.input(|i| {
                     for e in &i.events {
                         if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
@@ -5037,8 +5037,8 @@ impl Game {
                             }
                             if capture.event(b, *pressed, in_view && !over_gui && i.focused && (allow_mouse || b == 1)) {
                                 buttons.push((b, *pressed));
-                                if !*pressed && lock_center && !resp.hovered() && !over_gui && !clicked_btns[b as usize] {
-                                    lock_clicks[b as usize] = true;
+                                if allow_mouse && in_view && !over_gui {
+                                    detector_at.push((*pos, b, *pressed));
                                 }
                             }
                         }
@@ -5054,24 +5054,12 @@ impl Game {
                         }
                     }
                 });
-                if let Some(p) = pointer.filter(|_| !over_gui) {
-                    for id in [1u8, 2u8] {
-                        if lock_clicks[id as usize] {
-                            if threaded {
-                                ray_clicks.push((p, id));
-                            } else if let Some((r, at)) = p.click {
-                                clicks.push((r, at, id));
-                            }
-                        }
-                    }
-                }
             }
         } else if vm_active {
             // Simultaneous direct touch (e.g. thumbstick) + unified virtual mouse:
             // route only genuine virtual-mouse button transitions so the finger's
             // synthetic pointer events never double-fire.
             let focused = ctx.input(|i| i.focused);
-            let mut vm_ray_click_reqs: Vec<(egui::Pos2, u8)> = Vec::new();
             if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
                 for &(pos, b, pressed) in &vm_buttons {
                     if b != 1 && b != 2 {
@@ -5088,8 +5076,8 @@ impl Game {
                     }
                     if capture.event(b, pressed, in_view && !vm_over_gui && focused) {
                         buttons.push((b, pressed));
-                        if !pressed && in_view && !vm_over_gui {
-                            vm_ray_click_reqs.push((pos, b));
+                        if in_view && !vm_over_gui {
+                            detector_at.push((pos, b, pressed));
                         }
                     }
                 }
@@ -5102,29 +5090,28 @@ impl Game {
                     }
                 }
             }
-            for (pos, b) in vm_ray_click_reqs {
-                let ray_pos = if lock_center { rect.center() } else { pos };
-                let ray = self.cam.ray(rect, ray_pos);
-                let mut vm_ptr = Pointer {
-                    origin: ray.origin,
-                    dir: ray.dir,
-                    hit: None,
-                    click: None,
-                    xy: self.view_xy(ray_pos),
-                    view: self.script_view_size(),
-                    side,
-                };
-                if !threaded {
-                    vm_ptr = self.resolve_play_pointer(vm_ptr);
-                }
-                pointer = Some(vm_ptr);
-                touch_pointer_override = true;
-                if threaded {
-                    ray_clicks.push((vm_ptr, b));
-                } else if let Some((r, at)) = vm_ptr.click {
-                    clicks.push((r, at, b));
-                }
+        }
+        let mut detector_buttons = Vec::with_capacity(detector_at.len());
+        for (pos, b, pressed) in detector_at {
+            let at = if lock_center { rect.center() } else { pos };
+            let ray = self.cam.ray(rect, at);
+            let mut p = Pointer {
+                origin: ray.origin,
+                dir: ray.dir,
+                hit: None,
+                click: None,
+                xy: self.view_xy(at),
+                view: self.script_view_size(),
+                side,
+            };
+            if !threaded {
+                p = self.resolve_play_pointer(p);
             }
+            if native_touch {
+                pointer = Some(p);
+                touch_pointer_override = true;
+            }
+            detector_buttons.push((p, b, pressed));
         }
         let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
         // Number keys pick hotbar slots (only when CoreScripts aren't running
@@ -5190,6 +5177,7 @@ impl Game {
         if menu {
             clicks.clear();
             ray_clicks.clear();
+            detector_buttons.clear();
             buttons.retain(|(_, down)| !*down);
             slots.clear();
             drop_tool = false;
@@ -5561,6 +5549,7 @@ impl Game {
             }
             s.game.input.clicks.extend(clicks);
             s.game.input.ray_clicks.extend(ray_clicks);
+            s.game.input.detector_buttons.extend(detector_buttons);
             s.game.input.buttons.extend(buttons);
             s.game.uis_mouse.extend(uis);
             s.game.input.slots.extend(slots);
@@ -5687,6 +5676,10 @@ impl Game {
         };
         pointer.hit = near(pointer.hit);
         pointer
+    }
+
+    pub(crate) fn resolve_detector_buttons(&mut self, buttons: Vec<(Pointer, u8, bool)>) -> Vec<(Pointer, u8, bool)> {
+        buttons.into_iter().map(|(p, button, down)| (self.resolve_play_pointer(p), button, down)).collect()
     }
 
     /// The part a ClickDetector click meets: the mouse's hit, past parts with
@@ -6230,6 +6223,14 @@ script.Parent.SecondaryActivated:Connect(function(input, extra)
     print("gui secondary " .. typeof(input) .. " " .. input.ClassName .. " " .. input.UserInputType.Name .. " " .. input.UserInputState.Name .. " " .. tostring(extra))
 end)
 script.Parent.Activated:Connect(function() print("gui activated") end)
+for _, name in { "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" } do
+    script.Parent[name]:Connect(function() print("order " .. name) end)
+end
+for _, name in { "InputBegan", "InputEnded" } do
+    script.Parent[name]:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then print("order " .. name) end
+    end)
+end
 "#
                 .to_string(),
             ),
@@ -6318,9 +6319,14 @@ script.Parent.Activated:Connect(function() print("gui activated") end)
             .output
             .into_iter()
             .map(|(_, t)| t.split("  —  ").next().unwrap_or_default().to_string())
-            .filter(|t| t.starts_with("gui "))
             .collect();
-        assert_eq!(log, ["gui activated", "gui secondary Instance InputObject MouseButton2 End nil"]);
+        let lines = |prefix| log.iter().filter_map(|t| t.strip_prefix(prefix)).collect::<Vec<_>>();
+        assert_eq!(lines("gui "), ["activated", "secondary Instance InputObject MouseButton2 End nil"]);
+        // As observed in Studio 0.751.
+        assert_eq!(
+            lines("order "),
+            ["MouseButton1Down", "InputBegan", "MouseButton1Click", "MouseButton1Up", "Activated", "InputEnded"]
+        );
     }
 }
 
@@ -6354,6 +6360,138 @@ mod click_tests {
         assert!(!reach_in(&d2, short, hit, root));
         // No character: always in reach.
         assert!(reach_in(&d2, short, Vec3::splat(1000.0), None));
+    }
+
+    /// Real mouse events over two parts with ClickDetectors, as observed in
+    /// Studio 0.751: a click counts while the pointer stays on the detector it
+    /// was pressed on, whatever it moves or waits there, and is off once it
+    /// has left.
+    #[test]
+    fn a_click_counts_until_the_pointer_leaves_its_detector() {
+        const SETUP: &str = r#"
+            _G.log = {}
+            for _, name in { "A", "B" } do
+                for _, event in { "MouseClick", "RightMouseClick", "MouseHoverEnter", "MouseHoverLeave" } do
+                    workspace[name].ClickDetector[event]:Connect(function() table.insert(_G.log, name .. "." .. event) end)
+                end
+            end
+        "#;
+        const CAMERA: &str = r#"
+            game:GetService("RunService"):BindToRenderStep("Look", Enum.RenderPriority.Last.Value, function()
+                workspace.CurrentCamera.CameraType = Enum.CameraType.Scriptable
+                workspace.CurrentCamera.CFrame = CFrame.new(0, 60, 0)
+            end)
+        "#;
+        let _channel = rustudio_engine::gui::share_channel(2);
+        let mut game = Game::new(None);
+        let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        game.viewport_rect = view;
+        game.show_core_gui = false;
+        let ws = game.doc.workspace().unwrap();
+        for (name, x) in [("A", -8.0), ("B", 8.0)] {
+            let p = game.doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name(name)
+                    .with_property("Anchored", true)
+                    .with_property("Size", rbx_dom_weak::types::Vector3::new(10.0, 10.0, 1.0))
+                    .with_property(
+                        "CFrame",
+                        rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(x, 60.0, -20.0),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        ),
+                    ),
+            );
+            detector(&mut game.doc, p, 10000.0);
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let time = std::cell::Cell::new(0.0);
+        let frame = |game: &mut Game, events: Vec<egui::Event>| {
+            time.set(time.get() + 1.0 / 60.0);
+            let raw = egui::RawInput {
+                screen_rect: Some(view),
+                focused: true,
+                time: Some(time.get()),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
+                game.update_game_mouse(ui.ctx(), &resp, ui.input(|i| i.pointer.delta()), &[]);
+                let took = game.draw_view_gui(&ctx, &ui.painter_at(view), view, &resp, true);
+                game.finish_view_gui(&ctx, view, 1.0 / 60.0);
+                game.game_viewport(ui, view, &resp, took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        assert_eq!(game.run_luau(Side::Client, CAMERA), None);
+        for _ in 0..10 {
+            frame(&mut game, vec![]);
+        }
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(game.run_luau(side, SETUP), None);
+        }
+        let (a, gap, b) = (egui::pos2(230.0, 300.0), view.center(), egui::pos2(570.0, 300.0));
+        let near = a + egui::vec2(50.0, 0.0);
+        // (where it is pressed, where it goes, frames held at the end, the events)
+        let cases: [(egui::Pos2, &[egui::Pos2], usize, &str); 7] = [
+            (a, &[], 0, "A.MouseHoverEnter A.Click A.MouseHoverLeave"),
+            (a, &[near], 0, "A.MouseHoverEnter A.Click A.MouseHoverLeave"),
+            (a, &[], 90, "A.MouseHoverEnter A.Click A.MouseHoverLeave"),
+            (a, &[gap], 0, "A.MouseHoverEnter A.MouseHoverLeave"),
+            (a, &[gap, b], 0, "A.MouseHoverEnter A.MouseHoverLeave B.MouseHoverEnter B.MouseHoverLeave"),
+            (a, &[gap, a], 0, "A.MouseHoverEnter A.MouseHoverLeave A.MouseHoverEnter A.MouseHoverLeave"),
+            (gap, &[a], 0, "A.MouseHoverEnter A.MouseHoverLeave"),
+        ];
+        let mut wrong = Vec::new();
+        for (button, click, tool) in [
+            (egui::PointerButton::Primary, "MouseClick", false),
+            (egui::PointerButton::Secondary, "RightMouseClick", false),
+            (egui::PointerButton::Primary, "MouseClick", true),
+        ] {
+            if tool {
+                let equip = r#"
+                    local tool = Instance.new("Tool")
+                    tool.RequiresHandle = false
+                    tool.Parent = game.Players:GetPlayers()[1].Character
+                "#;
+                assert_eq!(game.run_luau(Side::Server, equip), None);
+                for _ in 0..5 {
+                    frame(&mut game, vec![]);
+                }
+                let held = "assert(game.Players.LocalPlayer.Character:FindFirstChildWhichIsA('Tool'))";
+                assert_eq!(game.run_luau(Side::Client, held), None);
+            }
+            for (start, path, held, expected) in cases {
+                let expected = if tool { String::new() } else { expected.replace("Click", click) };
+                let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+                frame(&mut game, vec![egui::Event::PointerMoved(start)]);
+                frame(&mut game, vec![press(start, true)]);
+                for &p in path {
+                    frame(&mut game, vec![egui::Event::PointerMoved(p)]);
+                }
+                for _ in 0..held {
+                    frame(&mut game, vec![]);
+                }
+                frame(&mut game, vec![press(*path.last().unwrap_or(&start), false)]);
+                for _ in 0..3 {
+                    frame(&mut game, vec![egui::Event::PointerMoved(gap)]);
+                }
+                for side in [Side::Server, Side::Client] {
+                    let log = game
+                        .run_luau(side, "local log = table.concat(_G.log, ' ') _G.log = {} error('[' .. log .. ']', 0)")
+                        .unwrap();
+                    if !log.contains(&format!("[{expected}]")) {
+                        wrong.push(format!("{click} {start:?} {path:?} held {held}, tool {tool}, {side:?}: {log}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

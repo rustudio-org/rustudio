@@ -1,5 +1,5 @@
 {
-  description = "Development shell for rustudio with fast linker (mold / lld)";
+  description = "rustudio: package, and a development shell with a fast linker (mold / lld)";
 
   inputs = {
     nixpkgs.url = "nixpkgs";
@@ -11,6 +11,10 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
+      packages = forAllSystems (pkgs: {
+        default = pkgs.callPackage ./package.nix { };
+      });
+
       devShells = forAllSystems (pkgs:
         let
           runtimeLibs = with pkgs; [

@@ -124,6 +124,22 @@ fn a_failure_is_told_and_not_repeated() {
 }
 
 #[test]
+fn a_session_that_is_over_has_nothing_spoken() {
+    let server = server(|_| spoken());
+    let _signed = Signed::at(Some(&server));
+    let old = Game::new(VOICE);
+    world(&old.0.lua).unwrap().session.stop();
+    old.0.lua.load("task.spawn(function() print('old', tts:LoadAsync()) tts:Play() end)").exec().unwrap();
+    old.0.step(1.0 / 60.0);
+    assert!(old.said("old Enum.AssetFetchStatus.Failure"));
+    assert!(old.said("Failed to load text to speech: the playtest is over"));
+    // The next session's, with the same text, is its own.
+    let new = Game::new(&voice("print('new', tts:LoadAsync())")).until_done();
+    assert!(new.iter().any(|l| l == "new Enum.AssetFetchStatus.Success"), "{new:?}");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
 fn signed_out_sends_nothing() {
     let _signed = Signed::at(None);
     let out = Game::new(&voice("print(tts:LoadAsync()) tts:Play() print(tts.IsPlaying)")).until_done();
@@ -261,6 +277,29 @@ fn nothing_is_heard_or_sent_before_the_person_allows_it() {
     let out = game.lines();
     assert_eq!(out.iter().filter(|l| l.contains("you did not allow it")).count(), 1, "{out:?}");
     std::thread::sleep(Duration::from_millis(50));
+    assert!(server.requests().is_empty());
+}
+
+/// The person's yes is for the session that plays: one that is over doesn't
+/// hear with it, and doesn't ask for its own.
+#[test]
+fn a_session_that_is_over_hears_and_asks_nothing() {
+    let server = server(|_| MockReply::json(200, r#"{"text":"secret"}"#));
+    let _signed = Signed::at(Some(&server));
+    gate::set_place(unsaved());
+    let old = Game::new(&ear("print('heard', say(1))"));
+    world(&old.0.lua).unwrap().session.stop();
+    old.0.step(1.0 / 60.0);
+    assert_eq!(gate::question(), None);
+    gate::answer(&unsaved(), Answer::Allow);
+    for _ in 0..240 {
+        old.0.step(1.0 / 60.0);
+    }
+    assert!(old.said("heard false false"));
+    let gate::Access::Yes(epoch) = gate::speech_to_text() else { panic!("allowed for the next session") };
+    let session = world(&old.0.lua).unwrap().session.clone();
+    let answer = speech::transcribe(vec![0.0; 48_000], 0, epoch, &session);
+    assert_eq!(answer.get(), Some(Err("the playtest is over".into())));
     assert!(server.requests().is_empty());
 }
 
@@ -467,7 +506,10 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
 
     *permission.lock().unwrap() = Permission::Allowed;
     speaking.store(true, Ordering::Relaxed);
-    let end = Instant::now() + Duration::from_secs(4);
+    // (generous: a recording ends after 1.25 s of the game's time, some 80
+    // steps, however long a step takes)
+    let limit = Duration::from_secs(60);
+    let end = Instant::now() + limit;
     let mut detected = false;
     while Instant::now() < end {
         game.0.step(1.0 / 60.0);
@@ -484,7 +526,7 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
         std::thread::sleep(Duration::from_millis(16));
     }
     speaking.store(false, Ordering::Relaxed);
-    let end = Instant::now() + Duration::from_secs(6);
+    let end = Instant::now() + limit;
     while Instant::now() < end && game.eval("return stt.Text").is_empty() {
         game.0.step(1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(16));

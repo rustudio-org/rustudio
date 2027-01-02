@@ -3109,7 +3109,10 @@ impl AddonHost {
         rt_files: &AddonRuntimeFiles,
         granted: BTreeSet<Capability>,
     ) -> Result<AddonInstance, String> {
-        let lua = Lua::new();
+        let lua = rustudio_engine::runtime::new_lua();
+        // tostring of a table, function or thread prints Luau's encoded
+        // pointer under a random key, as in game scripts, not the address.
+        rustudio_engine::globals_parity::init_vm(&lua);
         let _ = lua.set_memory_limit(MAX_ADDON_MEMORY_BYTES);
         lua.set_app_data(RefCell::new(CallBudget::default()));
         lua.set_app_data(RefCell::new(UiNestingDepth(0)));
@@ -3197,6 +3200,7 @@ impl AddonHost {
             let _guard = BudgetGuard::enter(&lua, ACTIVATE_BUDGET);
             let ret: Value = lua
                 .load(&rt_files.entry_source)
+                .set_mode(mlua::chunk::ChunkMode::Text)
                 .set_name(&chunk_name)
                 .eval()
                 .map_err(|e| format!("entry script error: {e}"))?;
@@ -5107,7 +5111,8 @@ fn install_sandboxed_require(
         }
         let src = modules[&resolved].clone();
         let chunk_name = format!("@{addon_id}:{resolved}");
-        let eval_res: LuaResult<Value> = lua.load(&src).set_name(&chunk_name).eval();
+        let eval_res: LuaResult<Value> =
+            lua.load(&src).set_mode(mlua::chunk::ChunkMode::Text).set_name(&chunk_name).eval();
         loading.borrow_mut().remove(&resolved);
         let val = eval_res?;
         let key = lua.create_registry_value(val.clone())?;
@@ -7103,6 +7108,42 @@ mod tests {
 
     fn cap_set(list: &[Capability]) -> BTreeSet<Capability> {
         list.iter().copied().collect()
+    }
+
+    /// An add-on's tostring of a table, function or thread keeps the
+    /// "table: 0x" + 16 hex form and is stable for a live value, but is not
+    /// its address: a real address here is a user-space pointer (top 16
+    /// bits clear) aligned to 8 bytes, which three keyed values all being is
+    /// a 1-in-2^57 chance.
+    #[test]
+    fn addon_tostring_hides_addresses() {
+        let mut host = AddonHost::in_memory();
+        let probe = make_addon(
+            "test.ptr",
+            r#"
+            local t = {}
+            assert(tostring(t) == tostring(t))
+            rustudio.log(tostring(t))
+            rustudio.log(tostring(function() end))
+            rustudio.log(tostring(coroutine.create(function() end)))
+            "#,
+            &[],
+            &[],
+        );
+        host.activate_addon_direct(&probe, BTreeSet::new()).expect("probe runs");
+        let logs: Vec<String> =
+            host.addon_logs("test.ptr").iter().map(|l| l.message.clone()).filter(|m| m.contains(": 0x")).collect();
+        let mut raw_like = 0;
+        for (kind, line) in ["table", "function", "thread"].iter().zip(logs.iter()) {
+            let hex = line.strip_prefix(&format!("{kind}: 0x")).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(hex.len(), 16, "{line}");
+            let v = u64::from_str_radix(hex, 16).unwrap();
+            if v >> 48 == 0 && v % 8 == 0 {
+                raw_like += 1;
+            }
+        }
+        assert_eq!(logs.len(), 3, "{logs:?}");
+        assert!(raw_like < 3, "every value looks like a raw address: {logs:?}");
     }
 
     #[test]

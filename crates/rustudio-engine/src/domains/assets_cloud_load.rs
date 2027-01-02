@@ -69,12 +69,21 @@ pub fn select_model_source_with_ledger(
 }
 
 pub fn asset_bytes(id: u64) -> Result<Vec<u8>, String> {
+    asset_bytes_from(id, rustudio_core::assets::remote_cached)
+}
+
+/// [`asset_bytes`] for a script's own LoadAsset, which gets the newest version.
+pub fn newest_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
+    asset_bytes_from(id, rustudio_core::assets::newest_cached)
+}
+
+fn asset_bytes_from(id: u64, delivered: fn(u64) -> Result<std::sync::Arc<Vec<u8>>, String>) -> Result<Vec<u8>, String> {
     let local_only = rustudio_core::assets::local_only_asset_path(id)
         .and_then(|p| std::fs::read(p).ok());
     let ledger = rustudio_core::assets::upload_ledger_path(id)
         .and_then(|p| std::fs::read(p).ok());
     select_model_source_with_ledger(local_only, ledger, || {
-        rustudio_core::assets::remote_cached(id).map(|b| (*b).clone())
+        delivered(id).map(|b| (*b).clone())
     })
 }
 

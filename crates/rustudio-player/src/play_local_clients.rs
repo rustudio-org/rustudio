@@ -141,6 +141,7 @@ pub(super) struct ClientInitCfg {
     /// waits for the place).
     pub early: Option<crate::play::network::EarlyPlace>,
     pub place_path: Option<std::path::PathBuf>,
+    pub session: rustudio_core::play_session::Session,
 }
 
 pub(super) struct ClientInputFrame {
@@ -592,6 +593,7 @@ impl PendingClientInput {
                 .into_iter()
                 .filter_map(|(p, btn)| game.resolve_play_pointer(p).click.map(|(r, at)| (r, at, btn)))
                 .collect::<Vec<_>>();
+            let detector_buttons = game.resolve_detector_buttons(frame.events.detector_buttons);
             let s = game.play.as_mut().unwrap();
             let p = &mut s.game;
             if pointer.is_some() {
@@ -599,6 +601,7 @@ impl PendingClientInput {
             }
             p.input.clicks.extend(frame.events.clicks);
             p.input.clicks.extend(ray_clicks);
+            p.input.detector_buttons.extend(detector_buttons);
             p.input.buttons.extend(frame.events.buttons);
             p.input.chat.extend(frame.events.chat);
             p.input.slots.extend(frame.events.slots);
@@ -693,7 +696,14 @@ fn capture_client_frame(
             .and_then(|c| c.world.as_ref())
             .is_some_and(|w| w.shutdown_requested);
     let (snapshot, styled) = if capture_snapshot {
-        let snap = source.capture(&mut game.doc, &game.cam);
+        let mut snap = source.capture(&mut game.doc, &game.cam);
+        if snap.replaces_document() {
+            // (the view showed the server's copy until now: what the client
+            // has of it stays drawn, `apply_main_client_frame`)
+            if let Some(refs) = &s.server_refs {
+                snap = snap.with_rekey(refs.clone());
+            }
+        }
         let styled = rustudio_engine::gui::capture_styled_snapshot(snap.source_document_id());
         (Some(snap), styled)
     } else {
@@ -896,6 +906,7 @@ fn run_client_thread(
 ) {
     let mut game = Game::new(None);
     game.is_play_worker_game = true;
+    game.session = cfg.session.clone();
     game.doc.path = cfg.place_path.clone();
     game.viewport_rect = cfg.viewport_rect;
     game.native_safe_insets = cfg.native_safe_insets;
@@ -918,7 +929,7 @@ fn run_client_thread(
     game.account = cfg.account;
     game.assets.set_client(game.account.shared_client());
     let mut joined = false;
-    if let Some(place) = cfg.early {
+    if let Some(place) = cfg.early.filter(|_| !game.session.is_cancelled()) {
         guest.start_early(&mut game, place);
     }
     let mut last_step = Instant::now();
@@ -1033,7 +1044,8 @@ fn run_client_thread(
             &name,
         );
         cmds_drained += extra_cmds;
-        if stopped {
+        // (a cancelled start's: the step below may start the place's scripts)
+        if stopped || game.session.is_cancelled() {
             break 'outer;
         }
         if game.frame_no != before_drain_frame {
@@ -1396,6 +1408,7 @@ mod tests {
             early: None,
             account: crate::account::Account::new(),
             place_path: None,
+            session: Default::default(),
         }
     }
 

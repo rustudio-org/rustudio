@@ -164,19 +164,10 @@ impl IconCache {
         self.repaint_ctx = Some(ctx);
     }
 
-    /// Starts loading `id` (once). `button`: the Output message on failure
-    /// is a toolbar button's (else a PluginAction's / PluginMenu's).
-    pub fn request(&mut self, id: &str, button: bool) {
-        self.request_inner(id, Some(button));
-    }
-
-    /// Starts loading `id` (once) without emitting an Output warning on failure
-    /// (used for `Instance.ExplorerIconContent` custom icons in Explorer).
-    pub fn request_silent(&mut self, id: &str) {
-        self.request_inner(id, None);
-    }
-
-    fn request_inner(&mut self, id: &str, kind: Option<bool>) {
+    /// Starts loading `id` (once). `kind`: the Output message on failure is a
+    /// toolbar button's (`Some(true)`), a PluginAction's / PluginMenu's
+    /// (`Some(false)`), or none (rustudio's own tools, `ExplorerIconContent`).
+    pub fn request(&mut self, id: &str, kind: Option<bool>) {
         let id = id.trim();
         if id.is_empty() || self.map.contains_key(id) {
             return;
@@ -842,7 +833,7 @@ impl Editor {
         if icon.is_empty() {
             return false;
         }
-        self.plugin_bar.icons.request(icon, true);
+        self.plugin_bar.icons.request(icon, None);
         if let Some(Ok(tex)) = self.plugin_bar.icons.texture(ctx, icon) {
             p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
             return true;
@@ -857,7 +848,7 @@ impl Editor {
         if icon.is_empty() {
             return false;
         }
-        self.plugin_bar.icons.request_silent(icon);
+        self.plugin_bar.icons.request(icon, None);
         if let Some(Ok(tex)) = self.plugin_bar.icons.texture(ctx, icon) {
             p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
             return true;
@@ -964,21 +955,22 @@ impl Editor {
         }
         self.plugin_bar.model = UiModel { at: Some(at), ..model };
         // Icons load as soon as a button or action exists (Studio reports a
-        // bad one in Output whether or not the tab is shown).
-        let mut want: Vec<(String, bool)> = Vec::new();
+        // bad one in Output whether or not the tab is shown). The built-in
+        // tools' come with Studio's content: that it isn't installed is said
+        // once, and is no error of the place or of a plugin.
+        let mut want: Vec<(String, Option<bool>)> = Vec::new();
         for g in &self.plugin_bar.model.groups {
-            for b in &g.buttons {
-                want.push((b.icon.clone(), true));
-            }
+            let report = (!is_builtin_plugin_group(&g.plugin_name)).then_some(true);
+            want.extend(g.buttons.iter().map(|b| (b.icon.clone(), report)));
         }
         for u in self.plugins.ui_items() {
             match &u.kind {
-                UiKind::Action { icon, .. } | UiKind::Menu { icon, .. } => want.push((icon.clone(), false)),
+                UiKind::Action { icon, .. } | UiKind::Menu { icon, .. } => want.push((icon.clone(), Some(false))),
                 _ => {}
             }
         }
-        for (id, button) in want {
-            self.plugin_bar.icons.request(&id, button);
+        for (id, report) in want {
+            self.plugin_bar.icons.request(&id, report);
         }
         for line in self.plugin_bar.icons.poll() {
             self.push_log(Level::Error, line);

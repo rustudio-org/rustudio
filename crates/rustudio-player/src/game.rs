@@ -494,7 +494,7 @@ impl Game {
         // The virtual controller connects a gamepad at once; PreferredInput
         // turns Gamepad with its first key, or at once on a device that
         // already has one (the TV) (measured).
-        if self.controller_on {
+        if self.virtual_controller() {
             let used = self.play.as_ref().is_some_and(|s| s.virtual_pad.used);
             if used || d.flags.gamepad {
                 d.flags.preferred = Preferred::Gamepad;
@@ -509,6 +509,12 @@ impl Game {
             d.display_size = DisplaySize::Small;
         }
         d
+    }
+
+    /// Whether the virtual controller is connected: while it's on, and until it
+    /// has let go of what it held.
+    pub(crate) fn virtual_controller(&self) -> bool {
+        self.controller_on || self.play.as_ref().is_some_and(|s| s.virtual_pad.closing)
     }
 
     /// Touch mode for a Client viewport (including multi-window `ClientWindowState`

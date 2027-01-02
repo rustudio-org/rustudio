@@ -74,19 +74,20 @@ pub struct VirtualPad {
     /// The game heard the pad last frame (window focused, no menu, the
     /// client's view): while it doesn't, held keys let go and stay let go.
     pub heard: bool,
+    /// Turned off while keys were held: they let go first, and the gamepad is
+    /// gone a frame later (measured in Studio 0.751, closing the panel with a
+    /// stick and a button held: InputEnded, then GamepadEnabled false and
+    /// GamepadDisconnected).
+    pub closing: bool,
     held: HashSet<String>,
     sticks: [[i8; 2]; 2],
 }
 
 impl VirtualPad {
     pub fn set_on(&mut self, on: bool) {
-        if self.on != on {
-            if on {
-                *self = Self { on: true, slot: self.slot, heard: self.heard, ..Default::default() };
-            } else {
-                // Keep held/sticks until the next `take` emits their release events.
-                self.on = false;
-            }
+        self.closing = self.on && !on && !self.closing && !self.held.is_empty();
+        if self.on != on && !self.closing {
+            *self = Self { on, slot: self.slot, heard: self.heard, ..Default::default() };
         }
     }
 
@@ -96,19 +97,15 @@ impl VirtualPad {
     /// focused (`typing`) nothing is taken, and what was held lets go.
     pub fn take(&mut self, keys: &mut HashSet<String>, began: &mut Vec<(String, bool)>, ended: &mut Vec<(String, bool)>, typing: bool) -> Vec<Input> {
         if !self.on {
-            return if self.held.is_empty() && self.sticks == [[0; 2]; 2] {
-                Vec::new()
-            } else {
-                self.release_all()
-            };
+            return Vec::new();
         }
         if typing || !self.heard {
             return self.release_all();
         }
-        let now: HashSet<String> = keys.iter().filter(|k| is_mapped(k)).cloned().collect();
+        let now: HashSet<String> = keys.iter().filter(|k| is_mapped(k) && !self.closing).cloned().collect();
         let tapped: Vec<String> = began
             .iter()
-            .filter(|(k, _)| is_mapped(k) && !now.contains(k) && ended.iter().any(|(e, _)| e == k))
+            .filter(|(k, _)| is_mapped(k) && !self.closing && !now.contains(k) && ended.iter().any(|(e, _)| e == k))
             .map(|(k, _)| k.clone())
             .collect();
         let out = self.step(now, &tapped);
@@ -314,6 +311,23 @@ mod tests {
         assert_eq!(ev, [("ButtonL2", "Change", Vec3::ZERO), ("ButtonL2", "End", Vec3::ZERO), ("Thumbstick1", "End", Vec3::ZERO)]);
         assert!(p.release_all().is_empty());
         assert!(p.used);
+    }
+
+    #[test]
+    fn turned_off_it_lets_go_first() {
+        let mut p = on();
+        frame(&mut p, &["W", "Nine"], &["W", "Nine"], &[]);
+        p.set_on(false);
+        let (ev, left) = frame(&mut p, &["W", "Nine"], &[], &[]);
+        assert_eq!(ev, [("ButtonA".into(), "End".into(), Vec3::ZERO), ("Thumbstick1".into(), "End".into(), Vec3::ZERO)]);
+        assert!(left == 0 && p.on && p.closing && p.used);
+        p.set_on(false);
+        assert!(!p.on && !p.closing && !p.used);
+        assert!(frame(&mut p, &["W", "Nine"], &[], &[]).0.is_empty());
+        // Nothing held: off at once.
+        let mut p = on();
+        p.set_on(false);
+        assert!(!p.on && !p.closing);
     }
 
     #[test]

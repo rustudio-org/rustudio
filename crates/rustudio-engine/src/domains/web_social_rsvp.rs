@@ -122,7 +122,7 @@ mod tests {
     use super::*;
     #[test]
     fn rsvp_cancel_fresh_snapshot_delay_update_and_failure() -> mlua::Result<()> {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals())?;
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"

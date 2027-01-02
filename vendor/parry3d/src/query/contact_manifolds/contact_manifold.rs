@@ -583,7 +583,7 @@ impl<ManifoldData, ContactData: Default + Copy> ContactManifold<ManifoldData, Co
     /// Clones `self` and then remove all contact points from `self`.
     pub fn take(&mut self) -> Self
     where
-        ManifoldData: Clone,
+        ManifoldData: Default,
     {
         #[cfg(feature = "dim2")]
         let points = self.points.clone();
@@ -598,7 +598,7 @@ impl<ManifoldData, ContactData: Default + Copy> ContactManifold<ManifoldData, Co
             subshape1: self.subshape1,
             subshape2: self.subshape2,
             subshape_poses: self.subshape_poses.clone(),
-            data: self.data.clone(),
+            data: core::mem::take(&mut self.data),
         }
     }
 

@@ -38,6 +38,7 @@ use rbx_dom_weak::ustr;
 use crate::app::Editor;
 use rustudio_core::math::{Ray, Xform};
 use rustudio_physics::ik::IkDragger;
+use rustudio_physics::query_shapes::{kind_of, Body};
 use rustudio_render::render::MeshKind;
 
 /// Shared handle to an active Studio IK solver session (`rustudio_physics::ik::IkDragger`),
@@ -1483,6 +1484,23 @@ impl Editor {
         Solid { xf: sp.xf, size: sp.size, kind: sp.draw.mesh }
     }
 
+    /// A part as a free drag sees it: the box of its extents, which isn't
+    /// centred on the CFrame when its mesh isn't (Studio 0.751), and that
+    /// box's centre from the CFrame.
+    pub(crate) fn drag_solid_of(&self, sp: &rustudio_render::scene::ScenePart) -> (Solid, Vec3) {
+        self.extents_of(sp.r, self.solid_of(sp))
+    }
+
+    /// Part `r`'s box around its extents and that box's centre from the
+    /// CFrame, were the part at `solid`'s CFrame and Size.
+    fn extents_of(&self, r: Ref, mut solid: Solid) -> (Solid, Vec3) {
+        let class = self.game.doc.class_of(r);
+        let (centre, size) = rustudio_engine::runtime::ext::part_extents_local(&self.game.doc, r, class.as_deref().unwrap_or_default(), solid.size);
+        solid.xf.pos = solid.xf.apply(centre);
+        solid.size = size;
+        (solid, centre)
+    }
+
     /// The nearest part or terrain surface under `ray` that the drag doesn't
     /// carry (transparent parts count, CanQuery off doesn't).
     fn drag_hit(
@@ -1503,7 +1521,7 @@ impl Editor {
             if matches!(self.game.doc.prop(sp.r, "CanQuery"), Some(Variant::Bool(false))) {
                 return max_t;
             }
-            let solid = self.solid_of(sp);
+            let (solid, _) = self.drag_solid_of(sp);
             best = Some((t, DragHit::Solid(ray.at(t), n, solid)));
             t
         });
@@ -1585,7 +1603,8 @@ impl Editor {
         let Some(gp) = self.game.scene.get(raw) else {
             return false;
         };
-        let clicked = self.solid_of(gp);
+        let (clicked, _) = self.drag_solid_of(gp);
+        let clicked_xf = gp.xf;
         let ray = self.game.cam.ray(rect, p);
         let (t, n) = self
             .ray_part(&ray, gp)
@@ -1611,10 +1630,11 @@ impl Editor {
             .filter(|r| self.game.scene.get(*r).is_some() || self.game.doc.class_of(*r).is_some_and(|c| c == "Model"))
             .collect();
         let basis_object = if objects.len() == 1 { objects[0] } else { target };
-        let basis = self.object_pivot(basis_object).unwrap_or(clicked.xf);
+        let basis = self.object_pivot(basis_object).unwrap_or(clicked_xf);
         let boxes: Vec<(Xform, Vec3)> = parts
             .iter()
-            .filter_map(|(r, xf)| self.game.scene.get(*r).map(|sp| (*xf, sp.size)))
+            .filter_map(|(r, _)| self.game.scene.get(*r).map(|sp| self.drag_solid_of(sp).0))
+            .map(|s| (s.xf, s.size))
             .collect();
         let bbox = DragBox::new(basis, &boxes, objects.len());
         let face = if self.use_bounding_boxes {
@@ -2032,7 +2052,10 @@ impl Editor {
         self.game.scene.sync(&mut self.game.doc);
 
         for &a in moved {
-            let Some(sa) = self.game.scene.get(a).map(|sp| self.solid_of(sp)) else { continue };
+            let Some((sa, centre_a, xf_a)) = self.game.scene.get(a).map(|sp| {
+                let (solid, centre) = self.drag_solid_of(sp);
+                (solid, centre, sp.xf)
+            }) else { continue };
             let ra = sa.size.length() / 2.0;
             let a_humanoid = in_humanoid_model(&self.game.doc, a);
             let h = sa.size.abs() * 0.5;
@@ -2040,17 +2063,17 @@ impl Editor {
                 + sa.xf.rot.y_axis.abs() * h.y
                 + sa.xf.rot.z_axis.abs() * h.z
                 + Vec3::splat(0.06);
-            let mut others: Vec<(Ref, Solid)> = Vec::new();
+            let mut others: Vec<(Ref, Solid, Vec3)> = Vec::new();
             self.game.scene.query_aabb(sa.xf.pos - ext, sa.xf.pos + ext, |_idx, sp| {
-                if !carried.contains(&sp.r)
-                    && !same_assembly.contains(&sp.r)
-                    && (sp.xf.pos - sa.xf.pos).length() <= ra + sp.size.length() / 2.0 + 0.05
-                {
-                    others.push((sp.r, self.solid_of(sp)));
+                if !carried.contains(&sp.r) && !same_assembly.contains(&sp.r) {
+                    let (solid, centre) = self.drag_solid_of(sp);
+                    if (solid.xf.pos - sa.xf.pos).length() <= ra + solid.size.length() / 2.0 + 0.05 {
+                        others.push((sp.r, solid, centre));
+                    }
                 }
                 true
             });
-            for (b, sb) in others {
+            for (b, sb, centre_b) in others {
                 if already_connected.contains(&(a, b)) || joined(&self.game.doc, a, b) {
                     continue;
                 }
@@ -2059,7 +2082,10 @@ impl Editor {
                     FaceTouch::Invalid { verts } => {
                         preview.highlights.push(JointHighlight { verts, kind: JointVisualKind::Invalid });
                     }
-                    FaceTouch::Valid { c0, c1, fa_id, fb_id, verts } => {
+                    FaceTouch::Valid { mut c0, mut c1, fa_id, fb_id, verts } => {
+                        // (a joint's frames are from the CFrames, not the boxes)
+                        c0.pos += centre_a;
+                        c1.pos += centre_b;
                         if a_humanoid || in_humanoid_model(&self.game.doc, b) {
                             preview.highlights.push(JointHighlight { verts, kind: JointVisualKind::Invalid });
                             continue;
@@ -2102,7 +2128,7 @@ impl Editor {
                             p0: a,
                             p1: tr,
                             c0: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-                            c1: sa.xf,
+                            c1: xf_a,
                         });
                         // Highlight bottom face of part touching Terrain.
                         if let Some(bottom) = sa.geometry().faces.into_iter().find(|f| f.id == 4) {
@@ -2566,7 +2592,9 @@ pub(crate) fn safe_amount(last_good: f32, wanted: f32, eps: f32, overlaps: impl 
 
 impl Editor {
     /// Collisions: whether parts at these (CFrame, Size) would overlap any
-    /// part that isn't among them by more than COLLISION_OVERLAP.
+    /// part that isn't among them by more than COLLISION_OVERLAP. Meshes and
+    /// unions count where their collision shape is, not where their Size box
+    /// is (as observed in Studio 0.751).
     pub(crate) fn overlaps_others(&self, moved: &[(Ref, Xform, Vec3)]) -> bool {
         self.overlaps_others_tol(moved, rustudio_core::mech::COLLISION_OVERLAP)
     }
@@ -2578,28 +2606,37 @@ impl Editor {
         });
         let aabb_pad = Vec3::splat((-tol).max(0.0) + 1e-3);
         moved.iter().any(|(r, xf, size)| {
+            let kind = self.game.scene.get(*r).map(|sp| sp.draw.mesh).unwrap_or(MeshKind::Block);
+            let (a, _) = self.extents_of(*r, Solid { xf: *xf, size: *size, kind });
             if terrain.is_some_and(|(_, _, vox)| {
-                obb_overlaps_terrain(vox, xf, *size, tol)
+                obb_overlaps_terrain(vox, &a.xf, a.size, tol)
             }) {
                 return true;
             }
-            let kind = self.game.scene.get(*r).map(|sp| sp.draw.mesh).unwrap_or(MeshKind::Block);
-            let a = Solid { xf: *xf, size: *size, kind };
-            let ra = size.length() * 0.5;
-            let h = size.abs() * 0.5;
-            let ext = xf.rot.x_axis.abs() * h.x
-                + xf.rot.y_axis.abs() * h.y
-                + xf.rot.z_axis.abs() * h.z
+            let ra = a.size.length() * 0.5;
+            let h = a.size.abs() * 0.5;
+            let ext = a.xf.rot.x_axis.abs() * h.x
+                + a.xf.rot.y_axis.abs() * h.y
+                + a.xf.rot.z_axis.abs() * h.z
                 + aabb_pad;
             let mut hit = false;
-            self.game.scene.query_aabb(xf.pos - ext, xf.pos + ext, |idx, sp| {
+            let mut pieces = None;
+            self.game.scene.query_aabb(a.xf.pos - ext, a.xf.pos + ext, |idx, sp| {
                 if !skip.contains(&sp.r) {
                     let bd = self.game.scene.bounds[idx];
-                    if (bd.truncate() - xf.pos).length() <= ra + bd.w
-                        && solids_overlap(&a, &self.solid_of(sp), tol)
-                    {
-                        hit = true;
-                        return false;
+                    if (bd.truncate() - a.xf.pos).length() <= ra + bd.w {
+                        let (b, _) = self.drag_solid_of(sp);
+                        if solids_overlap(&a, &b, tol) {
+                            let mine = pieces.get_or_insert_with(|| collision_pieces(&self.game.doc, *r, *size));
+                            let theirs = collision_pieces(&self.game.doc, sp.r, sp.size);
+                            hit = mine.is_none() && theirs.is_none()
+                                || rustudio_physics::query_shapes::overlap_deeper(
+                                    self.collision_body(*r, xf, &a, mine),
+                                    self.collision_body(sp.r, &sp.xf, &b, &theirs),
+                                    tol,
+                                );
+                            return !hit;
+                        }
                     }
                 }
                 true
@@ -2607,6 +2644,33 @@ impl Editor {
             hit
         })
     }
+
+    /// What a part at `xf` collides with and where: its pieces, or, with none,
+    /// the shape filling its extents (`solid`).
+    fn collision_body(&self, r: Ref, xf: &Xform, solid: &Solid, pieces: &Option<(Arc<rustudio_physics::physics_mesh::Pieces>, Vec3)>) -> (Xform, Body) {
+        match pieces {
+            Some((p, scale)) => (*xf, Body::Pieces(p.clone(), *scale)),
+            None => (solid.xf, Body::Part(solid.size, kind_of(&self.game.doc, r, self.game.doc.class_of(r).as_deref().unwrap_or_default()))),
+        }
+    }
+}
+
+/// A mesh's or union's collision pieces and the scale that stretches them to
+/// `size`; None collides as its extents.
+fn collision_pieces(doc: &rustudio_core::doc::Document, r: Ref, size: Vec3) -> Option<(Arc<rustudio_physics::physics_mesh::Pieces>, Vec3)> {
+    use rustudio_physics::physics_mesh::{self, Geometry as Stored, FIDELITY_BOX};
+    let class = doc.class_of(r)?;
+    if class != "MeshPart" && !rustudio_core::doc::is_a(&class, "PartOperation") || physics_mesh::fidelity(doc, r) == Some(FIDELITY_BOX) {
+        return None;
+    }
+    let Stored::Pieces(pieces) = physics_mesh::of_part(doc, r)? else {
+        return None;
+    };
+    let initial = rustudio_render::scene::vec3_of(doc.prop(r, "InitialSize"))
+        .or_else(|| rustudio_render::scene::vec3_of(doc.prop(r, "MeshSize")))
+        .filter(|v| v.is_finite() && v.min_element() > 1e-4)
+        .unwrap_or(size);
+    Some((pieces, physics_mesh::scale(initial, size)))
 }
 
 /// H while dragging hides / shows the hotkey help (Studio keeps it as the
@@ -3497,7 +3561,7 @@ pub(crate) mod studio_cases {
 /// mid-drag. Expected values are Studio's CFrame:GetComponents() after the
 /// drag (models: their parts; rows are x y z then the rotation row-major).
 #[cfg(test)]
-mod studio_parity_tests {
+pub(crate) mod studio_parity_tests {
     use super::*;
     use super::studio_cases::*;
     use rustudio_render::camera::Camera;
@@ -3559,6 +3623,136 @@ mod studio_parity_tests {
         out
     }
 
+
+    /// The editor with a floor (top at 0) and a wall (front at z -10), seen by
+    /// the camera of the off-centre recordings.
+    pub(crate) fn floor_and_wall() -> (crate::app::RustudioApp, Rect) {
+        let mut harness = crate::app::Harness::test_empty();
+        (harness.no_plugins, harness.no_addons) = (true, true);
+        let mut app = crate::app::RustudioApp::new_in(&egui::Context::default(), None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let old: Vec<Ref> = ed.game.doc.dom.get_by_ref(ws).unwrap().children().iter().copied()
+            .filter(|r| ed.game.doc.class_of(*r).is_some_and(|c| rustudio_core::doc::is_a(&c, "Part"))).collect();
+        ed.game.doc.remove(&old);
+        ed.game.doc.insert(ws, rustudio_core::doc::new_part("Floor", 1, Vec3::new(0.0, -0.5, 0.0), Vec3::new(60.0, 1.0, 60.0), [90, 120, 90]));
+        ed.game.doc.insert(ws, rustudio_core::doc::new_part("Wall", 1, Vec3::new(0.0, 15.0, -10.5), Vec3::new(60.0, 30.0, 1.0), [120, 100, 90]));
+        let cam = &mut ed.game.cam;
+        cam.pos = Vec3::new(3.0, 12.0, 26.0);
+        let f = (Vec3::new(0.0, 4.0, 0.0) - cam.pos).normalize();
+        let r = f.cross(Vec3::Y).normalize();
+        cam.set_rotation(Mat3::from_cols(r, r.cross(f), -f));
+        cam.fov_deg = 50.0;
+        (ed.game.snap_move, ed.game.move_inc) = (true, 5.0);
+        (app, Rect::from_min_size(Pos2::ZERO, Vec2::new(458.0, 623.0)))
+    }
+
+    /// A MeshPart with this mesh, as the editor has it once the mesh is drawn.
+    fn mesh_part(ed: &mut Editor, id: &str, turn: Mat3) -> Ref {
+        use rustudio_physics::physics_mesh::{self, FIDELITY_DEFAULT};
+        let bytes = rustudio_core::assets::generated(id).unwrap();
+        let mesh = rustudio_core::mesh::parse(&bytes).unwrap();
+        let (initial, centre) = (mesh.max - mesh.min, (mesh.max + mesh.min) * 0.5);
+        let ws = ed.game.doc.workspace().unwrap();
+        let r = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", rbx_dom_weak::types::ContentId::from(id))
+            .with_property("InitialSize", rustudio_core::math::rv3(initial))
+            .with_property("Size", rustudio_core::math::rv3(initial))
+            .with_property("CFrame", Xform { pos: Vec3::new(0.0, 5.0, 2.0), rot: turn }.to_cframe()));
+        for (k, v) in physics_mesh::stored_config(&mesh, initial, FIDELITY_DEFAULT, Default::default()).dom_properties() {
+            ed.game.doc.set_prop_live(r, k, v);
+        }
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.scene.update_draw_bounds(r, centre, initial);
+        r
+    }
+
+    fn dragged(ed: &mut Editor, rect: Rect, r: Ref, press: (f32, f32), release: (f32, f32)) -> Vec3 {
+        let part = ed.game.scene.get(r).unwrap().xf;
+        assert!(ed.start_part_drag(rect, Pos2::new(press.0, press.1), false), "the press hits the part");
+        for i in 1..=8 {
+            let k = i as f32 / 8.0;
+            ed.update_part_drag(rect, Pos2::new(press.0 + (release.0 - press.0) * k, press.1 + (release.1 - press.1) * k));
+        }
+        ed.part_drag = None;
+        let Some(Variant::CFrame(cf)) = ed.game.doc.prop(r, "CFrame") else { panic!() };
+        ed.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(part.to_cframe()));
+        ed.game.scene.sync(&mut ed.game.doc);
+        Xform::from_cframe(&cf).pos
+    }
+
+    /// A dragged MeshPart whose mesh isn't centred rests on a surface by the
+    /// box around its mesh (as observed in Studio 0.751), and joins it there.
+    #[test]
+    fn off_centre_mesh_part_rests_by_its_extents() {
+        let id = "rbxtemp://rustudio/test/drag-l";
+        rustudio_core::assets::register_generated(id, l_mesh_file());
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let (floor, wall) = ((104.0, 487.0), (219.0, 218.0));
+        // (a point of the L's long arm, on the side the camera sees)
+        for (turn, grabbed) in [(Mat3::from_rotation_z(quarter), Vec3::new(1.5, -1.0, 0.5)), (Mat3::from_rotation_y(quarter), Vec3::new(1.5, -0.5, 0.0))] {
+            for snapping in [true, false] {
+                let (mut app, rect) = floor_and_wall();
+                let ed = &mut app.ed;
+                (ed.game.snap_move, ed.part_snap) = (snapping, snapping);
+                let r = mesh_part(ed, id, turn);
+                let press = ed.game.cam.project(rect, ed.game.scene.get(r).unwrap().xf.apply(grabbed)).unwrap();
+                let corners = |at: Vec3| L_CORNERS.map(|c| at + turn * c);
+                let on_floor = corners(dragged(ed, rect, r, (press.x, press.y), floor));
+                let bottom = on_floor.iter().fold(f32::MAX, |m, c| m.min(c.y));
+                assert!(bottom.abs() < 1e-3, "on the floor at {bottom}");
+                let on_wall = corners(dragged(ed, rect, r, (press.x, press.y), wall));
+                let back = on_wall.iter().fold(f32::MAX, |m, c| m.min(c.z));
+                assert!((back + 10.0).abs() < 1e-3, "against the wall at {back}");
+            }
+        }
+
+        // Join Surfaces: the weld holds the part where it was dropped.
+        let (mut app, _) = floor_and_wall();
+        let ed = &mut app.ed;
+        let r = mesh_part(ed, id, Mat3::from_rotation_z(quarter));
+        let at = Xform { pos: Vec3::new(0.0, 0.5, 2.0), rot: Mat3::from_rotation_z(quarter) };
+        ed.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(at.to_cframe()));
+        let preview = ed.compute_joint_preview(&[r], &HashSet::new(), None);
+        assert_eq!(preview.pending.len(), 1);
+        let joint = &preview.pending[0];
+        let other = ed.game.scene.get(joint.p1).unwrap().xf;
+        let held = other.mul(&joint.c1).mul(&joint.c0.inverse());
+        assert!(held.pos.abs_diff_eq(at.pos, 1e-4), "{held:?}");
+        rustudio_core::assets::unregister_generated(id);
+    }
+
+    const L_CORNERS: [Vec3; 8] = [
+        Vec3::new(-0.5, -1.5, -0.5), Vec3::new(3.5, -1.5, -0.5), Vec3::new(-0.5, 1.5, -0.5), Vec3::new(3.5, 1.5, -0.5),
+        Vec3::new(-0.5, -1.5, 0.5), Vec3::new(3.5, -1.5, 0.5), Vec3::new(-0.5, 1.5, 0.5), Vec3::new(3.5, 1.5, 0.5),
+    ];
+
+    /// The L of two boxes, -0.5..3.5 along x, -1.5..1.5 along y.
+    fn l_mesh_file() -> Vec<u8> {
+        boxes_mesh_file(&L)
+    }
+
+    /// The L's upright and foot, (min, max) from its CFrame.
+    pub(crate) const L: [(Vec3, Vec3); 2] = [
+        (Vec3::new(-0.5, -0.5, -0.5), Vec3::new(0.5, 1.5, 0.5)),
+        (Vec3::new(-0.5, -1.5, -0.5), Vec3::new(3.5, -0.5, 0.5)),
+    ];
+
+    /// A mesh file of these boxes.
+    pub(crate) fn boxes_mesh_file(boxes: &[(Vec3, Vec3)]) -> Vec<u8> {
+        let mut text = format!("version 1.01\n{}\n", boxes.len() * 12);
+        for &(lo, hi) in boxes {
+            let corner = |i: usize| Vec3::from_array(std::array::from_fn(|a| if i >> a & 1 == 0 { lo[a] } else { hi[a] }));
+            for q in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+                for i in [q[0], q[1], q[2], q[0], q[2], q[3]] {
+                    let p = corner(i);
+                    text += &format!("[{},{},{}][0,1,0][0,0,0]", p.x, p.y, p.z);
+                }
+            }
+        }
+        text.into_bytes()
+    }
 
     #[test]
     fn studio_freeform_drags() {

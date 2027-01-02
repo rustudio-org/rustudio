@@ -91,14 +91,109 @@ pub fn relay_ws_url() -> String {
         .unwrap_or_else(|| DEFAULT_RELAY_WS_URL.to_string())
 }
 
+/// Normalizes a user-supplied relay URL or origin (`https://...`, `wss://...`,
+/// `http://...`, `ws://...`, or bare hostname) into an HTTP(S) origin with no
+/// trailing slash. Returns `None` for empty or malformed inputs.
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']);
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn normalize_relay_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, ws_scheme, rest) = if lower.starts_with("https://") {
+        ("https", "wss", &trimmed[8..])
+    } else if lower.starts_with("wss://") {
+        ("https", "wss", &trimmed[6..])
+    } else if lower.starts_with("http://") {
+        ("http", "ws", &trimmed[7..])
+    } else if lower.starts_with("ws://") {
+        ("http", "ws", &trimmed[5..])
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        ("https", "wss", trimmed)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, _) = parse_ws_host_port(&format!("{ws_scheme}://{authority}")).ok()?;
+    if host.is_empty() || (scheme == "http" && !is_loopback_host(&host)) {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}"))
+}
+
+/// Computes the relay WebSocket URL from a user-supplied override URL/origin,
+/// falling back to `RUSTUDIO_MCP_RELAY_URL` or `DEFAULT_RELAY_WS_URL` when empty.
+pub fn derive_relay_ws_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return relay_ws_url();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (ws_scheme, rest) = if lower.starts_with("wss://") {
+        ("wss", &trimmed[6..])
+    } else if lower.starts_with("https://") {
+        ("wss", &trimmed[8..])
+    } else if lower.starts_with("ws://") {
+        ("ws", &trimmed[5..])
+    } else if lower.starts_with("http://") {
+        ("ws", &trimmed[7..])
+    } else if trimmed.contains("://") {
+        return relay_ws_url();
+    } else {
+        ("wss", trimmed)
+    };
+    let no_query = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match no_query.find('/') {
+        Some(idx) => (&no_query[..idx], no_query[idx..].trim_end_matches('/')),
+        None => (no_query, ""),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace) {
+        return relay_ws_url();
+    }
+    let Ok((host, _)) = parse_ws_host_port(&format!("{ws_scheme}://{authority}")) else {
+        return relay_ws_url();
+    };
+    if host.is_empty() || (ws_scheme == "ws" && !is_loopback_host(&host)) {
+        return relay_ws_url();
+    }
+    let ws_path = if path.is_empty() || path.starts_with("/__mcp/") || path == "/__mcp" {
+        "/__mcp_ws"
+    } else {
+        path
+    };
+    format!("{ws_scheme}://{authority}{ws_path}")
+}
+
+/// Computes the public HTTPS/HTTP origin for `raw` (or env/default when empty).
+pub fn derive_public_origin(raw: &str) -> String {
+    normalize_relay_origin(raw).unwrap_or_else(|| {
+        std::env::var("RUSTUDIO_MCP_PUBLIC_ORIGIN")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_PUBLIC_ORIGIN.to_string())
+    })
+}
+
 /// Computes the expected HTTPS MCP endpoint URL for `session_id` before the
 /// WebSocket finishes registering, honoring `RUSTUDIO_MCP_PUBLIC_ORIGIN`.
 pub fn fallback_mcp_url(session_id: &str) -> String {
-    let origin = std::env::var("RUSTUDIO_MCP_PUBLIC_ORIGIN")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_PUBLIC_ORIGIN.to_string());
+    fallback_mcp_url_for(session_id, "")
+}
+
+/// Computes the expected HTTPS MCP endpoint URL for `session_id` with an
+/// optional custom relay override.
+pub fn fallback_mcp_url_for(session_id: &str, relay_override: &str) -> String {
+    let origin = derive_public_origin(relay_override);
     format!("{origin}/__mcp/{session_id}")
 }
 
@@ -717,6 +812,7 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
 pub struct WebTransport {
     shared: Arc<Mutex<SharedState>>,
     tx: Sender<OutMsg>,
+    ws_url: String,
 }
 
 impl Drop for WebTransport {
@@ -733,7 +829,29 @@ impl WebTransport {
         info: J,
         ctx: egui::Context,
     ) -> Self {
-        Self::start_with_url(relay_ws_url(), session_id, token, require_token, info, ctx)
+        Self::start_with_override("", session_id, token, require_token, info, ctx)
+    }
+
+    pub fn start_with_override(
+        relay_override: &str,
+        session_id: String,
+        token: String,
+        require_token: bool,
+        info: J,
+        ctx: egui::Context,
+    ) -> Self {
+        let ws_url = derive_relay_ws_url(relay_override);
+        let initial_mcp_url = fallback_mcp_url_for(&session_id, relay_override);
+        Self::start_with_config_and_fallback(
+            ws_url,
+            initial_mcp_url,
+            session_id,
+            token,
+            require_token,
+            info,
+            ctx,
+            KeepaliveConfig::default(),
+        )
     }
 
     pub fn start_with_url(
@@ -764,9 +882,33 @@ impl WebTransport {
         ctx: egui::Context,
         keepalive: KeepaliveConfig,
     ) -> Self {
+        let initial_mcp_url = fallback_mcp_url_for(&session_id, &ws_url);
+        Self::start_with_config_and_fallback(
+            ws_url,
+            initial_mcp_url,
+            session_id,
+            token,
+            require_token,
+            info,
+            ctx,
+            keepalive,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_config_and_fallback(
+        ws_url: String,
+        initial_mcp_url: String,
+        session_id: String,
+        token: String,
+        require_token: bool,
+        info: J,
+        ctx: egui::Context,
+        keepalive: KeepaliveConfig,
+    ) -> Self {
         let shared = Arc::new(Mutex::new(SharedState {
             state: WebState::Connecting,
-            mcp_url: Some(fallback_mcp_url(&session_id)),
+            mcp_url: Some(initial_mcp_url),
             incoming_jobs: VecDeque::new(),
             auth_requests: VecDeque::new(),
             clients: Vec::new(),
@@ -779,10 +921,15 @@ impl WebTransport {
         }));
         let (tx, rx) = mpsc::channel();
         let worker_shared = shared.clone();
+        let worker_ws_url = ws_url.clone();
         let _ = thread::Builder::new()
             .name("mcp-relay".into())
-            .spawn(move || relay_worker(ws_url, worker_shared, rx, keepalive));
-        Self { shared, tx }
+            .spawn(move || relay_worker(worker_ws_url, worker_shared, rx, keepalive));
+        Self { shared, tx, ws_url }
+    }
+
+    pub fn ws_url(&self) -> String {
+        self.ws_url.clone()
     }
 
     pub fn state(&self) -> WebState {
@@ -1263,6 +1410,50 @@ mod tests {
         assert_eq!(t.clients()[0].name, "Recovered");
         drop(t);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn custom_relay_url_helpers_normalize_origins_and_ws_urls() {
+        assert_eq!(
+            normalize_relay_origin("https://my-relay.onrender.com/"),
+            Some("https://my-relay.onrender.com".into())
+        );
+        assert_eq!(
+            normalize_relay_origin("wss://my-relay.onrender.com/__mcp_ws"),
+            Some("https://my-relay.onrender.com".into())
+        );
+        assert_eq!(
+            normalize_relay_origin("my-relay.onrender.com/__mcp/abc123"),
+            Some("https://my-relay.onrender.com".into())
+        );
+        assert_eq!(
+            normalize_relay_origin("http://127.0.0.1:8090/"),
+            Some("http://127.0.0.1:8090".into())
+        );
+        assert_eq!(normalize_relay_origin("   "), None);
+        assert_eq!(normalize_relay_origin("https://bad host/"), None);
+        assert_eq!(normalize_relay_origin("ftp://evil.com"), None);
+        assert_eq!(normalize_relay_origin(":8090"), None);
+        assert_eq!(normalize_relay_origin("https://[bad"), None);
+        assert_eq!(normalize_relay_origin("https://host:99999"), None);
+        assert_eq!(normalize_relay_origin("http://public-relay.example.com"), None);
+
+        assert_eq!(
+            derive_relay_ws_url("https://my-relay.onrender.com"),
+            "wss://my-relay.onrender.com/__mcp_ws"
+        );
+        assert_eq!(
+            derive_relay_ws_url("https://my-relay.onrender.com/__mcp/abc123"),
+            "wss://my-relay.onrender.com/__mcp_ws"
+        );
+        assert_eq!(
+            derive_relay_ws_url("wss://my-relay.onrender.com/custom-ws"),
+            "wss://my-relay.onrender.com/custom-ws"
+        );
+        assert_eq!(
+            fallback_mcp_url_for("abc123", "https://my-relay.onrender.com/"),
+            "https://my-relay.onrender.com/__mcp/abc123"
+        );
     }
 
     #[test]

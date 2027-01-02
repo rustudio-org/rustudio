@@ -12,8 +12,9 @@ pub struct ToolDef {
     pub group: Group,
     /// Changes the place, the session or the files (confirmation applies).
     pub write: bool,
-    /// Writes the edit DataModel: refused during Play, and needs the live
-    /// group when the open place is a Team Create session.
+    /// Writes the edit DataModel: refused during Play unless `target` is
+    /// "edit", and needs the live group when the open place is a Team Create
+    /// session.
     pub doc_write: bool,
     pub description: &'static str,
     /// The `properties` of the input object schema, as JSON text.
@@ -23,10 +24,19 @@ pub struct ToolDef {
 
 const PATH: &str = r##"{"type": "string", "description": "An instance path as GetFullName gives it (\"Workspace.Map.Door\", \"game.ServerScriptService.Main\"; a name with dots or brackets is written [\"a.b\"]), or an id from get_tree (\"#1a2b…\")"}"##;
 
+/// `target` of the tools that also work on the edit place during Play.
+const EDIT_TARGET: &str = r##"{"enum": ["edit"], "description": "During Play, \"edit\" means the edit place instead of the running game. Its changes stay after Stop, where undo takes them back; the running game doesn't get them. Without it a read shows the running game and a change is refused. Not needed outside Play."}"##;
+
 macro_rules! tool {
     ($name:literal, $group:ident, $write:literal, $doc:literal, $desc:literal, $props:expr, [$($req:literal),*]) => {
         ToolDef { name: $name, group: Group::$group, write: $write, doc_write: $doc, description: $desc, props: $props, required: &[$($req),*] }
     };
+}
+
+impl ToolDef {
+    pub fn takes_edit_target(&self) -> bool {
+        self.props.contains("EDIT_TARGET")
+    }
 }
 
 pub static TOOLS: &[ToolDef] = &[
@@ -59,13 +69,14 @@ pub static TOOLS: &[ToolDef] = &[
             "class": {"type": "string", "description": "Only instances of this class or a subclass (IsA), e.g. \"LuaSourceContainer\", \"BasePart\""},
             "name": {"type": "string", "description": "Only names containing this (case-insensitive)"},
             "offset": {"type": "integer", "minimum": 0},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 200"}}"#, []),
+            "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 200"},
+            "target": EDIT_TARGET}"#, []),
     tool!("get_properties", Read, false, false,
-        "An instance's class, path, properties (as project-file JSON: [x, y, z], enum names, …), attributes and tags. Lists the properties the instance has stored, or the ones named in `properties` (with defaults). Script Source is left out unless named (its length is given): use get_source.",
-        r#"{"path": PATH, "properties": {"type": "array", "items": {"type": "string"}}}"#, ["path"]),
+        "An instance's class, path, properties (as project-file JSON: [x, y, z], enum names, …), attributes and tags. Lists the properties the instance has stored, or the ones named in `properties` (with defaults, and those worked out from others, as a part's Position and Orientation or game's PlaceId; an instance reads as its path). Script Source is left out unless named (its length is given): use get_source.",
+        r#"{"path": PATH, "properties": {"type": "array", "items": {"type": "string"}}, "target": EDIT_TARGET}"#, ["path"]),
     tool!("get_source", Read, false, false,
         "A script's Source, optionally a line range (1-based, inclusive). Lines come back numbered.",
-        r#"{"path": PATH, "start_line": {"type": "integer", "minimum": 1}, "end_line": {"type": "integer", "minimum": 1}}"#, ["path"]),
+        r#"{"path": PATH, "start_line": {"type": "integer", "minimum": 1}, "end_line": {"type": "integer", "minimum": 1}, "target": EDIT_TARGET}"#, ["path"]),
     tool!("get_bytecode", Read, false, false,
         "Compiles a script (by `path` in the open place, using its live editor buffer if open, or inline `source`) with Roblox Studio's Luau compiler and returns disassembled Luau bytecode, compiler optimization remarks, annotated CodeGen IR or native x86_64/ARM64 assembly, or raw hex, plus instruction/size stats and O0 optimization delta. Useful for verifying inlining, FASTCALL lowering, closure captures, and `--!native` type specialization.",
         r#"{"path": PATH,
@@ -84,7 +95,7 @@ pub static TOOLS: &[ToolDef] = &[
             "max_lines": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Maximum output lines returned (default 400)"}}"#, []),
     tool!("grep_scripts", Read, false, false,
         "Searches every script's Source for a substring (case-sensitive); returns path:line: text for each match.",
-        r#"{"pattern": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 200 matches"}}"#, ["pattern"]),
+        r#"{"pattern": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 200 matches"}, "target": EDIT_TARGET}"#, ["pattern"]),
     tool!("read_output", Read, false, false,
         "The Output panel's lines since a cursor (each line has a `seq`; pass the returned `next` back as `since` to tail). Filter by level and text. The first call without `since` returns the last `limit` lines.",
         r#"{"since": {"type": "integer", "minimum": 0}, "levels": {"type": "array", "items": {"enum": ["print", "info", "warn", "error"]}}, "contains": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Default 200"}}"#, []),
@@ -95,7 +106,7 @@ pub static TOOLS: &[ToolDef] = &[
         "Records the 3D view for `seconds` and returns its frames on one contact-sheet PNG (left to right, top to bottom), to see an animation, an effect or the game playing. Records what is in view: the edit view (a clip preview or a plugin's animation too), or the client or server in front in Play. The JSON gives each frame's measured time (times_s), the size of one frame, columns, rows and the mode; a slow machine takes fewer frames and says so. Waits once for what is in sight to load (up to 20 s), then records.",
         r#"{"seconds": {"type": "number", "minimum": 0.1, "maximum": 20, "description": "How long to record (default 2)"},
             "frames": {"type": "integer", "minimum": 1, "maximum": 48, "description": "How many frames, evenly spaced: the first at once, the last at the end (default 12)"},
-            "path": {"type": "string", "description": "Also save the frames, at most 800 px on their longest side (absolute path): ending in .gif, an animated GIF at the real speed; without an extension, a folder of 0000.png, 0001.png, ... (made if missing; refuses to overwrite). Not on the web"}}"#, []),
+            "path": {"type": "string", "description": "Also save the frames, at most 800 px on their longest side (absolute path): ending in .mp4 or .webm (needs ffmpeg installed) or .gif, a film at the real speed; without an extension, a folder of 0000.png, 0001.png, ... (made if missing; refuses to overwrite). Not on the web"}}"#, []),
     tool!("list_plugins", Read, false, false,
         "The Studio plugins loaded in this window: id, name, file, whether running, errors.",
         "{}", []),
@@ -212,35 +223,35 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"}}"#, []),
     // ---- edit
     tool!("run_luau", Edit, true, false,
-        "Runs Luau like the Command Bar and returns the chunk's return values (as JSON; Instances as full names) and the Output printed while it ran. target \"edit\" (default) runs in the edit DataModel (needs no Play; on a live Team Create place its writes reach the server and need the live group); \"server\" / \"client\" run in the Play DataModels (Play group). The chunk may yield (task.wait); it is waited for up to `timeout` seconds.",
+        "Runs Luau like the Command Bar and returns the chunk's return values (as JSON; Instances as full names) and the Output printed while it ran. target \"edit\" (the default outside Play) runs in the edit DataModel (on a live Team Create place its writes reach the server and need the live group); \"server\" / \"client\" run in the Play DataModels (Play group). During Play the target must be given: \"edit\" is then the edit place, whose changes stay after Stop and don't reach the running game. What the code changes in the edit DataModel is one undo step; code that only reads adds none. The chunk may yield (task.wait); it is waited for up to `timeout` seconds.",
         r#"{"code": {"type": "string"}, "target": {"enum": ["edit", "server", "client"]}, "timeout": {"type": "number", "minimum": 0.1, "maximum": 600, "description": "Seconds, default 15"}}"#, ["code"]),
     tool!("set_properties", Edit, true, true,
         "Sets properties, attributes and tags of one instance as one undo step. Values are project-file JSON (Rojo): true, 4, \"Neon\", [1, 2, 3], [r, g, b] (0-1, or 0-255 when a part's Color has a component above 1), {\"Vector3\": [1,2,3]} for an explicit type. Name renames. Attributes: {name: value or null to remove}. Everything is checked before anything changes.",
-        r#"{"path": PATH, "properties": {"type": "object"}, "attributes": {"type": "object"}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces the instance's tags"}}"#, ["path"]),
+        r#"{"path": PATH, "properties": {"type": "object"}, "attributes": {"type": "object"}, "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces the instance's tags"}, "target": EDIT_TARGET}"#, ["path"]),
     tool!("set_source", Edit, true, true,
         "Replaces a script's Source (one undo step). On a live Team Create place this syncs automatically in Live Scripting mode, or makes a private draft when Collaborative Editing is enabled (commit drafts with team_create_commit_drafts).",
-        r#"{"path": PATH, "source": {"type": "string"}}"#, ["path", "source"]),
+        r#"{"path": PATH, "source": {"type": "string"}, "target": EDIT_TARGET}"#, ["path", "source"]),
     tool!("create_instance", Edit, true, true,
         "Creates an instance under `parent` with optional name and properties (project-file JSON values). Returns its path and id.",
-        r#"{"parent": PATH, "class": {"type": "string"}, "name": {"type": "string"}, "properties": {"type": "object"}}"#, ["parent", "class"]),
+        r#"{"parent": PATH, "class": {"type": "string"}, "name": {"type": "string"}, "properties": {"type": "object"}, "target": EDIT_TARGET}"#, ["parent", "class"]),
     tool!("clone_instance", Edit, true, true,
         "Copies an instance (with its descendants) under `parent` (default: its own parent). Returns the copy's path and id.",
-        r#"{"path": PATH, "parent": PATH}"#, ["path"]),
+        r#"{"path": PATH, "parent": PATH, "target": EDIT_TARGET}"#, ["path"]),
     tool!("delete_instances", Edit, true, true,
         "Deletes instances (and their descendants) in one undo step. Services and the DataModel can't be deleted.",
-        r#"{"paths": {"type": "array", "items": PATH}}"#, ["paths"]),
+        r#"{"paths": {"type": "array", "items": PATH}, "target": EDIT_TARGET}"#, ["paths"]),
     tool!("move_instance", Edit, true, true,
         "Moves an instance under a new parent and/or renames it.",
-        r#"{"path": PATH, "parent": PATH, "name": {"type": "string"}}"#, ["path"]),
+        r#"{"path": PATH, "parent": PATH, "name": {"type": "string"}, "target": EDIT_TARGET}"#, ["path"]),
     tool!("insert_model", Edit, true, true,
         "Inserts the instances of a .rbxm / .rbxmx file under `parent` (default Workspace).",
-        r#"{"file": {"type": "string", "description": "Absolute path"}, "parent": PATH}"#, ["file"]),
+        r#"{"file": {"type": "string", "description": "Absolute path"}, "parent": PATH, "target": EDIT_TARGET}"#, ["file"]),
     tool!("import_asset", Edit, true, true,
         "Imports a local model (.fbx, .obj, .gltf, .glb, .mesh), image (.png, .jpg, .bmp, .tga, .dds), sound (.mp3, .ogg, .wav, .flac) or .rbxm / .rbxmx as the editor's Import does, without uploading it: meshes with their UVs, textures and PBR maps become MeshParts, an image a Decal (an ImageLabel under a GuiObject or ScreenGui). Give `file`, or `data` with `name` when rustudio can't read the file (Android, web). Textures and buffers beside `file` are found by themselves; with `data`, send a .glb or a .zip that holds the model and its files. Returns the inserted instances' paths and ids, and the local asset references they use (instance, property, content); a published place needs those uploaded (Asset Manager > Local Assets). One undo step.",
-        r#"{"file": {"type": "string", "description": "Absolute path on the device rustudio runs on"}, "data": {"type": "string", "description": "The file's bytes in base64 instead of `file` (at most 20 MiB decoded)"}, "name": {"type": "string", "description": "With `data`: the file name with its extension (\"crate.fbx\")"}, "parent": PATH}"#, []),
+        r#"{"file": {"type": "string", "description": "Absolute path on the device rustudio runs on"}, "data": {"type": "string", "description": "The file's bytes in base64 instead of `file` (at most 20 MiB decoded)"}, "name": {"type": "string", "description": "With `data`: the file name with its extension (\"crate.fbx\")"}, "parent": PATH, "target": EDIT_TARGET}"#, []),
     tool!("apply_project", Edit, true, true,
         "Pushes a Rojo / Argon project into the open place: reads the project file (or the folder's default.project.json), compares every instance it maps with the place, and creates what's missing, sets what differs (script Source included) and, with delete_extra, deletes what the project's folders no longer have. dry_run (the default) only reports the plan. Applied as one undo step; on a live Team Create place script changes sync automatically in Live Scripting mode or become drafts to commit when Collaborative Editing is enabled.",
-        r#"{"project": {"type": "string", "description": "A *.project.json or a folder with one"}, "dry_run": {"type": "boolean", "description": "Default true"}, "delete_extra": {"type": "boolean", "description": "Delete place instances under mapped folders that the project doesn't have (default false)"}}"#, ["project"]),
+        r#"{"project": {"type": "string", "description": "A *.project.json or a folder with one"}, "dry_run": {"type": "boolean", "description": "Default true"}, "delete_extra": {"type": "boolean", "description": "Delete place instances under mapped folders that the project doesn't have (default false)"}, "target": EDIT_TARGET}"#, ["project"]),
     tool!("file_sync_attach", Edit, true, true,
         "Attaches a Rojo / Argon project to the open place (any place: a file, a Roblox place, a live Team Create session) as the File Sync button does: files saved on disk from then on reach the place (and the Team Create server). on_attach: \"preview\" (default: the differences wait, see file_sync_status; file_sync_apply makes the files win), \"files\" (applied at once, still waiting over the threshold / in live places), \"place\" (the place is kept; only later file changes sync). remember (default true) attaches it again when this place opens.",
         r#"{"project": {"type": "string", "description": "A *.project.json or a folder with one (absolute)"}, "on_attach": {"enum": ["preview", "files", "place"]}, "remember": {"type": "boolean"}}"#, ["project"]),
@@ -250,8 +261,8 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("file_sync_detach", Edit, true, false,
         "Detaches the File Sync project (files stop syncing). forget=true also stops it attaching again when this place opens.",
         r#"{"forget": {"type": "boolean"}}"#, []),
-    tool!("undo", Edit, true, true, "Undoes the last change (as Ctrl+Z).", "{}", []),
-    tool!("redo", Edit, true, true, "Redoes the last undone change (as Ctrl+Y).", "{}", []),
+    tool!("undo", Edit, true, true, "Undoes the last change (as Ctrl+Z).", r#"{"target": EDIT_TARGET}"#, []),
+    tool!("redo", Edit, true, true, "Redoes the last undone change (as Ctrl+Y).", r#"{"target": EDIT_TARGET}"#, []),
     tool!("load_plugin", Edit, true, false,
         "Loads a Studio plugin file (.rbxm / .rbxmx / .lua / .luau) into the open window, as if it were in the Plugins folder (it runs at once).",
         r#"{"file": {"type": "string", "description": "Absolute path"}}"#, ["file"]),
@@ -270,8 +281,17 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"mode": {"enum": ["play", "run"]}}"#, []),
     tool!("stop", Play, true, false, "Stops Play / Run, or one that is still starting, and waits until the editor is back in edit mode. The game's BindToClose callbacks get up to 30 seconds, then the session is ended anyway; a second stop meanwhile ends it at once.", "{}", []),
     tool!("send_input", Play, true, false,
-        "Sends keyboard and mouse input to the window as a person would (in Play the game gets it). Each step: {\"key\": \"W\", \"hold\": 0.5} (egui key names: A-Z, Num0-9, Space, Enter, Escape, Tab, ArrowUp…, F1…), {\"click\": [x, y]} (3D view pixels), {\"type\": \"text\"}, {\"wheel\": notches}, {\"move\": [dx, dy]} (raw mouse motion), with optional \"at\" seconds from now. Waits until the last step has happened.",
+        "Sends keyboard and mouse input to the window as a person would (in Play the game gets it). Each step: {\"key\": \"W\", \"hold\": 0.5} (egui key names: A-Z, Num0-9, Space, Enter, Escape, Tab, ArrowUp…, F1…), {\"click\": [x, y]} (3D view pixels), {\"type\": \"text\"}, {\"wheel\": notches, \"position\": [x, y]}, {\"move\": [dx, dy]} (raw mouse motion), with optional \"at\" seconds from now. A click takes \"hold\" seconds (a long press) and \"button\": \"right\". {\"drag\": [[x, y], [x, y], …], \"time\": 0.5} holds the button along the points, after \"hold\" seconds on the first one. On a simulated phone or tablet (the device tools) clicks and drags are a finger: a fast drag is a swipe; \"fingers\": \"pinch\" adds a second finger mirrored about the screen's centre, \"pan\" one beside the first. {\"pad\": \"ButtonA\", \"hold\": 0.5} and {\"pad\": \"Thumbstick1\", \"direction\": [x, y], \"hold\": 1} are a controller (Gamepad1; x and y are -1, 0 or 1; send keys in another call). Waits until the last step has happened.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),
+    tool!("advance", Play, true, false,
+        "Lets a playtest go on for `seconds` of game time, as fast as the machine allows, and then stand still again (a run of rustudio_start_playtest, or any --headless --fixed-dt one). On the way it can send input, take pictures and film: all at exact game times, however fast the machine is. Returns the pictures and what happened: advanced and wall_seconds, game_time, the new Output lines, the files. It answers after `timeout` seconds of real time at the latest; if `advanced` is less than asked, call again for the rest.",
+        r#"{"seconds": {"type": "number", "minimum": 0, "maximum": 3600, "description": "Game time to let pass"},
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "Input, as send_input's steps; \"at\" is in seconds from now. What comes after the end of this call happens in the next one (a key can stay down)"},
+            "shots": {"type": "array", "items": {"type": "number"}, "maxItems": 12, "description": "Pictures at these times, in seconds from now (0 to `seconds`)"},
+            "shots_path": {"type": "string", "description": "Also save the pictures: \"/dir/shot.png\" gives shot-2.5s.png for the one at 2.5 (absolute path)"},
+            "video": {"type": "string", "description": "Film the whole time into this file (absolute path): .mp4 or .webm (needs ffmpeg installed), .gif, or without an extension a new folder of 0000.png, 0001.png, ..."},
+            "fps": {"type": "number", "minimum": 1, "maximum": 60, "description": "Of the video (default 30); it becomes the nearest rate with a whole number of steps between two pictures"},
+            "timeout": {"type": "number", "minimum": 1, "maximum": 600, "description": "Seconds of real time (default 50)"}}"#, ["seconds"]),
     tool!("frame_shot", Play, true, false,
         "Frames an instance (or a point and radius) and returns a screenshot of it: tries camera positions round it (elevation and bearing), keeps the first from which parts and terrain don't hide it, and moves the editor camera there. For checking one spot in a big place without placing the camera by hand. Returns the PNG; with `path` it is also saved there.",
         r#"{"target": {"type": "string", "description": "Instance path (GetFullName) or id; its parts' bounds are framed"}, "point": {"type": "array", "items": {"type": "number"}, "description": "[x, y, z] to frame instead of a target"}, "radius": {"type": "number", "description": "Studs round `point` to keep in view (default 8)"}, "bearing": {"type": "number", "description": "Preferred compass bearing in degrees to look from (default: the current camera's)"}, "path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
@@ -430,6 +450,7 @@ pub fn available_on_target(name: &str) -> bool {
                 | "list_plugins"
                 | "profile_diff"
                 | "send_input"
+                | "advance"
                 | "shot_path"
                 | "open_place"
                 | "save_place"
@@ -477,7 +498,7 @@ pub fn list() -> Vec<J> {
         .iter()
         .filter(|t| available_on_target(t.name))
         .map(|t| {
-            let props: J = serde_json::from_str(&t.props.replace("PATH", PATH).replace("VEC3", r#"{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}"#)).expect("tool schema JSON");
+            let props: J = serde_json::from_str(&t.props.replace("EDIT_TARGET", EDIT_TARGET).replace("PATH", PATH).replace("VEC3", r#"{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}"#)).expect("tool schema JSON");
             let mut schema = json!({ "type": "object", "properties": props });
             if !t.required.is_empty() {
                 schema["required"] = json!(t.required);

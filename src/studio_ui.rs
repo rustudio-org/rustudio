@@ -652,7 +652,11 @@ pub const WINDOW: &[M] = &[
         I("Path2D Editor", "", "path_editor"),
         I("Texture Viewer", "", "texture_viewer"),
     ]),
-    Sub("Collaboration", &[I("Live Collaborators", "", "live_collaborators"), I("Invite Collaborators", "", "invite_collaborators")]),
+    Sub("Collaboration", &[
+        I("Live Collaborators", "", "live_collaborators"),
+        I("Invite Collaborators", "", "invite_collaborators"),
+        I("Team Chat", "", "team_chat"),
+    ]),
     Sub("Debug", &[I("Breakpoints", "", "breakpoints"), I("Call Stack", "", "call_stack"), I("Watch", "", "watch")]),
     Sub("Localization", &[I("Localization Tools", "", "localization_tools")]),
     Sub("Performance Summary", &[

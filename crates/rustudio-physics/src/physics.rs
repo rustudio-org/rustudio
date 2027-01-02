@@ -21,6 +21,8 @@ pub mod client;
 pub mod client_link;
 #[path = "physics_joints.rs"]
 mod joints;
+#[path = "physics_touches.rs"]
+mod touches;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
 
@@ -338,6 +340,12 @@ fn unscaled_mesh_mass(
     Some(crate::solver::mass::PartMass { mass, com, i: di })
 }
 
+/// The CollisionFidelity set on `r` itself, whatever its stored data says.
+pub(crate) fn set_fidelity(d: &Document, r: Ref) -> u32 {
+    let set = d.dom.get_by_ref(r).and_then(|i| i.properties.get(&rustudio_core::ukey!("CollisionFidelity")));
+    enum_u32(set.cloned()).unwrap_or(crate::collision::FIDELITY_DEFAULT)
+}
+
 /// A Humanoid character's MeshPart Head: mass, centre and inertia of its
 /// collision mesh (cached per mesh and size).
 fn head_mesh_mass(d: &Document, r: Ref, class: &str, s: Vec3, rho: f32) -> Option<PMass> {
@@ -354,7 +362,7 @@ fn head_mesh_mass(d: &Document, r: Ref, class: &str, s: Vec3, rho: f32) -> Optio
         Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
         _ => return None,
     };
-    let fid = enum_u32(d.prop(r, "CollisionFidelity")).unwrap_or(crate::collision::FIDELITY_DEFAULT);
+    let fid = set_fidelity(d, r);
     static MESH_MASS_CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<(String, [u32; 3], u32), (f32, Vec3, Vec3)>>> =
         std::sync::OnceLock::new();
     let cache = MESH_MASS_CACHE.get_or_init(Default::default);
@@ -665,16 +673,14 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
             Some(Variant::String(s)) => s,
             _ => String::new(),
         };
-        let mut fid = enum_u32(doc.prop(r, "CollisionFidelity"))
-            .unwrap_or(crate::collision::FIDELITY_DEFAULT);
         // Every MeshPart (anchored or moving) collides as Studio's physics
         // does: with the convex pieces stored in its PhysicalConfigData, at
         // the fidelity they were made for (a place file doesn't save
         // CollisionFidelity for MeshParts: Studio takes it from the blob, so
         // a Box blob is a box and a PreciseConvexDecomposition blob stays
-        // precise instead of falling back to coarse Default V-HACD once the
+        // precise instead of falling back to Default once the
         // render mesh downloads).
-        fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(fid);
+        let fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(crate::collision::FIDELITY_DEFAULT);
         let initial = vec3_of(doc.prop(r, "InitialSize"))
             .or_else(|| vec3_of(doc.prop(r, "MeshSize")))
             .filter(|v| v.max_element() > 0.0)
@@ -814,7 +820,7 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     use crate::collision::{self as col, Lookup};
     #[cfg(target_arch = "wasm32")]
     {
-        // On single-threaded wasm32 there are no V-HACD worker threads:
+        // On single-threaded wasm32 there are no worker threads:
         // - Anchored Default/Precise MeshParts use exact triangle meshes
         //   (fast to build and preserves concave terrain, rooms, and stairs).
         // - Hull or unanchored MeshParts use a fast inline convex hull.
@@ -838,7 +844,7 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        // On mobile (tight RAM caps), never run V-HACD on top of interim
+        // On mobile (tight RAM caps), never split a mesh on top of interim
         // trimeshes: anchored Default/Precise MeshParts keep exact concave
         // trimesh collision directly, while Hull or unanchored MeshParts use a
         // single convex hull.
@@ -1001,12 +1007,16 @@ fn collider_with_mesh(sig: &Sig, mesh: Option<(rp::SharedShape, bool)>) -> (rp::
         .unwrap_or_else(|| rp::ColliderBuilder::cuboid(h.x, h.y, h.z)),
         _ => rp::ColliderBuilder::cuboid(h.x, h.y, h.z),
     };
-    // An off-centre union or EditableMesh Box/flat collider: its shape sits
-    // where its geometry is. (Stored pieces are already placed about CFrame.)
+    // An off-centre mesh, union or EditableMesh Box/flat collider: its shape
+    // sits where its geometry is. (Stored pieces are already placed about CFrame.)
     let off = if sig.pieces.is_none() && sig.box_offset != Vec3::ZERO {
         sig.box_offset
     } else {
-        sig.mesh.as_deref().filter(|_| sig.pieces.is_none()).map(rustudio_core::mesh_bvh::union_offset).unwrap_or(Vec3::ZERO) * sig.size
+        sig.mesh
+            .as_deref()
+            .filter(|_| sig.pieces.is_none())
+            .map_or(Vec3::ZERO, |m| rustudio_core::mesh_bvh::collider_offset(m, sig.fidelity == crate::collision::FIDELITY_BOX))
+            * sig.size
     };
     if off != Vec3::ZERO {
         offset = rp::Pose::from_parts(rp::Vector::new(off.x, off.y, off.z), rp::Rotation::IDENTITY);
@@ -1492,6 +1502,12 @@ fn clamp_axes(v: Vec3, max: Vec3) -> Vec3 {
 #[derive(Default)]
 struct Collector(Mutex<Vec<(rp::ColliderHandle, rp::ColliderHandle, bool)>>);
 
+impl Collector {
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 impl rp::EventHandler for Collector {
     fn handle_collision_event(
         &self,
@@ -1821,6 +1837,7 @@ pub struct Physics {
     joints: HashMap<Ref, (Ref, Ref)>,
     adj: HashMap<Ref, Vec<Ref>>,
     collector: Collector,
+    touches: touches::Touches,
     accum: f32,
     /// Parts the physics leaves alone (the character's own parts).
     pub skip: HashSet<Ref>,
@@ -2249,6 +2266,7 @@ fn new_world(gravity: f32) -> rp::PhysicsWorld {
     // rapier's tolerances and sleep thresholds assume metre-sized objects;
     // Roblox parts are measured in studs with 20× Earth gravity.
     world.integration_parameters.length_unit = mech::PHYSICS_LENGTH_UNIT;
+    world.narrow_phase.min_overlap = mech::TOUCHING_MIN_DEPTH;
     // On wasm32, rapier's profiler counters call performance.now() ~30 times
     // per physics substep via JS FFI; leave them disabled there.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2356,6 +2374,7 @@ impl Physics {
             joints: HashMap::default(),
             adj: HashMap::default(),
             collector: Collector::default(),
+            touches: Default::default(),
             accum: 0.0,
             skip: HashSet::default(),
             dead_parts: HashSet::default(),
@@ -2719,6 +2738,7 @@ impl Physics {
             joints: HashMap::default(),
             adj: HashMap::default(),
             collector: Collector::default(),
+            touches: Default::default(),
             accum: 0.0,
             skip: HashSet::default(),
             dead_parts: HashSet::default(),
@@ -2884,6 +2904,8 @@ impl Physics {
     pub fn reconcile(&mut self, doc: &Document) {
         self.world = new_world(self.gravity);
         self.broadphase_dirty = true;
+        self.collector.clear();
+        self.touches.new_world();
         // A new world numbers its bodies and colliders from (0, 0) again, so
         // whatever is kept by handle belonged to the old one and starts over:
         // the Studio solver's records (one-part mass records, boxes, sleep and
@@ -3017,21 +3039,45 @@ impl Physics {
         self.query_live = true;
     }
 
+    /// A collision pass outside the solver's step, so queries find the colliders
+    /// where they are now. It uses up rapier's list of edited bodies, which the
+    /// solver reads scripts' writes from: without passing that list on, the next
+    /// step carries a body on from where it was before the write. A pair's start is
+    /// reported once too, to the pass that finds it, so the contacts it finds are
+    /// kept for `report_touches`.
+    pub(crate) fn detect_between_steps(&mut self) {
+        let owner_hooks = hum_body::OwnerHooks(&self.hums.roles, self.gravity, &self.hums.mid, &self.link, &self.by_collider);
+        let hooks: &dyn rp::PhysicsHooks = if self.hums.by_model.is_empty() && self.link.is_empty() { &() } else { &owner_hooks };
+        match self.studio.as_mut() {
+            Some(sv) => {
+                sv.detect(&mut self.world, hooks, &self.collector);
+                sv.bodies.note_edits(&self.world.bodies, self.world.collision_pipeline.processed_bodies());
+            }
+            None => self.world.detect_collisions(hooks, &self.collector),
+        }
+    }
+
     fn prime(&mut self) {
         if self.studio.is_some() {
             // The Studio solver owns islands and sleep: rapier's pipeline never
             // runs, so its island manager stays empty (crates/rustudio-physics/src/solver/step.rs).
-            self.world.detect_collisions(&(), &self.collector);
+            self.detect_between_steps();
         } else {
             self.world.integration_parameters.dt = 1e-6;
             self.world.step_with_events(&(), &self.collector);
             self.world.integration_parameters.dt = 1.0 / step_rate().0;
         }
-        self.collector
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+    }
+
+    /// `read_joint` of a joint that may have changed: parts welded together or
+    /// apart touch what they touch anew.
+    fn reread_joint(&mut self, doc: &Document, ws: Ref, j: Ref) -> Vec<Ref> {
+        let before = self.joints.get(&j).copied();
+        let ends = self.read_joint(doc, ws, j);
+        if self.joints.get(&j).copied() != before {
+            self.touches.restarted.extend(&ends);
+        }
+        ends
     }
 
     /// (Re)reads a joint's parts; returns the parts it joined before and after.
@@ -3948,9 +3994,42 @@ impl Physics {
                         continue;
                     }
                     if matches!(name.as_str(), "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity") {
+                        // Properties panel edits arrive as document marks, while
+                        // Luau setters call these physics methods directly. Apply
+                        // an explicit velocity property edit to the live server
+                        // body too; client replicas must not author the velocity.
+                        if self.fresh.is_none() && self.prediction_surfaces.is_none() {
+                            let is_linear = matches!(name.as_str(), "AssemblyLinearVelocity" | "Velocity");
+                            let val = vec3_of(doc.prop(r, name.as_str()))
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(Vec3::ZERO);
+                            if let Some(&model) = self.hums.of_part.get(&r) {
+                                if is_linear {
+                                    self.set_humanoid_velocity(model, Some(val), None);
+                                } else {
+                                    self.set_humanoid_velocity(model, None, Some(val));
+                                }
+                            } else if self.parts.get(&r).is_some_and(|p| p.asm.is_some()) {
+                                if is_linear {
+                                    self.set_velocity(r, val);
+                                } else {
+                                    self.set_spin(r, val, false);
+                                }
+                            }
+                        }
                         if let Some(p) = self.parts.get(&r).filter(|p| p.asm.is_none()) {
                             self.read_conveyor(doc, r, p.collider, true);
                         }
+                    }
+                    match name.as_str() {
+                        "CanCollide" | "CollisionGroup" | "CollisionGroupId" | "Shape" | "CanQuery" => {
+                            self.touches.restarted.insert(r);
+                        }
+                        "CanTouch" => {
+                            self.touches.can_touch.insert(r);
+                            self.wake_part(r);
+                        }
+                        _ => {}
                     }
                     if matches!(name.as_str(), "C0" | "C1" | "Transform" | "CurrentAngle")
                         && self.joints.contains_key(&r)
@@ -3980,7 +4059,7 @@ impl Physics {
                         if self.joints.contains_key(&r)
                             || doc.class_of(r).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            ends.extend(self.read_joint(doc, ws, r));
+                            ends.extend(self.reread_joint(doc, ws, r));
                         } else {
                             seeds.insert(r);
                         }
@@ -3999,7 +4078,7 @@ impl Physics {
                         if self.joints.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            ends.extend(self.read_joint(doc, ws, d));
+                            ends.extend(self.reread_joint(doc, ws, d));
                         } else {
                             seeds.insert(d);
                         }
@@ -4080,9 +4159,23 @@ impl Physics {
                 self.repose_assembly(doc, asm_id, &joint_moved);
             }
         }
+        // A CFrame write moves the whole assembly: a turn shows at the one part
+        // that keeps its place, and the others only follow it.
+        let mut turned: HashSet<u32> = HashSet::default();
+        for &r in &moved {
+            let Some(id) = self.parts.get(&r).and_then(|p| p.asm) else { continue };
+            // (below, on what a joint edit moves)
+            let reposed = reposed_asms.contains(&id) && self.asms.get(&id).is_some_and(|a| a.root != r);
+            if seeds.contains(&r) || reposed || turned.contains(&id) {
+                continue;
+            }
+            if xform_of(doc, r).is_some_and(|xf| self.turn_loose_mid_solve(r, &xf)) {
+                turned.insert(id);
+            }
+        }
         for r in moved {
             self.server_moved.insert(r);
-            if seeds.contains(&r) {
+            if seeds.contains(&r) || self.parts.get(&r).and_then(|p| p.asm).is_some_and(|id| turned.contains(&id)) {
                 continue;
             }
             // Non-root parts whose CFrame moved due to a rigid joint C0/C1/Transform edit
@@ -4098,6 +4191,7 @@ impl Physics {
             let Some(xf) = xform_of(doc, r) else { continue };
             self.teleport(r, &xf);
         }
+        self.wake_restarted();
         self.sync_terrain_colliders();
     }
 
@@ -5071,7 +5165,7 @@ impl Physics {
                         continue;
                     }
                     for mf in pair.manifolds() {
-                        if mf.data.solver_contacts.is_empty() {
+                        if mf.data.solver_contacts.is_empty() && !mf.points.iter().any(|p| p.dist < 0.0) {
                             continue;
                         }
                         let mut n = gv(mf.data.normal);
@@ -5888,22 +5982,58 @@ impl Physics {
             Some(a) => {
                 let body_pose = target * pb.local.inverse();
                 let body = a.body;
-                let asm_id = pb.asm;
-                if let Some(b) = self.world.bodies.get(body) {
-                    let cur = xform(b.position());
-                    let want = xform(&body_pose);
-                    if (cur.pos - want.pos).length() > 1e-4 || !cur.rot.abs_diff_eq(want.rot, 1e-4)
-                    {
-                        self.world.bodies.get_mut(body).unwrap().set_position(body_pose, true);
-                        self.broadphase_dirty = true;
-                        self.loose_motion += 1;
-                        if let Some(a) = asm_id.and_then(|id| self.asms.get_mut(&id)) {
-                            a.last_published = None;
-                        }
-                    }
-                }
+                self.move_loose(r, body, body_pose);
             }
         }
+    }
+
+    fn loose_written(&mut self, body: rp::RigidBodyHandle, moved: bool) {
+        if let (Some(sv), Some(b)) = (self.studio.as_mut(), self.world.bodies.get(body)) {
+            sv.written(body, gv(b.linvel()), gv(b.angvel()), moved);
+        }
+    }
+
+    /// Puts the body of a loose part's assembly at `to` for a script.
+    fn move_loose(&mut self, r: Ref, body: rp::RigidBodyHandle, to: rp::Pose) {
+        let Some(b) = self.world.bodies.get_mut(body) else { return };
+        let (cur, want) = (xform(b.position()), xform(&to));
+        if (cur.pos - want.pos).length() <= 1e-4 && cur.rot.abs_diff_eq(want.rot, 1e-4) {
+            return;
+        }
+        b.set_position(to, true);
+        self.loose_written(body, true);
+        self.broadphase_dirty = true;
+        self.loose_motion += 1;
+        if let Some(a) = self.parts.get(&r).and_then(|p| p.asm).and_then(|id| self.asms.get_mut(&id)) {
+            a.last_published = None;
+        }
+    }
+
+    /// A CFrame written to a loose part at the position scripts read is a turn,
+    /// as for a character (`teleport_humanoid`): between two solves that
+    /// position is only part-way along the last one, and a body put back there
+    /// loses the rest of it. A script that steers a part by its CFrame and its
+    /// velocity every frame got 25 % less far at 60 frames a second and 71 %
+    /// less at 240; in Studio 0.751 it loses nothing. Turns the assembly about
+    /// this part where it is; false when the write is a move, or the assembly is
+    /// shown as it is.
+    fn turn_loose_mid_solve(&mut self, r: Ref, to: &Xform) -> bool {
+        let Some(pb) = self.parts.get(&r) else { return false };
+        let local = pb.local;
+        let Some(body) = pb.asm.and_then(|id| self.asms.get(&id)).map(|a| a.body) else { return false };
+        let (Some(b), Some(sv)) = (self.world.bodies.get(body), self.studio.as_mut()) else { return false };
+        let cur = xform(b.position());
+        let Some((pos, rot)) = sv.shown_pose(body, cur.pos, Quat::from_mat3(&cur.rot).normalize()) else { return false };
+        let shown = xform(&(pose(&Xform { pos, rot: Mat3::from_quat(rot) }) * local));
+        if (to.pos - shown.pos).length() > 1e-4 {
+            return false;
+        }
+        if !to.rot.abs_diff_eq(shown.rot, 1e-4) {
+            let turn = Quat::from_mat3(&(to.rot * shown.rot.transpose())).normalize();
+            let Some((pos, rot)) = sv.turn_span(body, turn, gv(local.translation)) else { return false };
+            self.move_loose(r, body, pose(&Xform { pos, rot: Mat3::from_quat(rot) }));
+        }
+        true
     }
 
     /// The cylinder's turn inside its part (identity for other shapes).
@@ -6225,12 +6355,17 @@ impl Physics {
         if let Some(body) = self.body_of(r) {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 if b.is_dynamic() {
-                    let launch = v != Vec3::ZERO && gv(b.linvel()) == Vec3::ZERO;
+                    let changed = gv(b.linvel()) != v;
+                    let launch = changed && gv(b.linvel()) == Vec3::ZERO;
                     b.set_linvel(rv(v), true);
                     // SLEEP §7.2. Clearing Rapier's sleeping flag alone
                     // misses a launch on the last tick of an idle history.
                     if launch {
                         self.reset_motion_history(body);
+                    }
+                    // (the velocity it has is no write)
+                    if changed {
+                        self.loose_written(body, false);
                     }
                     return;
                 }
@@ -6266,7 +6401,10 @@ impl Physics {
     pub fn sync_guest_colliders(&mut self, mirror: &mut Document) {
         self.sync(mirror);
         self.sync_terrain_colliders();
-        self.world.detect_collisions(&(), &());
+        self.detect_between_steps();
+        // (never stepped: nobody asks for its touches)
+        self.collector.clear();
+        self.touches = Default::default();
     }
 
     /// A grant is valid for one body lifetime. Rebuilding a body clears
@@ -6492,7 +6630,11 @@ impl Physics {
         if let Some(body) = self.body_of(r) {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 if b.is_dynamic() {
+                    let changed = gv(b.angvel()) != w;
                     b.set_angvel(rv(w), true);
+                    if changed {
+                        self.loose_written(body, false);
+                    }
                 }
             }
         }
@@ -6693,6 +6835,11 @@ impl Physics {
                 *old = parts;
             }
         }
+    }
+
+    /// Parts whose touches got their first handler: those they have start anew.
+    pub fn note_heard(&mut self, parts: impl IntoIterator<Item = Ref>) {
+        self.touches.restarted.extend(parts);
     }
 
     fn register_collider(&mut self, handle: rp::ColliderHandle, part: Ref) {
@@ -7020,24 +7167,9 @@ impl Physics {
             self.mover_events(doc);
         }
         self.publish_live(doc.id);
-        let events: Vec<_> =
-            std::mem::take(&mut *self.collector.0.lock().unwrap_or_else(|e| e.into_inner()));
-        let has_proxies = !self.link.proxy_colliders.is_empty();
-        let is_player = |h: rp::ColliderHandle| {
-            self.link.player.is_some()
-                && self.world.colliders.get(h).and_then(|c| c.parent()) == self.link.player
-        };
-        for (a, b, started) in events {
-            if has_proxies {
-                let pa = self.link.proxy_colliders.contains(&a);
-                let pb = self.link.proxy_colliders.contains(&b);
-                if (pa || pb) && ((pa && pb) || !(if pa { is_player(b) } else { is_player(a) })) {
-                    continue;
-                }
-            }
-            if let (Some(ra), Some(rb)) = (self.by_collider.get(&a), self.by_collider.get(&b)) {
-                out.touches.push((*ra, *rb, started));
-            }
+        // (Contacts found with no step since stay for the frame that has one.)
+        if frame.stepped {
+            out.touches = self.report_touches(doc);
         }
         let cframe = ustr("CFrame");
         // UI and plugin edits can arrive while a step is running. Keep them
@@ -7517,10 +7649,12 @@ impl Physics {
         self.groups_seen = v;
         let all: Vec<(Ref, rp::ColliderHandle)> =
             self.parts.iter().map(|(r, p)| (*r, p.collider)).collect();
+        let mut old: HashMap<Ref, rp::InteractionGroups> = HashMap::default();
         for (r, c) in all {
             let g = self.part_groups(doc, r);
             if let Some(col) = self.world.colliders.get_mut(c) {
                 if col.collision_groups() != g {
+                    old.insert(r, col.collision_groups());
                     col.set_collision_groups(g);
                     self.broadphase_dirty = true;
                     if let Some(sv) = self.studio.as_mut() {
@@ -7529,6 +7663,7 @@ impl Physics {
                 }
             }
         }
+        self.wake_regrouped(&old);
     }
 
     /// The solid terrain material under a point (the first solid voxel at
@@ -8947,7 +9082,9 @@ impl Physics {
         let by_collider = &self.by_collider;
         let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
             by_collider.get(&h).is_none_or(|&r| {
-                r != ignore_part && ignore_model.is_none_or(|m| !doc.is_ancestor(m, r))
+                r != ignore_part
+                    && ignore_model.is_none_or(|m| !doc.is_ancestor(m, r))
+                    && !matches!(doc.prop(r, "AudioCanCollide"), Some(Variant::Bool(false)))
             })
         };
         let qp = self.world.query_pipeline_with_filter(
@@ -10164,16 +10301,19 @@ mod tests {
         assert_eq!(pos_of(&doc, cube).y, y + vy * DT);
         assert_eq!(pos_of(&doc, cube).x, 0.5);
         assert_eq!(physics.steps, 8);
-        // Force a higher rate with a speed change. There is still only
-        // one frame of horizontal travel even when gravity carries over.
+        // A write of another velocity forces the higher rate at once. There is
+        // still only one frame of horizontal travel.
         physics.set_velocity(cube, Vec3::X * 240.0);
+        assert_eq!(physics.studio.as_ref().unwrap().next_solve(body), (1, true));
         physics.step(&mut doc, DT);
         assert_eq!(physics.studio.as_ref().unwrap().next_solve(body), (1, true));
         let before = vel_of(&physics, cube).y;
         physics.step(&mut doc, DT);
         assert_eq!(physics.steps, 16);
         assert_eq!(pos_of(&doc, cube).x, 8.5);
-        assert!((vel_of(&physics, cube).y - before * 2.75).abs() < 1e-5);
+        // (four ticks of gravity)
+        let fell = vel_of(&physics, cube).y - before;
+        assert!((fell + mech::GRAVITY * DT).abs() < 1e-4, "{fell}");
     }
 
     #[test]
@@ -10962,6 +11102,123 @@ mod tests {
         assert_eq!(pos_of(&doc, block).y, 200.0, "the environment is held");
     }
 
+    fn turned(class: &str, pos: Vec3, rot: Quat, size: Vec3) -> InstanceBuilder {
+        InstanceBuilder::new(class)
+            .with_property("Anchored", true)
+            .with_property("Size", Vector3::new(size.x, size.y, size.z))
+            .with_property("CFrame", Xform { pos, rot: Mat3::from_quat(rot) }.to_cframe())
+    }
+
+    /// The floor under a character that runs off the top of a ramp is the
+    /// ramp until no floor ray is over it, wherever the last frame puts the
+    /// root: a ray just past the edge finds nothing. One that hit there, with
+    /// a flat normal, turned the last floor's normal halfway up, and the
+    /// character left at half the ramp's angle or so.
+    #[test]
+    fn a_ramps_floor_keeps_its_slope_up_to_the_edge() {
+        let sh = hum_shape_r15();
+        let own: HashSet<Ref> = HashSet::default();
+        let reach = sh.root_size.z.max(mech::FLOOR_RAY_MIN_SIZE) * mech::FLOOR_RAY_SPREAD;
+        for deg in [15.0f32, 20.0, 25.0, 37.0, 45.0, 60.0] {
+            for (high, yaw) in [(6.0f32, 0.0f32), (20.0, 0.0), (8.0, 0.6)] {
+                let size = Vec3::new(16.0, high, high / deg.to_radians().tan());
+                let rot = Quat::from_rotation_y(yaw);
+                // Well above the ground, its top edge over the origin.
+                let edge = Vec3::Y * 100.0;
+                let at = edge + rot * Vec3::new(0.0, -high * 0.5, -size.z * 0.5);
+                let (_doc, p) = hum_world(vec![turned("WedgePart", at, rot, size)]);
+                let slope = rot * Vec3::new(0.0, deg.to_radians().cos(), -deg.to_radians().sin());
+                for k in -200..=300 {
+                    let z = k as f32 * 0.005;
+                    let root = edge + rot * Vec3::new(0.3, sh.hip + sh.root_size.y * 0.5, z);
+                    let floor = p.find_floor(root, rot, &sh, true, &own);
+                    let case = format!("{deg} degrees, {high} high, {z:+.3} from the edge");
+                    match floor {
+                        Some(f) => {
+                            assert!(f.normal.dot(slope) > 0.99999, "{case}: {:?}, not {slope:?}", f.normal);
+                            assert!(z < reach + 1e-3, "{case}: a floor past the edge");
+                        }
+                        None => assert!(z > reach - 1e-3, "{case}: no floor"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rays on convex colliders against the exact shapes: near every edge of
+    /// a wedge and a corner wedge, from all around.
+    #[test]
+    fn rays_near_a_hulls_edges_hit_what_is_there() {
+        let size = Vec3::new(6.0, 4.0, 10.0);
+        for (class, kind) in [("WedgePart", crate::query_shapes::WEDGE), ("CornerWedgePart", crate::query_shapes::CORNER_WEDGE)] {
+            let rot = Quat::from_euler(glam::EulerRot::YXZ, 0.7, 0.3, -0.2);
+            let at = Vec3::new(3.0, 60.0, -7.0);
+            let (_doc, p) = hum_world(vec![turned(class, at, rot, size)]);
+            let qp = p.world.query_pipeline_with_filter(rp::QueryFilter::default());
+            let xf = Xform { pos: at, rot: Mat3::from_quat(rot) };
+            let (mut hits, mut misses) = (0, 0);
+            for i in 0..20_000u32 {
+                // Points and directions spread evenly over the box around it.
+                let r = |j: u32| (i as f32 * [0.754_877_7, 0.569_840_3, 0.618_034, 0.414_213_56, 0.302_775_64][j as usize]).fract() * 2.0 - 1.0;
+                let target = Vec3::new(r(0), r(1), r(2)) * size * 0.51;
+                let turn = r(3) * std::f32::consts::PI;
+                let flat = (1.0 - r(4) * r(4)).sqrt();
+                let dir = rot * Vec3::new(flat * turn.cos(), r(4), flat * turn.sin());
+                let from = at + rot * target - dir * 15.0;
+                let exact = |o: Vec3| crate::query_shapes::ray_part(&xf, size, kind, o, dir);
+                let want = exact(from);
+                // Leave out rays within a rounding of an edge.
+                let (u, v) = dir.any_orthonormal_pair();
+                let steady = [u, -u, v, -v].iter().all(|o| match (exact(from + *o * 2e-4), want) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.1 == b.1,
+                    _ => false,
+                });
+                if !steady {
+                    continue;
+                }
+                let got = qp.cast_ray_and_get_normal(&rp::Ray::new(rv(from), rv(dir)), 30.0, true).map(|(_, h)| (h.time_of_impact, gv(h.normal)));
+                match (got, want) {
+                    (None, None) => misses += 1,
+                    (Some(g), Some(w)) => {
+                        hits += 1;
+                        assert!((g.0 - w.0).abs() < 1e-2 && g.1.dot(w.1) > 0.9999, "{class} ray {i}: {g:?}, not {w:?}");
+                    }
+                    _ => panic!("{class} ray {i}: {got:?}, not {want:?}"),
+                }
+            }
+            assert!(hits > 5_000 && misses > 1_000, "{class}: {hits} hits, {misses} misses");
+        }
+    }
+
+    /// A ray that starts inside a convex collider: stopped at once when it is
+    /// solid, else at the face it leaves by. And one that points away, or
+    /// ends before it.
+    #[test]
+    fn rays_from_inside_a_hull() {
+        let shape = rp::SharedShape::convex_hull(&[
+            rp::Vector::new(1.0, 1.0, 1.0),
+            rp::Vector::new(1.0, -1.0, 1.0),
+            rp::Vector::new(1.0, -1.0, -1.0),
+            rp::Vector::new(-1.0, 1.0, 1.0),
+            rp::Vector::new(-1.0, -1.0, 1.0),
+            rp::Vector::new(-1.0, -1.0, -1.0),
+        ]).unwrap();
+        let cast = |o: [f32; 3], d: [f32; 3], max: f32, solid: bool| {
+            shape.cast_local_ray_and_get_normal(&rp::Ray::new(rp::Vector::from(o), rp::Vector::from(d)), max, solid)
+                .map(|h| (h.time_of_impact, gv(h.normal)))
+        };
+        let inside = [0.2, -0.5, 0.3];
+        assert_eq!(cast(inside, [0.0, -2.0, 0.0], 9.0, true), Some((0.0, Vec3::Y)));
+        assert_eq!(cast(inside, [0.0, -2.0, 0.0], 9.0, false), Some((0.25, Vec3::Y)));
+        assert_eq!(cast(inside, [0.0, -2.0, 0.0], 0.2, false), None);
+        assert_eq!(cast([0.2, 3.0, 0.3], [0.0, 1.0, 0.0], 9.0, true), None);
+        let (t, n) = cast([0.2, 3.0, 0.5], [0.0, -2.0, 0.0], 9.0, true).unwrap();
+        assert!((t - 1.25).abs() < 1e-6 && (n - Vec3::new(0.0, 1.0, -1.0).normalize()).length() < 1e-6, "{t} {n:?}");
+        assert_eq!(cast([0.2, 3.0, 0.5], [0.0, -2.0, 0.0], 1.2, true), None);
+        assert_eq!(cast(inside, [0.0; 3], 9.0, true), None);
+    }
+
     /// A Plane LinearVelocity's walk (Place A's pmove) goes up a ramp at exactly
     /// its horizontal velocity, sideways part included: turned into the
     /// ramp's plane it came back slower with the sideways part grown, which
@@ -11523,10 +11780,11 @@ mod tests {
                 .with_name("L")
                 .with_property("Anchored", true)
                 .with_property("Size", Vector3::new(8.0, 8.0, 8.0))
+                // (the mesh starts at its own origin: the L is at 6..14, 0.01..8.01, -4..4)
                 .with_property(
                     "CFrame",
                     CFrame::new(
-                        Vector3::new(10.0, 4.01, 0.0),
+                        Vector3::new(6.0, 0.01, -4.0),
                         CFrame::identity().orientation,
                     ),
                 )
@@ -11717,6 +11975,161 @@ mod tests {
             (at.y - 11.0).abs() < 0.3,
             "falling box must land on thin sheet floor at y≈11, got {at:?}"
         );
+    }
+
+    /// A MeshPart of these boxes (lowest and highest corner), each a piece of its own.
+    fn of_boxes(name: &str, boxes: &[(Vec3, Vec3)], at: Vec3, turn: Quat, density: f32) -> InstanceBuilder {
+        let (lo, hi) = boxes.iter().fold((Vec3::MAX, Vec3::MIN), |(l, h), b| (l.min(b.0), h.max(b.1)));
+        let (size, centre) = (hi - lo, (lo + hi) * 0.5);
+        let pieces: Vec<Vec<Vec3>> = boxes
+            .iter()
+            .map(|(l, h)| (0..8).map(|c| (Vec3::new([l.x, h.x][c & 1], [l.y, h.y][c >> 1 & 1], [l.z, h.z][c >> 2]) - centre) / size).collect())
+            .collect();
+        let config = crate::physics_mesh::build_physical_config_from_hulls(&pieces, size, crate::physics_mesh::FIDELITY_DEFAULT);
+        let v = Vector3::new(size.x, size.y, size.z);
+        let heavy = rbx_dom_weak::types::CustomPhysicalProperties::new(density, 0.3, 0.5, 1.0, 1.0, 1.0);
+        let mut mesh = InstanceBuilder::new("MeshPart")
+            .with_name(name)
+            .with_property("Size", v)
+            .with_property("InitialSize", v)
+            .with_property("CFrame", Xform { pos: at, rot: Mat3::from_quat(turn) }.to_cframe())
+            .with_property("CustomPhysicalProperties", rbx_dom_weak::types::PhysicalProperties::Custom(heavy))
+            .with_property("MeshId", rbx_dom_weak::types::ContentId::from(format!("rbxtemp://rustudio/test/{name}")));
+        for (k, x) in config.dom_properties() {
+            mesh = mesh.with_property(k, x);
+        }
+        mesh
+    }
+
+    /// A comb of 13 pieces lying on the floor has four contact points, and stops after a turn of
+    /// about 400 degrees when it starts at 12 rad/s, as observed in Studio 0.751. (With every
+    /// piece's points it turned about 700.)
+    #[test]
+    fn a_part_of_many_pieces_turns_on_four_points() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut comb = vec![(Vec3::new(-12.0, 0.0, 0.0), Vec3::new(12.0, 1.0, 2.0))];
+        comb.extend((0..12).map(|i| (Vec3::new(2.0 * i as f32 - 12.0, 1.0, 0.0), Vec3::new(2.0 * i as f32 - 11.0, 5.0, 2.0))));
+        let (starts, mut sum) = ([0.1f32, 0.4, 0.7, 1.1, 1.4, 1.8, 2.2, 2.6], 0.0);
+        for start in starts {
+            let lying = Quat::from_rotation_y(start) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            let (mut doc, mut p) = hum_world(vec![of_boxes("Comb", &comb, Vec3::new(0.0, 1.01, 0.0), lying, 0.7)]);
+            let ws = doc.workspace().unwrap();
+            let comb = doc.find_named(ws, "Comb").unwrap();
+            run(&mut p, &mut doc, 60);
+            let points = p.studio.as_ref().unwrap().contacts.list.len();
+            assert!(points <= 4, "{points} points");
+            live::queue_spin_set(doc.id, comb, Vec3::Y * 12.0);
+            let (mut turned, mut last) = (0.0f32, xform_of(&doc, comb).unwrap().rot.x_axis);
+            for _ in 0..180 {
+                run(&mut p, &mut doc, 1);
+                assert!(p.studio.as_ref().unwrap().contacts.list.len() <= 4);
+                let now = xform_of(&doc, comb).unwrap().rot.x_axis;
+                turned += last.cross(now).y.atan2(last.dot(now));
+                last = now;
+            }
+            sum += turned.to_degrees();
+            let y = xform_of(&doc, comb).unwrap().pos.y;
+            assert!((y - 1.0).abs() < 0.05, "at {y}");
+        }
+        let mean = sum / starts.len() as f32;
+        assert!((340.0..460.0).contains(&mean), "turned {mean} degrees");
+    }
+
+    /// A table on a ring of eight legs, with a block on its edge that weighs five times as much:
+    /// it stands with the block 4.8 studs out over a leg, and falls with it 5.2 studs out between
+    /// two, as observed in Studio 0.751 with PhysicsSteppingMethod.Fixed. Only four of the legs
+    /// have a contact point at a time.
+    #[test]
+    fn a_table_on_eight_legs_stands_as_long_as_they_reach() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let turn = std::f32::consts::FRAC_PI_4;
+        let mut table = vec![(Vec3::new(-6.0, 4.0, -6.0), Vec3::new(6.0, 4.4, 6.0))];
+        table.extend((0..8).map(|i| {
+            let (z, x) = (i as f32 * turn).sin_cos();
+            let at = Vec3::new(x, 0.0, z) * 4.5;
+            (at - Vec3::new(0.2, 0.0, 0.2), at + Vec3::new(0.2, 4.0, 0.2))
+        }));
+        for (angle, out, stands) in [(0.0, 4.8, true), (1.0, 4.8, true), (2.0, 4.8, true), (0.5, 5.2, false), (1.5, 5.2, false)] {
+            let (z, x) = (angle * turn).sin_cos();
+            let block = part("Block", Vec3::new(out * x, 5.13, out * z), false).with_property("Size", Vector3::new(1.4, 1.4, 1.4)).with_property(
+                "CustomPhysicalProperties",
+                rbx_dom_weak::types::PhysicalProperties::Custom(rbx_dom_weak::types::CustomPhysicalProperties::new(24.0, 0.3, 0.5, 1.0, 1.0, 1.0)),
+            );
+            let (mut doc, mut p) = hum_world(vec![of_boxes("Table", &table, Vec3::new(0.0, 2.22, 0.0), Quat::IDENTITY, 0.2), block]);
+            p.set_fixed_step(true);
+            let ws = doc.workspace().unwrap();
+            let table = doc.find_named(ws, "Table").unwrap();
+            run(&mut p, &mut doc, 300);
+            let up = xform_of(&doc, table).unwrap().rot.y_axis.y;
+            assert_eq!(up > 0.99, stands, "block at {angle} legs: up.y {up}");
+        }
+    }
+
+    /// Two blocks joined a stud apart in height and two in width, with the pieces Studio 0.751
+    /// splits them into.
+    fn joined_blocks(at: Vec3, turn: Quat) -> InstanceBuilder {
+        let low = [[0.0, -2.5], [-3.0, -2.5], [-3.0, 1.5], [0.0, 2.5], [-1.0, 2.5]];
+        let high = [[0.0, 2.5], [1.0, -2.5], [3.0, -1.5], [3.0, 2.5], [0.0, -2.5]];
+        let pieces = [low, high].map(|outline| outline.iter().flat_map(|&[x, y]| [-2.0, 2.0].map(|z| Vec3::new(x, y, z))).collect::<Vec<_>>());
+        let data = crate::physics_mesh::encode_hulls(crate::physics_mesh::FIDELITY_DEFAULT, &pieces).unwrap();
+        let size = Vec3::new(6.0, 5.0, 4.0);
+        of_boxes("Joined", &[(-size * 0.5, size * 0.5)], at, turn, 0.7)
+            .with_property("PhysicalConfigData", rbx_dom_weak::types::SharedString::new(data))
+    }
+
+    /// A small block dropped on a part of two pieces tumbles off it, as observed in Studio 0.751
+    /// with either PhysicsSteppingMethod. Where it lands, each piece has only the one point that is
+    /// closest. (All fell in Studio. Here some stay: which corner is closest is up to the rounding.)
+    #[test]
+    fn a_block_dropped_on_a_part_of_two_pieces_tumbles() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut fell = 0;
+        for fixed in [true, false] {
+            for (x, i) in [1.0, 2.0].into_iter().flat_map(|x| (-2..=2).map(move |i| (x, i))) {
+                let top = joined_blocks(Vec3::new(0.0, 20.0, 0.0), Quat::IDENTITY).with_property("Anchored", true);
+                let block = part("Block", Vec3::new(x, 26.0, 0.3 * i as f32), false).with_property("Size", Vector3::new(1.0, 1.0, 1.0));
+                let (mut doc, mut p) = hum_world(vec![top, block]);
+                p.set_fixed_step(fixed);
+                let ws = doc.workspace().unwrap();
+                let block = doc.find_named(ws, "Block").unwrap();
+                run(&mut p, &mut doc, 240);
+                fell += usize::from(pos_of(&doc, block).y < 21.0);
+            }
+        }
+        assert!(fell > 10, "{fell} of 20 fell");
+    }
+
+    /// Parts of many pieces come to rest: combs on each other, and two joined blocks that could
+    /// rock on one point under each.
+    #[test]
+    fn parts_of_many_pieces_come_to_rest() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut comb = vec![(Vec3::new(-12.0, 0.0, 0.0), Vec3::new(12.0, 1.0, 2.0))];
+        comb.extend((0..12).map(|i| (Vec3::new(2.0 * i as f32 - 12.0, 1.0, 0.0), Vec3::new(2.0 * i as f32 - 11.0, 5.0, 2.0))));
+        let lying = |k: usize| Quat::from_rotation_y(k as f32 * std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let names = ["A", "B", "C", "D", "E"];
+        let stack = || (0..5).map(|k| of_boxes(names[k], &comb, Vec3::new(0.0, 2.0 * k as f32 + 1.0 + 0.01 * (k + 1) as f32, 0.0), lying(k), 0.7)).collect::<Vec<_>>();
+        let rocking = || vec![joined_blocks(Vec3::new(0.0, 7.5, 0.0), Quat::from_rotation_y(2.0))];
+        for (what, parts, top, seconds) in [("combs", &stack as &dyn Fn() -> Vec<InstanceBuilder>, "E", 15), ("joined blocks", &rocking, "Joined", 4)] {
+            for fixed in [true, false] {
+                let (mut doc, mut p) = hum_world(parts());
+                p.set_fixed_step(fixed);
+                let ws = doc.workspace().unwrap();
+                let top = doc.find_named(ws, top).unwrap();
+                run(&mut p, &mut doc, seconds * 60);
+                let before = pos_of(&doc, top);
+                run(&mut p, &mut doc, 120);
+                assert_eq!(pos_of(&doc, top), before, "{what}, fixed: {fixed}");
+            }
+        }
     }
 
     #[test]
@@ -13355,38 +13768,65 @@ mod tests {
         assert!(y_after > y_before + 1.5, "expected jump lift, before={y_before} after={y_after}");
     }
 
+    /// A part moves a step at a time and only then meets what it is in: a
+    /// fast one goes through a thin wall without a touch, a slow one or a
+    /// thick wall stops it.
     #[test]
-    fn ccd_prevents_fast_part_tunneling_through_thin_wall() {
-        let mut doc = Document::new_place();
-        let ws = doc.workspace().unwrap();
-        let wall = doc.dom.insert(
-            ws,
-            part("ThinWall", Vec3::new(10.0, 20.0, 0.0), true)
-                .with_property("Size", Vector3::new(0.2, 20.0, 20.0)),
-        );
-        let bullet = doc.dom.insert(
-            ws,
-            part("Bullet", Vec3::new(4.0, 20.0, 0.0), false)
-                .with_property("Size", Vector3::new(0.5, 0.5, 0.5)),
-        );
-        doc.mark_all();
-        let mut phys = Physics::new(&mut doc);
-        phys.set_velocity(bullet, Vec3::new(600.0, 0.0, 0.0));
-        let mut saw_touch = false;
-        for _ in 0..10 {
-            phys.sync(&mut doc);
-            let res = phys.step(&mut doc, 1.0 / 60.0);
-            if res.touches.iter().any(|&(a, b, started)| started && ((a == bullet && b == wall) || (a == wall && b == bullet))) {
-                saw_touch = true;
+    fn a_fast_part_passes_a_thin_wall() {
+        for (speed, size, thick, passes) in [(600.0f32, 0.5f32, 0.2f32, true), (60.0, 2.0, 0.2, false), (600.0, 0.5, 8.0, false)] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let wall = doc.dom.insert(ws, part("Wall", Vec3::new(10.0 + thick * 0.5, 20.0, 0.0), true).with_property("Size", Vector3::new(thick, 40.0, 20.0)));
+            // (between two steps: 1.2 studs short of the wall, 1.3 past it)
+            let bullet = doc.dom.insert(ws, part("Bullet", Vec3::new(3.75, 20.0, 0.0), false).with_property("Size", Vector3::new(size, size, size)));
+            doc.mark_all();
+            let mut phys = Physics::new(&mut doc);
+            phys.set_velocity(bullet, Vec3::new(speed, 0.0, 0.0));
+            let mut touched = false;
+            for _ in 0..12 {
+                phys.sync(&mut doc);
+                let res = phys.step(&mut doc, 1.0 / 60.0);
+                touched |= res.touches.iter().any(|&(a, b, started)| started && ((a, b) == (bullet, wall) || (a, b) == (wall, bullet)));
+            }
+            let x = xform_of(&doc, bullet).unwrap().pos.x;
+            assert_eq!((x > 10.0, touched), (passes, !passes), "{size} studs at {speed} studs/s, a wall {thick} thick: at x = {x}");
+        }
+    }
+
+    /// A part that has rested and is thrown at a floor 1 thick lands on it, as in
+    /// Studio 0.751: it doesn't go a whole frame's way, 2 studs at 120 studs/s,
+    /// before it meets anything.
+    #[test]
+    fn a_part_thrown_from_rest_lands_on_a_thin_floor() {
+        for (moved, speed) in [false, true].into_iter().flat_map(|m| [80.0f32, 100.0, 120.0].map(|v| (m, v))) {
+            for i in 0..8 {
+                let mut doc = Document::new_place();
+                let ws = doc.workspace().unwrap();
+                doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+                doc.dom.insert(ws, part("Floor", Vec3::ZERO, true).with_property("Size", Vector3::new(40.0, 1.0, 40.0)));
+                let at = Vec3::new(0.0, 1.1 + i as f32 * 0.2, 0.0);
+                let thrown = doc.dom.insert(ws, part("Thrown", if moved { at + Vec3::Y * 30.0 } else { at }, false).with_property("Size", Vector3::new(1.0, 1.0, 1.0)));
+                doc.mark_all();
+                let mut phys = Physics::new(&mut doc);
+                for _ in 0..5 {
+                    phys.sync(&mut doc);
+                    phys.step(&mut doc, 1.0 / 60.0);
+                }
+                if moved {
+                    phys.teleport(thrown, &Xform { pos: at, rot: Mat3::IDENTITY });
+                }
+                phys.set_velocity(thrown, Vec3::new(0.0, -speed, 0.0));
+                for _ in 0..6 {
+                    phys.step(&mut doc, 1.0 / 60.0);
+                }
+                let y = xform_of(&doc, thrown).unwrap().pos.y;
+                assert!(y > 0.9, "thrown from {} at {speed}, moved there first: {moved}: at y = {y}", at.y);
             }
         }
-        let pos = xform_of(&doc, bullet).unwrap().pos;
-        assert!(pos.x < 10.0, "fast bullet tunneled past thin wall at x=10: pos={pos:?}");
-        assert!(saw_touch, "expected Touched event on CCD wall impact");
     }
 
     #[test]
-    fn ccd_grazing_slide_preserves_tangential_motion_at_high_speed() {
+    fn grazing_slide_preserves_tangential_motion_at_high_speed() {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
         doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
@@ -13639,7 +14079,7 @@ fn with_inline_pool<R>(f: impl FnOnce(Option<&rapier3d::rayon::ThreadPool>) -> R
 }
 
 /// The pool for physics work worth spreading over the machine's threads.
-fn par_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
+pub(crate) fn par_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
     #[cfg(target_arch = "wasm32")]
     {
         return None;

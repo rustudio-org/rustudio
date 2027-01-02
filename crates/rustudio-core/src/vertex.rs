@@ -3,12 +3,30 @@
 
 use bytemuck::{Pod, Zeroable};
 
+/// Added to a `Vertex::projection` plane that comes from a mesh file's own
+/// triangle. Only MeshParts use it. Anything else keeps the file's UVs.
+/// `projection` xyz is then the corner's position in the file, at rest, so
+/// the material bends with a posed mesh and starts at the mesh's own origin.
+pub const MESH_FILE_PLANE: u8 = 16;
+
+/// `Vertex::projection` for a mesh file's corner at `pos` in the unit box.
+/// The shared mesh and its posed copies both go through here, so they round
+/// the same way and the material stays put when a Bone starts moving.
+pub fn mesh_file_projection(pos: glam::Vec3, center: glam::Vec3, extent: glam::Vec3, plane: u8) -> glam::Vec4 {
+    (pos + center / extent).extend((MESH_FILE_PLANE + plane) as f32)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
 pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// How a material without the mesh's UVs is laid on (shader.wgsl
+    /// `part_out`). xyz: the mesh's extent, or the corner's position over it
+    /// with `MESH_FILE_PLANE`. w: the plane the triangle projects onto, 1..=6
+    /// for +X +Y +Z -X -Y -Z (0: none), plus 0 for CSGMDL, 8 for SolidMesh,
+    /// or the constant above.
     pub projection: [f32; 4],
     /// Per-vertex colour (sRGB 0..1); alpha 0 = use the part's Color.
     pub color: [f32; 4],

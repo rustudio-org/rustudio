@@ -67,7 +67,29 @@ ordinary icon. The separate Studio ExplorerIconContent override remains open.
 
 [Standalone playback](../checks/parity/video-frame-audio.md) mixes decoded
 Opus audio with live volume, seek, pause and loop handling. Spatial gains
-are estimates. Windows and browser decoding and browser audio output remain open.
+are estimates. Windows and browser video decoding remain open.
+
+## Audio objects
+
+| Feature | Status |
+|---|---|
+| SoundService.DefaultListenerLocation | **done**: Roblox's CoreScripts make the listener where they are installed; without them the client makes the same AudioListener, Wire and AudioDeviceOutput itself |
+| AudioPlayer Play, Stop, TimePosition and Asset from server scripts | **done**: they reach every client and guest, late joiners included; each side renders its own copy, so sides run a little apart |
+| PositionType and PositionInstance of AudioEmitter and AudioListener | Setting PositionType of an AudioEmitter or AudioListener says in Output that it isn't enabled yet, and they keep the value but stay where their parent is, which matches Studio's observed behaviour. |
+| AudioEcho and AudioReverb tails | **done**: they play until nothing is left in them |
+| Audio objects a plugin makes in Edit mode | **done**: they sound; the place's own stay silent |
+| Output device | **done**: reopened after a failed start, an unplugged device or a changed default, away from the game thread. Surround devices play every channel of AudioPlayers and stream writers; an AudioListener renders stereo |
+| AudioPlayer:Stop(atTime), GetWaveformAsync | **done**: the stop ends on its frame; the waveform waits for the asset |
+| AudioWindSynthesizer | Its properties work; it makes no sound and logs nothing, which matches Studio's observed behaviour |
+| AudioStreamWriter | **done**, but Space and Write raise "AudioStreamWriter is not enabled" until Roblox's client settings switch EnableRealtimeScriptableAudio on, as observed in Studio 0.751 for Space |
+| AudioStreamReader | **done**, but Read and Peek raise "AudioStreamReader is not enabled" until the same setting is on; not observed in a running Studio |
+| AudioSearchParams.Title | kept, but not sent with a search; what Studio does with it was not checked in a running Studio |
+| CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
+| SoundService:GetAudioInstances | **done** (RobloxScriptSecurity): returns live `Audio*` instances in the DataModel |
+| AudioDeviceInput, VoiceChatService.UseAudioApi, EnableDefaultVoice and DefaultDistanceAttenuation | **done** between rustudio players ([Voice chat](VOICE-CHAT.md)). Roblox's own voice servers can't be joined. Open: echo cancellation, the browser version, voices breaking up when the host runs at about 5 fps |
+| AudioTextToSpeech, AudioSpeechToText and AssetService:CreateAssetAsync (Audio) | **done** on desktop with a signed-in Roblox account (throttled and backed off; Studio Settings > rustudio > Roblox speech services turns text-to-speech off and lists places allowed to send speech; nothing is sent in automated, offline or MCP runs; not available in the browser). Roblox refuses speech-to-text in an unpublished local place, as it does in Studio. How speech is told from noise is rustudio's own. The silence hold and the 280-character Text window are not documented by Roblox and not measured |
+| Acoustic simulation (SoundService.AcousticSimulationEnabled, OcclusionEnabled, DiffractionEnabled, ReverbEnabled, BasePart.AudioCanCollide) | walls muffle, sound bends around edges and rooms echo, for AudioEmitters heard by AudioListeners. Walls and the way around them follow losses measured in Studio 0.751. A room's level and length are a fit to rooms measured there (mostly within 0.6 dB and 15 %, for the material of its walls); its size is probed from the listener with a few rays, and with several listeners each room is looked at every few frames. OcclusionEnabled, DiffractionEnabled and ReverbEnabled change nothing. On AudioEmitter and AudioListener that matches what was measured in Studio; SoundService's were not switched there |
+| Browser audio (Audio API graph, Sound effects, Ogg/MP3/WAV/FLAC decoding) | **done** ([WEB.md](WEB.md)): decoded in slices on the page's thread and played through an AudioWorklet (or scheduled buffers on insecure pages). Microphone, voice chat and Roblox speech services are not available in the browser |
 
 ## InputBinding.UIButton (buttons bound to input actions)
 
@@ -401,6 +423,75 @@ MatchmakingType; Attachment.Rotation / WorldRotation.
 The measurements are kept in `../checks/coverage/` (`round-12-start.json`,
 `round-12.json`, and the before / after gap files of each place).
 
+## API without effect
+
+Which members a game script may use (Security None and no capability that only
+plugins or Roblox have; not deprecated, hidden or NotScriptable) do something
+here, read from the engine, player, render, physics and core sources by
+`python3 tools/api_effects.py`. Run it again after implementing a member;
+`--why Class.Member` shows what a verdict rests on. A member has an effect
+when a function outside the tests uses its name together with its class:
+writing the value, declaring an event or listing the name in a table is not
+enough. What the scan can't tell is listed by hand in the tool, with the
+reason.
+
+How often it is wrong: of 40 members drawn at random and checked by hand (20
+"has an effect", 20 "none"; from the evidence and the code around it), 1 was:
+a property only ever written, called working (2.5 %; that case is fixed
+since). An earlier 40, all "has an effect", had 2. It does not see a member
+that works on the client only or the server only, nor one that always answers
+the same constant.
+
+<!-- api_effects.py: begin -->
+| | Has an effect | None | None, and none expected | Unsure |
+|---|---|---|---|---|
+| Properties a script can set | 1691 | 285 | 184 | 38 |
+| Read-only properties | 347 | 17 | 18 | 10 |
+| Events | 311 | 8 | 45 | 3 |
+| Functions | 1254 | 32 | 13 | 8 |
+| Callbacks | 9 | 1 | 0 | 0 |
+
+The twenty without effect that games use most (order: an estimate):
+
+1. ScrollingFrame.ElasticBehavior
+2. StarterPlayer.UserEmotesEnabled
+3. CharacterMesh.OverlayTextureId
+4. CharacterMesh.BaseTextureId
+5. VehicleSeat.HeadsUpDisplay
+6. TextLabel.TextDirection
+7. DragDetector.RunLocally
+8. BoxHandleAdornment.Shading
+9. ColorCorrectionEffect.ColorLutContent
+10. UIGradient.TileMode
+11. Decal.UVOffset
+12. Decal.UVScale
+13. AudioEmitter.OcclusionEnabled
+14. AudioEmitter.ReverbEnabled
+15. ParticleEmitter.WarpEnabled
+16. ParticleEmitter.DetailEnabled
+17. TextBox.ShowNativeInput
+18. StarterPlayer.ClassicDeath
+19. InputBinding.PressedThreshold
+20. SurfaceGui.ToolPunchThroughDistance
+
+Events nothing fires: **Player** EmotesLoaded; **ProximityPrompt** IndicatorHidden, IndicatorShown; **ProximityPromptService** IndicatorHidden, IndicatorShown; **UserInputService** TouchDrag; **VideoFrame** SubtitlesChanged; **VideoPlayer** PlayFailed.
+
+Properties nothing reads: **Atmosphere** StartDistance; **AudioEmitter** DiffractionEnabled, OcclusionEnabled, PositionInstance, ReverbEnabled; **AudioListener** DiffractionEnabled, OcclusionEnabled, PositionInstance, ReverbEnabled; **AudioWindSynthesizer** PositionInstance, Profile; **AvatarAccessoryRules** BackAccessoryOverride, FaceAccessoryOverride, FrontAccessoryOverride, HairAccessoryOverride, HeadAccessoryOverride, NeckAccessoryOverride, ShoulderAccessoryOverride, WaistAccessoryOverride; **AvatarAnimationRules** CheerEmoteOverride, Dance2EmoteOverride, Dance3EmoteOverride, DanceEmoteOverride, LaughEmoteOverride, PointEmoteOverride, WaveEmoteOverride; **AvatarBodyRules** HeadOverride, LeftArmOverride, LeftLegOverride, RightArmOverride, RightLegOverride, TorsoOverride; **AvatarClothingRules** ClassicPantsOverride, ClassicShirtOverride, ClassicTShirtOverride, DressSkirtAccessoryOverride, JacketAccessoryOverride, LeftShoeAccessoryOverride, PantsAccessoryOverride, RightShoeAccessoryOverride, ShirtAccessoryOverride, ShortsAccessoryOverride, SweaterAccessoryOverride, TShirtAccessoryOverride; **AvatarCollisionRules** HitboxSize, TouchAndQueryDetectionMode; **BallSocketConstraint** Radius; **BodyPartDescription** HeadShape; **BoxHandleAdornment** Shading; **ChannelSelectorSoundEffect** Channel; **CharacterMesh** BaseTextureId, OverlayTextureId; **ColorCorrectionEffect** ColorLutContent, ColorLutIntensity; **CompositeValueCurve** CurveType; **ConeHandleAdornment** Hollow, Shading; **ControllerPartSensor** LadderSearchHeight; **CylinderHandleAdornment** Shading; **Decal** UVOffset, UVScale; **DigitsRigDescription** Index1, Index1TposeAdjustment, Index2, Index2TposeAdjustment, Index3, Index3TposeAdjustment, IndexRange, IndexSize, Middle1, Middle1TposeAdjustment, Middle2, Middle2TposeAdjustment, Middle3, Middle3TposeAdjustment, MiddleRange, MiddleSize, Pinky1, Pinky1TposeAdjustment, Pinky2, Pinky2TposeAdjustment, Pinky3, Pinky3TposeAdjustment, PinkyRange, PinkySize, Ring1, Ring1TposeAdjustment, Ring2, Ring2TposeAdjustment, Ring3, Ring3TposeAdjustment, RingRange, RingSize, Side, Thumb1, Thumb1TposeAdjustment, Thumb2, Thumb2TposeAdjustment, Thumb3, Thumb3TposeAdjustment, ThumbRange, ThumbSize; **DragDetector** KeyboardModeSwitchKeyCode, RunLocally, TrackballRadialPullFactor, TrackballRollFactor; **Glue** F0; **GroundController** AccelerationLean; **HandleAdornment** AdornCullingMode; **HumanoidDescription** StaticFacialAnimation, UseAvatarSettings; **HumanoidRigDescription** ChestRangeMax, ChestRangeMin, ChestSize, ChestTposeAdjustment, HeadBaseRangeMax, HeadBaseRangeMin, HeadBaseSize, HeadBaseTposeAdjustment, LeftAnkleRangeMax, LeftAnkleRangeMin, LeftAnkleSize, LeftAnkleTposeAdjustment, LeftClavicleRangeMax, LeftClavicleRangeMin, LeftClavicleSize, LeftClavicleTposeAdjustment, LeftElbowRangeMax, LeftElbowRangeMin, LeftElbowSize, LeftElbowTposeAdjustment, LeftHipRangeMax, LeftHipRangeMin, LeftHipSize, LeftHipTposeAdjustment, LeftKneeRangeMax, LeftKneeRangeMin, LeftKneeSize, LeftKneeTposeAdjustment, LeftShoulderRangeMax, LeftShoulderRangeMin, LeftShoulderSize, LeftShoulderTposeAdjustment, LeftToeBaseRangeMax, LeftToeBaseRangeMin, LeftToeBaseSize, LeftToeBaseTposeAdjustment, LeftWristRangeMax, LeftWristRangeMin, LeftWristSize, LeftWristTposeAdjustment, NeckRangeMax, NeckRangeMin, NeckSize, NeckTposeAdjustment, RightAnkleRangeMax, RightAnkleRangeMin, RightAnkleSize, RightAnkleTposeAdjustment, RightClavicleRangeMax, RightClavicleRangeMin, RightClavicleSize, RightClavicleTposeAdjustment, RightElbowRangeMax, RightElbowRangeMin, RightElbowSize, RightElbowTposeAdjustment, RightHipRangeMax, RightHipRangeMin, RightHipSize, RightHipTposeAdjustment, RightKneeRangeMax, RightKneeRangeMin, RightKneeSize, RightKneeTposeAdjustment, RightShoulderRangeMax, RightShoulderRangeMin, RightShoulderSize, RightShoulderTposeAdjustment, RightToeBaseRangeMax, RightToeBaseRangeMin, RightToeBaseSize, RightToeBaseTposeAdjustment, RightWristRangeMax, RightWristRangeMin, RightWristSize, RightWristTposeAdjustment, RootRangeMax, RootRangeMin, RootSize, RootTposeAdjustment, SpineRangeMax, SpineRangeMin, SpineSize, SpineTposeAdjustment, WaistRangeMax, WaistRangeMin, WaistSize, WaistTposeAdjustment; **InputActionLabel** FontFace, ImageColor3, ImageTransparency, InputAction, TextColor3, TextSize, TextTransparency, TextWrapped, TextXAlignment, TextYAlignment; **InputBinding** DisplayImage, PointerIndex, PressedThreshold, ReleasedThreshold; **MakeupDescription** MakeupType; **MaterialVariant** MaterialPattern; **ParticleEmitter** AlphaErosion, BaseWarpStrength, DetailEnabled, DetailRotSpeed, DetailRotation, DetailScrollSpeedX, DetailScrollSpeedY, DetailSize, DetailSquash, DetailWarpStrength, FlipbookIncompatible, WarpEnabled, WarpRotSpeed, WarpRotation, WarpScrollSpeedX, WarpScrollSpeedY, WarpSize, WarpSquash; **ParticleEmitter2D** AlphaErosion, BaseWarpStrength, DetailContent, DetailEnabled, DetailRotSpeed, DetailRotation, DetailScrollSpeedX, DetailScrollSpeedY, DetailSize, DetailSquash, DetailWarpStrength, WarpContent, WarpEnabled, WarpRotSpeed, WarpRotation, WarpScrollSpeedX, WarpScrollSpeedY, WarpSize, WarpSquash; **ProximityPrompt** MaxIndicatorDistance; **ProximityPromptService** MaxIndicatorsVisible; **PyramidHandleAdornment** Shading; **RocketPropulsion** ThrustD, ThrustP; **ScrollingFrame** ElasticBehavior; **SoundService** DiffractionEnabled, ListenerCFrame, ListenerObject, OcclusionEnabled, ReverbEnabled; **SphereHandleAdornment** Shading; **StarterPlayer** ClassicDeath, PlaceAvatarRules, UserEmotesEnabled; **SurfaceGui** ToolPunchThroughDistance; **TextBox** OpenTypeFeatures, ShowNativeInput, TextDirection; **TextButton** OpenTypeFeatures, TextDirection; **TextChannelWindow** ShowAvatars, UseDefaultFont; **TextChatCommand** DeliverMessage, MatchMode; **TextLabel** OpenTypeFeatures, TextDirection; **UIDragDetector** SelectionModeDragSpeed, SelectionModeRotateSpeed, UIDragSpeedAxisMapping; **UIGradient** TileMode; **VehicleSeat** HeadsUpDisplay; **Workspace** AirTurbulenceIntensity.
+
+Stub functions (each says so on its first call): **AdService** RegisterDisclosureButton, RegisterImpressionSource; **AnimationClipProvider** GetAnimatedImageClipsChangedSignal, AddAnimatedImageClipAsync, GetAnimatedImageClipFramesAsync, GetAnimatedImageClipsAsync, GetAnimatedImageFrameIndexAtTimeAsync; **AssetService** ComposeDecalAsync, CreatePlaceAsync, PromptCreatePlatformContentAsync, SavePlaceAsync; **GenerationService** GetModelGenerationStatus, GenerateMeshAsync, GenerateModelAsync, GetGenerationBalanceAsync, GetGenerationDetailsAsync, GetGenerationModelSchemaAsync, ListGenerationModelsAsync, LoadModelGenerationResultAsync, StartModelGenerationAsync; **GeometryService** SplitApartAsync; **HapticEffect** GetWaveformKeys; **InputBinding** Recalibrate; **LanguageService** GetCapabilitiesUsedInPackageAsync; **ModerationService** CreateReviewableContentAsync; **RunService** BindToAnimationParallel, BindToSimulationParallel; **SerializationService** DeserializeValue, SerializeValue; **StandardQueue** BatchCommitAsync; **VirtualInput** SendTouch; **WebSocketService** CreateClient.
+
+None expected, never reported:
+
+- Studio's own tools: 182 members of AdPlacement, AnimationImportData, AssetDeliveryProxy, AssetPatchSettings, AuroraScriptObject, BaseImportData, ExecutedRemoteCommand, Feature, FeatureMatchingService, FunctionalTest, GroupImportData, ImportSession, IncrementalPatchBuilder, LiveSyncService, MaterialImportData, MeshImportData, MicroProfilerService, NetworkClient, NetworkMarker, NetworkSettings, PatchMapping, PluginAction, PluginDragEvent, PluginGui, PluginMenu, PluginToolbarButton, RTAnimationTracker, ReflectionMetadataClass, ReflectionMetadataItem, RenderingTest, RootImportData, RuntimeContentService, SceneAnalysisService, ScriptDebugger, StudioAttachment, StudioDeviceSimulatorService, SyncScriptBuilder, TaskScheduler, TerrainDetail, TestService, TrackerLodController.
+- Roblox's app: 40 members of AdGui, AvatarCreationService, BaseCoreGuiConfiguration, CaptureService, CapturesViewConfiguration, CoreGuiConfiguration, ExperienceInviteOptions, NotificationService, PlayerListConfiguration, PointsService, ScreenshotHud, SelfViewConfiguration, SocialService, TeleportOptions, UserGameSettings.
+- Roblox's servers: 9 members of DataModel, TeleportService, TextGenerator, Workspace.
+- hardware rustudio does not drive: 14 members of DragDetector, GuiButton, UserInputService, VRService, VideoDeviceInput.
+- only tunes how Roblox runs: 6 members of AnimationNodeDefinition, AnimationValueNodeDefinition, Animator, SoundService, StateMachineTransitionDefinition, Workspace.
+- nothing in Studio either: 9 members of CollectionService, FloorWire, HopperBin, Humanoid, Skin, VelocityMotor.
+
+Unsure (the name is used, but for another class; never reported): **AnimationPlayer** AnimationContent, AutoPlay, Enabled, IsPlaying, Loop, Speed, TimePosition, Ended, Stopped; **AudioEmitter** AcousticSimulationEnabled; **AudioListener** AcousticSimulationEnabled; **AudioSpeechToText** Text; **AudioWindSynthesizer** Enabled; **Beam** Enabled; **BillboardGui** CurrentDistance; **BoxHandleAdornment** DoubleSided; **ConeHandleAdornment** DoubleSided; **CylinderHandleAdornment** DoubleSided; **DragDetector** SecondaryAxis, WorldAxis, WorldSecondaryAxis; **Fire** TimeScale; **GuiService** MenuIsOpen; **HumanoidRigDescription** Chest, HeadBase, LeftClavicle, LeftToeBase, RightClavicle, RightToeBase, Root; **ImageHandleAdornment** DoubleSided; **InputAction** PreferredBinding; **MaterialVariant** CustomPhysicalProperties; **PartOperation** TriangleCount; **ParticleEmitter2D** LightInfluence; **PlayerGui** SelectionImageObject; **ProximityPrompt** CollisionGroup; **PyramidHandleAdornment** DoubleSided; **QueueMessage** Id; **Smoke** Enabled; **Sparkles** Enabled; **SphereHandleAdornment** DoubleSided; **Trail** Enabled; **UIDragDetector** ActivatedCursorIcon, CursorIcon; **UIGridLayout** AbsoluteCellCount, AbsoluteCellSize; **UserInputService** OnScreenKeyboardPosition, OnScreenKeyboardSize; **VideoFrame** Volume; **WebStreamClient** Error.
+<!-- api_effects.py: end -->
+
 ## Render divergence (after Place A plays cleanly)
 
 Round 12 fidelity scores (render, settled shots): Place A 49.5, demo 69.3
@@ -448,6 +539,14 @@ Orientation / Resolution / PixelDensity / ScalingMode `…Async`,
 Create/Remove/UpdateDeviceAsync, StopSimulationAsync, ConfigurationChanged),
 not implemented.
 
+StudioCaptureService (CaptureScreenshot, CanCaptureScreenshot,
+RequestScreenshotPermissionAsync) and StudioScreenshotCapture (GetBuffer,
+GetErrors, ScaleAsync) are **done** (`src/plugin_host/api_capture.rs`): the
+person is asked once per plugin, and the answer is in Manage Plugins. Not
+measured in Studio: the error texts, CaptureSize when left out (the rest of
+the view here), the largest image (8192 on a side here), and whether
+`UICaptureMode.All` has the editor's own overlays (it does here).
+
 ## Next (open, by how much they block real games)
 
 1. **Soft spot lights** (render): Studio spreads a SpotLight's light well
@@ -481,7 +580,8 @@ a collision pair does not deliver a notification to game scripts.
 
 `api-dump.json` is the public Roblox `API-Dump.json` for 0.750.0.7502041,
 the Studio users run; it was 0.744's with hand-added members. 970 classes,
-3909 properties, 3725 functions, 871 events, 670 enums.
+3909 properties, 3725 functions, 871 events, 670 enums. (Two members of
+0.751 were added since: see the end of this page.)
 `tools/gen_stubs.py` regenerated `api_stubs.rs` (7458 members); its
 `KNOWN_DEFAULTS` keeps the defaults that differ from the typed empty value
 (the tracker's Full-API-Dump "Default"), and a `Content` stub reads
@@ -509,3 +609,117 @@ DomainType EXPERIENCE / OAUTH and nine ModerationResultLabel items are gone;
 WrapLayer.TargetShaping is writable; HttpService.RequestAccessTokenScopesAsync
 and InstanceRegistryService.GetIdentity need PluginOrOpenCloud;
 InputActionType gains CFrame and KeyCode nine items.
+
+## Web requests and assets by ID (Studio 0.751)
+
+- **HttpService:RequestAsync with a Body and no Content-Type** sends
+  `application/json`; it sent no type, and some servers then ignore the body.
+  An estimate: Roblox documents that type as PostAsync's default, and of
+  RequestAsync only that it doesn't detect the body's format.
+- **Game scripts can't request private and reserved addresses** (this
+  computer, its network) and get Studio's error. Plugins, the command bar and
+  rustudio's own services can. Open: game scripts go around a proxy set in the
+  environment (`HTTP_PROXY`), which would look names up by itself.
+- **InsertService:LoadAssetVersion** follows asset delivery to
+  `contentdelivery.roblox.com` as well as `*.rbxcdn.com`; several calls at once
+  could fail with "invalid asset redirect". When Roblox names which host isn't
+  known.
+- **InsertService:LoadAsset, AssetService:LoadAssetAsync and game:GetObjects**
+  get an asset's newest version; the first one stayed in the cache for good.
+  Open: in the browser it still does until the page is loaded again.
+- **AssetService:CreatePlatformContentAsync** is there on desktop, after
+  Roblox's reference: options, Structured Errors, `UpdateTarget`, images and
+  meshes of a tree as assets of their own, and who may call it (local plugins
+  with Studio Settings > Allow Local Plugins To Create Assets, installed ones
+  after a prompt, MCP clients with the tool group that uploads assets). Both
+  members are 0.751's, added to the 0.750 dump by hand. CreateAssetAsync and
+  CreateAssetVersionAsync go by the same answers for installed plugins and MCP
+  clients. Open: the setting for local plugins doesn't stop those two, which
+  Roblox says it will; Studio's own per-minute limit (`RetryAfter`; Roblox
+  doesn't give its size); side assets for data derived from a tree (union
+  geometry, texture packs, layered clothing); and the browser.
+- **User.fromId(id)** works in a place that was never published, with DomainId 0,
+  as observed in Studio 0.751. It raised "universe ID is not set".
+
+## Purchases in Play (Studio 0.751)
+
+A prompt that a LocalScript opens reaches the server as one from a server script
+does: Buy runs ProcessReceipt, and closing the prompt fires its Finished event on
+the client and on the server, as observed in Studio 0.751. What still differs:
+
+- **The prompt** is rustudio's own window in PlayerGui, without the item's picture
+  or the Roblox Plus price.
+- **Receipts nobody takes.** rustudio keeps the last 50 of each player, and of all
+  who left.
+- **Passes and items.** A pass or item counts as bought on the server only after
+  its player paid in a prompt.
+- **PromptBulkPurchase.** The server doesn't learn what was bought, so
+  PlayerOwnsAsset stays false there. What Studio's server says then isn't known.
+
+## Physics and characters (Studio 0.751)
+
+What still differs, as observed in Studio 0.751:
+
+- **An NPC's jump.** With PlatformStand on, setting Jump makes the NPC get up here;
+  in Studio it stays down. Jump set in the air goes false at once in Studio, and
+  later here. With a jump height of 0, Studio's goes to Freefall and clears Jump;
+  here it stays Running, and Jump stays true.
+- **Motor6D.Transform.** A loose (unanchored) model made by the server isn't moved on
+  a client by the Transform that client sets; in Studio it is. A Transform the
+  server sets on a model without a Humanoid or an AnimationController moves the
+  part in Studio, not here.
+- **A part moved to nil and back later.** Studio keeps the client's instance, with
+  what the client changed on it; here the client gets a new one.
+- **CanCollide of a character's parts.** Jumping turns the torso's off for one step
+  in Studio, not here. Another player's client doesn't get the CanCollide that a
+  state gives the arms and legs of a character it doesn't own.
+- **Jumps off an edge at high frame rates.** At about 240 fps, launches off the edge
+  of a block or a corner wedge land up to about 0.6 studs shorter than in Studio. At
+  60 fps they match.
+- **Letting go of a wall.** A character that a LinearVelocity of constant velocity
+  and unlimited force pushed against a wall for 30 frames or more holds on for 8 to
+  over 30 frames in Studio once the drive turns round. Here it usually leaves
+  within 3.
+- **A loose block that a client owns** answers a changed drive one frame later than
+  in Studio.
+- **VectorForce on a standing character** moves it a little faster here: 0.97
+  studs/s against 0.67 in the recorded case.
+- **Stacks of parts with many pieces.** Five combs of 13 pieces each come to rest
+  sooner than in Studio with Fixed stepping (after 0.4 s on average, 0.9 in Studio).
+  With Adaptive some take longer, up to about 10 s, moving by half a stud at most.
+- **A block pressed into a slot** of a union slips down much less with Fixed
+  stepping: 0.1 to 0.4 studs in 8 s where Studio's slips about 2.6 and tilts.
+- **A small block dropped beside the middle of a part of two pieces** always tumbles
+  off in Studio. Here it sometimes stays on it.
+
+## Collision data made in the editor (Studio 0.751)
+
+Setting CollisionFidelity or CollisionPrecision makes a part's PhysicalConfigData
+again, which is all that files, Team Create and the game have of them. FluidFidelity
+UsePreciseGeometry is stored together with its AeroMeshData. What still differs from
+the data Studio 0.751 makes:
+
+- **A few pieces of a union's PreciseConvexDecomposition.** They are Studio's for
+  every mesh recorded, and nearly all of them for most unions. Where merges are
+  equally good it matters in which order a union's triangles come, so a union with
+  many holes can have a sixth more pieces than in Studio (200 instead of 173).
+- **A few pieces of a union's Default.** There are as many as in Studio for every
+  union recorded, and most are the same. Where several parts of a symmetric union are
+  equally bad, another one of them may be split.
+- **A few pieces of Tunable.** They are Studio's for nearly every mesh recorded.
+  Where merges are equally good, as in symmetric meshes, another pair may be merged
+  first below precision 1, and then the first precision can be off by up to 4/255. A
+  knot of 18,000 triangles has 1003 pieces where Studio has 1004. Flat pieces can
+  have their corners stored in another order.
+- **Very complex meshes.** At Tunable, past a fixed amount of work (about 100,000
+  triangles of a dense mesh, or a few thousand triangles that all cross each other)
+  the mesh collides as one convex hull with precision 0, and Output says so.
+  PreciseConvexDecomposition has the same bound and reaches it at about 80,000
+  triangles; Default hardly does. In the browser, where the work is done within a
+  frame, that is so from about a tenth of a second of work: at Tunable shapes with
+  round holes or many bends already reach it, at PreciseConvexDecomposition meshes of
+  1,000 to 3,000 triangles, at Default a MeshPart's mesh of about 10,000.
+- **Faces inside a mesh** stay in AeroMeshData. Studio leaves out those that no air
+  reaches, so such a mesh can get another air force.
+- **UsePreciseGeometry without its mesh.** When the mesh can't be loaded, the value
+  goes back to what it was. Studio keeps it, and the part then gets no air force.

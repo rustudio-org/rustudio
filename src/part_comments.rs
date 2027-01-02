@@ -923,6 +923,7 @@ pub struct PartCommentsState {
     popover_rect: Option<Rect>,
     /// Cached offline comment scan `(doc.id, doc.place_attributes_revision)`.
     cached_key: Option<(u64, u64)>,
+    comment_journal: u64,
     cached_entries: Vec<(Ref, Vec<PartComment>)>,
     /// Cached native annotations `(doc.id, doc.revision)`.
     cached_native_key: Option<(u64, u64)>,
@@ -959,6 +960,7 @@ impl Default for PartCommentsState {
             pin_rects: Vec::new(),
             popover_rect: None,
             cached_key: None,
+            comment_journal: 0,
             cached_entries: Vec::new(),
             cached_native_key: None,
             cached_native: Vec::new(),
@@ -2062,6 +2064,37 @@ impl PartCommentsState {
     // Offline / local `.rbxl` fallback overlay (`_RustudioComments` attribute)
     // -------------------------------------------------------------------------
 
+    fn refresh_offline_comments(&mut self, doc: &Document) {
+        let key = (doc.id, doc.place_attributes_revision);
+        let previous = self.comment_journal;
+        self.comment_journal = doc.journal_end();
+        if self.cached_key == Some(key) {
+            return;
+        }
+        // Plugin previews create transient parts and animate attributes every frame.
+        // Only rescan the place if a pin could have appeared, changed or disappeared.
+        let same_doc = self.cached_key.is_some_and(|(id, _)| id == doc.id);
+        self.cached_key = Some(key);
+        if same_doc && doc.marks_since(previous).is_some_and(|marks| {
+            let attr = doc::key("Attributes");
+            let has_pin = |i: &rbx_dom_weak::Instance| {
+                matches!(i.properties.get(&attr), Some(Variant::Attributes(a)) if a.get(COMMENTS_ATTR_KEY).is_some())
+            };
+            self.cached_entries.iter().all(|&(r, _)| {
+                doc.is_ancestor(doc.dom.root_ref(), r) && !doc::in_unsaved_service(doc, r)
+            }) && !marks.iter().any(|&mark| match mark {
+                doc::Mark::Prop(r, name) => name == attr && (
+                    self.cached_entries.iter().any(|&(target, _)| target == r)
+                        || doc.dom.get_by_ref(r).is_some_and(has_pin)
+                ),
+                doc::Mark::Tree(r) => doc.exists(r) && doc.dom.descendants_of(r).any(has_pin),
+            })
+        }) {
+            return;
+        }
+        self.cached_entries = all_commented_instances(doc);
+    }
+
     fn draw_legacy_overlay(
         &mut self,
         ui: &mut Ui,
@@ -2077,11 +2110,7 @@ impl PartCommentsState {
             }
         }
 
-        let key = (doc.id, doc.place_attributes_revision);
-        if self.cached_key != Some(key) {
-            self.cached_entries = all_commented_instances(doc);
-            self.cached_key = Some(key);
-        }
+        self.refresh_offline_comments(doc);
         if self.cached_entries.is_empty() && self.open_target.is_none() {
             return None;
         }
@@ -3225,6 +3254,34 @@ mod tests {
         let refs: Vec<Ref> = found.iter().map(|(r, _)| *r).collect();
         assert!(refs.contains(&a));
         assert!(refs.contains(&c));
+    }
+
+    #[test]
+    fn offline_pins_follow_edits_removal_and_undo_during_preview() {
+        let mut doc = Document::new_place();
+        let mut overlay = PartCommentsState::default();
+        let group = doc.insert(doc.default_parent(), InstanceBuilder::new("Folder"));
+        let part = doc.insert(group, InstanceBuilder::new("Part"));
+        overlay.refresh_offline_comments(&doc);
+        let pin = add_comment(&mut doc, part, "Dev", 1, "Check trail", None).unwrap();
+        overlay.refresh_offline_comments(&doc);
+        assert_eq!(overlay.cached_entries[0].1[0].text, "Check trail");
+
+        let preview = make_part_in_workspace(&mut doc, "Preview", Vec3::ZERO, Vec3::ONE);
+        let mut attrs = Attributes::new();
+        attrs.insert("Heat".into(), Variant::Float64(0.5));
+        doc.set_props("Heat", vec![(preview, ustr("Attributes"), Variant::Attributes(attrs))], None);
+        overlay.refresh_offline_comments(&doc);
+        assert_eq!(overlay.cached_entries[0].0, part);
+        doc.remove(&[group]);
+        overlay.refresh_offline_comments(&doc);
+        assert!(overlay.cached_entries.is_empty());
+        doc.undo();
+        overlay.refresh_offline_comments(&doc);
+        assert_eq!(overlay.cached_entries[0].1[0].id, pin.id);
+        assert!(delete_comment(&mut doc, part, pin.id));
+        overlay.refresh_offline_comments(&doc);
+        assert!(overlay.cached_entries.is_empty());
     }
 
     #[test]

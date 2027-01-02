@@ -38,8 +38,8 @@ Use `--play-host IP:PORT --play-invite NEW_FILE` with a place to start a
 native network playtest. Join from a second process with
 `--play-connect IP:PORT --play-invite FILE`. The invitation grants
 access to the running session. Use the same build on both ends. The host
-and guest use RPL5 to carry chat messages and commands.
-RPL2 to RPL4 builds cannot join. See [Networked Play](../checks/parity/network-play.md)
+and guest use RPL7, which carries voice chat.
+RPL2 to RPL6 builds cannot join. See [Networked Play](../checks/parity/network-play.md)
 for a local example, test commands and limits.
 
 Mostly for automated testing and benchmarking.
@@ -50,6 +50,9 @@ rustudio --screenshot out.png # draw ~120 frames, save the window, exit
 # while nothing is loading (about 1.2 s instead of 2.9 s):
 rustudio place.rbxl --headless --no-ui --screenshot out.png
 rustudio --self-test out.json # drive the editor with scripted input, exit
+# One step of it (--self-test-list names them): seconds instead of minutes. It
+# runs at the highest graphics quality, the whole self-test at the automatic one.
+rustudio --self-test out.json --self-test-only part-drag
 rustudio place.rbxl --bench out.json [--play] [--seconds 10] # frame times (avg, 1% low, slowest frames)
 rustudio --stats place.rbxl # what's in a place (counts by class)
 rustudio --camera X,Y,Z,YAW,PITCH ... # start the camera somewhere (degrees)
@@ -62,9 +65,8 @@ rustudio place.rbxl --play --window 1148x1072 --click 110,143@40 \
 rustudio place.rbxl --play --from-play --shots 2,5,10,20,40 --screenshot shot.png
 # The same shots on simulated time, as fast as the machine allows (a 10 s shot
 # of the demo place: 7 s instead of 11 s; most of the rest is Play starting).
-# See "Play on simulated time" below for what differs:
-rustudio place.rbxl --headless --play-only --from-play --shots 2,5,10 --screenshot shot.png \
-  --fixed-dt 1/60
+# See "Play on simulated time" below for what differs, and for videos:
+rustudio place.rbxl --fast-play --shots 2,5,10 --screenshot shot.png
 # A fractional time keeps its decimals (--shots 2.5 -> shot-2.5s.png, 6 or 6.0
 # -> shot-6s.png); every file written is printed as "[shot] /abs/path.png" on
 # stdout and at the end of the --log file.
@@ -74,7 +76,8 @@ rustudio place.rbxl --play --from-play --shots 5 --screenshot t.png \
   --click 120,95@2 --type "hello"@2.5 --key Enter@3 --wheel -3@4:400,250
 # The Device Simulator on one of Studio's devices (ids in
 # crates/rustudio-core/src/devices.rs), upright; with a device, --click and
-# --ldrag positions are the device screen's points; --action switches it
+# --ldrag positions are the device screen's points (--ui-click's stay the
+# window's pixels); --action switches it
 # mid-run (device:ID, device:none, device_rotate, device_simulator,
 # device_form:mobile|desktop|console|headset, device_scaling:fit|actual|physical,
 # device_popup:devices|scaling|lan|quality|touch, device_calibrate, device_manage,
@@ -116,7 +119,47 @@ crate whose tests use rustudio-core needs the `isolate_tests!` line too.
 
 Play runs in real time unless `--fixed-dt 1/60` is given. With it every frame
 advances the game by 1/60 s, however long the frame took, and three runs of the
-demo place gave the same pictures to the pixel. What differs from real time:
+demo place gave the same pictures to the pixel. `--fast-play` is short for
+`--headless --play-only --from-play --no-plugins --fixed-dt 1/60`: the game
+alone, without a window, as fast as the machine allows.
+
+```sh
+# Walk, jump and film it: 12 s of the demo place in about 7 s. Exits 1 if a
+# script failed.
+rustudio place.rbxl --fast-play --window 1280x720 --key W@2:3 --key Space@5.2:0.2 \
+  --shots 5,5.55 --screenshot shot.png --record walk.mp4@2:10 --result out.json --fail-on-error
+```
+
+`--record FILE[@START[:SECONDS]]` also works without `--fixed-dt`. `.mp4` and
+`.webm` need ffmpeg on PATH; `.gif` and a folder of PNGs (a name without an
+extension) don't. `--record-fps` sets the rate (30).
+
+An agent does the same over MCP with the bridge (`rustudio mcp`), with no window
+open. MCP must be on in rustudio's settings, or `RUSTUDIO_MCP=1` set for the
+bridge, and the tool groups for playing and for opening places allowed.
+
+```jsonc
+rustudio_start_playtest {"file": "/abs/place.rbxl"}   // calls go to this run now
+advance {"seconds": 2}
+advance {"seconds": 3, "steps": [{"key": "W", "hold": 3}], "shots": [1.5, 3]}
+run_luau {"target": "server", "code": "task.wait(1) return #workspace:GetChildren()"}
+advance {"seconds": 5, "video": "/abs/walk.mp4"}
+stop {}
+```
+
+Its time stands still between calls. `advance`, `send_input`, `record_view` and
+a `run_luau` that waits let it go on for as long as they say; reading and
+`screenshot` don't. The run ends with `stop`, or with the bridge. Any other
+`--headless --fixed-dt` run with `RUSTUDIO_MCP` set also waits between calls,
+unless it has an end of its own (`--seconds`, `--shots`, `--record`).
+
+A machine without a GPU draws with Mesa's software driver (`mesa-vulkan-drivers`
+and `libvulkan1` on Debian and Ubuntu): a shot of the demo place at 5 s took
+14 s with it, a 5 s video 62 s. Install Studio's content once with
+`rustudio --install-studio-content`; without it the character is a stand-in that
+no script moves.
+
+What differs from real time:
 
 - `os.clock`, `tick`, `os.time`, `task.wait`, physics, tweens, animations and
   sound positions follow simulated time. The date starts at 2026-01-01.
@@ -125,11 +168,14 @@ demo place gave the same pictures to the pixel. What differs from real time:
   waited for: in simulated time their answers come late.
 - The server and the client run in turn on one thread, with no lag between them
   (`--rtt` adds some). Bugs of the threaded Play don't show.
-- The automatic graphics quality still follows real frame times, so a glow or a
-  shadow can differ from a real-time shot. `RUSTUDIO_PERF_QUALITY=manual` keeps
-  both at full quality.
+- Pictures are at full quality. In real time the automatic graphics quality
+  follows the frame times, so a glow or a shadow can differ.
+- Without a window, frames that no picture is taken of are not drawn. Scripts,
+  GUI layout, cameras and `RenderStepped` run in them all the same. A picture a
+  script asks for (CaptureService) is of the frame after.
 - Heavy frames don't slow the game down. Use real time or `--bench` for
   performance and stutter.
+
 `RUSTUDIO_DETERMINISTIC=1` makes a run reproducible, for comparing with REE:
 the Play VM's random seed is fixed, objects get ids in creation order, and
 neither the settings file nor the game-settings file is read or written.
@@ -216,6 +262,14 @@ out of the console: rustudio's stdout / stderr come through, gamescope's are
 shown only when the run fails. The self-test's last step opens your place
 (set `RUSTUDIO_PERF_PLACE` to a local place file) read-only,
 plays it for 5 s and records the average and 1%-low frame times.
+
+## Voice chat and the microphone
+
+[VOICE-CHAT.md](VOICE-CHAT.md) says what works and when the microphone is on.
+`crates/rustudio-engine/src/microphone.rs` is the only code that opens it, and
+only after `Microphone::arm`, which the windowed apps call for runs a person
+drives. Tests give a client their own `Microphone` with a made-up device
+(`media::voice::use_microphone`) and never touch the real one.
 
 ## Which crate do I edit?
 
@@ -318,6 +372,9 @@ rsync -rlp --checksum --delete --exclude=/target --exclude=/.git ./ HOST:BUILD_F
 | `crates/rustudio-engine/src/runtime_ext.rs`, `crates/rustudio-engine/src/library.luau` | engine members beyond the core API (ClickDetector, Sound, Mouse, tags, raycasts…) and services written in Luau (TweenService, Debris, DataStores…) |
 | `crates/rustudio-player/src/play_game.rs` | in-game interaction in Play: clicks, chat, tools and hotbar, explosions, sounds, NPC MoveTo |
 | `crates/rustudio-core/src/terrain.rs`, `crates/rustudio-engine/src/audio.rs` | voxel terrain (SmoothGrid) decoding and meshing; sound playback (rodio) |
+| `crates/rustudio-engine/src/microphone.rs`, `crates/rustudio-engine/src/voice_stream.rs`, `crates/rustudio-engine/src/opus.rs` | the microphone and when it may be open; voice packets, jitter and clock differences; the Opus codec and .opus files |
+| `crates/rustudio-engine/src/domains/media_voice.rs`, `crates/rustudio-player/src/play_voice.rs`, `crates/rustudio-player/src/microphone_ui.rs` | AudioDeviceInput, VoiceChatService's default voice and who hears whom; the server passing voices on; the question and the button over the game |
+| `crates/rustudio-engine/src/audio_web.rs`, `crates/rustudio-engine/src/audio_stream.rs`, `crates/rustudio-engine/src/domains/media_web.rs` | sound in the browser: which sounds the browser plays itself and the streams for the rest; when a stream's blocks play; decoding in slices |
 | `crates/rustudio-core/src/bench.rs` | frame-time measurement and the section timers |
 | `crates/rustudio-engine/src/gui.rs`, `crates/rustudio-engine/src/gui_walk.rs`, `crates/rustudio-engine/src/gui_input.rs` | GUIs: fonts, images, rich text; layout and drawing of one GUI; placing GUIs on screen / surfaces / billboards and the mouse and keyboard |
 | `crates/rustudio-core/src/fbx.rs` | binary FBX reader and the Roblox-style import for `LoadAsset` |

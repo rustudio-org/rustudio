@@ -50,9 +50,12 @@ for that, described in [docs/DEVELOPING.md](docs/DEVELOPING.md):
 - `place.rbxl --play --shots 2,5,10 --screenshot shot.png` plays a place and
   takes timed shots, with `--click`, `--type`, `--key`, `--wheel` and
   `--luau client|server file.luau@T` to drive it.
-- `--self-test out.json` drives the editor with scripted input.
+- `--self-test out.json` drives the editor with scripted input. Add
+  `--self-test-only STEP` to run one step (`--self-test-list` names them).
 - `--bench out.json` measures frame times and the slowest Lua and engine calls.
 - `--stats place.rbxl` lists what's in a place.
+- `rustudio ctl TOOL key=value` calls an MCP tool of a window that is already
+  open: `rustudio ctl tools` lists them, `rustudio ctl help TOOL` shows one.
 
 Look at the screenshots you take. A test that passes while the picture is
 wrong isn't a fix.

@@ -592,6 +592,11 @@ pub fn haptic(kind: u8) {
     call_void_int("performHaptic", kind as i32);
 }
 
+/// RECORD_AUDIO: 0 while the system asks (this starts it), 1 granted, 2 refused.
+pub fn microphone_permission() -> i32 {
+    call_int("microphonePermission")
+}
+
 pub fn clipboard_set(text: &str) {
     HAS_CLIPBOARD_TEXT.store(!text.is_empty(), Ordering::Relaxed);
     call_void_str("clipboardSet", text);

@@ -814,21 +814,21 @@ pub fn smooth_region(b_mat: &[u8], b_occ: &[f32], n: [i32; 3], strength: f32) ->
                 occ[i] = o;
                 if b_mat[i] == 0 && o > 0.0 {
                     // the most common solid material around
-                    let mut count = [0u32; 32];
+                    let mut count = [0u32; 64];
                     for dz in -1..=1 {
                         for dy in -1..=1 {
                             for dx in -1..=1 {
                                 let (a, bb, c) = (x + dx, y + dy, z + dz);
                                 if inside(a, bb, c) {
                                     let m = b_mat[idx(a, bb, c)] as usize;
-                                    if m != 0 && m < 32 {
+                                    if m != 0 && m < 64 {
                                         count[m] += 1;
                                     }
                                 }
                             }
                         }
                     }
-                    let best = (1..32).max_by_key(|m| count[*m]).filter(|m| count[*m] > 0);
+                    let best = (1..count.len()).max_by_key(|m| count[*m]).filter(|m| count[*m] > 0);
                     mat[i] = best.map_or(0, |m| m as u8);
                 } else if o <= 0.0 {
                     mat[i] = 0;

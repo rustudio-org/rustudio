@@ -224,6 +224,7 @@ impl PlayerApp {
                     ui.allocate_rect(rect, egui::Sense::click_and_drag());
                 });
         }
+        game.show_microphone(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, game.viewport_rect);
         if self.network.is_none() && self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
             self.run.start_play = false;
@@ -656,11 +657,25 @@ pub fn run() -> eframe::Result<()> {
                 scale: device_scale.unwrap_or(1.0),
             },
             move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
+            |_, _, _| offscreen::Next::Seen,
             PlayerApp::frame,
             |_| false,
         );
         drain_render_thread();
         std::process::exit(code.max(EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed)));
+    }
+    // A window a person plays in (not a scripted, timed or measured run).
+    if run.bench.is_none()
+        && run.profile.is_none()
+        && run.screenshot.is_none()
+        && run.shots.is_empty()
+        && run.input.actions.is_empty()
+        && run.result.is_none()
+        && run.end_after.is_none()
+        && !run.fail_on_error
+        && !rustudio_core::sim_clock::on()
+    {
+        rustudio_engine::microphone::shared().arm();
     }
     // The standalone player has no redraw pacing of its own (the editor's
     // native_loop.rs paces mailbox frames): it keeps vsync.

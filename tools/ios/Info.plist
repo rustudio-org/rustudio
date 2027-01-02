@@ -75,6 +75,8 @@
 	</array>
 	<key>NSBonjourServices</key>
 	<array><string>_rustudio._udp</string><string>_rustudio-join._udp</string></array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>While you play a place with voice chat, rustudio sends your voice to the other players in the session and lets the place react to it. rustudio asks you first, and you can mute it at any time.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Rustudio uses the local network for nearby PC playtests, Rojo/Argon File Sync and local development relays.</string>
 	<key>CFBundleDocumentTypes</key>

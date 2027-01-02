@@ -403,10 +403,12 @@ mod tests {
     fn dump_counts_match_studio() {
         let Some(api) = super::get() else { return };
         use super::Kind::*;
-        // The Client Tracker's API-Dump.json for 0.750.0.7502041 (commit 4cb17f21dbb5).
+        // The Client Tracker's API-Dump.json for 0.750.0.7502041 (commit 4cb17f21dbb5),
+        // and two members of 0.751's: AssetService.CreatePlatformContentAsync and
+        // Studio's "Allow Local Plugins To Create Assets".
         assert_eq!(api.classes.len(), 970);
-        assert_eq!(api.count(Property, false), 3909);
-        assert_eq!(api.count(Function, false), 3725);
+        assert_eq!(api.count(Property, false), 3909 + 1);
+        assert_eq!(api.count(Function, false), 3725 + 1);
         assert_eq!(api.count(Event, false), 871);
         let (decl, m) = api.lookup("Part", "Anchored").unwrap();
         assert_eq!(decl, "BasePart");

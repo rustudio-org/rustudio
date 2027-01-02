@@ -672,15 +672,7 @@ fn plugin_gui() -> Gui {
 
 /// The edit document plugins run on (the saved one while Play runs).
 fn edit_doc(ed: &mut Editor) -> &mut Document {
-    match ed.game.play_saved_doc_mut() {
-        Some(d) => {
-            let d: *mut Document = d;
-            // SAFETY: re-borrow of the same &mut (the borrow checker can't
-            // see the None branch doesn't hold it).
-            unsafe { &mut *d }
-        }
-        None => &mut ed.game.doc,
-    }
+    ed.game.edit_doc_mut()
 }
 
 fn str_prop(d: &Document, r: Ref, name: &str) -> String {

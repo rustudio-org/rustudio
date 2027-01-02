@@ -97,7 +97,7 @@ mod tests {
     use super::*;
     #[test]
     fn recommendation_serializers_and_request_context()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local server=true;local calls={};local p={UserId=5,IsA=function(_,name)return name=='Player'end}
 local old=typeof;typeof=function(v)if v==p then return 'Instance'elseif type(v)=='table'and v.EnumType then return 'EnumItem'end;return old(v)end

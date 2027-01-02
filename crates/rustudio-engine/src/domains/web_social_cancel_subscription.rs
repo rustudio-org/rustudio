@@ -153,7 +153,7 @@ mod tests {
     use super::*;
     #[test]
     fn cancel_controller_is_local_and_signals_only_source_dismissal_paths()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local p={UserId=5,IsA=function(_,name)return name=='Player'end};local other={IsA=p.IsA}
 local old=typeof;typeof=function(v)if v==p or v==other then return 'Instance'end;return old(v)end

@@ -36,7 +36,7 @@ impl Fragment {
         f
     }
     fn validate(&mut self) {
-        self.error = mlua::chunk::Compiler::new()
+        self.error = rustudio_engine::runtime::new_compiler()
             .compile(&self.source)
             .err()
             .map(|e| e.to_string());

@@ -788,6 +788,11 @@ impl Assistant {
 }
 
 impl Assistant {
+    /// No assistant tool call is currently running.
+    pub(crate) fn idle(&self) -> bool {
+        self.active_tool.is_none()
+    }
+
     pub fn is_busy(&self) -> bool {
         self.stream.is_some()
             || self.active_tool.is_some()

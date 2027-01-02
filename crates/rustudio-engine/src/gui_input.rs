@@ -2986,7 +2986,9 @@ impl Gui {
                     } else {
                         None
                     };
-                    let [n_items, n_hits, n_boxes] = self.walk_sizes.get(&g).copied().unwrap_or_default();
+                    let last_walk = self.walk_sizes.get(&g).copied();
+                    let [n_items, n_hits, n_boxes] = last_walk.map(|(counts, _)| counts).unwrap_or_default();
+                    self.memo_hold = last_walk.is_some_and(|(_, size)| size != canvas_rect.size());
                     let mut w = Walk {
                         gui: self,
                         ctx,
@@ -3033,7 +3035,8 @@ impl Gui {
                     if self.walk_sizes.len() > 1024 {
                         self.walk_sizes.clear();
                     }
-                    self.walk_sizes.insert(g, [items.len(), hits.len(), boxes.len()]);
+                    self.memo_hold = false;
+                    self.walk_sizes.insert(g, ([items.len(), hits.len(), boxes.len()], canvas_rect.size()));
                     if verify {
                         // The same walk without memos must give the same.
                         let saved = (self.no_cache, self.walk_reads.len(), self.walk_kids.len(), self.walk_vfs.len(), self.walk_vf_meta.len());
@@ -3862,12 +3865,19 @@ impl Gui {
             rustudio_core::bench::add("gui_text_deferred", 0.0, deferred);
             ctx.request_repaint();
         }
-        // `draw_world_gui` runs before `egui::Context::end_pass` uploads this
-        // frame's font atlas delta; request one follow-up repaint whenever
-        // world GUIs are visible and new glyphs or atlas rows are pending so
-        // idle Editor frames never stay stuck on stale/blank 3D text.
+        // World GUIs are drawn (`draw_world_gui`, `render_world_passes`) before
+        // `egui::Context::end_pass` sends this frame's new glyphs to the GPU:
+        // they go now, or a digit was blank the first time it was drawn at a
+        // size, and the whole text garbled when the atlas grew for it.
         if !self.world_batches.is_empty() && ctx.fonts(|f| f.font_atlas_has_dirty()) {
-            ctx.request_repaint();
+            match inp.render_state.and_then(|rs| Some((rs, ctx.take_font_image_delta()?))) {
+                Some((rs, delta)) => {
+                    let _s = rustudio_core::bench::scope("gui_font_upload");
+                    rs.renderer.write().update_texture(&rs.device, &rs.queue, egui::TextureId::default(), &delta);
+                }
+                // (a second pass of the frame: they show in the next one)
+                None => ctx.request_repaint(),
+            }
         }
         rustudio_core::bench::add("gui_cached", 0.0, cached_roots);
         for (name, count) in ["gui_tris_flat", "gui_tris_surface_in", "gui_tris_out"].into_iter().zip(triangle_counts) {
@@ -4105,16 +4115,25 @@ impl Gui {
     }
 
     /// Tells the scripts' side about this frame's buttons before the view is
-    /// drawn, when the world gets them.
-    pub fn share_world_clicks(ctx: &egui::Context) {
+    /// drawn, when the world gets them. Only events inside the view (or while
+    /// grabbed) are forwarded so clicks on surrounding Studio panels don't leak.
+    pub fn share_world_clicks(ctx: &egui::Context, rect: Rect, hovered: bool, grabbed: bool, studio: bool) {
         let mut sh = super::share();
         sh.buttons = held_buttons(ctx);
         ctx.input(|i| {
             for e in &i.events {
-                match e {
-                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => sh.mouse_edges.push((1, *pressed, false)),
-                    egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed, .. } => sh.mouse_edges.push((2, *pressed, false)),
-                    _ => {}
+                if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
+                    let b = match button {
+                        egui::PointerButton::Primary => 1,
+                        egui::PointerButton::Secondary => 2,
+                        _ => continue,
+                    };
+                    if studio && b == 1 {
+                        continue;
+                    }
+                    if grabbed || (rect.contains(*pos) && hovered) {
+                        sh.mouse_edges.push((b, *pressed, false));
+                    }
                 }
             }
         });
@@ -4955,11 +4974,7 @@ impl Gui {
                 .collect();
             (bp, ts)
         });
-        // Plugin GUIs (dock widgets, CoreGui in the edit view) follow Studio's
-        // edit-mode order: the pointer coming
-        // in is an InputBegan (MouseMovement), MouseButton1Down comes before
-        // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
-        // click count is 0.
+        // Plugin GUIs (dock widgets, CoreGui in the edit view).
         let plugin = self.input_inset.is_some();
         let resp_layer = resp.layer_id;
         let touch_event_pos = if plugin && !raw_touches.is_empty() {
@@ -5075,11 +5090,8 @@ impl Gui {
         self.last_wheel_sunk = false;
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
-        // Plugin GUIs (dock widgets, CoreGui in the edit view) follow Studio's
-        // edit-mode order: the pointer coming
-        // in is an InputBegan (MouseMovement), MouseButton1Down comes before
-        // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
-        // click count is 0.
+        // Plugin GUIs (dock widgets, CoreGui in the edit view): the pointer
+        // coming in is an InputBegan (MouseMovement), Activated's click count is 0.
         let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
         let now: HashSet<Ref> = under.iter().map(|h| h.r).collect();
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
@@ -5353,6 +5365,7 @@ impl Gui {
                     super::share().pressed = Some(t.r);
                     self.events.push(GuiEvent::GuiStateChanged(t.r));
                     if t.button {
+                        // Down, then InputBegan (as observed in Studio 0.751).
                         let ev = GuiEvent::Fire(
                             t.r,
                             if b == 1 {
@@ -5362,11 +5375,7 @@ impl Gui {
                             },
                             vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
                         );
-                        if plugin {
-                            self.events.insert(began_at, ev);
-                        } else {
-                            self.events.push(ev);
-                        }
+                        self.events.insert(began_at, ev);
                     }
                     if t.textbox && b == 1 {
                         let now_s = ui_time(ctx);
@@ -5443,10 +5452,12 @@ impl Gui {
                         super::share().drags.push((d, 2, x, y));
                     }
                 }
+                let ended_at = self.events.len();
                 for h in under.iter().filter(|h| !world_took_clicks || !h.takes_mouse()) {
                     self.events
                         .push(GuiEvent::Fire(h.r, "InputEnded", vec![input.clone()]));
                 }
+                let ended_count = self.events.len() - ended_at;
                 if let Some((pr, pb)) = self.pressed.take() {
                     super::share().pressed = None;
                     self.events.push(GuiEvent::GuiStateChanged(pr));
@@ -5455,16 +5466,6 @@ impl Gui {
                     }
                     took = true;
                     if self.hit_iter().any(|h| h.r == pr && h.button) {
-                        let up_at = self.events.len();
-                        self.events.push(GuiEvent::Fire(
-                            pr,
-                            if b == 1 {
-                                "MouseButton1Up"
-                            } else {
-                                "MouseButton2Up"
-                            },
-                            vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
-                        ));
                         let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
                             || (!raw_touches.is_empty()
                                 && top.as_ref().is_none_or(|t| !t.button && !t.textbox)
@@ -5474,33 +5475,21 @@ impl Gui {
                                         && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
                                 }));
                         let block_click = b == 1 && (was_mouse_dragging || cancelled);
-                        if plugin && release_on_pressed && !block_click {
-                            // Click, Up, Activated (count 0)
-                            let up = self.events.remove(up_at);
-                            self.events.push(GuiEvent::Fire(pr, if b == 1 { "MouseButton1Click" } else { "MouseButton2Click" }, vec![]));
-                            self.events.push(up);
+                        let clicked = release_on_pressed && !block_click;
+                        // Click, Up, Activated, then InputEnded (as observed in Studio 0.751).
+                        if clicked {
+                            let click = if b == 1 { "MouseButton1Click" } else { "MouseButton2Click" };
+                            self.events.push(GuiEvent::Fire(pr, click, vec![]));
+                        }
+                        self.events.push(GuiEvent::Fire(
+                            pr,
+                            if b == 1 { "MouseButton1Up" } else { "MouseButton2Up" },
+                            vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                        ));
+                        if clicked {
                             if b == 1 {
-                                self.events.push(GuiEvent::Fire(pr, "Activated", vec![input.clone(), GuiArg::Num(0.0)]));
-                            } else {
-                                self.events.push(GuiEvent::Fire(pr, "SecondaryActivated", vec![input.clone()]));
-                            }
-                            self.last_click = Some(pr);
-                        } else if release_on_pressed && !block_click {
-                            self.events.push(GuiEvent::Fire(
-                                pr,
-                                if b == 1 {
-                                    "MouseButton1Click"
-                                } else {
-                                    "MouseButton2Click"
-                                },
-                                vec![],
-                            ));
-                            if b == 1 {
-                                self.events.push(GuiEvent::Fire(
-                                    pr,
-                                    "Activated",
-                                    vec![input.clone(), GuiArg::Num(1.0)],
-                                ));
+                                let count = if plugin { 0.0 } else { 1.0 };
+                                self.events.push(GuiEvent::Fire(pr, "Activated", vec![input.clone(), GuiArg::Num(count)]));
                             } else {
                                 // GuiButton.SecondaryActivated: a right-click press-and-release
                                 // on the button; its argument is the release's InputObject.
@@ -5510,6 +5499,7 @@ impl Gui {
                         }
                     }
                 }
+                self.events[ended_at..].rotate_left(ended_count);
             }
         }
         if !ctx.input(|i| i.pointer.primary_down()) {
@@ -9231,6 +9221,121 @@ mod device_screen_tests {
         assert_eq!(got, Some(hit), "Global: the ZIndex 1000 close button is on top");
         let (got, bar, _) = hit_at(1);
         assert_eq!(got, Some(bar), "Sibling: the ZIndex 500 title bar button is on top");
+    }
+
+    /// A GUI being resized is laid out right at every size, without writing
+    /// its objects' memos again for a size no later frame has; once the size
+    /// stays they are written as before.
+    #[test]
+    fn resizing_a_gui_does_not_rewrite_its_memos() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let starter = d.find_child(root, "StarterGui").expect("StarterGui");
+        let screen = d.insert(starter, InstanceBuilder::new("ScreenGui"));
+        let scale = |x: f32, y: f32| UDim2::new(UDim::new(x, 0), UDim::new(y, 0));
+        let list = d.insert(screen, InstanceBuilder::new("Frame").with_property("Size", scale(1.0, 0.5)));
+        d.insert(list, InstanceBuilder::new("UIListLayout"));
+        let rows: Vec<Ref> = (0..4)
+            .map(|_| {
+                let row = d.insert(list, InstanceBuilder::new("Frame").with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 20))));
+                d.insert(row, InstanceBuilder::new("Frame").with_property("Size", scale(0.5, 1.0)))
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let (mut store, cam) = (AssetStore::default(), Camera::default());
+        let mut show = |gui: &mut Gui, d: &mut Document, width: f32| {
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 600.0));
+            gui.sync_roots(d);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter().with_clip_rect(rect);
+                let input = DrawIn { render_state: None, doc: d, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Roots::View };
+                gui.draw(ui.ctx(), &painter, input);
+            });
+            out.textures_delta.clear();
+        };
+        let mut gui = Gui::default();
+        show(&mut gui, &mut d, 800.0);
+        let memo = |gui: &Gui, r: Ref| Arc::as_ptr(gui.memo.get(&r).expect("a memo"));
+        let first = memo(&gui, list);
+        for width in [810.0, 820.0, 830.0] {
+            show(&mut gui, &mut d, width);
+            assert_eq!(memo(&gui, list), first, "written again at {width}");
+            let mut fresh = Gui::default();
+            show(&mut fresh, &mut d, width);
+            assert_eq!(gui.layout, fresh.layout, "laid out at {width}");
+            assert_eq!(gui.layout[&rows[3]].size, [width * 0.5, 20.0]);
+        }
+        // The size stays; something in it changes.
+        d.set_prop_live(rows[0], "Size".into(), scale(0.25, 1.0).into());
+        show(&mut gui, &mut d, 830.0);
+        assert_ne!(memo(&gui, list), first);
+        assert_eq!(gui.layout[&rows[0]].size, [207.5, 20.0]);
+    }
+
+    /// A UILayout in a Folder lays out that Folder's own children, in the
+    /// box of the frame the Folder is in, and leaves the frame's children
+    /// alone (Roblox's Folder reference, "Usage in UI Hierarchies"; Studio
+    /// 0.751 for a UIListLayout); a UIPadding there moves nothing. A change
+    /// in the Folder is in the next frame.
+    #[test]
+    fn a_layout_in_a_folder_lays_out_the_folders_children() {
+        let px = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+        // (where the frame's own child and the Folder's two sit in the frame)
+        let laid = |class: &str, props: &[(&str, Variant)], then: Option<(&str, Variant)>| {
+            let mut d = Document::new_place();
+            let root = d.dom.root_ref();
+            let starter = d.find_child(root, "StarterGui").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("StarterGui").with_name("StarterGui")));
+            let screen = d.insert(starter, InstanceBuilder::new("ScreenGui"));
+            let frame = d.insert(screen, InstanceBuilder::new("Frame").with_property("Position", px(100, 50)).with_property("Size", px(200, 100)));
+            let item = |x: i32, order: i32| InstanceBuilder::new("Frame").with_property("Position", px(x, 5)).with_property("Size", px(30, 20)).with_property("LayoutOrder", order);
+            let own = d.insert(frame, item(7, 0));
+            let folder = d.insert(frame, InstanceBuilder::new("Folder"));
+            let second = d.insert(folder, item(0, 2));
+            let first = d.insert(folder, item(0, 1));
+            let mut lay = InstanceBuilder::new(class).with_property("SortOrder", Enum::from_u32(2));
+            for (name, value) in props {
+                lay = lay.with_property(*name, value.clone());
+            }
+            let lay = d.insert(folder, lay);
+            let ctx = egui::Context::default();
+            let (mut gui, mut store, cam) = (Gui::default(), AssetStore::default(), Camera::default());
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let mut shown = |d: &mut Document| {
+                gui.sync_roots(d);
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let painter = ui.painter().with_clip_rect(rect);
+                    let input = DrawIn { render_state: None, doc: d, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Roots::View };
+                    gui.draw(ui.ctx(), &painter, input);
+                });
+                out.textures_delta.clear();
+                let at = |r: Ref| gui.layout.get(&r).expect("laid out").pos;
+                let origin = at(frame);
+                [own, first, second].map(|r| [at(r)[0] - origin[0], at(r)[1] - origin[1]])
+            };
+            let mut places = shown(&mut d);
+            if let Some((name, value)) = then {
+                d.set_prop_live(lay, name.into(), value);
+                places = shown(&mut d);
+            }
+            places
+        };
+        let own = [7.0, 5.0];
+        let gap = |px: i32| Variant::UDim(UDim::new(0.0, px));
+        assert_eq!(laid("UIListLayout", &[("Padding", gap(4))], None), [own, [0.0, 0.0], [0.0, 24.0]]);
+        assert_eq!(
+            laid("UIListLayout", &[("Padding", gap(4)), ("HorizontalAlignment", Enum::from_u32(2).into())], Some(("Padding", gap(10)))),
+            [own, [170.0, 0.0], [170.0, 30.0]],
+            "aligned in the frame, and laid out again when the layout changes"
+        );
+        let cells = [("CellSize", px(50, 40).into()), ("CellPadding", px(5, 5).into()), ("FillDirection", Enum::from_u32(0).into())];
+        assert_eq!(laid("UIGridLayout", &cells, None), [own, [0.0, 0.0], [55.0, 0.0]]);
+        // (a page is as wide as the frame)
+        assert_eq!(laid("UIPageLayout", &[], None), [own, [0.0, 0.0], [200.0, 0.0]]);
+        let table = [("MajorAxis", Enum::from_u32(0).into()), ("Padding", px(0, 6).into())];
+        let [table_own, _, row] = laid("UITableLayout", &table, None);
+        assert_eq!((table_own, row[0]), (own, 0.0));
+        assert_ne!(row[1], 5.0, "a table's rows leave their own Position");
+        assert_eq!(laid("UIPadding", &[("PaddingLeft", gap(30))], None), [own, [0.0, 5.0], [0.0, 5.0]]);
     }
 
     #[test]

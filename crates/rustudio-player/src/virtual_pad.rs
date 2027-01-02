@@ -43,6 +43,26 @@ pub fn is_mapped(key: &str) -> bool {
         || STICKS.iter().any(|(_, u, l, d, r)| [u, l, d, r].contains(&&key))
 }
 
+/// The keys (names `run_harness::parse_harness_key` reads) that make this
+/// button, or this stick pushed towards `direction` (x right, y up; each axis
+/// is off or full). None: no such button, or a stick without a direction.
+pub fn keys_for(button: &str, direction: (f32, f32)) -> Option<Vec<&'static str>> {
+    const DIGITS: [&str; 10] = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
+    const NAMES: [&str; 10] = ["Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9"];
+    if let Some((_, up, left, down, right)) = STICKS.iter().find(|(name, ..)| *name == button) {
+        let mut keys = Vec::new();
+        if direction.1 != 0.0 {
+            keys.push(if direction.1 > 0.0 { *up } else { *down });
+        }
+        if direction.0 != 0.0 {
+            keys.push(if direction.0 > 0.0 { *right } else { *left });
+        }
+        return (!keys.is_empty()).then_some(keys);
+    }
+    let (key, _) = BUTTONS.iter().chain(TRIGGERS).find(|(_, name)| *name == button)?;
+    Some(vec![DIGITS.iter().position(|d| d == key).map_or(*key, |n| NAMES[n])])
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VirtualPad {
     pub on: bool,
@@ -61,7 +81,12 @@ pub struct VirtualPad {
 impl VirtualPad {
     pub fn set_on(&mut self, on: bool) {
         if self.on != on {
-            *self = Self { on, slot: self.slot, heard: self.heard, ..Default::default() };
+            if on {
+                *self = Self { on: true, slot: self.slot, heard: self.heard, ..Default::default() };
+            } else {
+                // Keep held/sticks until the next `take` emits their release events.
+                self.on = false;
+            }
         }
     }
 
@@ -71,7 +96,11 @@ impl VirtualPad {
     /// focused (`typing`) nothing is taken, and what was held lets go.
     pub fn take(&mut self, keys: &mut HashSet<String>, began: &mut Vec<(String, bool)>, ended: &mut Vec<(String, bool)>, typing: bool) -> Vec<Input> {
         if !self.on {
-            return Vec::new();
+            return if self.held.is_empty() && self.sticks == [[0; 2]; 2] {
+                Vec::new()
+            } else {
+                self.release_all()
+            };
         }
         if typing || !self.heard {
             return self.release_all();
@@ -184,6 +213,18 @@ mod tests {
         let mut p = VirtualPad { heard: true, ..Default::default() };
         p.set_on(true);
         p
+    }
+
+    #[test]
+    fn every_button_has_a_key_the_harness_reads() {
+        for (_, button) in BUTTONS.iter().chain(TRIGGERS) {
+            let keys = keys_for(button, (0.0, 0.0)).unwrap();
+            assert!(crate::run_harness::parse_harness_key(keys[0]).is_some(), "{button}: {keys:?}");
+        }
+        assert_eq!(keys_for("Thumbstick1", (-1.0, 1.0)), Some(vec!["W", "A"]));
+        assert_eq!(keys_for("Thumbstick2", (0.0, -1.0)), Some(vec!["K"]));
+        assert_eq!(keys_for("Thumbstick1", (0.0, 0.0)), None);
+        assert_eq!(keys_for("ButtonQ", (0.0, 0.0)), None);
     }
 
     #[test]

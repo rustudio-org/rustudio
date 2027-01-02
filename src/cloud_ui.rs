@@ -1634,19 +1634,7 @@ impl Editor {
 
     fn set_cloud_document(&mut self, o: Opened) {
         let Opened { origin, doc: mut d, offline, cache_file } = o;
-        let root = d.dom.root_ref();
-        if let Some(i) = d.dom.get_by_ref_mut(root) {
-            use rbx_dom_weak::{types::{Enum, Variant}, ustr};
-            i.properties.insert(ustr("PlaceId"), Variant::Int64(origin.place_id as i64));
-            i.properties.insert(ustr("GameId"), Variant::Int64(origin.universe_id as i64));
-            i.properties.insert(ustr("CreatorId"), Variant::Int64(origin.creator_id as i64));
-            i.properties.insert(
-                ustr("CreatorType"),
-                Variant::Enum(Enum::from_u32(origin.creator_type.enum_value())),
-            );
-            i.properties.insert(ustr("PlaceVersion"), Variant::Int32(origin.version as i32));
-        }
-        d.cloud = Some(origin.clone());
+        d.set_cloud(origin.clone());
         let n = d.dom.len();
         self.set_document(d);
         self.cloud.open = false;
@@ -2796,7 +2784,7 @@ impl Editor {
         let close = live.live_scripting.close_tab(reference);
         if close.send_end_edit.is_some()
             || close.clear_cursor.is_some()
-            || close.pending_unsynced_edit.is_some()
+            || live.live_scripting.tabless.contains_key(&reference)
         {
             live.remote_cursors.remove(&reference);
             live.last_remote_cursor_sent.remove(&reference);
@@ -2819,45 +2807,6 @@ impl Editor {
                     rustudio_net::scripts::end_edit(i64::from(sid)),
                 );
             }
-            if let (Some(service), Some(server_id), Some((script_guid, pending_text))) = (
-                live.script_service,
-                live.model.server_id(reference),
-                close.pending_unsynced_edit,
-            ) {
-                let base = live.drafts.source(server_id).map(str::to_string);
-                if let crate::live_scripting::LocalSourceAction::SendAtomic {
-                    request,
-                    guid,
-                    base,
-                    text,
-                } = live.live_scripting.plan_local_source_edit(
-                    None,
-                    server_id,
-                    Some(&script_guid),
-                    &pending_text,
-                    base.as_deref(),
-                    true,
-                    rustudio_core::time::Instant::now(),
-                ) {
-                    if Self::ensure_live_scripting_config_sent(live).is_ok() {
-                        let args = rustudio_net::scripts::replace(request, &guid, &base, &text);
-                        if live
-                            .session
-                            .send_event(
-                                service,
-                                "LiveScriptingService".into(),
-                                "SendAtomicOperation".into(),
-                                args,
-                            )
-                            .is_err()
-                        {
-                            live.live_scripting.rollback_atomic_send(request);
-                        }
-                    } else {
-                        live.live_scripting.rollback_atomic_send(request);
-                    }
-                }
-            }
         }
         if let Some(g) = guid {
             if live.vc_editing_scripts.remove(&g) {
@@ -2871,7 +2820,7 @@ impl Editor {
                 }
             }
         }
-        if live.live_scripting.ot_sessions.is_empty() && live.vc_editing_scripts.is_empty() {
+        if !live.live_scripting.has_tab_sessions() && live.vc_editing_scripts.is_empty() {
             Self::send_collab_status(live, 1);
         }
     }
@@ -3382,6 +3331,11 @@ impl Editor {
     /// Flushes any pending Team Create journal marks immediately (for example,
     /// between back-to-back MCP calls or while backgrounded on mobile).
     pub(crate) fn mcp_flush_live_edits(&mut self) {
+        // (the session waits while Play runs, its place's edits too)
+        if self.game.play.is_some() {
+            return;
+        }
+        self.settle_collision_data(false);
         let Some(mut live) = self.cloud.live.take() else { return };
         if live.document_id == Some(self.game.doc.id) {
             self.flush_live_marks(&mut live);
@@ -3717,22 +3671,23 @@ impl Editor {
         let window = live.unconfirmed_window();
         let recent_owned = live.sent.recent(std::time::Instant::now(), window);
         let recent: Vec<&String> = recent_owned.iter().collect();
-        if live.unsynced.is_empty() && recent.is_empty() { return; }
+        let unsent: Vec<String> = live_status::unsent_scripts(&self.game.doc, live).into_iter().map(|path| format!("edits to {path}")).collect();
+        let never: Vec<&String> = live.unsynced.iter().map(|u| &u.message).chain(&unsent).collect();
+        if never.is_empty() && recent.is_empty() { return; }
         let list = |items: &[&String]| {
             let mut text = items.iter().take(12).map(|l| format!("\n  • {l}")).collect::<String>();
             if items.len() > 12 { text += &format!("\n  … and {} more (all in the log)", items.len() - 12); }
             text
         };
         let mut message = String::from("Team Create disconnected. Your local copy still has every edit; the server may not.");
-        if !live.unsynced.is_empty() {
-            let items: Vec<&String> = live.unsynced.iter().map(|u| &u.message).collect();
-            message += &format!("\n{} local edit(s) never reached the server:{}", items.len(), list(&items));
+        if !never.is_empty() {
+            message += &format!("\n{} local edit(s) never reached the server:{}", never.len(), list(&never));
         }
         if !recent.is_empty() {
             message += &format!("\n{} edit(s) sent in the last {} s before the disconnect may not have been applied:{}", recent.len(), window.as_secs(), list(&recent));
         }
         message += "\nKeep a local copy (File > Save As), then reopen the live place and compare.";
-        for label in live.unsynced.iter().map(|u| &u.message).chain(recent.iter().copied()) { log::warn!("Team Create edit possibly not on the server (place={}): {label}", live.place); }
+        for label in never.iter().chain(&recent) { log::warn!("Team Create edit possibly not on the server (place={}): {label}", live.place); }
         self.error(message);
     }
 
@@ -4109,11 +4064,7 @@ impl Editor {
                                                     live.live_scripting.rollback_atomic_send(retry_req);
                                                 }
                                             }
-                                            O::DeferredToOtSession { server_id, deferred_server_source } => {
-                                                if let Some(srv) = deferred_server_source {
-                                                    live.drafts.receive(server_id, srv);
-                                                }
-                                            }
+                                            O::DeferredToOtSession { .. } => {}
                                             O::RejectedLiveAuto { server_id, deferred_server_source, concurrent_conflict } => {
                                                 if let Some(srv) = deferred_server_source {
                                                     live.drafts.receive(server_id, srv);
@@ -5043,6 +4994,19 @@ impl Editor {
                 self.warn("The server has not confirmed the script commit; the local draft is retained");
             }
         }
+        live.live_scripting.prune_deleted_tabless(|r| self.game.doc.exists(r));
+        if let Some(service) = live.script_service {
+            let session = &live.session;
+            let refused = live.live_scripting.run_sessions(rustudio_core::time::Instant::now(), |name, args| {
+                session
+                    .send_event(service, "LiveScriptingService".into(), name.into(), args)
+                    .map_err(|e| e.to_string())
+            });
+            for reference in refused {
+                let path = crate::live_sync::path(&self.game.doc, reference);
+                self.warn(format!("Live Scripting: the server does not take the edits to {path}; they are only in this window. Open the script to try again"));
+            }
+        }
         if let Err(error)=live.drafts.flush_due() {self.warn(error);}
         if keep {
             let backlogged = live.backlogged;
@@ -5591,6 +5555,7 @@ impl Editor {
 
     fn save_linked_cloud(&mut self, vt: VersionType, overwrite: bool, from_dialog: bool) -> Result<(), String> {
         self.check_cloud_submission(vt)?;
+        self.settle_collision_data(true);
         if let Some(live) = self.cloud.live.as_mut().filter(|live| live.document_id == Some(self.game.doc.id)) {
             if live.read_only {
                 return Err("Team Create is in Read-Only mode. Use File > Save As to save a local copy, or Save/Publish As to choose another destination.".into());
@@ -5641,6 +5606,7 @@ impl Editor {
         if self.refuse_during_play("save to Roblox") {
             return;
         }
+        self.settle_collision_data(true);
         let is_save_as = origin.is_none();
         let relink = is_save_as && self.live_team_create_ids().is_none();
         let source_place_name = self.cloud.live.as_ref()
@@ -5705,7 +5671,9 @@ impl Editor {
             Ok(SaveOutcome::Saved { version }) => {
                 self.cloud.last_saved = Some((version, job.vt));
                 self.cloud.unconfirmed_place = None;
-                let moved = current && job.relink && self.live_team_create_ids().is_none() && job.origin.is_some();
+                // (the place saved: aside when Play started since)
+                let relink = job.relink && self.live_team_create_ids().is_none();
+                let moved = self.game.edit_doc().id == job.document && relink && job.origin.is_some();
                 let still_editing = (job.is_save_as && !moved && !job.source_place_name.is_empty())
                     .then_some(job.source_place_name.as_str());
                 self.system(format_cloud_save_message(
@@ -5720,24 +5688,25 @@ impl Editor {
                 } else {
                     self.cloud.toasts.show_saved(&place_name);
                 }
-                if current {
-                    if job.relink && self.live_team_create_ids().is_none() {
+                let doc = self.game.edit_doc_mut();
+                if doc.id == job.document {
+                    if relink {
                         if let Some(origin) = job.origin {
-                            self.game.doc.title.clone_from(&origin.name);
-                            self.game.doc.cloud = Some(origin);
+                            doc.title.clone_from(&origin.name);
+                            doc.set_cloud(origin);
+                            doc.mark_saved_at(job.revision);
                             self.cloud.status = None;
-                            self.game.doc.mark_saved_at(job.revision);
                             self.save_camera_state_now();
                         }
-                    } else if let Some(origin) = self.game.doc.cloud.as_mut().filter(|origin|
+                    } else if let Some(origin) = doc.cloud.clone().filter(|origin|
                         (origin.universe_id, origin.place_id) == (job.universe, job.place))
                     {
-                        origin.version = version;
-                        self.game.doc.mark_saved_at(job.revision);
+                        doc.set_cloud(CloudOrigin { version, ..origin });
+                        doc.mark_saved_at(job.revision);
                     }
-                    if job.from_dialog && self.cloud_upload_mode().is_some() {
-                        self.cloud.upload_result = Some(Ok(Some(version)));
-                    }
+                }
+                if current && job.from_dialog && self.cloud_upload_mode().is_some() {
+                    self.cloud.upload_result = Some(Ok(Some(version)));
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
@@ -5959,6 +5928,20 @@ impl Editor {
             .map(|l| l.universe)
             .or_else(|| origin.as_ref().map(|o| o.universe_id));
         (universe, origin)
+    }
+
+    pub(crate) fn team_chat_identity(&self) -> Option<crate::team_chat::TeamChatIdentity> {
+        let live = self.cloud.live.as_ref()?;
+        let peer = self
+            .live_peer_infos()
+            .into_iter()
+            .find(|peer| peer.is_self && peer.user_id != 0)?;
+        Some(crate::team_chat::TeamChatIdentity {
+            universe: live.universe,
+            place: live.place,
+            user_id: peer.user_id,
+            name: peer.name,
+        })
     }
 
     pub(crate) fn live_peer_infos(&self) -> Vec<LivePeerInfo> {
@@ -7673,6 +7656,14 @@ mod upload_tests {
             if r.method == "PATCH" && r.path.starts_with("/apis/assets/") {
                 return upload(r);
             }
+            if r.path.ends_with(&format!("/places/{PLACE}/universe")) {
+                return MockReply::json(200, &format!(r#"{{"universeId":{UNIVERSE}}}"#));
+            }
+            if r.path.ends_with(&format!("/v1/universes/{UNIVERSE}")) {
+                return MockReply::json(200, &format!(
+                    r#"{{"id":{UNIVERSE},"name":"Lobby","rootPlaceId":{PLACE},"creatorType":"Group","creatorTargetId":77,"creatorName":"Us"}}"#
+                ));
+            }
             MockReply::json(200, "{}")
         }))
         .unwrap();
@@ -7764,6 +7755,50 @@ mod upload_tests {
             let error = ed.cloud.save_error.as_deref().unwrap();
             assert!(error.contains(says) && !error.contains('<') && !error.contains("mock-session"), "{error}");
             assert!(!b.toast(PublishToastKind::Published) && !b.toast(PublishToastKind::Publishing));
+        }
+    }
+
+    /// A place from a file has no ids until it is published: from then on
+    /// scripts, plugins and Play read them, as if opened from Roblox.
+    #[test]
+    fn publishing_a_local_place_gives_it_its_ids() {
+        // Play starts after the publish, or while it is under way.
+        for play_meanwhile in [false, true] {
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let hold = gate.clone();
+            let mut b = bench(7, move |_| {
+                hold.wait();
+                published(1)
+            });
+            let ed = &mut b.app.ed;
+            ed.game.doc.cloud = None;
+            let ids = |ed: &mut crate::app::Editor| -> (u64, u64, u64, String, u32) {
+                ed.plugins
+                    .with_edit_vm(ed.game.edit_doc_mut(), |rt| {
+                        rt.lua.load("return game.PlaceId, game.GameId, game.CreatorId, game.CreatorType.Name, game.PlaceVersion").eval().unwrap()
+                    })
+                    .unwrap()
+            };
+            assert_eq!(ids(ed), (0, 0, 0, "User".into(), 0));
+            ed.open_roblox_destination(VersionType::Published);
+            ed.submit_cloud_upload(UNIVERSE, PLACE, VersionType::Published).unwrap();
+            if play_meanwhile {
+                ed.start_play(rustudio_engine::runtime::RunMode::Run);
+                assert!(ed.game.is_playing());
+            }
+            gate.wait();
+            b.finish();
+            let ed = &mut b.app.ed;
+            if play_meanwhile {
+                ed.stop_play();
+            }
+            assert_eq!(ids(ed), (PLACE, UNIVERSE, 77, "Group".into(), 1), "play meanwhile: {play_meanwhile}");
+            assert!(!ed.game.doc.dirty(), "the ids are no edit of the place");
+            ed.start_play(rustudio_engine::runtime::RunMode::Run);
+            let doc = &ed.game.doc;
+            let id = |name| doc.prop(doc.dom.root_ref(), name);
+            assert_eq!([id("PlaceId"), id("GameId"), id("CreatorId")], [PLACE, UNIVERSE, 77].map(|n| Some(rbx_types::Variant::Int64(n as i64))));
+            ed.stop_play();
         }
     }
 
@@ -8080,6 +8115,31 @@ mod saved_terrain_tests {
         let inst = dom.get_by_ref_mut(terrain).unwrap();
         assert_eq!(crate::live_sync::write_live_terrain(inst, &mut lods, &mut shared, clear), 1);
         assert_eq!(Voxels::from_dom(&dom).unwrap().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn write_live_terrain_keeps_custom_material_slots() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        use rustudio_core::terrain::Voxels;
+        use rustudio_net::replicator::{TerrainChunk, TerrainRun};
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let terrain = dom.insert(ws, InstanceBuilder::new("Terrain"));
+        // Slot 63 has no `Terrain.Materials` entry at all: the worst case.
+        let chunk = TerrainChunk {
+            mode: None,
+            origin: [0, 0, 0],
+            size_log2: 2,
+            lod: 0,
+            runs: vec![TerrainRun { length: 64, material: 63, occupancy: 255, water: 0 }],
+            boxes: Vec::new(),
+        };
+        let (mut lods, mut shared) = (Default::default(), None);
+        let inst = dom.get_by_ref_mut(terrain).unwrap();
+        assert_eq!(crate::live_sync::write_live_terrain(inst, &mut lods, &mut shared, vec![chunk]), 1);
+        let grid = Voxels::from_dom(&dom).unwrap().unwrap();
+        assert_eq!(grid.get_raw([3, 3, 3]), (63, 255, 0));
     }
 
     #[test]

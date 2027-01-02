@@ -135,6 +135,9 @@ pub struct McpSettings {
     pub port: u16,
     /// Stable per-browser session id used for the Web MCP relay URL (`/__mcp/<session_id>`).
     pub session_id: String,
+    /// Optional custom public MCP relay origin/URL (e.g. `https://my-relay.onrender.com`).
+    /// Empty uses the default official relay (`https://web.rustudio.org`).
+    pub relay_url: String,
     /// Calls must carry `Authorization: Bearer <token>` (or OAuth 2.1 on Web).
     pub require_token: bool,
     pub token: String,
@@ -148,6 +151,7 @@ impl Default for McpSettings {
             enabled: false,
             port: DEFAULT_PORT,
             session_id: String::new(),
+            relay_url: String::new(),
             require_token: true,
             token: String::new(),
             groups: Groups::default(),

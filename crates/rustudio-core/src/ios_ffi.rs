@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn rustudio_ios_set_keyboard_autocorrect(enabled: bool);
     fn rustudio_ios_set_orientation(mode: u8);
     fn rustudio_ios_haptic(kind: u8);
+    fn rustudio_ios_use_microphone(on: bool) -> i32;
 
     fn rustudio_ios_clipboard_set(text: *const c_char);
     fn rustudio_ios_clipboard_get() -> *mut c_char;
@@ -120,6 +121,12 @@ pub fn set_orientation(mode: u8) {
 
 pub fn haptic(kind: u8) {
     unsafe { rustudio_ios_haptic(kind) };
+}
+
+/// Sets the audio session up for recording, or back. 0 while the system asks
+/// (this starts it), 1 granted, 2 refused.
+pub fn use_microphone(on: bool) -> i32 {
+    unsafe { rustudio_ios_use_microphone(on) }
 }
 
 pub fn clipboard_set(text: &str) {

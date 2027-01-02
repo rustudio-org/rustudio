@@ -1687,10 +1687,69 @@ private final class RustudioIosBridge: NSObject {
         }
     }
 
+    /// Active microphone capture leases: only while > 0 does the session record
+    /// (iOS shows its orange dot for a recording session).
+    private var recordingCount = 0
+    private var isAskingMicPermission = false
+    private let audioSessionLock = NSLock()
+
     private func configureAudioSession() {
+        audioSessionLock.lock()
+        defer { audioSessionLock.unlock() }
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        lock.lock()
+        let isRecording = self.recordingCount > 0
+        lock.unlock()
+        if isRecording {
+            try? session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth]
+            )
+        } else {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
         try? session.setActive(true)
+    }
+
+    /// 0 while the system asks, 1 granted, 2 refused.
+    func useMicrophone(_ on: Bool) -> Int32 {
+        let session = AVAudioSession.sharedInstance()
+        if on {
+            switch session.recordPermission {
+            case .granted:
+                break
+            case .denied:
+                return 2
+            default:
+                lock.lock()
+                let shouldAsk = !isAskingMicPermission
+                isAskingMicPermission = true
+                lock.unlock()
+                if shouldAsk {
+                    session.requestRecordPermission { [weak self] _ in
+                        guard let self = self else { return }
+                        self.lock.lock()
+                        self.isAskingMicPermission = false
+                        self.lock.unlock()
+                    }
+                }
+                return 0
+            }
+        }
+        lock.lock()
+        let wasRecording = recordingCount > 0
+        if on {
+            recordingCount += 1
+        } else if recordingCount > 0 {
+            recordingCount -= 1
+        }
+        let isChanged = wasRecording != (recordingCount > 0)
+        lock.unlock()
+        if isChanged {
+            configureAudioSession()
+        }
+        return 1
     }
 
     private func installObservers() {
@@ -3622,6 +3681,11 @@ public func rustudio_ios_set_orientation(_ mode: UInt8) {
 @_cdecl("rustudio_ios_haptic")
 public func rustudio_ios_haptic(_ kind: UInt8) {
     RustudioIosBridge.shared.haptic(kind: kind)
+}
+
+@_cdecl("rustudio_ios_use_microphone")
+public func rustudio_ios_use_microphone(_ on: Bool) -> Int32 {
+    RustudioIosBridge.shared.useMicrophone(on)
 }
 
 @_cdecl("rustudio_ios_clipboard_set")

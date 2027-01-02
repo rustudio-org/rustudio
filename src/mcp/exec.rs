@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
+use rustudio_core::math::{v3, Xform};
 use rustudio_core::time::{Duration, Instant};
 use rustudio_engine::runtime::Side;
 use serde_json::{json, Value as J};
@@ -12,7 +13,7 @@ use serde_json::{json, Value as J};
 use super::server::ToolResult;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{project_apply, sessions, BatchUploadEntry, BatchUploadOutcome, UploadMeta};
-use super::{clip_text, tree, Op, ProfileGuard, Step};
+use super::{clip_text, tools, tree, Op, ProfileGuard, Step};
 use crate::app::Editor;
 
 type R<T> = Result<T, String>;
@@ -29,6 +30,84 @@ pub(super) fn req<'a>(a: &'a J, k: &str) -> R<&'a str> {
 
 pub(super) fn num(a: &J, k: &str) -> Option<f64> {
     a.get(k).and_then(|v| v.as_f64())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn point(v: &J) -> Option<(f32, f32)> {
+    match v.as_array()?.as_slice() {
+        [x, y] => {
+            let (x, y) = (x.as_f64()? as f32, y.as_f64()? as f32);
+            (x.is_finite() && y.is_finite()).then_some((x, y))
+        }
+        _ => None,
+    }
+}
+
+/// The actions of a `send_input` step that is more than one press (`drag`,
+/// `click` with hold or button, `pad`), in seconds from the step's start;
+/// None: another kind of step. On a simulated phone or tablet the left button
+/// is a finger (rustudio_player::touch), which makes these its gestures.
+#[cfg(not(target_arch = "wasm32"))]
+fn gesture_actions(st: &J) -> Result<Option<Vec<(f32, crate::app::HarnessAction)>>, String> {
+    use crate::app::HarnessAction as H;
+    const FRAME: f32 = 1.0 / 60.0;
+    // The pointer is over the spot, and a controller is on, before the press.
+    const LEAD: f32 = 0.1;
+    let hold = num(st, "hold").filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 60.0) as f32;
+    let right = match s(st, "button") {
+        None | Some("left") => false,
+        Some("right") => true,
+        Some(other) => return Err(format!("button {other:?}: left or right")),
+    };
+    let button = |(x, y): (f32, f32), down: bool| if right { H::RightButton(Some((x, y)), down) } else { H::LeftButton(x, y, down) };
+    if let Some(click) = st.get("click").filter(|_| right || hold > 0.0) {
+        let at = point(click).ok_or("click: [x, y]")?;
+        let up = LEAD + hold.max(FRAME);
+        return Ok(Some(vec![(0.0, H::PointerAt(at.0, at.1)), (LEAD, button(at, true)), (up, button(at, false))]));
+    }
+    if let Some(path) = st.get("drag") {
+        let path: Vec<(f32, f32)> = path.as_array().filter(|p| p.len() <= 256).and_then(|p| p.iter().map(point).collect()).filter(|p: &Vec<_>| p.len() > 1).ok_or("drag: 2..=256 points [[x, y], …]")?;
+        // The Device Simulator's keys for a second finger.
+        let mods = match s(st, "fingers") {
+            None | Some("one") => egui::Modifiers::NONE,
+            Some("pinch") => egui::Modifiers::ALT,
+            Some("pan") => egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+            Some(other) => return Err(format!("fingers {other:?}: one, pinch or pan")),
+        };
+        // Every point gets a frame of its own, however short the time.
+        let legs = path.len() - 1;
+        let time = (num(st, "time").unwrap_or(0.5).clamp(0.0, 60.0) as f32).max(FRAME * legs as f32);
+        let mut out = vec![(0.0, H::PointerAt(path[0].0, path[0].1)), (0.0, H::Mods(mods)), (LEAD, button(path[0], true))];
+        let frames = (time / FRAME / legs as f32 + 1e-3) as usize * legs;
+        for frame in 1..=frames {
+            let along = frame as f32 / frames as f32 * legs as f32;
+            let leg = (along as usize).min(legs - 1);
+            let (a, b, f) = (path[leg], path[leg + 1], along - leg as f32);
+            out.push((LEAD + hold + time * frame as f32 / frames as f32, H::PointerAt(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)));
+        }
+        let up = LEAD + hold + time + FRAME;
+        out.push((up, button(path[path.len() - 1], false)));
+        out.push((up + FRAME, H::Mods(egui::Modifiers::NONE)));
+        return Ok(Some(out));
+    }
+    if let Some(pad) = s(st, "pad") {
+        let direction = st.get("direction").map(|d| point(d).ok_or("direction: [x, y]")).transpose()?;
+        // The emulated stick has no half way, so a slight tilt would arrive as a full one.
+        if direction.is_some_and(|(x, y)| [x, y].iter().any(|v| ![-1.0, 0.0, 1.0].contains(v))) {
+            return Err("direction: each of x and y is -1, 0 or 1".into());
+        }
+        let keys = rustudio_player::virtual_pad::keys_for(pad, direction.unwrap_or_default())
+            .ok_or_else(|| format!("{pad:?}: a gamepad KeyCode such as ButtonA, DPadUp or ButtonR2; Thumbstick1 and Thumbstick2 also need a direction other than [0, 0]"))?;
+        let mut out = Vec::new();
+        for name in keys {
+            let (key, mods) = rustudio_player::run_harness::parse_harness_key(name).ok_or_else(|| format!("no key for {pad}"))?;
+            out.push((LEAD, H::KeyState(key, mods, true)));
+            out.push((LEAD + hold.max(FRAME * 2.0), H::KeyState(key, mods, false)));
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        return Ok(Some(out));
+    }
+    Ok(None)
 }
 
 fn flag(a: &J, k: &str, d: bool) -> bool {
@@ -96,7 +175,45 @@ impl DrawnViews {
 
 impl Editor {
     pub(crate) fn mcp_call(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
+        if tools::find(tool).is_some_and(|t| t.takes_edit_target()) {
+            match s(a, "target") {
+                None => {}
+                Some("edit") if self.game.play.is_none() => {}
+                Some("edit") => {
+                    let step = self.mcp_in_edit_place(|ed| ed.mcp_tool(ctx, tool, a));
+                    return step.unwrap_or_else(|e| Step::Done(ToolResult::error(e)));
+                }
+                Some(t) => return Step::Done(ToolResult::error(format!("target can only be \"edit\" for {tool} (not {t:?})"))),
+            }
+        }
+        self.mcp_tool(ctx, tool, a)
+    }
+
+    /// Runs `f` during Play with the edit place kept aside in the shown Play
+    /// document's stead. Nothing of the session runs until it is back, so
+    /// what `f` changes is the edit place's alone.
+    fn mcp_in_edit_place<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> R<T> {
+        self.mcp_edit_place_ready()?;
+        self.game.swap_edit_doc();
+        self.mcp.in_edit_place = true;
+        let out = f(self);
+        self.mcp.in_edit_place = false;
+        self.game.swap_edit_doc();
+        Ok(out)
+    }
+
+    fn mcp_edit_place_ready(&self) -> R<()> {
+        if self.game.edit_doc_on_disk() {
+            return Err("On this device the edit place is kept on disk while Play runs, to save memory. Call stop first.".into());
+        }
+        Ok(())
+    }
+
+    fn mcp_tool(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
+            "screenshot" | "record_view" | "frame_shot" | "shot_path" | "inspect_pixel" if self.harness.run.no_render => {
+                Err("This run draws nothing (--no-render): start one that does for pictures".into())
+            }
             "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
                 self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
             "session_info" => Ok(self.mcp_session_info().into()),
@@ -152,6 +269,8 @@ impl Editor {
             "stop" => self.mcp_stop(),
             #[cfg(not(target_arch = "wasm32"))]
             "send_input" => self.mcp_send_input(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "advance" => self.mcp_advance(a),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "shot_path" => self.mcp_shot_path(a),
@@ -250,10 +369,10 @@ impl Editor {
         r.unwrap_or_else(|e| Step::Done(ToolResult::error(e)))
     }
 
-    /// Edit-DataModel writes need edit mode.
+    /// Edit-DataModel writes need edit mode, or the edit place asked for.
     pub(super) fn mcp_writable(&self) -> R<()> {
-        if self.game.play.is_some() {
-            return Err("Play is running: an edit now would land in the Play DataModel and be lost at Stop. Call stop first, or use run_luau with target \"server\" / \"client\" to change the running game.".into());
+        if self.game.play.is_some() && !self.mcp.in_edit_place {
+            return Err("Nothing was changed: Play is running, so say which place is meant. target \"edit\" (on the tools that take it) changes the edit place, which stays changed after Stop; the running game doesn't get it. run_luau with target \"server\" / \"client\" changes the running game, until Stop. Or call stop first.".into());
         }
         if self.place_loading() {
             return Err("A place is still loading; try again when it has opened.".into());
@@ -266,7 +385,7 @@ impl Editor {
     }
 
     fn mcp_datamodel(&self) -> String {
-        match self.game.play.as_ref() {
+        match self.game.play.as_ref().filter(|_| !self.mcp.in_edit_place) {
             None => "edit".into(),
             Some(p) => format!("{} ({:?} shown)", self.mcp_mode(), p.showing).to_lowercase(),
         }
@@ -318,8 +437,8 @@ impl Editor {
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
             "loading": self.place_loading(),
-            "unsaved_changes": doc.dirty(),
-            "can_undo": doc.can_undo(),
+            "unsaved_changes": self.game.edit_doc().dirty(),
+            "can_undo": self.game.edit_doc().can_undo(),
             "instances": doc.dom.descendants().count(),
             "game_name": doc.dom.get_by_ref(doc.dom.root_ref()).map(|i| i.name.clone()),
             "mcp": { "url": self.mcp.url(), "groups": groups, "confirm": format!("{:?}", self.mcp.settings.confirm).to_lowercase() },
@@ -354,14 +473,20 @@ impl Editor {
         let mut props = serde_json::Map::new();
         let mut attributes = J::Null;
         let mut tags = J::Null;
+        let json_of = |name: &str, v: &Variant| match v {
+            Variant::Ref(target) if doc.dom.get_by_ref(*target).is_some() => json!(tree::path(doc, *target)),
+            Variant::Ref(_) => J::Null,
+            _ => tree::value_json(&class, name, v),
+        };
         let wanted: Option<Vec<String>> = a.get("properties").and_then(|p| p.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect());
         match &wanted {
             Some(names) => {
                 for n in names {
                     let v = self
                         .live_sound_prop(r, n)
+                        .or_else(|| doc.computed_prop(r, n))
                         .or_else(|| doc.prop(r, n))
-                        .map(|v| tree::value_json(&class, n, &v))
+                        .map(|v| json_of(n, &v))
                         .unwrap_or(J::Null);
                     props.insert(n.clone(), v);
                 }
@@ -377,8 +502,8 @@ impl Editor {
                         }
                         ("Attributes" | "Tags", _) => {}
                         _ => {
-                            let val = self.live_sound_prop(r, n.as_str()).unwrap_or_else(|| v.clone());
-                            props.insert(n.to_string(), tree::value_json(&class, n.as_str(), &val));
+                            let val = self.live_sound_prop(r, n.as_str()).or_else(|| doc.computed_prop(r, n.as_str())).unwrap_or_else(|| v.clone());
+                            props.insert(n.to_string(), json_of(n.as_str(), &val));
                         }
                     }
                 }
@@ -747,15 +872,23 @@ impl Editor {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if self.game.play.is_some() {
-                        return Err("Play is running; the edit DataModel is put away until Stop. Use target \"server\" or \"client\", or call stop first.".into());
+                        if s(a, "target").is_none() {
+                            return Err("Play is running, so say where the code runs: target \"edit\" is the edit place (what it changes stays after Stop; the running game doesn't get it), \"server\" / \"client\" the running game.".into());
+                        }
+                        self.mcp_edit_place_ready()?;
                     }
                     if self.place_loading() {
                         return Err("A place is still loading; try again when it has opened.".into());
                     }
-                    let identity = rustudio_engine::runtime::security::COMMAND;
+                    // (uploading assets is in a tool group of its own)
+                    let identity = if self.mcp.settings.groups.allows(super::settings::Group::Places) {
+                        rustudio_engine::runtime::security::COMMAND
+                    } else {
+                        rustudio_engine::runtime::security::PROGRAM
+                    };
                     self.edit_audio_tick();
                     let ea_len = self.game.edit_audio.lengths.clone();
-                    let sync_done = self.plugins.with_edit_vm(&mut self.game.doc, |rt| -> R<Option<J>> {
+                    let sync_done = self.plugins.with_edit_vm(self.game.edit_doc_mut(), |rt| -> R<Option<J>> {
                         if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
                             for (&r, &len) in &ea_len {
                                 w.input.sound_len.insert(r, len);
@@ -766,9 +899,6 @@ impl Editor {
                         Ok(rustudio_player::luau_eval::poll(&rt.lua, id))
                     })??;
                     self.edit_audio_tick();
-                    if sync_done.is_some() {
-                        self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
-                    }
                     sync_done.map(|v| (v, 0))
                 }
             }
@@ -791,7 +921,7 @@ impl Editor {
             None => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    match self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::poll(&rt.lua, id)) {
+                    match self.plugins.with_edit_vm(self.game.edit_doc_mut(), |rt| rustudio_player::luau_eval::poll(&rt.lua, id)) {
                         Ok(r) => r,
                         Err(e) => Some(json!({ "ok": false, "error": e })),
                     }
@@ -822,6 +952,14 @@ impl Editor {
                 "Parent" => errors.push("Parent: use move_instance".into()),
                 "ClassName" => errors.push("ClassName can't change".into()),
                 _ => match rustudio_core::project_values::resolve(class, k, v) {
+                    Ok((name, Variant::Float32(f))) => {
+                        let kept = rustudio_core::mech::setter_clamp(class, &name, f).unwrap_or(f);
+                        out.push((name, Variant::Float32(kept)));
+                    }
+                    Ok((name, Variant::Int32(i))) => {
+                        let kept = rustudio_core::mech::setter_clamp_i32(class, &name, i).unwrap_or(i);
+                        out.push((name, Variant::Int32(kept)));
+                    }
                     Ok(x) => out.push(x),
                     Err(e) => errors.push(format!("{k}: {e}")),
                 },
@@ -834,12 +972,38 @@ impl Editor {
         }
     }
 
+    /// A part's and an attachment's Position, Orientation and Rotation are
+    /// their CFrame's: `props` with that set instead. `now`: where it is.
+    fn mcp_place(class: &str, props: Vec<(String, Variant)>, now: Xform) -> Vec<(String, Variant)> {
+        let is_a = rustudio_core::doc::is_a;
+        if !is_a(class, "BasePart") && !is_a(class, "Attachment") {
+            return props;
+        }
+        let (moves, mut rest): (Vec<_>, Vec<_>) = props
+            .into_iter()
+            .partition(|(k, v)| matches!((k.as_str(), v), ("CFrame", Variant::CFrame(_)) | ("Position" | "Orientation" | "Rotation", Variant::Vector3(_))));
+        if moves.is_empty() {
+            return rest;
+        }
+        // (in the order given, as a script would set them)
+        let to = moves.iter().fold(now, |xf, (k, v)| match (k.as_str(), v) {
+            (_, Variant::CFrame(cf)) => Xform::from_cframe(cf),
+            ("Position", Variant::Vector3(p)) => Xform { pos: v3(*p), ..xf },
+            ("Orientation", Variant::Vector3(d)) => Xform::from_orientation_deg(xf.pos, v3(*d)),
+            ("Rotation", Variant::Vector3(d)) => Xform::from_rotation_deg(xf.pos, v3(*d)),
+            _ => xf,
+        });
+        rest.push(("CFrame".into(), Variant::CFrame(to.to_cframe())));
+        rest
+    }
+
     fn mcp_set_properties(&mut self, a: &J) -> R<ToolResult> {
         let r = self.mcp_resolve(req(a, "path")?)?;
         let class = self.game.doc.class_of(r).ok_or("gone")?.to_string();
         let empty = serde_json::Map::new();
         let props = a.get("properties").and_then(|p| p.as_object()).unwrap_or(&empty);
-        let (mut sets, rename) = Self::mcp_resolve_props(&class, props)?;
+        let (sets, rename) = Self::mcp_resolve_props(&class, props)?;
+        let mut sets = Self::mcp_place(&class, sets, rustudio_core::attachment::local(&self.game.doc, r, false));
         if let Some(attrs) = a.get("attributes").and_then(|p| p.as_object()) {
             let mut cur = match self.game.doc.prop(r, "Attributes") {
                 Some(Variant::Attributes(at)) => at,
@@ -890,8 +1054,12 @@ impl Editor {
         Ok(ToolResult::text(format!("Set {n} value(s){note} on {}", tree::path(&self.game.doc, r))))
     }
 
-    /// An open script tab shows the new Source.
+    /// An open script tab shows the new Source. (During Play it shows the
+    /// running game's; the edit place's comes back at Stop.)
     fn mcp_sync_buffer(&mut self, r: Ref, src: String) {
+        if self.mcp.in_edit_place {
+            return;
+        }
         if let Some(buf) = self.scripts.bufs.get_mut(&r) {
             buf.text = src;
         }
@@ -908,7 +1076,9 @@ impl Editor {
         self.game.doc.set_props("Edit script (MCP)", vec![(r, ustr("Source"), Variant::String(src.clone()))], None);
         self.mcp_sync_buffer(r, src);
         self.mcp_flush_live_edits();
-        let live = if self.live_team_create_ids().is_some() {
+        let live = if self.mcp.in_edit_place {
+            " in the edit place (the running game keeps the Source it started with)"
+        } else if self.live_team_create_ids().is_some() {
             if self.live_collab_editing_enabled() {
                 " (a live draft: team_create_commit_drafts sends it)"
             } else {
@@ -928,6 +1098,7 @@ impl Editor {
         }
         let empty = serde_json::Map::new();
         let (props, rename) = Self::mcp_resolve_props(class, a.get("properties").and_then(|p| p.as_object()).unwrap_or(&empty))?;
+        let props = Self::mcp_place(class, props, Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY });
         let name = s(a, "name").map(String::from).or(rename).unwrap_or_else(|| class.to_string());
         let mut b = InstanceBuilder::new(class).with_name(name);
         for (k, v) in props {
@@ -1025,14 +1196,15 @@ impl Editor {
         report["dry_run"] = json!(dry);
         if !dry {
             let (made, set, gone) = project_apply::apply(&mut self.game.doc, plan)?;
-            for r in self.game.doc.dom.descendants().filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer")).map(|i| i.referent()).collect::<Vec<_>>() {
+            let tabs = !self.mcp.in_edit_place;
+            for r in self.game.doc.dom.descendants().filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer") && tabs).map(|i| i.referent()).collect::<Vec<_>>() {
                 if let (Some(buf), Some(Variant::String(src))) = (self.scripts.bufs.get_mut(&r), self.game.doc.prop(r, "Source")) {
                     buf.text = src;
                 }
             }
             self.mcp_flush_live_edits();
             report["applied"] = json!({ "instances_created": made, "properties_set": set, "instances_deleted": gone });
-            if self.live_team_create_ids().is_some() {
+            if self.live_team_create_ids().is_some() && !self.mcp.in_edit_place {
                 report["next"] = if self.live_collab_editing_enabled() {
                     json!("Script Source changes are live drafts: team_create_commit_drafts, then team_create_wait.")
                 } else {
@@ -1048,7 +1220,13 @@ impl Editor {
         let Some(label) = label else {
             return Err(format!("Nothing to {}", if undo { "undo" } else { "redo" }));
         };
-        self.run_action(if undo { "undo" } else { "redo" });
+        if self.mcp.in_edit_place {
+            // (the editor's own Undo also follows camera changes and the
+            // panel in front, which are Play's now)
+            if undo { self.game.doc.undo() } else { self.game.doc.redo() };
+        } else {
+            self.run_action(if undo { "undo" } else { "redo" });
+        }
         Ok(ToolResult::text(format!("{} {label}", if undo { "Undid" } else { "Redid" })))
     }
 
@@ -1177,8 +1355,8 @@ impl Editor {
             }
             m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
         };
-        self.start_run(t);
-        Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
+        self.start_session(t);
+        Ok(Step::Wait(Op::Play { want: true, out_from: self.mcp.output.next }, Duration::from_secs(120)))
     }
 
     fn mcp_stop(&mut self) -> R<Step> {
@@ -1190,8 +1368,9 @@ impl Editor {
         }
         // As the Stop button: BindToClose callbacks get up to the shutdown
         // deadline (30 s) before the session ends; past it, mcp_timeout ends it.
+        let out_from = self.mcp.output.next;
         self.request_stop();
-        Ok(Step::Wait(Op::Play { want: false }, rustudio_player::game::Game::CLOSE_DEADLINE + Duration::from_secs(5)))
+        Ok(Step::Wait(Op::Play { want: false, out_from }, rustudio_player::game::Game::CLOSE_DEADLINE + Duration::from_secs(5)))
     }
 
     /// Stops a Play that hasn't begun: still starting, or held until the
@@ -1206,7 +1385,7 @@ impl Editor {
             self.stop_play();
         }
         if starting || held {
-            let (waiting, rest) = std::mem::take(&mut self.mcp.pending).into_iter().partition(|p| matches!(p.op, Op::Play { want: true }));
+            let (waiting, rest) = std::mem::take(&mut self.mcp.pending).into_iter().partition(|p| matches!(p.op, Op::Play { want: true, .. }));
             self.mcp.pending = rest;
             let waiting: Vec<super::Pending> = waiting;
             for p in waiting {
@@ -1218,7 +1397,7 @@ impl Editor {
 
     /// Whose view the person has in front in Play. The desktop's docked client
     /// is in front while `datamodel` (what get_tree reads) stays the server's.
-    pub(super) fn mcp_view(&self) -> Option<&'static str> {
+    pub(crate) fn mcp_view(&self) -> Option<&'static str> {
         self.game.play.as_ref()?;
         Some(if self.game.focused_play_client().is_some() { "client" } else { "server" })
     }
@@ -1249,15 +1428,32 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_send_input(&mut self, a: &J) -> R<Step> {
+        let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
+        let (until, pad) = self.mcp_queue_input(a, now)?;
+        Ok(Step::Wait(Op::Input { until: until + 0.1, pad }, super::wall_limit((until - now) as f64, 30)))
+    }
+
+    /// Queues the input `steps`, timed from `now` on the harness clock: when
+    /// the last of it happens and whether it uses the virtual controller.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn mcp_queue_input(&mut self, a: &J, now: f32) -> R<(f32, bool)> {
         use crate::app::HarnessAction as H;
         let steps = a.get("steps").and_then(|s| s.as_array()).ok_or("steps: a list")?;
-        let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
         let mut out = Vec::new();
         let mut until = now;
+        // The Controller Emulator takes the whole keyboard, so a key can't
+        // arrive as a key while it is on.
+        let pad = steps.iter().any(|st| st.get("pad").is_some());
+        if pad && steps.iter().any(|st| st.get("key").is_some() || st.get("type").is_some()) {
+            return Err("Nothing was sent. pad steps can't be mixed with key or type steps: send them separately".into());
+        }
         for (i, st) in steps.iter().enumerate() {
-            let at = now + num(st, "at").unwrap_or(0.0).max(0.0) as f32;
+            let at = now + num(st, "at").filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 3600.0) as f32;
             let bad = |what: &str| format!("Nothing was sent. step {}: {what}", i + 1);
-            if let Some(k) = s(st, "key") {
+            if let Some(gesture) = gesture_actions(st).map_err(|why| bad(&why))? {
+                until = until.max(at + gesture.last().map_or(0.0, |(t, _)| *t));
+                out.extend(gesture.into_iter().map(|(t, action)| (at + t, action)));
+            } else if let Some(k) = s(st, "key") {
                 let (key, mods) = rustudio_player::run_harness::parse_harness_key(k).ok_or_else(|| bad(&format!("{k:?} isn't a key name (egui names: A, Space, Enter, ArrowUp, F1, ctrl+a…)")))?;
                 match num(st, "hold") {
                     Some(h) if h > 0.0 => {
@@ -1270,22 +1466,32 @@ impl Editor {
             } else if let Some(xy) = st.get("click").and_then(|c| c.as_array()) {
                 let v: Vec<f32> = xy.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
                 let [x, y] = v[..] else { return Err(bad("click: [x, y]")) };
-                out.push((at, H::Click(x, y)));
+                let click = H::click(at, x, y);
+                until = until.max(click[1].0);
+                out.extend(click);
             } else if let Some(t) = s(st, "type") {
                 out.push((at, H::Text(t.to_string())));
             } else if let Some(n) = num(st, "wheel") {
-                out.push((at, H::Wheel(n as f32, None)));
+                let over = st.get("position").map(|p| point(p).ok_or_else(|| bad("position: [x, y]"))).transpose()?;
+                out.push((at, H::Wheel(n as f32, over)));
             } else if let Some(m) = st.get("move").and_then(|c| c.as_array()) {
                 let v: Vec<f32> = m.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
                 let [dx, dy] = v[..] else { return Err(bad("move: [dx, dy]")) };
                 out.push((at, H::MouseMotion(dx, dy)));
             } else {
-                return Err(bad("each step needs key, click, type, wheel or move"));
+                return Err(bad("each step needs key, click, drag, pad, type, wheel or move"));
             }
             until = until.max(at);
         }
+        // Actions of one frame are sent in list order.
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.harness.run.input.actions.extend(out);
-        Ok(Step::Wait(Op::Input { until: until + 0.1 }, Duration::from_secs_f32(until - now + 30.0)))
+        Ok((until, pad))
+    }
+
+    /// The controller is on while a `send_input` call with pad steps runs.
+    pub(crate) fn mcp_drives_pad(&self) -> bool {
+        self.mcp.pending.iter().any(|p| matches!(p.op, Op::Input { pad: true, .. }))
     }
 
     fn mcp_set_camera(&mut self, a: &J) -> R<ToolResult> {
@@ -1582,6 +1788,7 @@ impl Editor {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         if flag(a, "copy", true) {
+            self.settle_collision_data(true);
             let bytes = self.game.doc.encode_all(xml)?;
             std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
             return Ok(ToolResult::text(format!("Saved a copy ({} bytes, {} instances) to {}; the window's place is unchanged", bytes.len(), self.game.doc.dom.descendants().count(), file.display())));
@@ -1589,6 +1796,7 @@ impl Editor {
         if self.live_team_create_ids().is_some() {
             return Err("A live Team Create place can't become a file's place; save a copy (copy: true)".into());
         }
+        self.settle_collision_data(true);
         self.game.doc.save_to(&file)?;
         Ok(ToolResult::text(format!("Saved to {} (now the place's file)", file.display())))
     }
@@ -1865,7 +2073,7 @@ impl Editor {
         );
         Ok(Step::Wait(
             Op::Profile {
-                started: Instant::now(),
+                started: rustudio_core::sim_clock::now(),
                 duration: Duration::from_secs_f64(seconds),
                 top,
                 spikes,
@@ -1873,7 +2081,7 @@ impl Editor {
                 capture_scripts,
                 guard,
             },
-            Duration::from_secs_f64(seconds + 30.0),
+            super::wall_limit(seconds, 30),
         ))
     }
 
@@ -1969,9 +2177,6 @@ impl Editor {
             Op::Eval { side, id, out_from, done } => {
                 if done.is_none() {
                     *done = self.mcp_eval_poll(*side, *id).map(|v| (v, 0));
-                    if done.is_some() && side.is_none() {
-                        self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
-                    }
                 }
                 // Prints reach the Output a frame or two after the chunk.
                 let (v, frames) = done.as_mut()?;
@@ -1979,8 +2184,9 @@ impl Editor {
                 if *frames < 3 {
                     return None;
                 }
+                // Once, when the call is answered: one step for all it did.
                 if side.is_none() {
-                    self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                    self.game.edit_doc_mut().commit_command_changes("Run Luau (MCP)");
                 }
                 let output = self.mcp.output.text_since(*out_from, 400);
                 let ok = v["ok"].as_bool().unwrap_or(false);
@@ -2007,17 +2213,24 @@ impl Editor {
                 shot.map(|r| self.mcp_shot_note(r, *aimed))
             }
             Op::Record(rec) => self.mcp_poll_record(ctx, rec),
-            Op::Play { want } => {
+            Op::Play { want, out_from } => {
                 let playing = self.game.play.is_some();
                 if playing == *want && (!*want || (!self.place_loading() && self.mcp_client_in_view())) {
                     let mut st = self.mcp_play_state();
                     st["output_errors"] = json!(self.mcp.output.lines.iter().rev().take(200).filter(|l| l.kind == "error").map(|l| l.text.clone()).take(10).collect::<Vec<_>>());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.harness.mcp_child {
+                        // (after `stop` it can't be asked for: the run ends)
+                        st["output"] = json!(self.mcp.output.text_since(*out_from, 400));
+                    }
                     return Some(ToolResult::json(&st));
                 }
                 None
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Op::Input { until } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
+            Op::Input { until, .. } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Advance(adv) => self.mcp_poll_advance(ctx, adv),
             #[cfg(target_arch = "wasm32")]
             Op::Input { .. } => Some(ToolResult::error("send_input is unavailable on web")),
             Op::Load { live, frames } => {
@@ -2033,7 +2246,16 @@ impl Editor {
                 (*frames > 2).then(|| self.mcp_session_info())
             }
             Op::Import { rx, parent, doc_id, name } => match rx.try_recv() {
-                Ok(done) => Some(done.and_then(|dom| self.mcp_paste_import(dom, *parent, *doc_id, name)).unwrap_or_else(ToolResult::error)),
+                Ok(done) => {
+                    // The edit place, aside if Play runs (or began meanwhile).
+                    let aside = self.game.play_saved_doc().is_some_and(|d| d.id == *doc_id);
+                    let pasted = done.and_then(|dom| if aside {
+                        self.mcp_in_edit_place(|ed| ed.mcp_paste_import(dom, *parent, *doc_id, name))?
+                    } else {
+                        self.mcp_paste_import(dom, *parent, *doc_id, name)
+                    });
+                    Some(pasted.unwrap_or_else(ToolResult::error))
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(ToolResult::error(format!("{name}: the import stopped unexpectedly"))),
             },
@@ -2206,7 +2428,7 @@ impl Editor {
             },
             Op::Profile { started, duration, top, spikes, save_path, capture_scripts, guard } => {
                 ctx.request_repaint();
-                if started.elapsed() < *duration {
+                if rustudio_core::sim_clock::since(*started) < *duration {
                     return None;
                 }
                 rustudio_core::profiler::pause();
@@ -2273,8 +2495,8 @@ impl Editor {
                     None => {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            let _ = self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::forget(&rt.lua, *id));
-                            self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                            let _ = self.plugins.with_edit_vm(self.game.edit_doc_mut(), |rt| rustudio_player::luau_eval::forget(&rt.lua, *id));
+                            self.game.edit_doc_mut().commit_command_changes("Run Luau (MCP)");
                         }
                     }
                     Some(side) if self.game.is_playing() => self.game.mcp_eval_forget(*side, *id),
@@ -2297,16 +2519,28 @@ impl Editor {
             } else {
                 "The recording didn't finish in time"
             }),
-            Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
+            Op::Play { want: true, .. } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
             // Nothing steps the session (a hidden window that pauses Play), so
             // it can't see its own deadline: end it as a second Stop would.
-            Op::Play { want: false } => {
+            Op::Play { want: false, .. } => {
                 self.stop_play();
                 let mut st = self.mcp_play_state();
                 st["note"] = json!("The close didn't finish in time (BindToClose callbacks, or a hidden window that pauses Play): the session was ended at once");
                 ToolResult::json(&st)
             }
-            Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
+            Op::Input { .. } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let now = self.harness.run.now().unwrap_or(0.0);
+                    self.harness.run.input.actions.clear();
+                    self.harness.run.input.actions.push((now, crate::app::HarnessAction::Mods(egui::Modifiers::NONE)));
+                    self.harness.run.input.actions.push((now, crate::app::HarnessAction::LeftButton(0.0, 0.0, false)));
+                    self.harness.run.input.actions.push((now, crate::app::HarnessAction::RightButton(None, false)));
+                }
+                ToolResult::error("The input wasn't all sent in time")
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Advance(_) => ToolResult::error("The frames of the last step didn't come back"),
             Op::Load { live, .. } => ToolResult::error(if *live { "Still joining the Team Create session (it keeps going; session_info shows when it's in)" } else { "The place is still loading (it keeps going; session_info shows when it's in)" }),
             Op::Import { name, .. } => ToolResult::error(format!("{name}: the import took too long; nothing was inserted")),
             Op::TcWait { out_from, .. } => {
@@ -2335,7 +2569,7 @@ impl Editor {
     /// The client in front in Play when each has a view of its own (a tab or
     /// a window): the focused one, or the one shown in place of the server
     /// while the window itself has no focus.
-    pub(super) fn mcp_front_client(&self) -> Option<&rustudio_player::play::ClientWindowState> {
+    pub(crate) fn mcp_front_client(&self) -> Option<&rustudio_player::play::ClientWindowState> {
         let play = self.game.play.as_ref().filter(|p| p.multi_window)?;
         let shown = || self.ui.play_client_main_drawn.first().copied().filter(|_| !self.ui.play_server_drawn);
         play.client_windows.get(self.game.focused_play_client().or_else(shown)?)
@@ -2478,7 +2712,8 @@ impl Editor {
             }
             *requested = true;
             *settled = ready && !loading;
-            let direct = self.mcp_read_view(|r, rs| r.read_frame(rs));
+            // (--no-ui: the frame is the view, with the game's GUI in it)
+            let direct = (!self.harness.run.no_ui).then(|| self.mcp_read_view(|r, rs| r.read_frame(rs))).flatten();
             if let Some((w, h, rgba)) = direct {
                 return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
             }
@@ -2490,7 +2725,7 @@ impl Editor {
         }
         let image = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                egui::Event::Screenshot { image, user_data, .. } if user_data.data.is_none() => Some(image.clone()),
                 _ => None,
             })
         });
@@ -2575,7 +2810,7 @@ impl Editor {
 }
 
 /// The view as an MCP image (scaled to at most 1600 wide on desktop, 1280 on web), saved too when asked.
-fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool) -> ToolResult {
+pub(super) fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool) -> ToolResult {
     for px in rgba.chunks_exact_mut(4) {
         px[3] = 255;
     }
@@ -2791,6 +3026,38 @@ mod tests {
         assert_eq!(super::base64(b"fo"), "Zm8=");
         assert_eq!(super::base64(b"foo"), "Zm9v");
         assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn send_input_gestures_become_presses_moves_and_keys() {
+        use crate::app::HarnessAction as H;
+        let actions = |step: serde_json::Value| super::gesture_actions(&step);
+        // A plain click, key or wheel step isn't a gesture.
+        for step in [json!({"click": [1, 2]}), json!({"key": "W", "hold": 1}), json!({"wheel": 1})] {
+            assert!(actions(step).unwrap().is_none());
+        }
+        let drag = actions(json!({"drag": [[0, 0], [100, 0], [100, 50]], "time": 1.0, "hold": 2.0, "fingers": "pinch"})).unwrap().unwrap();
+        assert!(matches!(drag[1].1, H::Mods(m) if m.alt && !m.shift));
+        assert!(matches!(drag[2].1, H::LeftButton(x, y, true) if x == 0.0 && y == 0.0));
+        assert!(drag[3].0 > 2.0);
+        // Held first, then through the corner halfway, let go at the end, no modifier left.
+        assert!(drag.iter().any(|(t, a)| (t - 2.6).abs() < 1e-3 && matches!(a, H::PointerAt(x, y) if (x - 100.0).abs() < 1e-2 && y.abs() < 1e-2)));
+        assert!(matches!(drag[drag.len() - 2].1, H::LeftButton(x, y, false) if x == 100.0 && y == 50.0));
+        assert!(matches!(drag[drag.len() - 1].1, H::Mods(egui::Modifiers::NONE)));
+        assert!(drag.windows(2).all(|w| w[0].0 <= w[1].0));
+        let there_and_back = actions(json!({"drag": [[0, 0], [90, 0], [0, 0]], "time": 0.0})).unwrap().unwrap();
+        assert!(there_and_back.iter().any(|(_, a)| matches!(a, H::PointerAt(x, _) if *x == 90.0)));
+        let press = actions(json!({"click": [5, 6], "hold": 1.0})).unwrap().unwrap();
+        assert!(matches!(press[2], (t, H::LeftButton(..)) if t > 1.0));
+        let right = actions(json!({"click": [5, 6], "button": "right"})).unwrap().unwrap();
+        assert!(matches!(right[1].1, H::RightButton(Some((5.0, 6.0)), true)));
+        assert!(actions(json!({"pad": "Thumbstick1", "direction": [0.01, 1]})).is_err());
+        let stick = actions(json!({"pad": "Thumbstick1", "direction": [1, 1], "hold": 0.5})).unwrap().unwrap();
+        assert!(matches!(stick[..], [(_, H::KeyState(egui::Key::W, _, true)), (_, H::KeyState(egui::Key::D, _, true)), (_, H::KeyState(egui::Key::W, _, false)), (_, H::KeyState(egui::Key::D, _, false))]));
+        for wrong in [json!({"drag": [[0, 0]]}), json!({"drag": [[0, 0], [1]]}), json!({"drag": [[0, 0], [1, 1]], "fingers": "three"}), json!({"pad": "ButtonQ"}), json!({"pad": "Thumbstick1"}), json!({"click": [1, 2], "button": "middle"})] {
+            assert!(actions(wrong).is_err());
+        }
     }
 
     #[test]
@@ -3034,6 +3301,7 @@ mod tests {
             crate::app::Harness::test_empty(),
             false,
         );
+        app.ed.harness.run.no_render = false;
         let before = app.ed.game.cam.pos;
         match app.ed.mcp_call(&ctx, "frame_shot", &json!({ "point": [10, 5, -20], "path": "relative.png" })) {
             Step::Done(r) => {
@@ -3140,6 +3408,7 @@ mod tests {
         use crate::mcp::Step;
         let ctx = egui::Context::default();
         let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        app.ed.harness.run.no_render = false;
         let ed = &mut app.ed;
         let dir = std::env::temp_dir().join(format!("rustudio-hidden-shot-test-{}", std::process::id()));
         let path = json!({ "poses": [{ "position": [0, 10, 20], "look_at": [0, 0, 0] }], "dir": dir.to_string_lossy() });

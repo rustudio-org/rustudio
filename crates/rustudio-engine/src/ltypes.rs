@@ -5555,7 +5555,7 @@ mod tests {
     use super::*;
 
     fn lua() -> Lua {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         install(&lua, &lua.globals()).expect("install");
         lua
     }
@@ -6802,7 +6802,7 @@ mod direct_call_tests {
     // and this is the case they trap on: release builds only.
     #[cfg_attr(debug_assertions, ignore = "Luau API asserts are on in debug builds")]
     fn captured_raisers_called_direct_do_not_crash() {
-        let lua = mlua::Lua::new();
+        let lua = crate::runtime::new_lua();
         super::install(&lua, &lua.globals()).unwrap();
         let n: i64 = lua
             .load(

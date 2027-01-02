@@ -104,23 +104,25 @@ pub fn is_supported_image(bytes: &[u8]) -> bool {
 /// `mobile_max_dim`) and the original `[width, height]` of the source image
 /// before downsampling.
 pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba, [u32; 2]), String> {
-    let img = if bytes.starts_with(b"\x89PNG") {
-        decode_with_image(bytes, image::ImageFormat::Png)?
-    } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        decode_with_image(bytes, image::ImageFormat::Jpeg)?
-    } else if bytes.starts_with(b"DDS ") {
-        decode_dds(bytes)?
-    } else if is_bmp(bytes) {
-        decode_with_image(bytes, image::ImageFormat::Bmp)?
-    } else if is_tga(bytes) {
-        decode_with_image(bytes, image::ImageFormat::Tga)?
-    } else {
-        let head: Vec<String> = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
-        return Err(format!(
-            "texture: unrecognised format (first bytes: {})",
-            head.join(" ")
-        ));
-    };
+    // A decoder that panics on a malformed file fails this image only (as a
+    // hull that fails to build does), not the thread that asked for it.
+    let img = crate::crash::recoverable(|| {
+        if bytes.starts_with(b"\x89PNG") {
+            decode_with_image(bytes, image::ImageFormat::Png)
+        } else if bytes.starts_with(&[0xFF, 0xD8]) {
+            decode_with_image(bytes, image::ImageFormat::Jpeg)
+        } else if bytes.starts_with(b"DDS ") {
+            decode_dds(bytes)
+        } else if is_bmp(bytes) {
+            decode_with_image(bytes, image::ImageFormat::Bmp)
+        } else if is_tga(bytes) {
+            decode_with_image(bytes, image::ImageFormat::Tga)
+        } else {
+            let head: Vec<String> = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
+            Err(format!("texture: unrecognised format (first bytes: {})", head.join(" ")))
+        }
+    })
+    .unwrap_or_else(|_| Err("texture: the decoder failed on malformed data".into()))?;
     let orig = [img.width, img.height];
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let img = if crate::rustudio_settings::mobile_ui() && mobile_max_dim > 0 {
@@ -369,6 +371,11 @@ fn decode_dds(bytes: &[u8]) -> Result<Rgba, String> {
 
 /// Decodes all pre-authored mip levels present in a DDS file (top level first).
 pub fn decode_dds_mips(bytes: &[u8]) -> Result<Vec<Rgba>, String> {
+    crate::crash::recoverable(|| decode_dds_mips_inner(bytes))
+        .unwrap_or_else(|_| Err("dds: the decoder failed on malformed data".into()))
+}
+
+fn decode_dds_mips_inner(bytes: &[u8]) -> Result<Vec<Rgba>, String> {
     if !bytes.starts_with(b"DDS ") {
         return Err("dds: missing magic".into());
     }

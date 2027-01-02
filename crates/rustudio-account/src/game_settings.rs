@@ -229,6 +229,9 @@ pub struct AgeGuidelines {
 /// Communication / Spatial Voice / Camera settings (`voice.roblox.com`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CommunicationSettings {
+    /// True once `GET voice/v1/settings` succeeded (avoids showing a false
+    /// "not enabled" warning on transient HTTP failures).
+    pub user_settings_loaded: bool,
     pub user_avatar_chat_enabled: bool,
     pub audio_enabled: bool,
     pub video_enabled: bool,
@@ -519,6 +522,14 @@ fn str_field(v: &Value, k: &str) -> String {
 
 fn bool_field(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn parse_user_avatar_chat_enabled(v: &Value) -> bool {
+    // `voice.roblox.com/v1/settings` returns `isVoiceEnabled` / `isAvatarVideoEnabled`
+    // (keep `isAvatarChatEnabled` as a fallback).
+    bool_field(v, "isVoiceEnabled")
+        || bool_field(v, "isAvatarVideoEnabled")
+        || bool_field(v, "isAvatarChatEnabled")
 }
 
 fn u64_field(v: &Value, k: &str) -> Option<u64> {
@@ -934,7 +945,8 @@ impl CloudApi {
     pub fn fetch_communication_settings(&self, universe_id: u64) -> CommunicationSettings {
         let mut out = CommunicationSettings::default();
         if let Ok(v) = self.get_json(&format!("{}/v1/settings", self.ep.voice), "voice user settings") {
-            out.user_avatar_chat_enabled = bool_field(&v, "isAvatarChatEnabled");
+            out.user_settings_loaded = true;
+            out.user_avatar_chat_enabled = parse_user_avatar_chat_enabled(&v);
         }
         if let Ok(v) = self.get_json(
             &format!("{}/v1/settings/universe/{universe_id}", self.ep.voice),
@@ -1635,7 +1647,8 @@ impl CloudApi {
             .get_json(&format!("{}/v1/settings", self.ep.voice), "voice user settings")
             .await
         {
-            out.user_avatar_chat_enabled = bool_field(&v, "isAvatarChatEnabled");
+            out.user_settings_loaded = true;
+            out.user_avatar_chat_enabled = parse_user_avatar_chat_enabled(&v);
         }
         if let Ok(v) = self
             .get_json(
@@ -2399,7 +2412,10 @@ mod tests {
             ("GET", p) if p.starts_with("/apis/experience-genre-api/v1/Creator/ExperienceGenre") => {
                 MockReply::json(200, r#"{"genre":"game.obby_and_platformer.classic_obby"}"#)
             }
-            ("GET", "/voice/v1/settings") => MockReply::json(200, r#"{"isAvatarChatEnabled": true}"#),
+            ("GET", "/voice/v1/settings") => MockReply::json(
+                200,
+                r#"{"isVoiceEnabled": true, "isUserOptIn": true, "isAvatarVideoEnabled": false}"#,
+            ),
             ("GET", "/voice/v1/settings/universe/777") => MockReply::json(
                 200,
                 r#"{"isUniverseEnabledForVoice":true,"isUniverseEnabledForAvatarVideo":false,"isChatGroupsApiEnabled":true}"#,
@@ -2472,6 +2488,7 @@ mod tests {
             format_genre_slug(snap.experience_genre.as_deref().unwrap()),
             "Game > Obby & Platformer > Classic Obby"
         );
+        assert!(snap.communication.user_settings_loaded);
         assert!(snap.communication.user_avatar_chat_enabled);
         assert!(snap.communication.audio_enabled);
         assert!(!snap.communication.video_enabled);

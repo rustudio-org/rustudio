@@ -155,7 +155,7 @@ impl Scheduler {
                 match args {
                     Ok(args) => {
                         let key = sig_key_name(lua, &event.name);
-                        signal_timing::deliver_deferred(lua, event.r, key, args, event.seq, 0)
+                        signal_timing::deliver_deferred(lua, event.r, key, args.into(), event.seq, 0)
                     }
                     Err(e) => report(lua, &e),
                 }
@@ -171,7 +171,7 @@ impl Scheduler {
                     Ok(args) => {
                         let seq = world(lua).map(|w| w.conn_seq).unwrap_or(0);
                         let key = sig_key_name(lua, &format!("ActorMessage:{}", m.topic));
-                        signal_timing::deliver_deferred(lua, m.actor, key, args, seq, 0);
+                        signal_timing::deliver_deferred(lua, m.actor, key, args.into(), seq, 0);
                     }
                     Err(e) => report(lua, &e),
                 }
@@ -466,7 +466,7 @@ pub(super) fn forget(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr)) {
 }
 
 /// A fire in this VM, queued for every other VM listening to it.
-pub(super) fn multicast(w: &mut World, r: Ref, name: &str, args: &[Value]) {
+pub(super) fn multicast(w: &mut World, r: Ref, name: &str, args: &EventArgs) {
     if !w.has_actors {
         return;
     }
@@ -474,7 +474,11 @@ pub(super) fn multicast(w: &mut World, r: Ref, name: &str, args: &[Value]) {
     if !list.keys().any(|&target| target != w.actor_owner) {
         return;
     }
-    let args = match args.iter().map(actor_value::Payload::pack).collect::<mlua::Result<Vec<_>>>() {
+    let packed = match args {
+        EventArgs::Values(args) => args.iter().map(actor_value::Payload::pack).collect::<mlua::Result<Vec<_>>>(),
+        EventArgs::Instance(r) => Ok(vec![actor_value::Payload::Plain(Xfer::Inst(*r))]),
+    };
+    let args = match packed {
         Ok(args) => args,
         Err(e) => {
             w.output.push((Level::Error, describe_error(&e)));

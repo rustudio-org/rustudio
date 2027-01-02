@@ -139,6 +139,7 @@ pub fn scan_access(lua:&Lua,root:Ref)->mlua::Result<()>{
 /// Record only the allocation's creator; never retain an Instance userdata.
 pub fn track_instance(lua:&Lua,r:Ref)->mlua::Result<()>{
     scan_access(lua,r)?;
+    crate::runtime::domains::media::script_made(lua,r)?;
     let mut category=0;
     unsafe{lua.exec_raw::<()>((),|state|{category=lua.app_data_ref::<Memory>().and_then(|m|m.active.get(&(state as usize)).copied()).unwrap_or(0);})}?;
     let cleanup=if let Some(mut memory)=lua.app_data_mut::<Memory>(){

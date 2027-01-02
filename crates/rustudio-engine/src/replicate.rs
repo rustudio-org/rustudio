@@ -12,6 +12,7 @@ use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
 
 use rustudio_core::apply_budget::ApplyBudget;
 use rustudio_core::doc::Document;
+use crate::runtime::domains::media::playback;
 use crate::runtime::{RemoteMsg, RepOp, Runtime};
 use crate::replicate_streaming::{self, Streaming};
 
@@ -1195,6 +1196,11 @@ fn copy_subtree_with_index(
         .map(|k| (*k, c))
         .collect();
     while let Some((s, cp)) = queue.pop() {
+        // One the client has already is moved, not copied: into a container made in
+        // the same step it comes with a move of its own, which follows.
+        if map.s2c.contains_key(&s) {
+            continue;
+        }
         if !map.hidden.is_empty() && map.hidden.contains_key(&s) {
             map.reentering.push((s, cp));
             continue;
@@ -1466,10 +1472,10 @@ fn gather_moved(client: &Runtime, map: &RepMap, below: &[(Ref, Ref)], mut subtre
                 .unwrap_or_default();
             for a in ancestors {
                 for &g in &gone {
-                    client.fire(a, "DescendantRemoving", vec![client.inst(g)]);
+                    client.fire_instance(a, rustudio_core::ukey!("DescendantRemoving"), g);
                 }
             }
-            client.fire(old, "ChildRemoved", vec![client.inst(d)]);
+            client.fire_instance(old, rustudio_core::ukey!("ChildRemoved"), d);
         }
         if let Some(mut w) = client.world_mut() {
             w.dm().dom.transfer_within(d, dp);
@@ -2713,6 +2719,9 @@ fn arrive(
         (copy, direct)
     };
     if let Some(c) = copy {
+        // Clear any stale playback state for freshly arrived copies before
+        // parenting hooks or later Prop/Event ops in the same batch run.
+        playback::copies_arrived(&client.lua, &created[first_created..]);
         if attached {
             let _sc = rustudio_core::bench::scope("rep_arr_notify");
             let descendants = created[first_created..].to_vec();
@@ -3107,12 +3116,23 @@ fn apply_op(
                 }
                 return;
             }
-            let Some(v) = server
-                .dom
-                .get_by_ref(r)
-                .and_then(|i| i.properties.get(&rbx_dom_weak::ustr(&name)).cloned())
-            else {
-                return;
+            let key = ustr(&name);
+            let v = match server.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)) {
+                Some(v) => v.clone(),
+                None => {
+                    // Undo took the stored value away again: the client's
+                    // goes back to what the server reads now.
+                    let has_old = client
+                        .world_mut()
+                        .is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.properties.contains_key(&key)));
+                    if !has_old {
+                        return;
+                    }
+                    match server.prop_key(r, key) {
+                        Some(v) => v,
+                        None => return client.reset_prop_default(c, &name),
+                    }
+                }
             };
             let v = wire_prop_variant(&class_str, &name, v);
             crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
@@ -3290,6 +3310,14 @@ fn apply_op(
             }
             if let Some(c) = map.s2c.get(&r).copied() {
                 crate::runtime::domains::services::perf::net(true, false, 6 + name.len() as u64);
+                if matches!(name, playback::PLAY | playback::STOP) {
+                    let at = match server.prop(r, "TimePosition") {
+                        Some(Variant::Float64(t)) => t,
+                        _ => 0.0,
+                    };
+                    client.apply_playback(c, name, at);
+                    return;
+                }
                 client.apply_sound_event(c, name);
             }
         }
@@ -3489,6 +3517,7 @@ fn apply_parent_op(
                 if let Some(c) = copy {
                     map.link(r, c);
                     created.push(c);
+                    playback::copies_arrived(&client.lua, &[c]);
                     client.apply_parent_replicated(c, cp);
                     crate::runtime::domains::services::note_replicated_service(&client.lua, c);
                 }
@@ -3620,6 +3649,7 @@ fn restore_hidden(
             client.apply_parent(k, Ref::none());
         }
         take_values(server, client, map, sr, cr, sr == r);
+        playback::copies_arrived(&client.lua, &[cr]);
         client.apply_parent_replicated(cr, pc);
         if let Some(si) = server.dom.get_by_ref(sr) {
             stack.extend(
@@ -3885,6 +3915,104 @@ mod tests {
         }
         drop(w);
         c.dispatch();
+    }
+
+    /// A server's AudioPlayer is heard where the server is: Play and Stop, a
+    /// TimePosition and an asset set later, a replay of one that ended, and a
+    /// client that joins in the middle. The client's own Play stays its own.
+    #[test]
+    fn a_servers_audio_player_plays_on_its_clients() {
+        use crate::runtime::domains::media::tests_store_tone;
+        for (id, secs) in [("9900013001", 2.0), ("9900013002", 0.2)] {
+            tests_store_tone(&format!("rbxassetid://{id}"), secs);
+        }
+        let (s, c, mut map) = pair();
+        let mut run = |frames: usize, server: &str| {
+            s.lua.load(server).exec().unwrap();
+            for _ in 0..frames {
+                s.step(1.0 / 60.0);
+                sync(&s, &c, &mut map, false);
+                c.step(1.0 / 60.0);
+            }
+        };
+        let near = |rt: &Runtime, want: f64| {
+            let (on, at): (bool, f64) = rt.lua.load("local p = workspace.P return p.IsPlaying, p.TimePosition").eval().unwrap();
+            assert!(on && (at - want).abs() < 0.06, "playing {on} at {at}, wanted {want}");
+        };
+        let playing = |rt: &Runtime| rt.lua.load("return workspace.P.IsPlaying").eval::<bool>().unwrap();
+        run(3, "p = Instance.new('AudioPlayer') p.Name = 'P' p.Asset = 'rbxassetid://9900013001' p.Parent = workspace");
+        assert!(!playing(&c));
+        c.lua.load("starts = 0 workspace.P:GetPropertyChangedSignal('IsPlaying'):Connect(function() if workspace.P.IsPlaying then starts += 1 end end)").exec().unwrap();
+        run(12, "p:Play()");
+        near(&c, 0.2);
+        run(3, "p:Play()");
+        near(&c, 0.25);
+        assert_eq!(c.lua.load("return starts").eval::<i32>().unwrap(), 1, "one Play starts it once");
+        run(3, "p.TimePosition = 1.5");
+        near(&c, 1.55);
+        run(3, "p:Stop()");
+        assert!(!playing(&c));
+        run(3, "p:Play()");
+        near(&c, 1.6);
+        // A client that joins now starts there too.
+        let (doc, _) = initial_client(s.world_mut().unwrap().d(), "late".into());
+        let late = Runtime::new().unwrap();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        late.enter(w);
+        late.bind_globals().unwrap();
+        late.step(1.0 / 60.0);
+        near(&late, 1.6);
+        // Its own Play and Stop don't reach the server or the others.
+        late.lua.load("workspace.P:Stop()").exec().unwrap();
+        run(2, "");
+        near(&s, 1.65);
+        near(&c, 1.65);
+        // A new asset replaces the loaded one, and plays again after its end
+        // though the client's copy hasn't heard its last samples.
+        run(2, "p:Stop() p.TimePosition = 0 p.Asset = 'rbxassetid://9900013002'");
+        assert!((c.lua.load("return workspace.P.TimeLength").eval::<f64>().unwrap() - 0.2).abs() < 1e-6);
+        run(3, "p:Play()");
+        c.lua.load("workspace.P.TimePosition = 0").exec().unwrap();
+        s.lua.load("p.Ended:Once(function() p:Play() end)").exec().unwrap();
+        run(14, "");
+        near(&s, 0.07);
+        near(&c, 0.07);
+    }
+
+    /// The same for an AudioTextToSpeech, which each side has spoken itself.
+    #[test]
+    fn a_servers_text_to_speech_plays_on_its_clients() {
+        use crate::speech::tests::{spoken, Signed};
+        let server = rustudio_account::mock::MockServer::start(std::sync::Arc::new(|_| spoken())).unwrap();
+        let _signed = Signed::at(Some(&server));
+        let (s, c, mut map) = pair();
+        let mut run = |frames: usize, code: &str| {
+            s.lua.load(code).exec().unwrap();
+            for _ in 0..frames {
+                s.step(1.0 / 60.0);
+                sync(&s, &c, &mut map, false);
+                c.step(1.0 / 60.0);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let playing = |rt: &Runtime| rt.lua.load("return workspace.T.IsPlaying").eval::<bool>().unwrap();
+        run(3, "t = Instance.new('AudioTextToSpeech') t.Name = 'T' t.Text = 'Hello' t.Looping = true t.Parent = workspace");
+        assert!(!playing(&c));
+        run(60, "t:Play()");
+        assert!(playing(&s) && playing(&c));
+        assert!(c.lua.load("return workspace.T.TimeLength == 0.5").eval::<bool>().unwrap());
+        let (doc, _) = initial_client(s.world_mut().unwrap().d(), "late".into());
+        let late = Runtime::new().unwrap();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        late.enter(w);
+        late.bind_globals().unwrap();
+        assert!(playing(&late), "a client that joins now plays it too");
+        run(3, "t:Pause()");
+        assert!(!playing(&s) && !playing(&c));
+        run(3, "t.TimePosition = 0.25");
+        assert_eq!(c.lua.load("return workspace.T.TimePosition").eval::<f64>().unwrap(), 0.25);
     }
 
     #[test]
@@ -5160,6 +5288,69 @@ mod tests {
             .filter(|k| d.dom.get_by_ref(*k).is_some_and(|i| i.class == "PlayerGui")).collect();
         assert_eq!(guis, vec![own], "one PlayerGui, the client's");
         assert!(d.find_child(own, "ScreenGui").is_some(), "the server's children came into it");
+    }
+
+    /// The collision groups a server script registers reach the clients, whose own
+    /// parts collide by them. Two solid parts whose groups don't collide are listed
+    /// by GetTouchingParts only if a script hears one of them (Studio 0.751).
+    #[test]
+    fn collision_groups_set_by_a_script_reach_the_clients() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local P = game:GetService("PhysicsService")
+            P:RegisterCollisionGroup("One") P:RegisterCollisionGroup("Two")
+            P:CollisionGroupSetCollidable("One", "Two", false)
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let apart = |c: &Runtime| !c.world_mut().unwrap().groups.lock().unwrap().collidable("One", "Two");
+        assert!(apart(&c));
+        c.lua.load(r#"
+            local function part(group)
+                local p = Instance.new("Part") p.Anchored, p.CFrame, p.CollisionGroup = true, CFrame.new(0, 50, 0), group
+                p.Parent = workspace
+                return p
+            end
+            a, b = part("One"), part("Two")
+            assert(#a:GetTouchingParts() == 0, "unheard")
+            local h = b.Touched:Connect(function() end)
+            assert(#a:GetTouchingParts() == 1, "heard")
+            h:Disconnect()
+        "#).exec().unwrap();
+        s.lua.load(r#"game:GetService("PhysicsService"):CollisionGroupSetCollidable("One", "Two", true)"#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert!(!apart(&c));
+        c.lua.load(r#"assert(#a:GetTouchingParts() == 1, "they collide")"#).exec().unwrap();
+    }
+
+    /// An instance the server moves into a container it made in the same step stays
+    /// the one the client has, with what the client changed on it, as observed in
+    /// Studio 0.751. (It arrived a second time with the container.)
+    #[test]
+    fn a_move_into_a_new_container_keeps_the_clients_instance() {
+        for (what, filler) in [("small", 0), ("in pieces", PIECE + 8)] {
+            let (s, c, mut map) = pair();
+            s.lua.load("local p = Instance.new('Part') p.Name = 'Door' p.Parent = workspace").exec().unwrap();
+            sync(&s, &c, &mut map, false);
+            c.lua.load("mine = workspace.Door mine.CanCollide = false").exec().unwrap();
+            s.lua.load(format!(r#"
+                local f = Instance.new('Folder') f.Name = 'New'
+                for i = 1, {filler} do Instance.new('Folder', f) end
+                local inner = Instance.new('Model') inner.Name = 'Inner' inner.Parent = f
+                f.Parent = workspace
+                workspace.Door.Parent = inner
+            "#)).exec().unwrap();
+            for _ in 0..8 {
+                sync(&s, &c, &mut map, true);
+            }
+            let left: String = c.lua.load(r#"
+                local at = {}
+                for _, i in workspace:GetDescendants() do
+                    if i.Name == "Door" then table.insert(at, `{i.Parent.Name} {i.CanCollide} {i == mine}`) end
+                end
+                return table.concat(at, ", ")
+            "#).eval().unwrap();
+            assert_eq!(left, "Inner false true", "{what}");
+        }
     }
 
     /// Attributes replicate one name at a time: client-local attributes

@@ -14,6 +14,7 @@ pub mod game;
 pub mod game_view;
 pub mod keys;
 pub mod luau_eval;
+mod microphone_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;
 pub mod pixel_inspect;
@@ -29,7 +30,7 @@ pub mod touch;
 mod play_worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
-mod virtual_pad;
+pub mod virtual_pad;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player_app;
 pub mod profiler_counters;

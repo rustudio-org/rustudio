@@ -138,15 +138,27 @@ impl RunHarness {
 
     /// Seconds on the harness clock (None before Play when --from-play).
     pub fn now(&self) -> Option<f32> {
+        self.seconds().map(|t| t as f32)
+    }
+
+    /// `now`, exact to the step in long runs too.
+    pub fn seconds(&self) -> Option<f64> {
         if self.from_play {
-            if self.play_started.is_some() {
-                if let Some(t) = self.play_game_time {
-                    return Some(t as f32);
-                }
-            }
-            self.play_started.map(|t| rustudio_core::sim_clock::since(t).as_secs_f32())
+            let started = self.play_started?;
+            Some(self.play_game_time.unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f64()))
         } else {
-            Some(self.unheld_now() - self.held)
+            Some(rustudio_core::sim_clock::since(self.started).as_secs_f64() - f64::from(self.held))
+        }
+    }
+
+    /// The harness clock's time of the next `--shots` / `--shot-after` picture.
+    /// Err: it is counted in frames.
+    pub fn next_picture(&self) -> Result<Option<f64>, ()> {
+        let at = if self.shots.is_empty() { self.shot_after } else { self.shots.get(self.shot_next).copied() };
+        match at {
+            _ if self.screenshot.is_none() => Ok(None),
+            None if self.shots.is_empty() => Err(()),
+            at => Ok(at.map(f64::from)),
         }
     }
 
@@ -491,7 +503,10 @@ impl RunHarness {
         }
         let shot = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } if self.screenshot_requested => Some(image.clone()),
+                // (one with data is another's: a recording's picture of the frame before)
+                egui::Event::Screenshot { image, user_data, .. } if self.screenshot_requested && user_data.data.is_none() => {
+                    Some(image.clone())
+                }
                 _ => None,
             })
         });
@@ -695,7 +710,6 @@ impl RunHarness {
 
 #[derive(Debug, Clone)]
 pub enum HarnessAction {
-    Click(f32, f32),
     Key(egui::Key, egui::Modifiers),
     /// A key held down (true) or let go (false): `--key [MOD+]NAME@S:HOLD`.
     KeyState(egui::Key, egui::Modifiers, bool),
@@ -776,7 +790,8 @@ pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
         "tab" => egui::Key::Tab,
         "space" => egui::Key::Space,
         "slash" | "/" => egui::Key::Slash,
-        _ => egui::Key::from_name(key_name)?,
+        // (egui calls the digit keys Num0 to Num9 but reads only "0" to "9")
+        _ => egui::Key::from_name(key_name).or_else(|| egui::Key::from_name(key_name.strip_prefix("Num")?))?,
     };
     Some((key, mods))
 }
@@ -796,6 +811,15 @@ impl HarnessAction {
         }
     }
 
+    /// A left click at view position X,Y: pressed at S, let go a moment later
+    /// (in one frame, InputBegan would already read UserInputState End).
+    pub fn click(at: f32, x: f32, y: f32) -> [(f32, HarnessAction); 2] {
+        [
+            (at, HarnessAction::LeftButton(x, y, true)),
+            (at + mech::HARNESS_CLICK_S, HarnessAction::LeftButton(x, y, false)),
+        ]
+    }
+
     /// "X,Y@S" for clicks, "[MOD+]NAME@S" for a key tap, "[MOD+]NAME@S:HOLD" to hold
     /// it HOLD seconds.
     pub fn parse(s: &str, click: bool) -> Option<Vec<(f32, HarnessAction)>> {
@@ -803,10 +827,7 @@ impl HarnessAction {
         if click {
             let at: f32 = at.trim().parse().ok()?;
             let (x, y) = what.split_once(',')?;
-            return Some(vec![(
-                at,
-                HarnessAction::Click(x.trim().parse().ok()?, y.trim().parse().ok()?),
-            )]);
+            return Some(Self::click(at, x.trim().parse().ok()?, y.trim().parse().ok()?).into());
         }
         let (key, mods) = parse_harness_key(what)?;
         match at.split_once(':') {
@@ -821,16 +842,14 @@ impl HarnessAction {
         }
     }
 
-    /// `--dblclick X,Y@S`: two clicks 50ms apart in the 3D view.
+    /// `--dblclick X,Y@S`: two clicks in a row in the 3D view.
     pub fn parse_dblclick(s: &str) -> Option<Vec<(f32, HarnessAction)>> {
         let (what, at) = s.split_once('@')?;
         let at: f32 = at.trim().parse().ok()?;
         let (x, y) = what.split_once(',')?;
         let (x, y): (f32, f32) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
-        Some(vec![
-            (at, HarnessAction::Click(x, y)),
-            (at + 0.05, HarnessAction::Click(x, y)),
-        ])
+        let again = at + 1.5 * mech::HARNESS_CLICK_S;
+        Some(Self::click(at, x, y).into_iter().chain(Self::click(again, x, y)).collect())
     }
 
     /// `--paste TEXT@S`: paste text at S seconds.
@@ -990,6 +1009,9 @@ impl HarnessInput {
             }
         }
         let held_at = self.pointer.unwrap_or(vp.center());
+        // On a slow frame a press and its release are due together: what
+        // follows the press waits for the next frame.
+        let mut pressed_now = false;
         let mut i = 0;
         while i < self.actions.len() {
             if self.actions[i].0 > t {
@@ -1000,23 +1022,15 @@ impl HarnessInput {
                 i += 1;
                 continue;
             }
+            if let HarnessAction::LeftButton(_, _, pressed) | HarnessAction::UiButton(_, _, pressed) = self.actions[i].1 {
+                if pressed_now {
+                    break;
+                }
+                pressed_now = pressed;
+            }
             let (_, a) = self.actions.remove(i);
             match a {
                 HarnessAction::Luau(..) | HarnessAction::LuauClient(..) => {}
-                HarnessAction::Click(x, y) => {
-                    let p = if locked { held_at } else { vp.min + egui::vec2(x, y) * view_scale };
-                    if !locked {
-                        raw.events.push(egui::Event::PointerMoved(p));
-                    }
-                    for pressed in [true, false] {
-                        raw.events.push(egui::Event::PointerButton {
-                            pos: p,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        });
-                    }
-                }
                 HarnessAction::Key(key, modifiers) => {
                     for pressed in [true, false] {
                         raw.events.push(egui::Event::Key {
@@ -1244,6 +1258,27 @@ mod tests {
         assert_eq!(resolve_show_core_gui(None, Some("0"), false), (false, true));
         assert_eq!(resolve_show_core_gui(None, Some("false"), false), (false, true));
         assert_eq!(resolve_show_core_gui(Some(false), Some("1"), false), (false, true));
+    }
+
+    #[test]
+    fn a_click_is_held_for_a_moment_even_on_slow_frames() {
+        let view = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
+        for (spec, dt, frames_held) in [("30,40@1", 1.0 / 60.0, 6), ("30,40@1", 0.5, 1)] {
+            let mut input = super::HarnessInput { actions: HarnessAction::parse(spec, true).unwrap(), ..Default::default() };
+            let mut buttons = Vec::new();
+            for frame in 0..200 {
+                let mut raw = egui::RawInput::default();
+                input.inject(view, 1.0, false, Some(frame as f32 * dt), &mut raw, |_, _| {});
+                for e in raw.events {
+                    if let egui::Event::PointerButton { pos, pressed, .. } = e {
+                        assert_eq!(pos, egui::pos2(40.0, 60.0));
+                        buttons.push((frame, pressed));
+                    }
+                }
+            }
+            let [(down, true), (up, false)] = buttons[..] else { panic!("{buttons:?}") };
+            assert!((frames_held..=frames_held + 1).contains(&(up - down)), "{dt}: {buttons:?}");
+        }
     }
 
     #[test]

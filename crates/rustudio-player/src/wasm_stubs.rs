@@ -72,7 +72,7 @@ pub mod gamepad {
 
     #[cfg(target_arch = "wasm32")]
     impl GamepadSnapshot {
-        fn from_engine(raw: rustudio_engine::audio::wasm_gamepad::GamepadSnapshot) -> Self {
+        fn from_engine(raw: rustudio_engine::wasm_gamepad::GamepadSnapshot) -> Self {
             Self {
                 index: raw.index,
                 connected: raw.connected,
@@ -184,7 +184,7 @@ pub mod gamepad {
         pub fn poll(&mut self, active: bool) -> Frame {
             #[cfg(target_arch = "wasm32")]
             let snapshots: Vec<GamepadSnapshot> =
-                rustudio_engine::audio::wasm_gamepad::poll_gamepads()
+                rustudio_engine::wasm_gamepad::poll_gamepads()
                     .into_iter()
                     .map(GamepadSnapshot::from_engine)
                     .collect();

@@ -229,12 +229,11 @@ impl Bridge {
 /// redirecting stdout to a regular file still drains queued calls cleanly.
 #[cfg(unix)]
 fn exit_with_reader() {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(libc::STDOUT_FILENO, &mut st) } != 0 {
-        return;
-    }
-    let mode = st.st_mode & libc::S_IFMT;
-    if mode != libc::S_IFIFO && mode != libc::S_IFSOCK {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() else { return };
+    let Ok(kind) = std::fs::File::from(fd).metadata().map(|m| m.file_type()) else { return };
+    if !kind.is_fifo() && !kind.is_socket() {
         return;
     }
     let mut out = libc::pollfd { fd: libc::STDOUT_FILENO, events: 0, revents: 0 };

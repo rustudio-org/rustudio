@@ -604,6 +604,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Choice(&[("ask", "Ask the first time"), ("allow", "Allow"), ("deny", "Don't allow")]),
     },
     Opt {
+        key: "playtest_disable_undo",
+        cat: "Play",
+        label: "Disable undo/redo shortcuts in playtests",
+        desc: "While you play, the keys for Undo and Redo go only to the game, so crouching with Ctrl while walking doesn't undo anything (Ctrl+Z walks forward on an AZERTY keyboard). Off: they undo and redo changes in the playtest. The Edit menu and text fields always work. Applies immediately.",
+        env: "RUSTUDIO_PLAYTEST_DISABLE_UNDO",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "core_scripts",
         cat: "Play",
         label: "Roblox's CoreScripts",
@@ -878,6 +886,7 @@ static ARROW_KEY_CAMERA_SNAP_HOLD_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset
 #[cfg(not(target_arch = "wasm32"))]
 static LUAU_ANALYSIS_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
 static SCRIPT_BOTTOM_TOOLBAR_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
+static PLAYTEST_DISABLE_UNDO_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
 #[cfg(target_os = "android")]
 static KEEP_MOUSE_IN_APP_CACHE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=false, 2=true
 
@@ -931,6 +940,10 @@ fn sync_cached_bool_flag(key: &str, saved: Option<&Value>) {
             &SCRIPT_BOTTOM_TOOLBAR_CACHE,
             resolve_bool_on_default(env("RUSTUDIO_SCRIPT_BOTTOM_TOOLBAR").as_deref(), saved),
         ),
+        "playtest_disable_undo" => store_cached_bool(
+            &PLAYTEST_DISABLE_UNDO_CACHE,
+            resolve_bool_on_default(env("RUSTUDIO_PLAYTEST_DISABLE_UNDO").as_deref(), saved),
+        ),
         #[cfg(target_os = "android")]
         "keep_mouse_in_app" => store_cached_bool(
             &KEEP_MOUSE_IN_APP_CACHE,
@@ -968,6 +981,7 @@ fn sync_cached_ui_flags(vals: &serde_json::Map<String, Value>) {
     #[cfg(not(target_arch = "wasm32"))]
     sync_cached_bool_flag("luau_analysis", vals.get("luau_analysis"));
     sync_cached_bool_flag("script_bottom_toolbar", vals.get("script_bottom_toolbar"));
+    sync_cached_bool_flag("playtest_disable_undo", vals.get("playtest_disable_undo"));
     #[cfg(target_os = "android")]
     sync_cached_bool_flag("keep_mouse_in_app", vals.get("keep_mouse_in_app"));
     if let Some(v) = vals.get("fly_gizmos") {
@@ -1212,6 +1226,12 @@ pub fn arrow_key_camera_rotate() -> bool {
         "arrow_key_camera_rotate",
         false,
     )
+}
+
+/// Undo and Redo have no shortcuts during a playtest
+/// (`RUSTUDIO_PLAYTEST_DISABLE_UNDO`, then saved, then `true`).
+pub fn playtest_disable_undo() -> bool {
+    cached_bool(&PLAYTEST_DISABLE_UNDO_CACHE, "RUSTUDIO_PLAYTEST_DISABLE_UNDO", "playtest_disable_undo", true)
 }
 
 /// Rotate the viewport camera with arrow keys during Playtest (Run mode and
@@ -1851,6 +1871,7 @@ pub fn shown(o: &Opt) -> Shown {
         "luau_analysis" => Shown::Bool(luau_analysis()),
         "script_bottom_toolbar" => Shown::Bool(script_bottom_toolbar()),
         "core_scripts" => Shown::Bool(core_scripts()),
+        "playtest_disable_undo" => Shown::Bool(playtest_disable_undo()),
         "builtin_plugins" => Shown::Bool(builtin_plugins()),
         "builtin_toolbox" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::Toolbox) == ToolImpl::Roblox)),
         "builtin_terrain_editor" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::TerrainEditor) == ToolImpl::Roblox)),

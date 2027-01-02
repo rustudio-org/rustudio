@@ -612,9 +612,12 @@ fn is_off(d: &Document, r: Ref) -> bool {
     !col && !touch
 }
 
+/// The world box a part is filed under: the one queries test, which sits
+/// around the mesh when that isn't centred on the part, not at the CFrame.
 fn part_filed_box(d: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
-    let xf: Xform = rustudio_render::scene::xform_of(d, r)?;
+    let class = d.class_of(r)?;
     let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
+    let xf: Xform = crate::runtime::ext::geometry_box(d, r, &class, rustudio_render::scene::xform_of(d, r)?, size);
     let own = size.abs() * 0.5 + Vec3::splat(MARGIN);
     let m = xf.rot;
     let half = m.x_axis.abs() * own.x + m.y_axis.abs() * own.y + m.z_axis.abs() * own.z;
@@ -1238,6 +1241,10 @@ impl SpatialGrid {
                 | "Orientation"
                 | "Rotation"
                 | "Size"
+                | "PhysicalConfigData"
+                | "MeshId"
+                | "InitialSize"
+                | "CollisionFidelity"
                 | "Anchored"
                 | "CanCollide"
                 | "CanTouch"

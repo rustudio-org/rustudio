@@ -253,7 +253,7 @@ fn a_surround_device_plays_every_channel() {
         for i = 0, 255 do buffer.writef32(b, i * 4, 0.5) end
         "#,
     );
-    tests_set_stream_writer(&rt.lua, true);
+    tests_set_streams(&rt.lua, true);
     let mut levels = |channels| {
         crate::audio::TEST_CHANNELS.set(channels);
         run(&rt, "writer:Write({ b })");
@@ -566,27 +566,48 @@ fn a_compressor_moves_as_measured() {
     }
 }
 
-/// AudioStreamWriter's Space and Write are refused until Roblox switches it
-/// on; the rest of it works either way.
+/// AudioStreamWriter's Space and Write and AudioStreamReader's Read and Peek
+/// are refused until Roblox switches them on, whatever the arguments; the rest
+/// of both works either way.
 #[test]
-fn a_stream_writer_waits_for_its_flag() {
+fn stream_writers_and_readers_wait_for_their_flag() {
     let rt = client(
         r#"
         writer = node("AudioStreamWriter", { WindowSize = Enum.AudioWindowSize.Small })
+        reader = node("AudioStreamReader", { WindowSize = Enum.AudioWindowSize.Small })
         fader = node("AudioFader")
         assert(wire(writer, fader).Connected and writer:GetOutputPins()[1] == "Output")
         assert(#writer:GetConnectedWires("Output") == 1 and writer.WindowSize == Enum.AudioWindowSize.Small)
-        function refused(...)
-            local ok, why = pcall(...)
-            return not ok and why == "AudioStreamWriter is not enabled"
+        assert(wire(writer, reader).Connected and reader:GetInputPins()[1] == "Input")
+        assert(#reader:GetConnectedWires("Input") == 1 and reader.WindowSize == Enum.AudioWindowSize.Small)
+        assert(reader.SampleRate == 48000)
+        b = buffer.create(400)
+        buffer.writef32(b, 0, 0.5)
+        function refused(method, node, ...)
+            local ok, why = pcall(method, node, ...)
+            return not ok and why == node.ClassName .. " is not enabled"
         end
         "#,
     );
-    let off = "assert(refused(writer.Space, writer) and refused(writer.Write, writer, { buffer.create(400) }) and refused(writer.Write, writer))";
+    let off = r#"
+        assert(refused(writer.Space, writer) and refused(writer.Write, writer, { b }) and refused(writer.Write, writer))
+        for _, method in { reader.Read, reader.Peek } do
+            assert(refused(method, reader, { b }) and refused(method, reader, { b, b }) and refused(method, reader))
+        end
+    "#;
     run(&rt, off);
-    tests_set_stream_writer(&rt.lua, true);
-    run(&rt, "assert(writer:Space() == 256 and writer:Write({ buffer.create(400) }) == 100 and writer:Space() == 156)");
-    tests_set_stream_writer(&rt.lua, false);
+    tests_set_streams(&rt.lua, true);
+    run(&rt, "assert(writer:Space() == 256 and writer:Write({ b }) == 100 and writer:Space() == 156)");
+    listen(&rt, 3);
+    run(
+        &rt,
+        r#"
+        local got = buffer.create(400)
+        assert(reader:Peek({ got }) == 100 and buffer.readf32(got, 0) == 0.5)
+        assert(reader:Read({ got }) == 100 and reader:Read({ got }) == 0)
+        "#,
+    );
+    tests_set_streams(&rt.lua, false);
     run(&rt, off);
 }
 

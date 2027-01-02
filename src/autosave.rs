@@ -861,7 +861,9 @@ impl Editor {
                 if let Some(meta) = &entry.meta {
                     doc.path = meta.original_path.clone();
                     doc.title = meta.title.clone();
-                    doc.cloud = meta.cloud.clone();
+                    if let Some(origin) = meta.cloud.clone() {
+                        doc.set_cloud(origin);
+                    }
                 } else {
                     // Opening a raw file from AutoSaves without metadata:
                     // clear path so Ctrl+S prompts for Save As instead of

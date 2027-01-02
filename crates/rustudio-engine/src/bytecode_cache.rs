@@ -59,7 +59,7 @@ pub fn opt_level(mode: crate::runtime::RunMode) -> u8 {
 
 /// Builds a Luau compiler with Studio's options at the given optimization level.
 pub fn compiler_with_opt(opt_level: u8) -> mlua::chunk::Compiler {
-    mlua::chunk::Compiler::new()
+    crate::runtime::new_compiler()
         .set_optimization_level(opt_level)
         .set_debug_level(1)
         .set_vector_ctor("Vector3.new")
@@ -228,7 +228,7 @@ fn dir() -> PathBuf {
 /// disk for big sources). None: compile it the usual way (small, a syntax
 /// error, or the cache is off).
 pub fn get(source: &str, level: u8) -> Option<Arc<Vec<u8>>> {
-    // (A Source holding bytecode already is loaded as such by mlua.)
+    // (A Source that looks like bytecode goes the usual way, which refuses it.)
     if !enabled() || source.len() < MIN_MEMORY || source.as_bytes()[0] < 0x09 {
         return None;
     }
@@ -325,6 +325,54 @@ pub fn prewarm_doc(doc: &rustudio_core::doc::Document) {
 mod tests {
     use super::*;
 
+    /// Luau's flags are set before the first compile, on whichever thread
+    /// that is, never during one: threads compile while another makes the
+    /// first use of the engine's flags. (A flag that changes under a compile
+    /// trips an assert in Luau's compiler, or gives other bytecode.)
+    #[test]
+    fn no_compile_sees_the_luau_flags_change() {
+        // (they are set once a process: this has to be its first use of Luau)
+        if !rustudio_core::test_files::own_process("bytecode_cache::tests::no_compile_sees_the_luau_flags_change") {
+            return;
+        }
+        let mut src = String::new();
+        for f in 0..20 {
+            src.push_str(&format!("local function f(p)\nlocal keep = p + {f}\n"));
+            for i in 0..100 {
+                src.push_str(&format!("local a{i} = keep * {i}\nprint(a{i})\n"));
+            }
+            src.push_str("return keep\nend\nprint(f(1))\n");
+        }
+        // Enough threads that some are past the parser at any moment, each
+        // compiling over and over until the flags are set.
+        const THREADS: usize = 8;
+        let start = std::sync::Barrier::new(THREADS + 1);
+        let set = std::sync::atomic::AtomicBool::new(false);
+        let outputs: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        let mut made = Vec::new();
+                        loop {
+                            made.push(compile_source(&src, 1).unwrap());
+                            if set.load(std::sync::atomic::Ordering::Acquire) {
+                                return made;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            start.wait();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            crate::runtime::luau_flags();
+            set.store(true, std::sync::atomic::Ordering::Release);
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        let after = compile_source(&src, 1).unwrap();
+        assert!(outputs.iter().all(|b| *b == after), "a compile ran with other flags");
+    }
+
     #[test]
     fn o2_compiler_caches_and_clears_memory() {
         let mut src = String::from("local sum = 0\n");
@@ -343,7 +391,6 @@ mod tests {
 
     #[test]
     fn o2_fallback_on_out_of_local_registers_and_respects_explicit_directive() {
-        crate::runtime::luau_flags();
         // 1 foldable builtin local (`Vector3.new`) + 200 live locals = 201 at -O1, 200 at -O2.
         // (`script` is in mutable_globals so `#script.Name` stays a runtime read at -O2.)
         let mut body = String::from("local v = Vector3.new(0, 3, 0)\n");

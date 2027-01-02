@@ -7,10 +7,40 @@ use rayon::prelude::*;
 use super::{NarrowPhase, collect_pairs_to_update};
 use crate::alloc_prelude::*;
 use crate::dynamics::{IslandManager, RigidBodySet, RigidBodyType};
-use crate::geometry::{ColliderHandle, ColliderSet, IntersectionPair};
+use crate::geometry::{Ball, ColliderHandle, ColliderSet, ContactData, ContactManifoldData, Cuboid, IntersectionPair, Shape};
+use crate::math::{Pose, Real, Vector};
 use crate::pipeline::{ActiveEvents, ActiveHooks, EventHandler, PairFilterContext, PhysicsHooks};
 #[cfg(feature = "parallel")]
 use crate::utils::SyncPtr;
+use parry::query::PersistentQueryDispatcher;
+
+/// (rustudio) Whether the shapes intersect by more than `min` (see
+/// `NarrowPhase::min_overlap`): the first box or ball of the two is tested smaller.
+fn overlap(
+    dispatcher: &dyn PersistentQueryDispatcher<ContactManifoldData, ContactData>,
+    pos12: &Pose,
+    shape1: &dyn Shape,
+    shape2: &dyn Shape,
+    min: Real,
+) -> bool {
+    let test = |s1: &dyn Shape, s2: &dyn Shape| {
+        dispatcher
+            .intersection_test(pos12, s1, s2)
+            .is_ok_and(|hit| hit.intersecting)
+    };
+    let less = |b: &Cuboid| Cuboid::new((b.half_extents - Vector::splat(min)).max(Vector::ZERO));
+    if min <= 0.0 {
+        test(shape1, shape2)
+    } else if let Some(b) = shape1.as_cuboid() {
+        test(&less(b), shape2)
+    } else if let Some(b) = shape2.as_cuboid() {
+        test(shape1, &less(b))
+    } else if let Some(b) = shape1.as_ball() {
+        test(&Ball::new((b.radius - min).max(0.0)), shape2)
+    } else {
+        test(shape1, shape2)
+    }
+}
 
 impl NarrowPhase {
     #[profiling::function]
@@ -43,6 +73,7 @@ impl NarrowPhase {
 
         let nodes = &self.intersection_graph.graph.nodes;
         let query_dispatcher = &*self.query_dispatcher;
+        let min_overlap = self.min_overlap;
 
         // Takes the hooks as an argument rather than capturing them, so that under
         // `unsync-callbacks` the workers can be handed a `&()` (a no-op `PhysicsHooks` that
@@ -101,12 +132,6 @@ impl NarrowPhase {
                     break 'emit_events;
                 }
 
-                // Filter based on collision groups.
-                if !co1.flags.collision_groups.test(co2.flags.collision_groups) {
-                    edge.weight.intersecting = false;
-                    break 'emit_events;
-                }
-
                 // Nobody needs this pair's overlaps.
                 if !co1.touch_wanted(co2) {
                     edge.weight.intersecting = false;
@@ -133,9 +158,8 @@ impl NarrowPhase {
                 }
 
                 let pos12 = co1.pos.inv_mul(&co2.pos);
-                edge.weight.intersecting = query_dispatcher
-                    .intersection_test(&pos12, &*co1.shape, &*co2.shape)
-                    .is_ok_and(|hit| hit.intersecting);
+                edge.weight.intersecting =
+                    overlap(query_dispatcher, &pos12, &*co1.shape, &*co2.shape, min_overlap);
             }
 
             let active_events = co1.flags.active_events | co2.flags.active_events;

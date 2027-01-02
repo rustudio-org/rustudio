@@ -83,6 +83,8 @@ pub struct GizmoDrag {
     start_ring_angle: f32,
     center_px: Pos2,
     parts: Vec<(Ref, Xform, Vec3)>,
+    /// The box each of `parts` scales by, from its CFrame ([`scale_boxes`]).
+    boxes: Vec<(Vec3, Vec3)>,
     single_truss: bool,
     /// Selected Attachments the drag turns too: (ref, world frame at the
     /// press, its parent's frame) — the parent turns a dragged world frame
@@ -1032,11 +1034,29 @@ impl Editor {
                 return Some((pivot.pos, if self.game.local_space { pivot.rot } else { Mat3::IDENTITY }, half));
             }
         }
-        if parts.len() == 1 || self.game.local_space {
-            let p = self.game.scene.get(parts[0])?;
-            if self.game.local_space || self.tool == Tool::Scale {
-                return Some((p.xf.pos, p.xf.rot, p.size * 0.5));
-            }
+        // One part keeps its handles at its CFrame, around its Size, wherever
+        // its mesh sits. Several have them around the box of their extents,
+        // which in Local space turns with the part selected last (as observed
+        // in Studio 0.751).
+        if parts.len() > 1 {
+            let axes = if self.game.local_space {
+                let last = *self.game.doc.selection.last()?;
+                match self.game.scene.get(last) {
+                    Some(p) => p.xf.rot,
+                    None => match crate::part_drag::editor_model_pivot(&self.game.doc, last) {
+                        Some(pivot) => pivot.rot,
+                        None => self.game.scene.get(*parts.last()?)?.xf.rot,
+                    },
+                }
+            } else {
+                Mat3::IDENTITY
+            };
+            let (centre, half) = self.selection_extents(axes)?;
+            return Some((centre, axes, half));
+        }
+        let p = self.game.scene.get(parts[0])?;
+        if self.game.local_space || self.tool == Tool::Scale {
+            return Some((p.xf.pos, p.xf.rot, p.size * 0.5));
         }
         let (mn, mx) = self.selection_bounds()?;
         Some(((mn + mx) * 0.5, Mat3::IDENTITY, (mx - mn) * 0.5))
@@ -1355,6 +1375,7 @@ impl Editor {
             start_ring_angle,
             center_px,
             single_truss: parts.len() == 1 && self.game.doc.class_of(parts[0].0).is_some_and(|c| c == "TrussPart"),
+            boxes: scale_boxes(&self.game.doc, &parts),
             parts,
             attachments,
             amount: 0.0,
@@ -1410,6 +1431,7 @@ impl Editor {
                 *parent = p;
             }
         }
+        drag.boxes = scale_boxes(&self.game.doc, &drag.parts);
         drag.pivots = crate::part_drag::selected_model_pivots(&self.game.doc);
         if let Some((origin, axes, _)) = live_frame {
             drag.origin = origin;
@@ -1842,6 +1864,7 @@ impl Editor {
                 }
             }
         }
+        drag.boxes = scale_boxes(&self.game.doc, &drag.parts);
         drag.amount_base += drag.last_good;
         drag.start_param = current_param;
         drag.last_good = 0.0;
@@ -5512,7 +5535,7 @@ impl Editor {
             // A skinned mesh: its deformed triangles (Studio's selection
             // box and Highlight trace the drawn shape). Only a mesh with a
             // parsed skinning base can have them (posed_triangles).
-            let posed = sp.mesh_asset.as_ref().filter(|_| *skinned).and_then(|a| rustudio_render::skin::posed_triangles(&self.game.doc, *r, &a.id));
+            let posed = sp.mesh_asset.as_ref().filter(|_| *skinned).and_then(|a| rustudio_render::skin::posed_triangles(&self.game.doc, *r, &a.id, sp.draw_offset));
             let (bounds, tris) = match posed {
                 Some(v) => (triangle_bounds(&v), std::sync::Arc::new(IndexedTris::unshared(&v))),
                 None => {
@@ -6864,20 +6887,43 @@ fn format_dragger_distance(amount: f32) -> String {
     format!("{rounded}")
 }
 
+/// The box each part scales by, as (centre from its CFrame, size): the box of
+/// its extents among several, its Size box alone (as observed in Studio 0.751).
+fn scale_boxes(doc: &rustudio_core::doc::Document, parts: &[(Ref, Xform, Vec3)]) -> Vec<(Vec3, Vec3)> {
+    if let [(_, _, size)] = parts {
+        return vec![(Vec3::ZERO, *size)];
+    }
+    parts
+        .iter()
+        .map(|(r, _, size)| {
+            let class = doc.class_of(*r);
+            rustudio_engine::runtime::ext::part_extents_local(doc, *r, class.as_deref().unwrap_or_default(), *size)
+        })
+        .collect()
+}
+
+/// The dragged selection's box (min, max) from the drag's origin, along its axes.
+fn scale_bounds(drag: &GizmoDrag) -> (Vec3, Vec3) {
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for ((_, xf, _), (centre, size)) in drag.parts.iter().zip(&drag.boxes) {
+        for a in 0..3 {
+            let ax = drag.axes.col(a);
+            let c = (xf.apply(*centre) - drag.origin).dot(ax);
+            let e: f32 = (0..3).map(|i| xf.rot.col(i).dot(ax).abs() * size[i] * 0.5).sum();
+            lo[a] = lo[a].min(c - e);
+            hi[a] = hi[a].max(c + e);
+        }
+    }
+    (lo, hi)
+}
+
 fn drag_scale_extent_for(drag: &GizmoDrag, axis: usize, dir: Vec3, uniform: bool) -> Option<f32> {
     if drag.parts.is_empty() {
         return None;
     }
     if uniform || drag.parts.len() > 1 {
-        let ax = drag.axes.col(axis);
-        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for (_, xf, size) in &drag.parts {
-            let c = (xf.pos - drag.origin).dot(ax);
-            let e: f32 = (0..3).map(|i| xf.rot.col(i).dot(ax).abs() * size[i] * 0.5).sum();
-            lo = lo.min(c - e);
-            hi = hi.max(c + e);
-        }
-        Some((hi - lo).max(1e-6))
+        let (lo, hi) = scale_bounds(drag);
+        Some((hi[axis] - lo[axis]).max(1e-6))
     } else {
         let (_, xf, size) = drag.parts[0];
         let k = (0..3)
@@ -6982,16 +7028,7 @@ fn gizmo_updates_pair(
         }
         (Tool::Scale, Tool::Scale) => {
             // Multi-part or uniform dual-handle scale.
-            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-            for (_, xf, size) in &drag.parts {
-                for a in 0..3 {
-                    let ax = drag.axes.col(a);
-                    let c = (xf.pos - drag.origin).dot(ax);
-                    let e: f32 = (0..3).map(|i| xf.rot.col(i).dot(ax).abs() * size[i] * 0.5).sum();
-                    lo[a] = lo[a].min(c - e);
-                    hi[a] = hi[a].max(c + e);
-                }
-            }
+            let (lo, hi) = scale_bounds(drag);
             let (min_f, max_f) = uniform_scale_limits(&drag.parts, drag.single_truss);
             let old_centre = drag.origin + drag.axes * ((lo + hi) * 0.5);
             if h1.axis == h2.axis {
@@ -7086,16 +7123,7 @@ fn gizmo_updates(drag: &GizmoDrag, dir: Vec3, d: f32, symmetric: bool, uniform: 
         // selection's box scales as one: sizes and offsets by the same factor,
         // about the opposite face (Ctrl: about the centre).
         Tool::Scale if uniform || drag.parts.len() > 1 => {
-            let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-            for (_, xf, size) in &drag.parts {
-                for a in 0..3 {
-                    let ax = drag.axes.col(a);
-                    let c = (xf.pos - drag.origin).dot(ax);
-                    let e: f32 = (0..3).map(|i| xf.rot.col(i).dot(ax).abs() * size[i] * 0.5).sum();
-                    lo[a] = lo[a].min(c - e);
-                    hi[a] = hi[a].max(c + e);
-                }
-            }
+            let (lo, hi) = scale_bounds(drag);
             let a = h.axis;
             let extent = (hi[a] - lo[a]).max(1e-6);
             let (min_f, max_f) = uniform_scale_limits(&drag.parts, drag.single_truss);
@@ -8179,6 +8207,7 @@ pub(crate) mod gizmo_tests {
             center_px: Pos2::ZERO,
             single_truss: false,
             parts: Vec::new(),
+            boxes: Vec::new(),
             attachments,
             amount: 0.0,
             amount_base: 0.0,
@@ -8196,6 +8225,10 @@ pub(crate) mod gizmo_tests {
             snap_origin: 0.0,
             moved: false,
         }
+    }
+
+    fn size_boxes(parts: &[(Ref, Xform, Vec3)]) -> Vec<(Vec3, Vec3)> {
+        parts.iter().map(|(_, _, size)| (Vec3::ZERO, *size)).collect()
     }
 
     /// Move slides an Attachment's world frame along the arrow; Rotate turns
@@ -8257,6 +8290,7 @@ pub(crate) mod gizmo_tests {
             Xform { pos: Vec3::new(0.0, 0.6, 0.0), rot: Mat3::IDENTITY },
             Vec3::new(4.0, 1.2, 2.0),
         )];
+        scale_drag.boxes = size_boxes(&scale_drag.parts);
         let dir = Vec3::Y;
         let extent = drag_scale_extent_for(&scale_drag, 1, dir, false).unwrap();
         assert_eq!(extent, 1.2);
@@ -8279,6 +8313,7 @@ pub(crate) mod gizmo_tests {
             Xform { pos: Vec3::new(5.0, 0.6, 0.0), rot: Mat3::IDENTITY },
             Vec3::new(2.0, 1.2, 2.0),
         ));
+        multi_drag.boxes = size_boxes(&multi_drag.parts);
         let m_ext = drag_scale_extent_for(&multi_drag, 1, dir, false).unwrap();
         assert!((m_ext - 1.2).abs() < 1e-5);
         let d_multi = crate::part_drag::snap_scale_delta(m_ext, 1.50, 0.25, false);
@@ -8950,6 +8985,7 @@ pub(crate) mod gizmo_tests {
         //    size.z grows by 6, center stays at 0.
         let mut d = drag(Handle { tool: Tool::Scale, axis: 2, sign: 1.0 }, Vec3::ZERO, Mat3::IDENTITY, Vec::new());
         d.parts = vec![(r, start_xf, start_size)];
+        d.boxes = size_boxes(&d.parts);
         let h_neg_z = Handle { tool: Tool::Scale, axis: 2, sign: -1.0 };
         let out = gizmo_updates_pair(&d, h_neg_z, 3.0, 3.0, false, false);
         assert!((out[0].2 - Vec3::new(4.0, 2.0, 12.0)).length() < 1e-4);
@@ -8979,6 +9015,7 @@ pub(crate) mod gizmo_tests {
         // 5) Two Move handles (+X and +Z) simultaneously.
         let mut dm = drag(Handle { tool: Tool::Move, axis: 0, sign: 1.0 }, Vec3::ZERO, Mat3::IDENTITY, Vec::new());
         dm.parts = vec![(r, start_xf, start_size)];
+        dm.boxes = size_boxes(&dm.parts);
         let h_move_z = Handle { tool: Tool::Move, axis: 2, sign: 1.0 };
         let out = gizmo_updates_pair(&dm, h_move_z, 3.0, -2.0, false, false);
         assert!((out[0].1.pos - Vec3::new(3.0, 0.0, -2.0)).length() < 1e-4);
@@ -9084,6 +9121,7 @@ pub(crate) mod gizmo_tests {
         let mut d = drag(h, Vec3::ZERO, Mat3::IDENTITY, Vec::new());
         let part = |x, y| (Ref::none(), Xform { pos: Vec3::X * x, rot: Mat3::IDENTITY }, Vec3::new(4., y, 2.));
         d.parts = vec![part(-1500., 1024.), part(1500., 8.)];
+        d.boxes = size_boxes(&d.parts);
         let limits = scale_delta_limits(&d, 0, Vec3::X, false);
         assert_eq!(limits.1, 3004.);
         let delta = crate::part_drag::snap_scale_delta_from(limits, 8000., 0., true, 0.);
@@ -9094,6 +9132,7 @@ pub(crate) mod gizmo_tests {
         assert_eq!(updates[1].1.pos.x - updates[0].1.pos.x, 6000.);
         assert_eq!(pinch_scale_updates(&d.parts, Vec3::ZERO, 10.)[0].2, updates[0].2);
         d.parts = vec![part(0., 2.)];
+        d.boxes = size_boxes(&d.parts);
         d.single_truss = true;
         assert_eq!(scale_delta_limits(&d, 0, Vec3::X, false), (-2., 508.));
     }
@@ -9269,6 +9308,190 @@ pub(crate) mod gizmo_tests {
             "expected flush collision stop at x=8.0 (not 7.999), got pos={pos:?}"
         );
         ed.finish_drag();
+    }
+
+    /// The scene the handles were recorded with in Studio 0.751: a mesh made of
+    /// `boxes`, off its CFrame at (0, 5, 0), turned by `turn` degrees; a 1-stud
+    /// cube at (-3, 4, 1); a floor at y = 0; no snapping.
+    fn off_centre_scene(boxes: &[(Vec3, Vec3)], turn: f32) -> (crate::app::RustudioApp, Rect, Ref, Ref) {
+        use rustudio_physics::physics_mesh::{encode_hulls, FIDELITY_DEFAULT};
+        let (mut app, rect) = crate::part_drag::studio_parity_tests::floor_and_wall();
+        let ed = &mut app.ed;
+        ed.game.cam.pos = Vec3::new(1.0, 6.0, 30.0);
+        ed.game.cam.set_rotation(Mat3::IDENTITY);
+        (ed.game.snap_move, ed.game.snap_rotate, ed.part_snap, ed.collisions) = (false, false, false, false);
+        let id = format!("rustudio-test://boxes/{boxes:?}");
+        rustudio_core::assets::register_generated(&id, crate::part_drag::studio_parity_tests::boxes_mesh_file(boxes));
+        let corner = |(lo, hi): (Vec3, Vec3), i: usize| Vec3::from_array(std::array::from_fn(|a| if i >> a & 1 == 0 { lo[a] } else { hi[a] }));
+        let hulls: Vec<Vec<Vec3>> = boxes.iter().map(|b| (0..8).map(|i| corner(*b, i)).collect()).collect();
+        let (lo, hi) = boxes.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), b| (lo.min(b.0), hi.max(b.1)));
+        let ws = ed.game.doc.workspace().unwrap();
+        let mesh = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", rbx_dom_weak::types::ContentId::from(id.as_str()))
+            .with_property("InitialSize", rustudio_core::math::rv3(hi - lo))
+            .with_property("Size", rustudio_core::math::rv3(hi - lo))
+            .with_property("PhysicalConfigData", rbx_dom_weak::types::SharedString::new(encode_hulls(FIDELITY_DEFAULT, &hulls).unwrap()))
+            .with_property("CFrame", Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::from_rotation_z(turn.to_radians()) }.to_cframe()));
+        let cube = ed.game.doc.insert(ws, rustudio_core::doc::new_part("Cube", 1, Vec3::new(-3.0, 4.0, 1.0), Vec3::ONE, [160, 160, 160]));
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.scene.update_draw_bounds(mesh, (lo + hi) * 0.5, hi - lo);
+        (app, rect, mesh, cube)
+    }
+
+    /// The recorded MeshPart: Size 3.0211, 2.4251, 1.1483, its mesh about
+    /// (2.017, -0.057, -0.2662) from its CFrame.
+    const ARM: (Vec3, Vec3) = (Vec3::new(0.50645, -1.26955, -0.84035), Vec3::new(3.52755, 1.15555, 0.30795));
+
+    fn assert_near(what: &str, got: Vec3, studio: [f32; 3], within: f32) {
+        assert!((got - Vec3::from(studio)).abs().max_element() <= within, "{what}: {got} instead of {studio:?}");
+    }
+
+    #[test]
+    fn handles_of_off_centre_parts_sit_where_studio_has_them() {
+        let (mut app, _, mesh, cube) = off_centre_scene(&crate::part_drag::studio_parity_tests::L, 30.0);
+        let ed = &mut app.ed;
+        let turn = |deg: f32| Mat3::from_rotation_z(deg.to_radians());
+        ed.game.doc.set_prop_live(cube, ustr("CFrame"), Variant::CFrame(Xform { pos: Vec3::new(-3.0, 4.0, 1.0), rot: turn(10.0) }.to_cframe()));
+        ed.game.scene.sync(&mut ed.game.doc);
+        for (selected, tool, local, at, axes) in [
+            (vec![mesh], Tool::Move, true, [0.0, 5.0, 0.0], turn(30.0)),
+            (vec![mesh], Tool::Move, false, [0.0, 5.0, 0.0], Mat3::IDENTITY),
+            (vec![mesh], Tool::Scale, false, [0.0, 5.0, 0.0], turn(30.0)),
+            (vec![mesh, cube], Tool::Move, true, [-0.0035, 5.5203, 0.5], turn(10.0)),
+            (vec![cube, mesh], Tool::Scale, true, [-0.1035, 4.9403, 0.5], turn(30.0)),
+            (vec![mesh, cube], Tool::Rotate, false, [0.1009, 5.7349, 0.5], Mat3::IDENTITY),
+            (vec![mesh, cube], Tool::Scale, false, [0.1009, 5.7349, 0.5], Mat3::IDENTITY),
+        ] {
+            let what = format!("{} selected, {tool:?}, local {local}", selected.len());
+            ed.select(selected);
+            (ed.tool, ed.game.local_space) = (tool, local);
+            let (origin, got, _) = ed.gizmo_frame().unwrap();
+            assert_near(&what, origin, at, 2e-4);
+            assert!(got.abs_diff_eq(axes, 1e-5), "{what}: {got}");
+        }
+        ed.select(vec![mesh]);
+        (ed.tool, ed.game.local_space) = (Tool::Scale, true);
+        assert_near("one part's box", ed.gizmo_frame().unwrap().2, [2.0, 1.5, 0.5], 1e-5);
+    }
+
+    #[test]
+    fn scaling_off_centre_parts_keeps_the_side_studio_keeps() {
+        let (mut app, rect, arm, cube) = off_centre_scene(&[ARM], 0.0);
+        let ed = &mut app.ed;
+        (ed.tool, ed.game.local_space) = (Tool::Scale, true);
+        let handle = |axis, sign| Handle { tool: Tool::Scale, axis, sign };
+        // One part: the far side of its Size box, about its CFrame.
+        ed.select(vec![arm]);
+        for (axis, sign, by, at) in [(0, 1.0, 1.3161, [0.658, 5.0, 0.0]), (0, -1.0, 1.2676, [-0.6338, 5.0, 0.0]), (1, 1.0, 1.3109, [0.0, 5.6554, 0.0])] {
+            let h = handle(axis, sign);
+            ed.start_drag(rect, h, Pos2::new(200.0, 200.0));
+            let out = gizmo_updates(ed.drag.as_ref().unwrap(), Mat3::IDENTITY.col(axis) * sign, by, false, false);
+            ed.finish_drag();
+            assert_near("one part", out[0].1.pos, at, 2e-4);
+        }
+        // Two: the far side of the box around their extents, by one factor.
+        ed.select(vec![arm, cube]);
+        for (axis, sign, factor, at) in [
+            (0, 1.0, 1.18758, [[0.6564, 5.0323, -0.0619], [-2.9062, 3.8448, 1.1257]]),
+            (0, -1.0, 1.185, [[-0.6526, 5.0319, -0.061], [-4.2075, 3.8469, 1.124]]),
+            (1, 1.0, 1.5006, [[-0.0069, 5.7509, -0.1651], [-4.5087, 4.2503, 1.3355]]),
+        ] {
+            let h = handle(axis, sign);
+            ed.start_drag(rect, h, Pos2::new(200.0, 200.0));
+            let drag = ed.drag.as_ref().unwrap();
+            let by = drag_scale_extent_for(drag, axis, Vec3::X, false).unwrap() * (factor - 1.0);
+            let out = gizmo_updates(drag, Mat3::IDENTITY.col(axis) * sign, by, false, false);
+            ed.finish_drag();
+            for (got, at) in out.iter().zip(at) {
+                assert_near("two parts", got.1.pos, at, 3e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn collisions_stop_off_centre_parts_where_studio_does() {
+        use crate::part_drag::studio_parity_tests::L;
+        // Drags a handle `by` studs towards a wall whose near face is at x =
+        // `wall`; the CFrames and the first Size after it.
+        let run = |boxes: &[(Vec3, Vec3)], two: bool, wall: Option<f32>, tool: Tool, (axis, sign): (usize, f32), by: f32| {
+            let (mut app, rect, mesh, cube) = off_centre_scene(boxes, 0.0);
+            let ed = &mut app.ed;
+            let ws = ed.game.doc.workspace().unwrap();
+            if let Some(x) = wall {
+                ed.game.doc.insert(ws, rustudio_core::doc::new_part("Stop", 1, Vec3::new(x + 0.5, 5.0, 0.0), Vec3::new(1.0, 12.0, 12.0), [160, 160, 160]));
+            }
+            ed.game.scene.sync(&mut ed.game.doc);
+            (ed.tool, ed.collisions, ed.game.local_space) = (tool, true, true);
+            ed.select(if two { vec![mesh, cube] } else { vec![mesh] });
+            let from = ed.gizmo_frame().unwrap().0;
+            let to = from + Mat3::IDENTITY.col(axis) * sign * by;
+            let (from, to) = (ed.game.cam.project(rect, from).unwrap(), ed.game.cam.project(rect, to).unwrap());
+            ed.start_drag(rect, Handle { tool, axis, sign }, from);
+            for i in 1..=12 {
+                ed.update_drag_with_modifiers(rect, from + (to - from) * (i as f32 / 12.0), false, false, false);
+            }
+            ed.finish_drag();
+            part_size_pos(ed, mesh)
+        };
+        let (px, py) = ((0, 1.0), (1, -1.0));
+        assert_near("move", run(&[ARM], false, Some(6.0), Tool::Move, px, 4.0).1, [2.4732, 5.0, 0.0], 2e-3);
+        assert_near("move down", run(&[ARM], false, None, Tool::Move, py, 4.5).1, [0.0, 1.2689, 0.0], 2e-3);
+        assert_near("move two", run(&[ARM], true, Some(6.0), Tool::Move, px, 4.0).1, [2.4733, 5.0, 0.0], 2e-3);
+        let (size, at) = run(&[ARM], false, Some(6.0), Tool::Scale, px, 2.0);
+        assert_near("scale", at, [0.7414, 5.0, 0.0], 2e-3);
+        assert!((size.x - 4.5039).abs() < 2e-3, "{size}");
+        let (_, at) = run(&[ARM], true, Some(6.0), Tool::Scale, px, 3.0);
+        assert!((at.x - 1.2315).abs() < 2e-3, "{at}");
+        assert_near("move an L", run(&L, false, Some(6.0), Tool::Move, px, 3.1).1, [2.5009, 5.0, 0.0], 2e-3);
+        let (size, at) = run(&L, false, Some(4.5), Tool::Scale, px, 1.4);
+        assert_near("scale an L", at, [0.3637, 5.0, 0.0], 2e-3);
+        assert!((size.x - 4.7274).abs() < 2e-3, "{size}");
+    }
+
+    /// An L turned towards a wall stops where its foot's corner meets it, not
+    /// where its Size box would (Studio 0.751 stopped at 7.0 degrees).
+    #[test]
+    fn collisions_stop_a_turning_mesh_at_its_corner() {
+        let (mut app, rect, mesh, _) = off_centre_scene(&crate::part_drag::studio_parity_tests::L, 0.0);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        ed.game.doc.insert(ws, rustudio_core::doc::new_part("Stop", 1, Vec3::new(4.15, 5.0, 0.0), Vec3::new(1.0, 12.0, 12.0), [160, 160, 160]));
+        ed.game.scene.sync(&mut ed.game.doc);
+        (ed.tool, ed.collisions, ed.game.local_space) = (Tool::Rotate, true, true);
+        ed.select(vec![mesh]);
+        let at = |ed: &Editor, deg: f32| {
+            let a = deg.to_radians();
+            ed.game.cam.project(rect, Vec3::new(4.0 * a.cos(), 5.0 + 4.0 * a.sin(), 0.0)).unwrap()
+        };
+        ed.start_drag(rect, Handle { tool: Tool::Rotate, axis: 2, sign: 1.0 }, at(ed, 60.0));
+        for i in 1..=12 {
+            ed.update_drag_with_modifiers(rect, at(ed, 60.0 + 20.0 * i as f32 / 12.0), false, false, false);
+        }
+        ed.finish_drag();
+        ed.game.scene.sync(&mut ed.game.doc);
+        let x = ed.game.scene.get(mesh).unwrap().xf.rot.x_axis;
+        let deg = x.y.atan2(x.x).to_degrees();
+        assert!((deg - 7.0).abs() < 0.5, "{deg}");
+    }
+
+    /// A cube slides over an L's foot up to its upright: the empty part of the
+    /// L's extents doesn't stop it (as observed in Studio 0.751).
+    #[test]
+    fn collisions_let_parts_into_a_mesh_notch() {
+        let (mut app, rect, mesh, cube) = off_centre_scene(&crate::part_drag::studio_parity_tests::L, 0.0);
+        let ed = &mut app.ed;
+        for (r, pos) in [(mesh, Vec3::new(-3.0, 5.0, 0.0)), (cube, Vec3::new(3.0, 6.0, 0.0))] {
+            ed.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(Xform { pos, rot: Mat3::IDENTITY }.to_cframe()));
+        }
+        ed.game.scene.sync(&mut ed.game.doc);
+        (ed.tool, ed.collisions, ed.game.local_space) = (Tool::Move, true, true);
+        ed.select(vec![cube]);
+        let px = |ed: &Editor, x: f32| ed.game.cam.project(rect, Vec3::new(x, 6.0, 0.0)).unwrap();
+        let (from, to) = (px(ed, 3.0), px(ed, -3.0));
+        ed.start_drag(rect, Handle { tool: Tool::Move, axis: 0, sign: -1.0 }, from);
+        ed.update_drag_with_modifiers(rect, to, false, false, false);
+        ed.finish_drag();
+        assert_near("the cube", part_size_pos(ed, cube).1, [-2.0, 6.0, 0.0], 2e-3);
     }
 
     #[test]

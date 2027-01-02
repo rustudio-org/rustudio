@@ -388,10 +388,13 @@ impl RawLua {
             check_stack(state, 3)?;
 
             let name = name.map(CStr::as_ptr).unwrap_or(ptr::null());
+            // rustudio: a chunk is bytecode only when the caller says so
+            // (`ChunkMode::Binary`). Text that merely looks like bytecode
+            // (a script's Source) is refused: Luau does not check bytecode
+            // operands when it runs, so loading untrusted bytecode is unsafe.
             let mode = match mode {
                 Some(ChunkMode::Binary) => cstr!("b"),
-                Some(ChunkMode::Text) => cstr!("t"),
-                None => cstr!("bt"),
+                Some(ChunkMode::Text) | None => cstr!("t"),
             };
             // Luau and Lua 5.2 can trigger an exception during chunk loading.
             let status = protect_lua_mem!(self, 0, 1, |state| {

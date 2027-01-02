@@ -205,13 +205,14 @@ unsafe fn reraise_named_argc(
             }
         }
         if !name.is_empty() {
-            let msg = name_arg_error(str_at(l, -1), name);
-            ffi::lua_pop(l, 1);
-            ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
-            drop(msg);
+            if let Some(cur) = msg_at(l, -1) {
+                let msg = name_arg_error(cur, name);
+                ffi::lua_pop(l, 1);
+                ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+                drop(msg);
+            }
         } else if strip_name {
-            let cur = str_at(l, -1);
-            if let Some(stripped) = strip_arg_error_name(cur) {
+            if let Some(stripped) = msg_at(l, -1).and_then(strip_arg_error_name) {
                 ffi::lua_pop(l, 1);
                 ffi::lua_pushlstring(l, stripped.as_ptr() as *const c_char, stripped.len());
                 drop(stripped);
@@ -229,6 +230,20 @@ unsafe fn reraise_named_argc(
     }
 }
 
+/// The message at `idx` when it is UTF-8 text (else it stays as it is).
+unsafe fn msg_at<'a>(l: *mut ffi::lua_State, idx: c_int) -> Option<&'a str> {
+    unsafe {
+        let mut len = 0usize;
+        let p = ffi::lua_tolstring(l, idx, &mut len);
+        if p.is_null() {
+            return None;
+        }
+        std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)).ok()
+    }
+}
+
+/// The string at `idx` (a script's key or a name). A Lua string can hold
+/// any bytes: one that isn't UTF-8 reads as U+FFFD, which names no member.
 unsafe fn str_at<'a>(l: *mut ffi::lua_State, idx: c_int) -> &'a str {
     unsafe {
         let mut len = 0usize;
@@ -236,7 +251,7 @@ unsafe fn str_at<'a>(l: *mut ffi::lua_State, idx: c_int) -> &'a str {
         if p.is_null() {
             return "";
         }
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(p as *const u8, len))
+        std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)).unwrap_or("\u{FFFD}")
     }
 }
 
@@ -2339,7 +2354,7 @@ mod tests {
     }
 
     fn lua() -> Lua {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         crate::ltypes::install(&lua, &lua.globals()).unwrap();
         install_all(&lua).unwrap();
         lua
@@ -2760,10 +2775,12 @@ unsafe extern "C-unwind" fn ctor_fn(l: *mut ffi::lua_State) -> c_int {
         } else {
             String::new()
         };
-        let msg = name_arg_error(str_at(l, -1), &fname);
-        ffi::lua_pop(l, 1);
-        ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
-        drop(msg);
+        if let Some(cur) = msg_at(l, -1) {
+            let msg = name_arg_error(cur, &fname);
+            ffi::lua_pop(l, 1);
+            ffi::lua_pushlstring(l, msg.as_ptr() as *const c_char, msg.len());
+            drop(msg);
+        }
         drop(fname);
         reraise(l, ffi::lua_upvalueindex(2))
     }

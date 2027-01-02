@@ -1,12 +1,14 @@
 //! `record_view`: the 3D view over time, answered as one contact sheet (and
-//! saved as a GIF or numbered PNGs). The UI thread only asks the GPU for a
-//! copy of a frame when one is due; a worker thread waits for it, scales it
-//! down and makes the files. The web has no threads: it scales on its own.
+//! saved as a video, a GIF or numbered PNGs, clip.rs). The UI thread only
+//! asks the GPU for a copy of a frame when one is due; a worker thread waits
+//! for it, scales it down and makes the files. The web has no threads: it
+//! scales on its own.
 
 #[cfg(target_arch = "wasm32")]
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::TryRecvError;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -14,6 +16,7 @@ use std::sync::{
 };
 
 use image::{imageops, Rgba, RgbaImage};
+use rustudio_core::sim_clock;
 use rustudio_core::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 
@@ -21,6 +24,7 @@ use super::exec::{base64, num, path_arg};
 use super::server::ToolResult;
 use super::{Op, Step};
 use crate::app::Editor;
+use crate::clip::{fit, picture, scaled, shoot, Pixels, Readback, Save, Writer, SMALL};
 
 /// The sheet fits in a square of this many pixels: its width on a landscape
 /// view, and about what an agent's image reader takes without scaling again.
@@ -28,8 +32,6 @@ const SHEET: u32 = 1600;
 /// Between two pictures of the sheet.
 const GAP: u32 = 4;
 const GAP_COLOR: Rgba<u8> = Rgba([128, 128, 128, 255]);
-/// The longest side of a saved picture, so 48 of them stay under 125 MB.
-const SAVED: u32 = 800;
 /// Copies asked from the GPU and not yet scaled: at most this many full-size
 /// pictures are in memory.
 const IN_FLIGHT: usize = 4;
@@ -43,9 +45,6 @@ const UNDRAWN_S: f64 = 1.0;
 /// picture (as `screenshot`).
 const LOAD_S: u64 = if cfg!(target_arch = "wasm32") { 12 } else { 20 };
 const NOT_DRAWN: &str = "the window was hidden or minimised, or another tab was in front of the 3D view";
-
-/// A frame's pixels on their way back from the GPU.
-type Readback = Receiver<Result<(u32, u32, Vec<u8>), String>>;
 
 /// When each picture is due: the first at once, the last at the end.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,51 +109,16 @@ impl Drawn {
     }
 }
 
+/// A saved video's rate: the pictures are repeated in it for as long as each
+/// was on.
+const VIDEO_FPS: f64 = 30.0;
+
 /// Where the pictures are saved too.
-#[derive(Clone, Debug, PartialEq)]
-enum Save {
-    Gif(PathBuf),
-    Folder(PathBuf),
-}
-
-impl Save {
-    fn from_args(a: &J) -> Result<Option<Save>, String> {
-        if a.get("path").is_none_or(J::is_null) {
-            return Ok(None);
-        }
-        let p = path_arg(a, "path")?;
-        match p.extension() {
-            None => Ok(Some(Save::Folder(p))),
-            Some(e) if e.eq_ignore_ascii_case("gif") => Ok(Some(Save::Gif(p))),
-            Some(_) => Err("\"path\" must end in .gif, or have no extension for a folder of PNGs".into()),
-        }
+fn save_arg(a: &J) -> Result<Option<Save>, String> {
+    if a.get("path").is_none_or(J::is_null) {
+        return Ok(None);
     }
-
-    /// Refuses what couldn't be saved, before recording rather than after.
-    fn prepare(&self, frames: usize) -> Result<(), String> {
-        match self {
-            Save::Gif(p) => match p.parent() {
-                Some(d) if !d.is_dir() => Err(format!("{} is not a folder", d.display())),
-                _ => Ok(()),
-            },
-            Save::Folder(d) => {
-                if let Some(p) = (0..frames).map(|i| picture_path(d, i)).find(|p| p.exists()) {
-                    return Err(format!("{} already exists; use a fresh folder", p.display()));
-                }
-                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))
-            }
-        }
-    }
-}
-
-fn picture_path(dir: &Path, i: usize) -> PathBuf {
-    dir.join(format!("{i:04}.png"))
-}
-
-/// `w`x`h` scaled down (never up) to fit in `max_w`x`max_h`.
-fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    let k = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
-    (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1))
+    Save::of(path_arg(a, "path")?).map(Some)
 }
 
 /// The sheet's grid: the fewest columns (the biggest pictures) with which
@@ -191,16 +155,6 @@ impl Layout {
     }
 }
 
-/// How long each picture of the GIF stays, in hundredths of a second (the
-/// format's unit): from the measured times, the rounding not adding up, and
-/// the last one as long as the one before. Viewers play less than 2 as 10.
-fn gif_delays(times: &[f64]) -> Vec<u32> {
-    let cs: Vec<i64> = times.iter().map(|t| (t * 100.0).round() as i64).collect();
-    let mut out: Vec<u32> = cs.windows(2).map(|w| (w[1] - w[0]).max(2) as u32).collect();
-    out.push(out.last().copied().unwrap_or(100));
-    out
-}
-
 /// The scaled pictures, and what is made of them.
 struct Album {
     frames: usize,
@@ -218,28 +172,22 @@ impl Album {
         Album { frames, save, layout: None, view: (0, 0), kept: (0, 0), shots: Vec::new(), error: None }
     }
 
-    fn add(&mut self, t: f64, pixels: Result<(u32, u32, Vec<u8>), String>) {
-        let (w, h, mut rgba) = match pixels {
-            Ok(p) => p,
+    fn add(&mut self, t: f64, pixels: Result<Pixels, String>) {
+        let img = match pixels.and_then(picture) {
+            Ok(img) => img,
             Err(e) => {
                 self.error.get_or_insert(e);
                 return;
             }
         };
-        for px in rgba.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        let Some(img) = RgbaImage::from_raw(w, h, rgba) else {
-            self.error.get_or_insert("The view's pixels didn't make an image".into());
-            return;
-        };
+        let (w, h) = img.dimensions();
         if self.layout.is_none() {
             let layout = Layout::new(self.frames, w, h);
             self.layout = Some(layout);
             self.view = (w, h);
             self.kept = layout.cell;
             if self.save.is_some() {
-                self.kept = layout.cell.max(fit(w, h, SAVED, SAVED));
+                self.kept = layout.cell.max(fit(w, h, SMALL, SMALL));
             }
         }
         self.shots.push((t, scaled(&img, self.kept)));
@@ -277,8 +225,7 @@ impl Album {
         if let Some(save) = &self.save {
             match write_files(save, &self.shots) {
                 Ok(()) => {
-                    let (Save::Gif(p) | Save::Folder(p)) = save;
-                    about["saved"] = json!(p.display().to_string());
+                    about["saved"] = json!(save.path().display().to_string());
                     about["saved_size"] = json!([self.kept.0, self.kept.1]);
                 }
                 Err(e) => about["save_error"] = json!(e),
@@ -294,48 +241,16 @@ impl Album {
     }
 }
 
-/// `img` at exactly `size`: a view resized while recording is fitted in,
-/// centred on black.
-fn scaled(img: &RgbaImage, size: (u32, u32)) -> RgbaImage {
-    if img.dimensions() == size {
-        return img.clone();
-    }
-    let (mut w, mut h) = fit(img.width(), img.height(), size.0, size.1);
-    if w + 1 >= size.0 && h + 1 >= size.1 {
-        // The same shape: `size` was rounded to whole pixels.
-        (w, h) = size;
-    }
-    let small = imageops::thumbnail(img, w, h);
-    if (w, h) == size {
-        return small;
-    }
-    let mut out = RgbaImage::from_pixel(size.0, size.1, Rgba([0, 0, 0, 255]));
-    imageops::replace(&mut out, &small, ((size.0 - w) / 2) as i64, ((size.1 - h) / 2) as i64);
-    out
-}
-
+/// Each picture is shown until the next, the last as long as the one before.
 fn write_files(save: &Save, shots: &[(f64, RgbaImage)]) -> Result<(), String> {
-    match save {
-        Save::Folder(dir) => shots.iter().enumerate().try_for_each(|(i, (_, img))| {
-            let p = picture_path(dir, i);
-            img.save(&p).map_err(|e| format!("{}: {e}", p.display()))
-        }),
-        Save::Gif(p) => {
-            use image::codecs::gif::{GifEncoder, Repeat};
-            let failed = |e: image::ImageError| format!("{}: {e}", p.display());
-            let mut bytes = Vec::new();
-            // (speed 10 of 1..30: the encoder's own recommended middle)
-            let mut gif = GifEncoder::new_with_speed(&mut bytes, 10);
-            gif.set_repeat(Repeat::Infinite).map_err(failed)?;
-            let times: Vec<f64> = shots.iter().map(|(t, _)| *t).collect();
-            for ((_, img), cs) in shots.iter().zip(gif_delays(&times)) {
-                let delay = image::Delay::from_numer_denom_ms(cs * 10, 1);
-                gif.encode_frame(image::Frame::from_parts(img.clone(), 0, 0, delay)).map_err(failed)?;
-            }
-            drop(gif);
-            std::fs::write(p, bytes).map_err(|e| format!("{}: {e}", p.display()))
-        }
+    let Some((_, first)) = shots.first() else { return Ok(()) };
+    let mut out = Writer::open(save, first.dimensions(), VIDEO_FPS)?;
+    let mut shown = 1.0;
+    for (i, (t, img)) in shots.iter().enumerate() {
+        shown = shots.get(i + 1).map_or(shown, |(next, _)| next - t);
+        out.add(img, shown)?;
     }
+    out.finish()
 }
 
 /// Copies on their way to the album, on a worker thread.
@@ -461,18 +376,28 @@ pub(crate) struct Recording {
     started: Option<(Instant, J)>,
     settled: bool,
     next: usize,
+    /// A picture is due and the worker still has too many to do.
+    behind: bool,
     ended: bool,
+}
+
+impl Recording {
+    /// Whether the game goes on for it (a run held between calls, mod.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn needs_time(&self) -> bool {
+        self.started.is_some() && !self.behind && !self.ended
+    }
 }
 
 impl Editor {
     pub(super) fn mcp_record_view(&mut self, a: &J) -> Result<Step, String> {
         let plan = Plan::from_args(a);
-        let save = Save::from_args(a)?;
+        let save = save_arg(a)?;
         if let Some(save) = &save {
             if cfg!(target_arch = "wasm32") {
                 return Err("\"path\" is not available on the web".into());
             }
-            save.prepare(plan.frames)?;
+            save.prepare()?;
         }
         let worker = Worker::start(Album::new(plan.frames, save))?;
         let rec = Recording {
@@ -484,10 +409,11 @@ impl Editor {
             started: None,
             settled: false,
             next: 0,
+            behind: false,
             ended: false,
         };
         // (the load wait, the recording, and the files)
-        Ok(Step::Wait(Op::Record(Box::new(rec)), Duration::from_secs_f64(plan.seconds + 50.0)))
+        Ok(Step::Wait(Op::Record(Box::new(rec)), super::wall_limit(plan.seconds, 50)))
     }
 
     fn mcp_record_mode(&self) -> J {
@@ -510,7 +436,11 @@ impl Editor {
     }
 
     /// Asks for a copy of the view in front, as last drawn.
-    fn mcp_record_readback(&mut self) -> Option<Readback> {
+    fn mcp_record_readback(&mut self, ctx: &egui::Context) -> Option<Readback> {
+        // (--no-ui: the frame is the view, with the game's GUI in it)
+        if self.harness.run.no_ui {
+            return Some(shoot(ctx));
+        }
         // (the frame's commands are submitted before the copy)
         rustudio_render::render_thread::wait();
         self.mcp_read_view(|r, rs| r.read_frame_async(rs))
@@ -545,14 +475,16 @@ impl Editor {
                 return None;
             }
         }
-        let t = rec.started.as_ref().map_or(0.0, |(at, _)| at.elapsed().as_secs_f64());
-        let due = t >= rec.plan.due(rec.next) && rec.drawn.count != rec.copied && rec.worker.in_flight() < IN_FLIGHT;
-        if due {
-            let Some(readback) = self.mcp_record_readback() else {
+        let t = rec.started.as_ref().map_or(0.0, |(at, _)| sim_clock::since(*at).as_secs_f64());
+        // (simulated time is a sum of steps, rounded to nanoseconds)
+        let due = t + 1e-6 >= rec.plan.due(rec.next) && rec.drawn.count != rec.copied;
+        rec.behind = due && rec.worker.in_flight() >= IN_FLIGHT;
+        if due && !rec.behind {
+            let Some(readback) = self.mcp_record_readback(ctx) else {
                 return Some(ToolResult::error("No rendered 3D view to record (open a place so the 3D view is visible)."));
             };
             if rec.started.is_none() {
-                rec.started = Some((Instant::now(), self.mcp_record_mode()));
+                rec.started = Some((sim_clock::now(), self.mcp_record_mode()));
                 rec.drawn.longest = 0.0;
             }
             rec.worker.frame(t, readback);
@@ -642,6 +574,7 @@ mod tests {
     fn hidden_ticks_do_not_count_as_pictures() {
         let ctx = egui::Context::default();
         let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        app.ed.harness.run.no_render = false;
         let ed = &mut app.ed;
         // As a drawn frame, then as `hidden_tick`, leave them.
         (ed.game.frame_no, ed.hud.viewport_drawn) = (5, true);
@@ -667,13 +600,13 @@ mod tests {
         assert_eq!(Plan::from_args(&json!({ "seconds": 500, "frames": 500 })), Plan { seconds: 20.0, frames: 48 });
         assert_eq!(Plan::from_args(&json!({ "seconds": -1, "frames": 0 })), Plan { seconds: 0.1, frames: 1 });
 
-        assert_eq!(Save::from_args(&json!({ "path": null })), Ok(None));
-        assert!(Save::from_args(&json!({ "path": "out.gif" })).is_err(), "relative");
+        assert_eq!(save_arg(&json!({ "path": null })), Ok(None));
+        assert!(save_arg(&json!({ "path": "out.gif" })).is_err(), "relative");
         let dir = std::env::temp_dir();
-        let arg = |name: &str| Save::from_args(&json!({ "path": dir.join(name).to_str().unwrap() }));
+        let arg = |name: &str| save_arg(&json!({ "path": dir.join(name).to_str().unwrap() }));
         assert_eq!(arg("a.GIF"), Ok(Some(Save::Gif(dir.join("a.GIF")))));
         assert_eq!(arg("shots"), Ok(Some(Save::Folder(dir.join("shots")))));
-        assert!(arg("a.mp4").is_err());
+        assert!(arg("a.txt").is_err());
     }
 
     #[test]
@@ -699,13 +632,6 @@ mod tests {
     }
 
     #[test]
-    fn the_gif_keeps_the_measured_delays() {
-        assert_eq!(gif_delays(&[0.0, 0.333, 0.667, 1.0]), [33, 34, 33, 33]);
-        assert_eq!(gif_delays(&[0.0, 0.004, 0.5]), [2, 50, 50]);
-        assert_eq!(gif_delays(&[0.0]), [100]);
-    }
-
-    #[test]
     fn rounding_a_picture_leaves_no_black_edge() {
         let img = RgbaImage::from_pixel(963, 613, Rgba([255; 4]));
         let cell = Layout::new(12, 963, 613).cell;
@@ -718,7 +644,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustudio-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let save = Save::Folder(dir.clone());
-        save.prepare(3).unwrap();
+        save.prepare().unwrap();
         let mut album = Album::new(3, Some(save.clone()));
         let solid = |w: u32, h: u32, c: [u8; 3]| Ok((w, h, [c[0], c[1], c[2], 0].repeat((w * h) as usize)));
         album.add(0.0, solid(80, 40, [255, 0, 0]));
@@ -733,11 +659,11 @@ mod tests {
         assert_eq!((&about["columns"], &about["rows"]), (&json!(1), &json!(2)));
         assert_eq!((&about["frames_asked"], &about["frames_taken"]), (&json!(3), &json!(2)));
         assert!(about["note"].is_string());
-        let second = image::open(picture_path(&dir, 1)).unwrap().to_rgba8();
+        let second = image::open(crate::clip::picture_path(&dir, 1)).unwrap().to_rgba8();
         assert_eq!(second.dimensions(), (80, 40));
         assert_eq!((second.get_pixel(2, 20).0, second.get_pixel(40, 20).0), ([0, 0, 0, 255], [0, 255, 0, 255]));
         assert_eq!(&std::fs::read(&gif).unwrap()[..6], b"GIF89a");
-        assert!(save.prepare(3).is_err(), "earlier pictures aren't replaced");
+        assert!(save.prepare().is_err(), "earlier pictures aren't replaced");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

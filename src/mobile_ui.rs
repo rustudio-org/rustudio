@@ -1436,6 +1436,9 @@ pub struct MobileUiState {
     pub menu_tab: MobileMenuTab,
     pub insert_open: bool,
     pub show_fly_pad: bool,
+    /// Explicit user override allowing the Mobile UI fly pad to remain shown
+    /// even when `has_hardware_keyboard()` reports an attached keyboard.
+    pub fly_pad_user_override: bool,
     /// When true, all mobile editor HUD & joystick visuals smoothly slide off-screen
     /// (except the bottom-right eye toggle); invisible joystick + look still work,
     /// while altitude buttons are disabled.
@@ -1651,6 +1654,7 @@ impl Default for MobileUiState {
             menu_tab: MobileMenuTab::Place,
             insert_open: false,
             show_fly_pad: true,
+            fly_pad_user_override: false,
             hud_hidden: false,
             hud_hidden_anim_drawer: None,
             play_editor_ui_open: false,
@@ -2383,13 +2387,19 @@ impl Editor {
             self.mobile_ui.altitude_touch = None;
             return;
         }
-        let customizing = (mobile_on && self.mobile_ui.customize_mode)
-            || (desktop_on && self.mobile_ui.desktop_fly_customize);
+        let fullscreen_edit = self.viewport_fullscreen.hiding_chrome();
+        let customizing = !fullscreen_edit
+            && ((mobile_on && self.mobile_ui.customize_mode)
+                || (desktop_on && self.mobile_ui.desktop_fly_customize));
+        let hw_kb_suppresses = mobile_on
+            && has_hardware_keyboard()
+            && !self.mobile_ui.fly_pad_user_override
+            && !customizing;
         if self.game.play_game_input()
             || (mobile_on && self.mobile_client_playing())
             || (mobile_on && !self.mobile_ui.show_fly_pad && !customizing)
-            || (mobile_on && has_hardware_keyboard() && !customizing)
-            || (desktop_on && self.ui.viewport_hidden)
+            || hw_kb_suppresses
+            || (desktop_on && self.ui.viewport_hidden && !fullscreen_edit)
         {
             self.mobile_ui.joystick_touch = None;
             self.mobile_ui.joystick_mouse_origin = None;
@@ -2397,7 +2407,7 @@ impl Editor {
             return;
         }
         if self.start.visible
-            || (mobile_on && (self.mobile_ui.menu_open || self.mobile_ui.insert_open || self.mobile_ui.open_dropdown.is_some()))
+            || (mobile_on && !fullscreen_edit && (self.mobile_ui.menu_open || self.mobile_ui.insert_open || self.mobile_ui.open_dropdown.is_some()))
             || self.device_sim.popup.is_some()
             || self.device_sim.calibrating.is_some()
             || self.device_sim.manage.is_some()
@@ -2410,8 +2420,9 @@ impl Editor {
             || self.cloud.settings_open
             || self.plugin_store.ui.open
             || self.game.account.open
-            || (mobile_on && self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
+            || (mobile_on && !fullscreen_edit && self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
             || (mobile_on
+                && !fullscreen_edit
                 && self.mobile_ui.open_drawer.is_some_and(MobileDrawer::is_wide_bottom_in_landscape)
                 && self.mobile_ui.wide_drawer_fullscreen)
         {
@@ -2431,16 +2442,19 @@ impl Editor {
         }
         let portrait = screen.height() > screen.width();
         let anim_open = mobile_on
+            && !fullscreen_edit
             && matches!(
                 self.mobile_ui.open_drawer,
                 Some(MobileDrawer::Anim | MobileDrawer::BeeAnimate)
             );
         let wide_bottom_open = mobile_on
+            && !fullscreen_edit
             && self
                 .mobile_ui
                 .open_drawer
                 .is_some_and(MobileDrawer::is_wide_bottom_in_landscape);
         if mobile_on
+            && !fullscreen_edit
             && !anim_open
             && (portrait || wide_bottom_open)
             && self.mobile_ui.open_drawer.is_some()
@@ -2455,7 +2469,7 @@ impl Editor {
         let insets = crate::android_bridge::safe_insets_for(ctx);
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ctx);
         let compact = portrait || screen.height() < 420.0;
-        let drawer_slide = if mobile_on && !portrait && !customizing {
+        let drawer_slide = if mobile_on && !fullscreen_edit && !portrait && !customizing {
             self.mobile_ui.drawer_slide()
         } else {
             0.0
@@ -2476,7 +2490,7 @@ impl Editor {
                 (rect.max.y - pad).max(rect.center().y),
             ]
         };
-        if mobile_on && !customizing {
+        if mobile_on && !fullscreen_edit && !customizing {
             if let Some(view) = self.mobile_ui.workspace.view {
                 if view.width() < 205.0 || view.height() < 145.0 {
                     self.mobile_ui.joystick_touch = None;
@@ -2507,12 +2521,12 @@ impl Editor {
                 });
             bounds[3] = (sheet_top - 8.0).max(bounds[1] + 96.0);
         }
-        let hud_hide = if mobile_on && !customizing {
+        let hud_hide = if mobile_on && !fullscreen_edit && !customizing {
             self.mobile_ui.hud_hide_eased()
         } else {
             0.0
         };
-        let hud_hidden = mobile_on && !customizing && self.mobile_ui.hud_hidden;
+        let hud_hidden = mobile_on && !fullscreen_edit && !customizing && self.mobile_ui.hud_hidden;
         if hud_hidden {
             self.mobile_ui.altitude_touch = None;
         }
@@ -3237,12 +3251,23 @@ impl Editor {
                                 }
                             }
 
-                            // Desktop UI keeps the configured pad visible between gestures.
-                            if customizing || ds.is_first_touch || (desktop_on && !self.mobile_ui.joystick_active) {
+                            // Keep the Edit-mode movement joystick visible at rest in both
+                            // Desktop UI and Mobile UI once an active drag finishes fading out,
+                            // so the pad never vanishes permanently after the first gesture.
+                            let show_idle_rest = customizing
+                                || ds.is_first_touch
+                                || (!self.mobile_ui.joystick_active
+                                    && (desktop_on || ds.fade_alpha <= 0.004));
+                            if show_idle_rest {
                                 // Initial idle appearance (`DynamicThumbstick.lua:429-524`):
                                 // Black outer startImage (`outerRingSize`) + white inner endImage (`0.8 * thumbstickSize`).
                                 let idle_center = rest_center + j_slide;
-                                let alpha_u8 = (255.0 * vis_mul).round().clamp(0.0, 255.0) as u8;
+                                let idle_mul = if customizing || ds.is_first_touch || desktop_on {
+                                    1.0
+                                } else {
+                                    0.65
+                                };
+                                let alpha_u8 = (255.0 * vis_mul * idle_mul).round().clamp(0.0, 255.0) as u8;
                                 let start_rect = Rect::from_center_size(
                                     idle_center,
                                     Vec2::splat(dyn_metrics.outer_ring_size),
@@ -6873,7 +6898,11 @@ impl Editor {
             }
             MobileAction::ToggleFlyPad => {
                 android_bridge::haptic(HapticKind::Tick);
-                self.mobile_ui.show_fly_pad = !self.mobile_ui.show_fly_pad;
+                let currently_shown = self.mobile_ui.show_fly_pad
+                    && (!has_hardware_keyboard() || self.mobile_ui.fly_pad_user_override);
+                let next = !currently_shown;
+                self.mobile_ui.show_fly_pad = next;
+                self.mobile_ui.fly_pad_user_override = next;
                 self.ui.layout_dirty = true;
             }
             MobileAction::Duplicate => {
@@ -7111,7 +7140,10 @@ impl Editor {
             MobileAction::Focus => {
                 self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit
             }
-            MobileAction::ToggleFlyPad => self.mobile_ui.show_fly_pad,
+            MobileAction::ToggleFlyPad => {
+                self.mobile_ui.show_fly_pad
+                    && (!has_hardware_keyboard() || self.mobile_ui.fly_pad_user_override)
+            }
             MobileAction::Anchor => self.action_state("anchor").1 == Some(true),
             MobileAction::Lock => self.action_state("lock").1 == Some(true),
             MobileAction::ToggleGrid => self.show_grid,
@@ -15320,6 +15352,87 @@ mod tests {
         assert!(!mobile_scripts_occludes_viewport(
             false, false, Some(MobileDrawer::Explorer), true, false, false, true, 1.0,
         ));
+    }
+
+    #[test]
+    fn edit_fly_pad_stays_visible_at_rest_and_in_viewport_fullscreen() {
+        use egui::{Pos2, Rect, Vec2};
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.harness.run.no_ui = false;
+        ed.start.visible = false;
+        ed.mobile_ui.show_fly_pad = true;
+        ed.mobile_ui.open_drawer = Some(crate::mobile_ui::MobileDrawer::Explorer);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 900.0));
+        ed.game.viewport_rect = screen;
+
+        let _mobile_guard = rustudio_core::rustudio_settings::override_ui_mode_for_thread(
+            Some(true),
+            Some(true),
+        );
+
+        // Simulate completing a first touch + fade-out so `is_first_touch` is false
+        // and `fade_alpha` has reached 0.0.
+        ed.mobile_ui.dynamic_stick.on_touch_began(Pos2::new(80.0, 760.0), true);
+        ed.mobile_ui.dynamic_stick.on_touch_moved(Pos2::new(80.0, 760.0), Pos2::new(110.0, 760.0));
+        ed.mobile_ui.dynamic_stick.on_touch_ended();
+        ed.mobile_ui.dynamic_stick.step(0.5);
+        assert!(!ed.mobile_ui.dynamic_stick.is_first_touch);
+        assert!(ed.mobile_ui.dynamic_stick.fade_alpha <= 0.004);
+
+        // Enter Viewport Fullscreen while a portrait drawer was open; fullscreen hides
+        // the drawer so `draw_edit_fly_pad` must still populate `joystick_zone_rect`
+        // and paint the resting joystick indicator.
+        ed.toggle_viewport_fullscreen(&ctx);
+        assert!(ed.viewport_fullscreen.hiding_chrome());
+        let mut draw = |t: f64| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ui| {
+                    ed.draw_edit_fly_pad(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let _ = draw(0.0);
+        let out = draw(0.1);
+        assert!(
+            ed.mobile_ui.joystick_zone_rect.is_positive(),
+            "joystick zone must stay active in Viewport Fullscreen"
+        );
+        let disc_id = ed
+            .mobile_ui
+            .dynamic_sprite
+            .as_ref()
+            .expect("dynamic thumbstick sprite must be loaded")
+            .disc
+            .id();
+        fn shape_uses_tex(shape: &egui::Shape, tex: egui::TextureId) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => r.fill_texture_id() == tex,
+                egui::Shape::Mesh(m) => m.texture_id == tex && !m.vertices.is_empty(),
+                egui::Shape::Vec(v) => v.iter().any(|s| shape_uses_tex(s, tex)),
+                _ => false,
+            }
+        }
+        assert!(
+            out.shapes.iter().any(|cs| shape_uses_tex(&cs.shape, disc_id)),
+            "resting Edit-mode DynamicThumbstick must paint after first-touch fade-out"
+        );
     }
 }
 

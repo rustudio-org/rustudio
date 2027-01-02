@@ -1110,4 +1110,124 @@ mod tests {
         target.update_job(rect, [0.0; 4], vec![], false, true, 1, 2048);
         assert!(target.job.dirty.load(Ordering::Acquire), "dirty child forces parent re-composite");
     }
+
+    /// A world GUI's upload may be the first one of the font atlas, or one in
+    /// which it grew. The new glyphs of later frames are then in the bounds of
+    /// the texture as egui knows it.
+    #[test]
+    fn egui_knows_the_size_of_a_font_atlas_uploaded_during_the_frame() {
+        let ctx = egui::Context::default();
+        let frame = |upload: bool, lay_out: &dyn Fn(&mut egui::epaint::text::FontsView<'_>)| {
+            let input = egui::RawInput { max_texture_side: Some(8192), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.ctx().fonts_mut(lay_out);
+                if upload {
+                    ui.ctx().take_font_image_delta().expect("new glyphs");
+                }
+            });
+            out.textures_delta.clear();
+            let known = ctx.tex_manager().read().meta(egui::TextureId::default()).unwrap().size;
+            assert_eq!(known, ctx.fonts(|f| f.font_image_size()));
+            known
+        };
+        let text = |f: &mut egui::epaint::text::FontsView<'_>, text: &str, px: f32| {
+            f.layout_no_wrap(text.into(), egui::FontId::proportional(px), Color32::WHITE);
+        };
+        let first = frame(true, &|f| text(f, "0", 20.0));
+        assert_eq!(frame(false, &|f| text(f, "1", 20.0)), first);
+        let grown = frame(true, &|f| {
+            let start = f.font_image_size();
+            for px in 600..700 {
+                if f.font_image_size() != start {
+                    break;
+                }
+                text(f, "0123456789", px as f32);
+            }
+        });
+        assert!(grown[1] > first[1], "the atlas grew: {first:?}, {grown:?}");
+        assert_eq!(frame(false, &|f| text(f, "abc", 600.0)), grown);
+    }
+
+    /// A world GUI is drawn before the frame's end uploads egui's textures:
+    /// every glyph its text uses, at a size drawn for the first time too,
+    /// must be on the GPU as soon as the GUIs are laid out. Uploaded once:
+    /// the frame's end sends nothing more.
+    #[test]
+    fn world_gui_text_is_on_the_gpu_the_first_time_it_is_drawn() {
+        use rbx_dom_weak::types::{UDim, UDim2, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let renderer = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device,
+            queue,
+            target_format: format,
+            renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        for (class, face) in [("SurfaceGui", Some(2u32)), ("BillboardGui", None)] {
+            let mut d = rustudio_core::doc::Document::empty();
+            let root = d.dom.root_ref();
+            let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+            let part = d.insert(ws, InstanceBuilder::new("Part").with_property("Size", Vector3::new(8.0, 6.0, 1.0)));
+            let size = UDim2::new(UDim::new(0.0, 400), UDim::new(0.0, 300));
+            let mut world = InstanceBuilder::new(class);
+            world = match face {
+                Some(face) => world.with_property("Face", rbx_dom_weak::types::Enum::from_u32(face)),
+                None => world.with_property("Size", size),
+            };
+            let world = d.insert(part, world);
+            let label = d.insert(world, InstanceBuilder::new("TextLabel").with_property("Size", size));
+            let mut cam = rustudio_render::camera::Camera::default();
+            (cam.pos, cam.yaw, cam.pitch) = (glam::Vec3::new(0.0, 0.0, 12.0), 0.0, 0.0);
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let ctx = egui::Context::default();
+            let (mut gui, mut store) = (crate::gui::Gui::default(), rustudio_core::assets::AssetStore::default());
+            // (the last ones make the atlas grow)
+            for (frame, (text, px)) in [("1", 40.0f32), ("27", 40.0), ("27", 63.0), ("3480", 97.0), ("3489", 100.0)].into_iter().enumerate() {
+                d.set_prop_live(label, "Text".into(), rbx_dom_weak::types::Variant::String(text.into()));
+                d.set_prop_live(label, "TextSize".into(), rbx_dom_weak::types::Variant::Float32(px));
+                gui.sync_roots(&mut d);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                    let painter = ui.painter().with_clip_rect(rect);
+                    gui.draw(
+                        ui.ctx(),
+                        &painter,
+                        crate::gui::DrawIn {
+                            render_state: Some(&rs),
+                            doc: &d,
+                            cam: &cam,
+                            rect,
+                            store: &mut store,
+                            doc_dir: None,
+                            playing: true,
+                            fixed_step: true,
+                            roots: crate::gui::Roots::View,
+                        },
+                    );
+                    assert!(!gui.world_batches.is_empty(), "{class} drawn");
+                    let atlas = ui.ctx().fonts(|f| f.image());
+                    let texture = rs.renderer.read().texture(&egui::TextureId::default()).and_then(|t| t.texture.clone());
+                    let texture = texture.unwrap_or_else(|| panic!("{class} frame {frame}: no font texture yet"));
+                    let [w, h] = atlas.size.map(|v| v as u32);
+                    assert_eq!([texture.width(), texture.height()], [w, h], "{class} frame {frame}: atlas size");
+                    let shown = readback_rgba(&rs.device, &rs.queue, &texture, w, h);
+                    let missing = atlas.pixels.iter().zip(shown.chunks_exact(4)).filter(|(a, b)| a.to_array() != **b).count();
+                    assert_eq!(missing, 0, "{class} frame {frame}: texels of {text:?} at {px} px not uploaded");
+                });
+                assert!(!out.textures_delta.set.contains_key(&egui::TextureId::default()), "{class} frame {frame}: uploaded twice");
+                out.textures_delta.clear();
+            }
+        }
+    }
 }

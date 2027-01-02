@@ -65,6 +65,8 @@ pub(super) enum HostMsg {
         doc: Document,
         player: Ref,
         update: Box<Update>,
+        /// The server's own referents of what `doc` holds (`PlaySession::server_refs`).
+        server_refs: rustudio_core::RefMap,
     },
     Update(Box<Update>),
 }
@@ -190,7 +192,7 @@ impl PeerLink {
         }
     }
 
-    fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update) -> Result<(), String> {
+    fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update, server_refs: rustudio_core::RefMap) -> Result<(), String> {
         match self {
             Self::Local { tx, wake, in_flight, .. } => {
                 in_flight.fetch_add(1, Ordering::AcqRel);
@@ -199,6 +201,7 @@ impl PeerLink {
                         doc,
                         player,
                         update: Box::new(update),
+                        server_refs,
                     })
                     .is_err()
                 {
@@ -772,7 +775,7 @@ fn character_control_is_urgent(
         .as_ref()
         .map(|h| Vec3::from_array(h.move_direction))
         .unwrap_or(Vec3::ZERO);
-    (next_dir - prev_dir).length_squared() > 0.0025
+    (next_dir - prev_dir).length_squared() > 0.0025 || (next_dir == Vec3::ZERO) != (prev_dir == Vec3::ZERO)
 }
 
 /// Host-timestamped playout-buffer pose interpolation state for one replicated
@@ -1113,6 +1116,8 @@ pub(crate) struct Guest {
     simulation: simulation::Guest,
     link: GuestLink,
     bodies: bodies::Guest,
+    /// `World::touch_rev` of the touch handlers `client_sim` knows of.
+    touch_rev: u64,
     char_sim: client_char::ClientCharSim,
     terrain: wire::TerrainMirror,
     tracks: Option<(Ref, Vec<ClientTrackSnap>)>,
@@ -1223,6 +1228,7 @@ impl Guest {
         Self {
             simulation: Default::default(),
             link,
+            touch_rev: 0,
             bodies: Default::default(),
             char_sim: Default::default(),
             terrain: Default::default(),
@@ -1606,23 +1612,6 @@ pub(crate) fn publish_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
     });
 }
 
-/// These engine requests use the event queue but have no RemoteEvent
-/// instance. The host identifies the player from its authenticated slot.
-fn gui_request(class: &str, args: &[rustudio_engine::runtime::Xfer]) -> bool {
-    use rustudio_engine::runtime::{domains::gui_input, Xfer};
-    if !gui_input::is_engine_msg(args) {
-        return false;
-    }
-    match (class, args) {
-        ("ProximityPrompt", [_, Xfer::Str(event)]) => matches!(
-            event.as_ref(),
-            b"Triggered" | b"TriggerEnded" | b"PromptButtonHoldBegan" | b"PromptButtonHoldEnded"
-        ),
-        ("Dialog", [_, Xfer::Str(event), Xfer::Bool(_)]) => event.as_ref() == b"SetDialogInUse",
-        _ => false,
-    }
-}
-
 impl Peer {
     fn publish(
         &mut self,
@@ -1897,7 +1886,7 @@ impl Peer {
         };
         if let Some(welcome_doc) = local_welcome_doc {
             rustudio_core::load_trace::mark("session: join sent");
-            self.link.send_welcome_doc(welcome_doc, player, update)
+            self.link.send_welcome_doc(welcome_doc, player, update, s.map.s2c.clone())
         } else {
             self.link.send_update(update)
         }
@@ -1930,6 +1919,11 @@ impl Peer {
                         if s.map.c2s.contains_key(&id) && doc.dom.get_by_ref(id).is_some_and(|i| {
                             i.class == "Humanoid" || doc::is_a(&i.class, "BasePart")
                         }) {
+                            // (Sent again: its last handler went away meanwhile.)
+                            if w.touch_refs.contains(&id) {
+                                s.client_sim.forget_touch_interest(id);
+                                w.touch_rev += 1;
+                            }
                             w.note_touch_interest(id, "Touched");
                         }
                     }
@@ -2283,7 +2277,10 @@ impl Peer {
                     for call in calls {
                         let class = doc.dom.get_by_ref(call.inst).map(|i| i.class.as_str()).unwrap_or("");
                         let kind = match call.kind {
-                            CallKind::Event if class == "RemoteEvent" || gui_request(class, &call.args) => {
+                            // (`deliver_to_server` checks an engine's message)
+                            CallKind::Event
+                                if class == "RemoteEvent" || rustudio_engine::engine_msg::is_marked(&call.args) =>
+                            {
                                 RemoteKind::Event
                             }
                             CallKind::Unreliable if class == "UnreliableRemoteEvent" => {
@@ -2403,7 +2400,10 @@ impl Guest {
         // one-shot frame-1 edits (CFrame/Size/CanCollide/Material/Parent) are
         // observed on the very first `collect_client_link_sync`.
         client.discard_marks_for(rustudio_core::doc::Reader::ClientPhysics);
-        let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client))?;
+        if !game.is_play_worker_game {
+            game.session = Default::default();
+        }
+        let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client), &game.session)?;
         let authority = rustudio_core::authority::effective(&mirror);
         let w = side.world.as_mut().unwrap();
         w.realtime = game.fixed_dt.is_none();
@@ -2495,6 +2495,7 @@ impl Guest {
                 mut doc,
                 player,
                 mut update,
+                server_refs,
             } => {
                 if game.play.is_some() && !self.is_early() {
                     return Err("Duplicate Play join".into());
@@ -2506,8 +2507,12 @@ impl Guest {
                 let local_host = self.link.is_local().then_some(host);
                 let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
                 self.place_reaches(game, doc, player, local_host, avatar)?;
-                if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
-                    s.client_tag.clone_from(tag);
+                if let Some(s) = game.play.as_mut() {
+                    // (what joined keeps the welcome's referents on the client)
+                    s.server_refs = Some(server_refs);
+                    if let Some(tag) = self.client_tag.as_ref() {
+                        s.client_tag.clone_from(tag);
+                    }
                 }
                 let delta = if update.changes.is_empty() {
                     wire::Delta::default()
@@ -2901,6 +2906,7 @@ impl Guest {
             }
             input::import(rt, map, frame.schemas);
             notify(map, false);
+            use rustudio_engine::runtime::domains::web_social;
             let remap = |r: Ref| map.s2c.get(&r).copied();
             for r in frame.scripts {
                 if let Some(script) = remap(r) {
@@ -2932,6 +2938,9 @@ impl Guest {
                 }
                 let Some(r) = remap(call.inst) else { continue };
                 match call.kind {
+                    CallKind::Event if rustudio_engine::engine_msg::is_from_server(rt, r, &call.args) => {
+                        web_social::engine_message(rt, r, Ref::none(), &call.args, &remap)
+                    }
                     CallKind::Event | CallKind::Unreliable => {
                         rt.deliver_event(r, "OnClientEvent", None, &call.args, &remap)
                     }
@@ -3468,6 +3477,11 @@ impl Guest {
             char_lin_vel_state = char_hum
                 .map(|h| w.humanoid_states.get(&h).copied().unwrap_or("Running"))
                 .and_then(State::from_name);
+            w.forget_unheard_touches();
+            if self.touch_rev != w.touch_rev {
+                self.touch_rev = w.touch_rev;
+                s.client_sim.set_touch_interest(super::heard_parts(doc_ref, &w.touch_refs));
+            }
             if let Some(pending) = &mut w.guest_touch_interest {
                 if !pending.is_empty() {
                     let mut ids = pending.drain(..).filter_map(|r| s.map.c2s.get(&r).copied());
@@ -3633,6 +3647,9 @@ impl Guest {
                         }
                         _ => Vec3::ZERO,
                     };
+                    if let Some(scaled) = s.client.as_ref().and_then(|c| c.with_world(|w| w.scaled_move(h, move_dir))) {
+                        move_dir = scaled;
+                    }
                     if move_dir == Vec3::ZERO && !has_player_module && direction != Vec3::ZERO {
                         move_dir = direction;
                     }
@@ -3693,7 +3710,7 @@ impl Guest {
                         .latch_end_of_frame_inputs(any_jump, forced_state.clone(), move_target_vec);
                 }
                 let impulse = wire::CharacterImpulse {
-                    jump: any_jump,
+                    jump: any_jump | self.char_sim.take_jump_to_send(),
                     forced_state: if client_owned_active { None } else { forced_state },
                     move_target: if client_owned_active {
                         None
@@ -4087,16 +4104,21 @@ impl Guest {
             sim_states,
             incoming_sim_states,
         );
-        if matches!(state, Some("Ragdoll" | "Physics")) {
-            return true;
+        Self::limbs_loose(cd, hum, parent, cr, state)
+    }
+
+    /// Whether the limbs of `model` move apart from its root on the host
+    /// (`hum_glue::limbs_loose`).
+    fn limbs_loose(cd: &Document, hum: Ref, model: Ref, root: Ref, state: Option<&str>) -> bool {
+        match state.and_then(State::from_name) {
+            Some(st @ (State::Ragdoll | State::Physics)) => hum_glue::limbs_loose(cd, model, root, st, true),
+            st => {
+                (st == Some(State::PlatformStanding)
+                    || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+                    || hum_glue::state_machine_off(cd, hum))
+                    && hum_glue::has_disabled_rig_joint_in_doc(cd, model, root)
+            }
         }
-        if state == Some("PlatformStanding")
-            || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
-            || hum_glue::state_machine_off(cd, hum)
-        {
-            return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, cr);
-        }
-        false
     }
 
     fn effective_humanoid_state(
@@ -4144,9 +4166,7 @@ impl Guest {
                 if is_root {
                     return true;
                 }
-                // Articulated ragdolls (`Ragdoll`, `Physics`, or disabled non-root
-                // rig joints in `PlatformStanding` or with the state machine off)
-                // skip `ClientJoints` and
+                // Articulated ragdolls (`limbs_loose`) skip `ClientJoints` and
                 // replicate every limb from physics; interpolate all their limbs
                 // alongside the root so root and limbs share one playout timestamp
                 // instead of tearing apart.
@@ -4157,24 +4177,13 @@ impl Guest {
                     sim_states,
                     incoming_sim_states,
                 );
-                if matches!(state, Some("Ragdoll" | "Physics")) {
-                    return true;
-                }
-                if state == Some("PlatformStanding")
-                    || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
-                    || hum_glue::state_machine_off(cd, hum)
-                {
-                    let root = cd.find_named(parent, "HumanoidRootPart").or_else(|| {
-                        match cd.prop(parent, "PrimaryPart") {
-                            Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
-                            _ => None,
-                        }
-                    });
-                    if let Some(root) = root {
-                        return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, root);
+                let root = cd.find_named(parent, "HumanoidRootPart").or_else(|| {
+                    match cd.prop(parent, "PrimaryPart") {
+                        Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                        _ => None,
                     }
-                }
-                return false;
+                });
+                return root.map_or(state == Some("Ragdoll"), |root| Self::limbs_loose(cd, hum, parent, root, state));
             }
         }
         true
@@ -4827,6 +4836,25 @@ impl Guest {
 mod join_tests {
     use super::*;
     use rbx_dom_weak::types::{CFrame, Vector3};
+
+    /// Joined, left and joined again: the second time is a session of its own.
+    #[test]
+    fn a_guest_that_joins_again_may_speak_again() {
+        let mut game = Game::new(None);
+        let mut join = || {
+            let mut mirror = Document::new_place();
+            mirror.ensure_services();
+            let players = mirror.find_child(mirror.dom.root_ref(), "Players").unwrap();
+            let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Player1"));
+            Guest::join(&mut game, mirror, player, None, None).unwrap();
+            let session = game.with_side(Side::Client, |rt, _, _| rt.world_mut().unwrap().session.clone()).unwrap();
+            assert!(session.may_speak().is_ok() && session.may_send().is_ok());
+            game.stop_play(&mut ());
+            assert!(session.may_speak().is_err());
+            session
+        };
+        assert!(!join().is_same(&join()));
+    }
 
     /// A guest's client shares the mirror's instances, and the guest builds
     /// its mirror's collider world only once a client-owned part needs it.
@@ -5964,6 +5992,181 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// A purchase prompt over the link, opened by the server and by a
+    /// LocalScript: what the player answers comes back.
+    #[test]
+    fn a_prompts_answer_comes_back_whoever_opens_it() {
+        use crate::play::multi_client_tests::{press_prompt, shop_log, stock_shop, SHOP, SHOP_LOG};
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        pair.guest_game.with_side(Side::Client, |rt, _, _| stock_shop(rt)).unwrap();
+        pair.host.with_side(Side::Server, |rt, _, _| stock_shop(rt)).unwrap();
+        assert_eq!(pair.host.run_luau(Side::Server, SHOP), None);
+        assert_eq!(pair.guest_game.run_luau(Side::Client, SHOP), None);
+        let name = pair.host.player_name();
+        for by_server in [false, true] {
+            for (button, server) in [(Some("Buy"), format!("receipt {name} 42 for 0, ")), (None, String::new())] {
+                let said = if by_server {
+                    let ask = "game:GetService('MarketplaceService'):PromptProductPurchase(game.Players:GetPlayers()[1], 42)";
+                    pair.host.run_luau(Side::Server, ask)
+                } else {
+                    let ask = "game:GetService('MarketplaceService'):PromptProductPurchase(game.Players.LocalPlayer, 42)";
+                    pair.guest_game.run_luau(Side::Client, ask)
+                };
+                assert_eq!(said, None);
+                for button in button.into_iter().chain(["Cancel"]) {
+                    let pressed = (0..60).find(|_| {
+                        pair.step(&kb);
+                        pair.guest_game.server_front();
+                        let pressed = pair.guest_game.with_side(Side::Client, |rt, _, _| press_prompt(rt, button));
+                        pair.guest_game.shown_front();
+                        pressed.unwrap()
+                    });
+                    assert!(pressed.is_some(), "{button}, by the server: {by_server}");
+                }
+                for _ in 0..4 {
+                    pair.step(&kb);
+                }
+                let closed = format!("product {name} 42 {}", button.is_some());
+                assert_eq!(shop_log(pair.host.run_luau(Side::Server, SHOP_LOG)), format!("{server}{closed}"));
+                assert_eq!(shop_log(pair.guest_game.run_luau(Side::Client, SHOP_LOG)), closed);
+            }
+        }
+    }
+
+    /// A modified client can send any message about any instance: the server
+    /// takes only those its own client sends, and says so once. What it takes
+    /// is about the player of the connection, and not without end.
+    #[test]
+    fn a_client_cannot_forge_an_engines_message() {
+        use crate::play::multi_client_tests::{shop_log, stock_shop, SHOP, SHOP_LOG};
+        use rustudio_engine::runtime::{RemoteMsg, Xfer};
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Shop").with_property("Anchored", true));
+            doc.dom.insert(part, InstanceBuilder::new("ProximityPrompt").with_name("Prompt"));
+            let storage = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+            doc.dom.insert(storage, InstanceBuilder::new("RemoteEvent").with_name("Remote"));
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        pair.host.with_side(Side::Server, |rt, _, _| stock_shop(rt)).unwrap();
+        assert_eq!(pair.host.run_luau(Side::Server, SHOP), None);
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local function note(...) table.insert(_G.log, table.concat({ ... }, " ")) end
+                game:GetService("SocialService").GameInvitePromptClosed:Connect(function() note("invite") end)
+                workspace.Shop.Prompt.PromptButtonHoldBegan:Connect(function() note("hold") end)
+                game.ReplicatedStorage.Remote.OnServerEvent:Connect(function(_, _, verb) note("remote", verb) end)
+                "#,
+            ),
+            None
+        );
+        let (root, part, prompt, remote, player) = pair
+            .guest_game
+            .with_side(Side::Client, |rt, _, _| {
+                let w = rt.world_mut().unwrap();
+                let d = w.d();
+                let root = d.dom.root_ref();
+                let part = d.find_named(d.workspace().unwrap(), "Shop").unwrap();
+                let players = d.find_child(root, "Players").unwrap();
+                let Some(Variant::Ref(player)) = d.prop(players, "LocalPlayer") else { panic!("no LocalPlayer") };
+                (root, part, d.find_named(part, "Prompt").unwrap(), d.find_named(root, "Remote").unwrap(), player)
+            })
+            .unwrap();
+        let text = |s: &str| Xfer::Str(s.as_bytes().into());
+        let (social, gui) = ("\u{1}rustudio.web_social", "\u{1}rustudio.gui_input");
+        let send = |pair: &mut LocalSoloPair, inst: Ref, mark: &str, rest: &[Xfer]| {
+            let mut args = vec![text(mark)];
+            args.extend_from_slice(rest);
+            let world = pair.guest_game.client_world().unwrap();
+            world.outbox.push(RemoteMsg { inst, target: None, kind: RemoteKind::Event, args });
+            for _ in 0..4 {
+                pair.step(&kb);
+            }
+            let refused = &mut pair.host.client_world().unwrap().refused_message;
+            std::mem::take(refused)
+        };
+        let warnings = |pair: &LocalSoloPair| pair.host.log.iter().filter(|l| l.text.starts_with("Ignored a message")).count();
+        let pay = |kind: &str, id: Xfer| vec![text("purchase"), text(kind), id];
+        let close = |bought: Xfer, id: f64| vec![text("finished"), text("Product"), bought, Xfer::Num(id)];
+        let with = |mut args: Vec<Xfer>, more: Xfer| {
+            args.push(more);
+            args
+        };
+        let product = |id: f64| pay("Product", Xfer::Num(id));
+        let forged: &[(&str, Ref, &str, Vec<Xfer>)] = &[
+            ("another instance", part, social, product(42.0)),
+            ("another instance", part, gui, vec![text("Triggered")]),
+            ("the other domain's words", prompt, social, product(42.0)),
+            ("the other domain's words", root, gui, vec![text("Triggered")]),
+            ("the server's words", root, social, vec![text("prompt"), Xfer::Inst(player), text("Product"), Xfer::Num(42.0)]),
+            ("the server's words", root, social, vec![text("__teleport"), text("refused"), Xfer::Inst(player), Xfer::Num(1.0)]),
+            ("the server's words", root, social, vec![text("__shop"), Xfer::Inst(player)]),
+            ("an unknown event", prompt, gui, vec![text("PromptShown")]),
+            ("a player", root, social, vec![text("__social"), text("closed"), Xfer::Inst(player)]),
+            ("a player", prompt, gui, vec![text("PromptButtonHoldBegan"), Xfer::Inst(player)]),
+            ("a player", root, social, with(product(42.0), Xfer::Inst(player))),
+            ("a player", root, social, pay("Product", Xfer::Inst(player))),
+            ("a price", root, social, with(product(42.0), Xfer::Num(-5.0))),
+            ("an unknown kind", root, social, pay("Gift", Xfer::Num(42.0))),
+            ("a kind of several", root, social, pay("Asset|GamePass|Product|Bundle", Xfer::Num(42.0))),
+            ("no id", root, social, pay("Product", Xfer::Nil)),
+            ("an id below one", root, social, product(-42.0)),
+            ("an id that is no number", root, social, product(f64::NAN)),
+            ("an id without end", root, social, product(f64::INFINITY)),
+            ("part of an id", root, social, product(42.5)),
+            ("a name for an id", root, social, pay("Product", text("42"))),
+            ("an id for a name", root, social, pay("Subscription", Xfer::Num(42.0))),
+            ("a name too long", root, social, pay("Subscription", text(&"9".repeat(26)))),
+            ("an answer of the wrong type", root, social, close(text("yes"), 42.0)),
+            ("too few arguments", root, social, vec![text("finished"), text("Product")]),
+            ("no words", root, social, vec![]),
+        ];
+        for (n, (what, inst, mark, rest)) in forged.iter().enumerate() {
+            assert!(send(&mut pair, *inst, mark, rest), "{what} is refused: {rest:?}");
+            assert_eq!(warnings(&pair), n + 1, "{what}");
+        }
+        // The next ones are dropped without a warning.
+        pair.host.client_world().unwrap().refused_message = true;
+        assert!(send(&mut pair, part, social, &product(42.0)));
+        assert_eq!(warnings(&pair), forged.len());
+        let log = |pair: &mut LocalSoloPair| shop_log(pair.host.run_luau(Side::Server, SHOP_LOG));
+        // A RemoteEvent's arguments are the game's, whatever they are.
+        assert!(!send(&mut pair, remote, social, &product(42.0)));
+        assert_eq!(log(&mut pair), "remote purchase");
+        // Nothing was bought without paying, and it is paid once.
+        let name = pair.host.player_name();
+        assert!(!send(&mut pair, root, social, &close(Xfer::Bool(true), 42.0)));
+        assert_eq!(log(&mut pair), format!("product {name} 42 false"));
+        assert!(!send(&mut pair, root, social, &product(42.0)));
+        assert!(!send(&mut pair, root, social, &product(42.0)));
+        assert!(!send(&mut pair, root, social, &close(Xfer::Bool(true), 42.0)));
+        assert!(!send(&mut pair, root, social, &close(Xfer::Bool(true), 42.0)));
+        assert_eq!(log(&mut pair), format!("receipt {name} 42 for 0, product {name} 42 true, product {name} 42 false"));
+        // The rest of what the client does send.
+        assert!(!send(&mut pair, root, social, &[text("__social"), text("closed")]));
+        assert!(!send(&mut pair, prompt, gui, &[text("PromptButtonHoldBegan")]));
+        assert_eq!(log(&mut pair), "invite, hold");
+        assert_eq!(warnings(&pair), forged.len());
+        // Of hundreds at once the game hears of ten, and one more a second.
+        for _ in 0..300 {
+            for rest in [product(42.0), close(Xfer::Bool(true), 42.0)] {
+                let args = std::iter::once(text(social)).chain(rest).collect();
+                let world = pair.guest_game.client_world().unwrap();
+                world.outbox.push(RemoteMsg { inst: root, target: None, kind: RemoteKind::Event, args });
+            }
+        }
+        for _ in 0..12 {
+            pair.step(&kb);
+        }
+        let receipts = log(&mut pair).matches("receipt").count();
+        assert!((8..=11).contains(&receipts), "{receipts} receipts");
+    }
+
     #[test]
     fn parallel_solo_vehicle_seat_driving() {
         let mut pair = LocalSoloPair::new(|doc| {
@@ -6290,6 +6493,158 @@ mod parallel_solo_parity_tests {
             ),
             None
         );
+    }
+
+    /// Humanoid:Move with a vector shorter than 1 walks slower, though MoveDirection
+    /// has length 1, on the client and the server (as measured in Studio 0.751).
+    #[test]
+    fn a_short_move_walks_the_players_character_slower() {
+        let mut pair = LocalSoloPair::without_idle();
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        for (len, want) in [(1.0, 16.0), (0.5, 8.0), (0.3, 4.8), (2.0, 16.0)] {
+            let code = format!(r#"
+                local h = game.Players.LocalPlayer.Character.Humanoid
+                if _G.move then _G.move:Disconnect() end
+                _G.move = game:GetService("RunService").RenderStepped:Connect(function() h:Move(Vector3.new({len}, 0, 0)) end)
+            "#);
+            assert_eq!(pair.guest_game.run_luau(Side::Client, &code), None);
+            for _ in 0..60 {
+                pair.step(&kb);
+            }
+            for client in [true, false] {
+                let character = if client { "game.Players.LocalPlayer.Character" } else { "game.Players:GetPlayers()[1].Character" };
+                let v = |pair: &mut LocalSoloPair, what: &str| {
+                    let expr = format!("{character}.{what}");
+                    if client { pair.guest_vec(&expr).x } else { pair.host_vec(&expr).x }
+                };
+                let dir = v(&mut pair, "Humanoid.MoveDirection");
+                assert!((dir - 1.0).abs() < 1e-3, "MoveDirection {dir} at {len}, client: {client}");
+                let speed = v(&mut pair, "HumanoidRootPart.AssemblyLinearVelocity");
+                assert!((speed - want).abs() < 0.3, "{speed} studs/s at {len}, client: {client}");
+            }
+            let told = pair.guest_vec("game.Players.LocalPlayer.Character.Humanoid:GetMoveVelocity()").x;
+            assert!((told - want).abs() < 1e-3, "GetMoveVelocity {told} at {len}");
+        }
+        // MoveTo takes over from a short vector at full speed.
+        assert_eq!(pair.guest_game.run_luau(Side::Client, r#"
+            local h = game.Players.LocalPlayer.Character.Humanoid
+            _G.move:Disconnect()
+            h:Move(Vector3.new(0.3, 0, 0))
+            h:MoveTo(h.Parent.HumanoidRootPart.Position - Vector3.new(100, 0, 0))
+        "#), None);
+        for _ in 0..60 {
+            pair.step(&kb);
+        }
+        let speeds = [
+            pair.guest_vec("game.Players.LocalPlayer.Character.HumanoidRootPart.AssemblyLinearVelocity").x,
+            pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity").x,
+        ];
+        assert!(speeds.iter().all(|v| (v + 16.0).abs() < 0.3), "{speeds:?} studs/s after MoveTo");
+    }
+
+    /// Humanoid.Jump is false again as the jump begins, on the client and the server
+    /// (as measured in Studio 0.751), so it asks for one jump only.
+    #[test]
+    fn a_players_jump_is_spent_at_once() {
+        let mut pair = LocalSoloPair::without_idle();
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        // (New values only: `run_luau` tells scripts of the engine's writes again,
+        // as of an editor's.)
+        let watch = |humanoid: &str| format!(r#"
+            local h, last = {humanoid}, false
+            _G.jumps = ""
+            h:GetPropertyChangedSignal("Jump"):Connect(function()
+                if h.Jump ~= last then
+                    last = h.Jump
+                    _G.jumps ..= if last then "+" else "-"
+                end
+            end)
+        "#);
+        let once = r#"assert(_G.jumps == "+-", "Jump went " .. _G.jumps)"#;
+        assert_eq!(pair.host.run_luau(Side::Server, &watch("game.Players:GetPlayers()[1].Character.Humanoid")), None);
+        pair.step(&kb);
+        assert_eq!(pair.guest_game.run_luau(Side::Client, &watch("game.Players.LocalPlayer.Character.Humanoid")), None);
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "game.Players.LocalPlayer.Character.Humanoid.Jump = true"), None);
+        for _ in 0..4 {
+            pair.step(&kb);
+        }
+        assert_eq!(pair.guest_game.run_luau(Side::Client, once), None);
+        for _ in 0..90 {
+            pair.step(&kb);
+        }
+        assert_eq!(pair.guest_game.run_luau(Side::Client, once), None, "a second jump");
+        assert_eq!(pair.host.run_luau(Side::Server, once), None, "on the server");
+    }
+
+    /// A loose part without collisions that is inside an anchored one from the
+    /// start touches it once for the server's scripts and once for the client's,
+    /// though those listen later (as observed in Studio 0.751). TouchEnded comes
+    /// when the other part is destroyed, Touched again for a handler connected anew.
+    #[test]
+    fn overlap_from_the_start_is_heard_once_on_both_sides() {
+        let script = |side: &str| format!(r#"
+            local a = workspace:WaitForChild("Trigger")
+            workspace:SetAttribute("{side}", "")
+            local function note(what) workspace:SetAttribute("{side}", workspace:GetAttribute("{side}") .. what) end
+            a.Touched:Connect(function(o) note("+" .. o.Name) end)
+            a.TouchEnded:Connect(function(o) note("-" .. o.Name) end)
+        "#);
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.0));
+            for (name, y, anchored) in [("Block", 50.0, true), ("Trigger", 52.0, false), ("Flush", 56.0, true)] {
+                doc.dom.insert(ws, InstanceBuilder::new("Part")
+                    .with_name(name)
+                    .with_property("Anchored", anchored)
+                    .with_property("CanCollide", anchored)
+                    // (Smooth: the default studs would join the flush faces.)
+                    .with_property("TopSurface", rbx_dom_weak::types::Enum::from_u32(0))
+                    .with_property("BottomSurface", rbx_dom_weak::types::Enum::from_u32(0))
+                    .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                    .with_property("CFrame", CFrame::new(Vector3::new(500.0, y, 0.0), CFrame::identity().orientation)));
+            }
+            let service = |doc: &Document, name: &str| doc.find_child(doc.dom.root_ref(), name).unwrap();
+            let (sss, sp) = (service(doc, "ServerScriptService"), service(doc, "StarterPlayer"));
+            doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", script("OnServer")));
+            let local = InstanceBuilder::new("LocalScript").with_property("Source", script("OnClient"));
+            match doc.find_child(sp, "StarterPlayerScripts") {
+                Some(scripts) => doc.dom.insert(scripts, local),
+                None => doc.dom.insert(sp, InstanceBuilder::new("StarterPlayerScripts").with_child(local)),
+            };
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        let mut run = |on_client: bool, code: &str| {
+            for _ in 0..10 {
+                pair.step(&kb);
+            }
+            let (game, side) = if on_client { (&mut pair.guest_game, Side::Client) } else { (&mut pair.host, Side::Server) };
+            assert_eq!(game.run_luau(side, code), None);
+        };
+        run(true, r#"local l = workspace:GetAttribute("OnClient") assert(l == "+Block", l)"#);
+        run(false, r#"
+            local l = workspace:GetAttribute("OnServer") assert(l == "+Block", l)
+            local parts = workspace.Block:GetTouchingParts()
+            assert(#parts == 1 and parts[1] == workspace.Trigger, #parts)
+            parts = workspace.Trigger:GetTouchingParts()
+            assert(#parts == 1 and parts[1] == workspace.Block, #parts)
+            local n = 0
+            _G.conn = workspace.Block.Touched:Connect(function() n += 1 workspace:SetAttribute("Block", n) end)
+        "#);
+        run(false, r#"assert(workspace:GetAttribute("Block") == 1) _G.conn:Disconnect()"#);
+        run(false, r#"
+            local l = workspace:GetAttribute("OnServer") assert(l == "+Block-Block+Block", l)
+            _G.conn = workspace.Block.Touched:Connect(function() workspace:SetAttribute("Block", 2) end)
+        "#);
+        run(false, r#"
+            assert(workspace:GetAttribute("Block") == 2)
+            workspace:SetAttribute("OnServer", "")
+            workspace.Block:Destroy()
+        "#);
+        run(false, r#"local l = workspace:GetAttribute("OnServer") assert(l == "-Block", l)"#);
+        run(true, r#"local l = workspace:GetAttribute("OnClient") assert(l == "+Block", l)"#);
     }
 
     #[test]
@@ -8543,6 +8898,13 @@ mod parallel_solo_parity_tests {
                 .with_name("Left Arm")
                 .with_property("Anchored", Variant::Bool(false)),
         );
+        let root_joint = cd.dom.insert(
+            root,
+            rbx_dom_weak::InstanceBuilder::new("Motor6D")
+                .with_name("RootJoint")
+                .with_property("Part0", Variant::Ref(root))
+                .with_property("Part1", Variant::Ref(torso)),
+        );
         let shoulder = cd.dom.insert(
             torso,
             rbx_dom_weak::InstanceBuilder::new("Motor6D")
@@ -8563,7 +8925,7 @@ mod parallel_solo_parity_tests {
         assert!(!Guest::is_interpolatable_part(&cd, torso, &c2s, Some(&client_states), &sim_states, None));
         assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
 
-        // Incoming Ragdoll or Physics transition interpolates limbs together with root.
+        // An incoming Ragdoll transition interpolates limbs together with root.
         let inc_ragdoll = [(sr_hum, Some(State::Ragdoll))];
         assert!(Guest::is_interpolatable_part(
             &cd,
@@ -8582,8 +8944,17 @@ mod parallel_solo_parity_tests {
             Some(&inc_ragdoll),
         ));
 
+        // Physics leaves an intact rig in one piece, posed from its root. A limb
+        // whose joints are gone moves by itself.
         sim_states.insert(sr_hum, "Physics");
+        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom.get_by_ref_mut(root_joint).unwrap().properties.remove(&rustudio_core::ukey!("Part1"));
         assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        cd.dom
+            .get_by_ref_mut(root_joint)
+            .unwrap()
+            .properties
+            .insert(rustudio_core::ukey!("Part1"), Variant::Ref(torso));
 
         // PlatformStanding without disabled joints stays root-only; with a disabled
         // non-root Motor6D it interpolates all unanchored limbs with the root.
@@ -8973,6 +9344,9 @@ mod parallel_solo_parity_tests {
     /// Against a blocking wall under pipelined async host, the guest
     /// `LinearVelocityDrive` overlay must respect the host's wall block (not
     /// bounce backward or hallucinate forward speed) and allow immediate reversal.
+    /// The reversal is a force-limited drive's: as observed in Studio 0.751 that one
+    /// leaves the wall within two frames, and one of unlimited force holds on to it
+    /// longer than this test runs (`drives_leave_a_wall_as_in_studio`).
     #[test]
     fn parallel_solo_pipelined_host_pmove_wall_block_respected() {
         let mut pair = LocalSoloPair::new(|doc| {
@@ -9046,8 +9420,9 @@ mod parallel_solo_parity_tests {
                 lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
                 lv.PrimaryTangentAxis = Vector3.xAxis
                 lv.SecondaryTangentAxis = Vector3.zAxis
-                lv.ForceLimitsEnabled = false
+                lv.MaxForce = 1e5
                 lv.Parent = root
+                _G.lv = lv
 
                 _G.dir = 1
                 _G.min_read_x = 0
@@ -9077,39 +9452,47 @@ mod parallel_solo_parity_tests {
         );
 
         let dt = 1.0 / 60.0;
+        let ticks = |pair: &mut LocalSoloPair, n: usize| {
+            for _ in 0..n {
+                pair.guest
+                    .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
+                    .unwrap();
+                step_pipelined(pair, dt);
+            }
+        };
+        let at_wall = |pair: &mut LocalSoloPair| {
+            let x_wall = pair.host_root_pos().x;
+            let vx_wall = pair
+                .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
+                .x;
+            assert!(x_wall > 5.5 && x_wall < 8.5, "character should stop at wall near X=8, got X={x_wall:.2}");
+            assert!(vx_wall.abs() < 4.0, "expected small wall-contact velocity, got vx={vx_wall:.2}");
+            assert_eq!(
+                pair.guest_game.run_luau(
+                    Side::Client,
+                    "assert(_G.min_read_x > -4.0, 'overlay bounced backwards into negative vx: ' .. tostring(_G.min_read_x))",
+                ),
+                None
+            );
+        };
         // Run into the wall at X = 10 (near face X = 8).
-        for _ in 0..45 {
-            pair.guest
-                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
-                .unwrap();
-            step_pipelined(&mut pair, dt);
-        }
-        let x_wall = pair.host_root_pos().x;
-        let vx_wall = pair
-            .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
-            .x;
-        assert!(x_wall > 5.5 && x_wall < 8.5, "character should stop at wall near X=8, got X={x_wall:.2}");
-        assert!(vx_wall.abs() < 4.0, "expected small wall-contact velocity, got vx={vx_wall:.2}");
-        assert_eq!(
-            pair.guest_game.run_luau(
-                Side::Client,
-                "assert(_G.min_read_x > -4.0, 'overlay bounced backwards into negative vx: ' .. tostring(_G.min_read_x))",
-            ),
-            None
-        );
+        ticks(&mut pair, 45);
+        at_wall(&mut pair);
 
         // Reverse away from the wall (-X): must immediately accelerate away.
         assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.dir = -1"), None);
-        for _ in 0..15 {
-            pair.guest
-                .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, dt, true)
-                .unwrap();
-            step_pipelined(&mut pair, dt);
-        }
+        ticks(&mut pair, 15);
         let vx_away = pair
             .host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyLinearVelocity")
             .x;
         assert!(vx_away < -12.0, "expected crisp reversal away from wall, got vx={vx_away:.2}");
+
+        // And into it again, with unlimited force.
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.lv.ForceLimitsEnabled = false; _G.dir = 1"), None);
+        ticks(&mut pair, 20);
+        assert_eq!(pair.guest_game.run_luau(Side::Client, "_G.min_read_x = 0"), None);
+        ticks(&mut pair, 45);
+        at_wall(&mut pair);
     }
 
     #[test]
@@ -9834,30 +10217,67 @@ mod parallel_solo_parity_tests {
         microphone
     }
 
-    /// The default voice end to end: each player hears the other and not
-    /// itself, as the server's access list allows, whatever a client sends.
-    #[test]
-    fn two_players_hear_each_other_as_the_server_allows() {
-        use rustudio_engine::{runtime::domains::media::voice, voice_stream::Packet};
-        let new_game = || {
-            let mut game = Game::new(None);
-            game.fixed_dt = Some(1.0 / 60.0);
-            game.keep_game_settings = false;
-            game
-        };
-        let mut host = new_game();
+    fn voice_game() -> Game {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.keep_game_settings = false;
+        game
+    }
+
+    /// The server of a place with the default voice, for two players.
+    fn voice_host() -> Game {
+        let mut host = voice_game();
         host.doc.ensure_services();
         let root = host.doc.dom.root_ref();
         let enabled = rbx_dom_weak::types::Enum::from_u32(2);
         host.doc.dom.insert(root, InstanceBuilder::new("VoiceChatService").with_property("UseAudioApi", enabled));
         host.start_play_multi_hosted(2, &mut (), false, None);
+        host
+    }
+
+    /// Frames of 200 ms move the game's time on by less than that, but the
+    /// players speak in real time: the server still passes everything on.
+    #[test]
+    fn a_slow_server_passes_all_speech_on() {
+        use rustudio_engine::voice_stream::Packet;
+        let mut host = voice_host();
+        for _ in 0..2 {
+            host.add_play_slot(&mut (), true).expect("a slot");
+        }
+        let kb = PlayKeyboard::unfocused();
+        // (the default voice needs a moment to be there)
+        for _ in 0..30 {
+            host.step_play(1.0 / 60.0, &mut (), &kb, false);
+        }
+        let (start, frame) = (Instant::now(), Duration::from_millis(200));
+        let mut heard = Vec::new();
+        for i in 0..20 {
+            host.step_play(frame.as_secs_f32(), &mut (), &kb, false);
+            host.server_front();
+            host.swap_client(1);
+            let said = (i * 10..(i + 1) * 10).map(|seq| Packet { seq, opus: vec![8; 60] }).collect();
+            host.relay_voice(said, start + frame * i);
+            host.swap_client(0);
+            let world = host.play.as_mut().unwrap().client.as_mut().unwrap().world.as_mut().unwrap();
+            heard.extend(world.play_peer.as_mut().unwrap().voice.drain(..).map(|(_, p)| p.seq));
+            host.shown_front();
+        }
+        assert_eq!(heard, (0..200).collect::<Vec<u32>>());
+    }
+
+    /// The default voice end to end: each player hears the other and not
+    /// itself, as the server's access list allows, whatever a client sends.
+    #[test]
+    fn two_players_hear_each_other_as_the_server_allows() {
+        use rustudio_engine::{runtime::domains::media::voice, voice_stream::Packet};
+        let mut host = voice_host();
         let mut peers = Vec::new();
         let mut clients = Vec::new();
         for name in ["Player1", "Player2"] {
             let (peer_link, guest_link) = local_pair();
             let slot = host.add_play_slot(&mut (), true).expect("a slot");
             peers.push(Peer::new_local(host.play.as_ref().unwrap().client_ids[slot], peer_link));
-            clients.push((new_game(), Guest::new_local(guest_link, name.into(), None)));
+            clients.push((voice_game(), Guest::new_local(guest_link, name.into(), None)));
         }
         host.server_front();
         host.play.as_mut().unwrap().showing = Side::Server;
@@ -10094,6 +10514,86 @@ mod parallel_solo_parity_tests {
             p1_seen_by_g2 > p1_start + 3.0,
             "Player2 must observe Player1's client-owned motion via Host replication: start={p1_start:.2}, seen={p1_seen_by_g2:.2}"
         );
+    }
+
+    /// A client script takes its character over in the Physics state (a wall
+    /// run, a climb): the body stays in one piece that the joints' Transform
+    /// goes on posing, and its arms and legs hold it off the floor and the wall
+    /// until it leaves the state. As observed in Studio 0.751.
+    #[test]
+    fn a_character_left_to_physics_keeps_its_pose_and_its_limbs_collide() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("Wall")
+                    .with_property("Anchored", true)
+                    .with_property("Size", Vector3::new(2.0, 80.0, 200.0))
+                    .with_property("CFrame", CFrame::new(Vector3::new(40.0, 0.0, 0.0), CFrame::identity().orientation)),
+            );
+            let sp = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+            let scripts = InstanceBuilder::new("StarterCharacterScripts")
+                .with_child(InstanceBuilder::new("LocalScript").with_name("Animate"));
+            doc.dom.insert(sp, scripts);
+        });
+        pair.wait_character();
+        assert!(pair.guest.char_sim.is_active());
+        let kb = PlayKeyboard::unfocused();
+        let run = |pair: &mut LocalSoloPair, code: &str, steps: usize| {
+            assert_eq!(pair.guest_game.run_luau(Side::Client, code), None);
+            for _ in 0..steps {
+                pair.step(&kb);
+            }
+        };
+        let limbs = |character: &str| format!(r#"
+            (function()
+                local n = 0
+                for _, p in {character}:GetChildren() do
+                    if p.Name:find("^Left") or p.Name:find("^Right") then n += p.CanCollide and 1 or 0 end
+                end
+                return n
+            end)()
+        "#);
+        let (mine, on_server) = (limbs("_G.ch"), limbs("game.Players:GetPlayers()[1].Character"));
+        run(&mut pair, r#"
+            local ch = game.Players.LocalPlayer.Character
+            _G.ch, _G.h, _G.root = ch, ch.Humanoid, ch.HumanoidRootPart
+            local shoulder = ch:FindFirstChild("LeftShoulder", true)
+            game:GetService("RunService").Stepped:Connect(function()
+                shoulder.Transform = CFrame.Angles(math.rad(90), 0, 0)
+            end)
+            _G.h:ChangeState(Enum.HumanoidStateType.Physics)
+        "#, 30);
+        assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.h:GetState().Name"), "Physics");
+        assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, &mine), "12");
+        assert_eq!(LocalSoloPair::eval(&mut pair.host, Side::Server, &on_server), "12");
+        let y = pair.guest_vec("_G.root.Position").y;
+        assert!(y > 2.8, "it stands on its feet, the root at {y}");
+        let hand = pair.guest_vec("_G.root.CFrame:PointToObjectSpace(_G.ch.LeftHand.Position)");
+        assert!(hand.z < -1.0, "the arm keeps its pose, the hand at {hand}");
+
+        // Along the wall, two studs a second into it.
+        run(&mut pair, r#"
+            _G.root.CFrame = CFrame.new(37.3, 20, 0)
+            _G.ride = game:GetService("RunService").PreSimulation:Connect(function(dt)
+                _G.root.AssemblyLinearVelocity = Vector3.new(2, workspace.Gravity * dt, 16)
+                _G.root.AssemblyAngularVelocity = Vector3.zero
+            end)
+        "#, 60);
+        let at = pair.guest_vec("_G.root.Position");
+        assert!((1.9..2.6).contains(&(39.0 - at.x)), "an arm between the body and the wall: {at}");
+        assert!(at.z > 14.0 && (19.0..22.0).contains(&at.y), "it runs along the wall: {at}");
+
+        // Nothing makes the limbs collide again once it has left the state.
+        run(&mut pair, &format!(r#"
+            _G.ride:Disconnect()
+            _G.late = 0
+            _G.h:ChangeState(Enum.HumanoidStateType.Freefall)
+            game:GetService("RunService").Heartbeat:Connect(function() _G.late += {mine} end)
+        "#), 30);
+        assert_eq!(LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "_G.late"), "0");
+        assert_eq!(LocalSoloPair::eval(&mut pair.host, Side::Server, &on_server), "0");
     }
 
     #[test]

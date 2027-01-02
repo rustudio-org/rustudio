@@ -17,7 +17,7 @@
 use glam::Vec3;
 use rbx_dom_weak::types::Ref;
 use rustudio_core::doc::{self, Document};
-use rustudio_core::math::Ray;
+use rustudio_core::math::{Ray, Xform};
 use rustudio_core::{mech, mesh_bvh, terrain, terrain_store};
 use rustudio_physics::query_shapes;
 use rustudio_render::scene::{content_string, enum_u32, f32_of, xform_of, Scene, ScenePart};
@@ -109,7 +109,6 @@ fn part_between(d: &Document, scene: &Scene, eye: Vec3, at: Vec3) -> bool {
 fn meets(d: &Document, part: &ScenePart, ray: &Ray) -> Option<f32> {
     let xf = xform_of(d, part.r)?;
     let size = part.size;
-    let boxed = ray.enter_obb(&xf, size)?;
     let class = d.class_of(part.r)?;
     if class == "MeshPart" || doc::is_a(&class, "PartOperation") {
         let id = if class == "MeshPart" {
@@ -118,16 +117,21 @@ fn meets(d: &Document, part: &ScenePart, ray: &Ray) -> Option<f32> {
             rustudio_core::mesh::union_mesh(d, part.r).map(|m| m.id)
         };
         let Some((id, mesh)) = id.filter(|i| !i.is_empty()).and_then(|i| mesh_bvh::for_mesh(&i).map(|m| (i, m))) else {
-            return Some(boxed);
+            return ray.enter_obb(&xf, size);
         };
-        let turn = xf.rot.transpose();
+        let around = Xform { pos: xf.apply(mesh_bvh::union_offset(&id) * size), rot: xf.rot };
+        ray.enter_obb(&around, size)?;
+        let turn = around.rot.transpose();
         let scale = size.max(Vec3::splat(1e-4));
-        let from = turn * (ray.origin - xf.pos) - mesh_bvh::union_offset(&id) * size;
+        let from = turn * (ray.origin - around.pos);
         return mesh.ray_normal(from / scale, (turn * ray.dir) / scale).map(|h| h.0);
     }
     match query_shapes::kind_of(d, part.r, &class) {
-        query_shapes::BOX => Some(boxed),
-        kind => query_shapes::ray_part(&xf, size, kind, ray.origin, ray.dir).map(|h| h.0),
+        query_shapes::BOX => ray.enter_obb(&xf, size),
+        kind => {
+            ray.enter_obb(&xf, size)?;
+            query_shapes::ray_part(&xf, size, kind, ray.origin, ray.dir).map(|h| h.0)
+        }
     }
 }
 

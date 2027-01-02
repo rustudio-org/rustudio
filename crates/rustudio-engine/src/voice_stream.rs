@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use rustudio_core::mech;
+use rustudio_core::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::opus::{self, FRAME, RATE};
@@ -57,25 +58,29 @@ mod bytes {
     }
 }
 
-/// How many packets one player may send, whatever its client does.
+/// How many packets one player may send, whatever its client does. It counts
+/// real time, like the microphones: the game's time falls behind when frames
+/// are slow.
 #[derive(Clone, Debug)]
 pub struct Allowance {
     left: f64,
-    at: f64,
+    /// The latest time it was asked.
+    at: Option<Instant>,
 }
 
 impl Default for Allowance {
     fn default() -> Self {
-        Self { left: mech::VOICE_BURST_PACKETS, at: 0.0 }
+        Self { left: mech::VOICE_BURST_PACKETS, at: None }
     }
 }
 
 impl Allowance {
-    /// Whether a packet arriving at `now` (seconds) is within the limit.
-    pub fn take(&mut self, now: f64) -> bool {
-        let earned = (now - self.at).max(0.0) * mech::VOICE_PACKETS_PER_SECOND;
+    /// Whether a packet arriving at `now` is within the limit.
+    pub fn take(&mut self, now: Instant) -> bool {
+        let last = self.at.unwrap_or(now);
+        let earned = now.saturating_duration_since(last).as_secs_f64() * mech::VOICE_PACKETS_PER_SECOND;
         self.left = (self.left + earned).min(mech::VOICE_BURST_PACKETS);
-        self.at = now;
+        self.at = Some(last.max(now));
         let is_within = self.left >= 1.0;
         if is_within {
             self.left -= 1.0;
@@ -302,6 +307,8 @@ impl Sender {
 
 #[cfg(test)]
 mod tests {
+    use rustudio_core::time::Duration;
+
     use super::*;
 
     fn tone(from: usize, samples: usize) -> Vec<f32> {
@@ -413,13 +420,22 @@ mod tests {
 
     #[test]
     fn a_flood_is_cut_to_the_allowance() {
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
         let mut a = Allowance::default();
-        let passed = (0..10_000).filter(|i| a.take(*i as f64 / 1000.0)).count() as f64;
+        let passed = (0..10_000).filter(|ms| a.take(after(*ms))).count() as f64;
         let most = mech::VOICE_BURST_PACKETS + 10.0 * mech::VOICE_PACKETS_PER_SECOND;
         assert!(passed <= most && passed > most * 0.9, "{passed} of at most {most}");
+        // After an hour's pause it has no more than the burst, and a time that
+        // is not later than the last adds nothing.
+        let hour = 3_600_000;
+        let burst = (0..1000).filter(|_| a.take(after(hour))).count();
+        assert_eq!(burst, mech::VOICE_BURST_PACKETS as usize);
+        assert!(![0, hour, hour - 1000, hour].into_iter().any(|ms| a.take(after(ms))));
+        assert!(a.take(after(hour + 20)));
         // An honest speaker sends 50 a second.
         let mut a = Allowance::default();
-        assert!((0..3000).all(|i| a.take(i as f64 / 50.0)));
+        assert!((0..3000).all(|i| a.take(after(i * 20))));
     }
 
     #[test]

@@ -225,9 +225,10 @@ impl Harness {
 impl Harness {
     /// The in-game settings (crates/rustudio-core/src/game_settings.rs) are the user's: kept for
     /// any run a person plays in (`--play` / opening a Roblox place too),
-    /// never for tests, benches, screenshots or scripted input.
+    /// never for tests, benches, screenshots, scripted input or simulated time.
     pub fn keeps_game_settings(&self) -> bool {
         self.selftest.is_none()
+            && !rustudio_core::sim_clock::on()
             && !crate::selftest::running()
             && self.run.bench.is_none()
             && self.run.screenshot.is_none()

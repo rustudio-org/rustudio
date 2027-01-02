@@ -23,7 +23,11 @@ use rapier3d::parry::{
 use rbx_dom_weak::types::{Ref, SharedString, Variant, Vector3};
 use rbx_dom_weak::ustr;
 
+use rustudio_core::collision_data::{HALVED_TYPE, TUNABLE_TYPE};
 use rustudio_core::doc::Document;
+
+use crate::collision::Tuning;
+use crate::split::tunable::Piece;
 
 /// Enum.CollisionFidelity values.
 pub const FIDELITY_DEFAULT: u32 = 0;
@@ -70,6 +74,19 @@ pub struct Hull {
     /// such pieces. Rays crossing one hit it; a ray starting on one isn't
     /// inside it.
     pub flat: bool,
+    /// The physics can make a shape of it as it is stored (a very thin one may only work
+    /// once it is stretched).
+    pub(crate) convex: bool,
+}
+
+/// `make` of each item, on the physics' threads when there are many. In order.
+fn each<T: Send, R: Send>(items: Vec<T>, make: impl Fn(T) -> R + Send + Sync) -> Vec<R> {
+    use rapier3d::rayon::{self, prelude::*};
+    // A worker that waited here could pick up a job that needs these same pieces.
+    match crate::physics::par_pool().filter(|_| items.len() >= 16 && rayon::current_thread_index().is_none()) {
+        Some(pool) => pool.install(|| items.into_par_iter().map(make).collect()),
+        None => items.into_iter().map(make).collect(),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -404,7 +421,9 @@ fn hull_of(points: Vec<Vec3>) -> Result<Hull, Vec<Vec3>> {
         && planes
             .iter()
             .any(|(n, d)| planes.iter().any(|(m, e)| n.dot(*m) < -1.0 + 1e-5 && (d + e).abs() < 1e-4));
-    Ok(Hull { points, planes, lo, hi, flat })
+    let convex = rustudio_core::crash::recoverable(|| rapier3d::parry::shape::ConvexPolyhedron::from_convex_mesh(verts, &faces))
+        .is_ok_and(|shape| shape.is_some());
+    Ok(Hull { points, planes, lo, hi, flat, convex })
 }
 
 /// Projects a coplanar 4+ vertex hull onto its plane, orders its vertices
@@ -459,8 +478,8 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
     let fidelity = data.fidelity;
     let mut hulls = Vec::with_capacity(data.hulls.len());
     let mut tris = Vec::new();
-    for crate::csgphs::RawHull { points, faces } in data.hulls {
-        let points = match hull_of(points) {
+    for (hull, faces) in each(data.hulls, |h| (hull_of(h.points), h.faces)) {
+        let points = match hull {
             Ok(hull) if !hull.flat || faces.is_empty() => {
                 hulls.push(hull);
                 continue;
@@ -550,10 +569,12 @@ pub fn of_part(d: &Document, r: Ref) -> Option<Geometry> {
         _ => &[],
     };
     if data.is_empty() {
-        // Not stored: the class default, a box. Stored empty: no data.
+        // Not stored: the class default, a box. Stored empty: a box too (as
+        // observed in Studio 0.751), unless a set CollisionFidelity still
+        // waits for its data.
         return match d.prop(r, "PhysicalConfigData")? {
             Variant::SharedString(s) if !s.data().is_empty() => Some(Geometry::Block),
-            _ => None,
+            _ => (!inst.properties.contains_key(&rustudio_core::ukey!("CollisionFidelity"))).then_some(Geometry::Block),
         };
     }
     let mut reg = registry().lock().ok()?;
@@ -580,7 +601,7 @@ pub fn of_part(d: &Document, r: Ref) -> Option<Geometry> {
 }
 
 /// The pieces stretched by `scale` (to a part of `size`) and pulled
-/// in by SWEEP_SHRINK, as parry shapes (convex hulls, then the explicit
+/// in towards their middle by SWEEP_SHRINK, as parry shapes (convex hulls, then the explicit
 /// triangles) in the part's space, for sweeps; cached.
 pub fn shapes(p: &Pieces, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prelude::SharedShape>>> {
     use rapier3d::prelude::{SharedShape, Vector};
@@ -590,8 +611,11 @@ pub fn shapes(p: &Pieces, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::p
     }
     let half = size * 0.5;
     let pull = Vec3::select(half.cmpgt(Vec3::splat(SWEEP_SHRINK)), (half - SWEEP_SHRINK) / half, Vec3::ZERO);
-    let k = scale * pull;
-    let v = |q: Vec3| Vector::new(q.x * k.x, q.y * k.y, q.z * k.z);
+    let middle = p.bounds().map_or(Vec3::ZERO, |(lo, hi)| (lo + hi) * 0.5 * scale);
+    let v = |q: Vec3| {
+        let q = middle + (q * scale - middle) * pull;
+        Vector::new(q.x, q.y, q.z)
+    };
     let mut out: Vec<SharedShape> = p
         .hulls
         .iter()
@@ -825,8 +849,8 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
     best
 }
 
-// Validate each hull once per asset, but keep only its bounds until a detailed
-// query needs the topology. A thin hull may only succeed after stretching.
+// Only the bounds of the pieces until a detailed query needs their topology.
+// A thin hull may only succeed after stretching.
 struct FixedCompound {
     pieces: Arc<Pieces>,
     bounds: OnceLock<Option<Aabb>>,
@@ -834,21 +858,27 @@ struct FixedCompound {
 }
 
 impl FixedCompound {
-    fn hulls(&self) -> impl Iterator<Item = Option<rapier3d::parry::shape::ConvexPolyhedron>> + '_ {
-        self.pieces.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4).map(|h| {
+    fn hulls(&self) -> Vec<Option<rapier3d::parry::shape::ConvexPolyhedron>> {
+        each(self.solid().collect(), |h| {
             let points: Vec<_> = h.points.iter().map(|v| Vector::new(v.x, v.y, v.z)).collect();
             crate::collision::convex_piece(&points)
         })
+    }
+
+    fn solid(&self) -> impl Iterator<Item = &Hull> {
+        self.pieces.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4)
     }
 
     fn bounds(&self) -> Option<Aabb> {
         *self.bounds.get_or_init(|| {
             let mut bounds = Aabb::new_invalid();
             let mut solids = 0;
-            for hull in self.hulls() {
-                let aabb = hull?.local_aabb();
-                bounds.take_point(aabb.mins);
-                bounds.take_point(aabb.maxs);
+            for hull in self.solid() {
+                if !hull.convex {
+                    return None;
+                }
+                bounds.take_point(Vector::new(hull.lo.x, hull.lo.y, hull.lo.z));
+                bounds.take_point(Vector::new(hull.hi.x, hull.hi.y, hull.hi.z));
                 solids += 1;
             }
             if solids == 0 || solids + self.pieces.tris.len() < 2 {
@@ -863,7 +893,7 @@ impl FixedCompound {
 
     fn unit(&self) -> &SharedShape {
         self.unit.get_or_init(|| {
-            let hulls = self.hulls().map(|h| SharedShape::new(h.expect("validated fixed hull")));
+            let hulls = self.hulls().into_iter().map(|h| SharedShape::new(h.expect("validated fixed hull")));
             let tris = self.pieces.tris.iter().map(|t| {
                 let [a, b, c] = t.map(|v| Vector::new(v.x, v.y, v.z));
                 SharedShape::triangle(a, b, c)
@@ -953,9 +983,19 @@ impl Shape for ScaledCompound {
     }
 }
 
+/// A ray meets the unstretched pieces at the same time when it is squeezed as they are. Most
+/// parts of a place are only ever met by rays: they need no pieces of their own.
 impl RayCast for ScaledCompound {
     fn cast_local_ray_and_get_normal(&self, ray: &Ray, max: f32, solid: bool) -> Option<RayIntersection> {
-        self.resolve().cast_local_ray_and_get_normal(ray, max, solid)
+        let squeezed = Ray::new(ray.origin / self.scale, ray.dir / self.scale);
+        let mut hit = self.source.unit().cast_local_ray_and_get_normal(&squeezed, max, solid)?;
+        hit.normal = if (hit.time_of_impact == 0.0 && solid) || (hit.normal + squeezed.dir.normalize()).length_squared() < 1e-6 {
+            // From inside: the ray's own direction, not a face's.
+            -ray.dir.normalize()
+        } else {
+            (hit.normal / self.scale).normalize_or_zero()
+        };
+        Some(hit)
     }
 }
 
@@ -1114,6 +1154,21 @@ pub struct PhysicalConfig {
 }
 
 impl PhysicalConfig {
+    /// Volume, centre of mass and inertia, where they are known.
+    fn set_mass(&mut self, mass: Option<(f32, Vec3, Vec3, Vec3)>) {
+        if let Some((volume, cofm, diags, off_diags)) = mass {
+            self.unscaled_volume = volume;
+            self.unscaled_cofm = cofm;
+            self.unscaled_vol_inertia_diags = diags;
+            self.unscaled_vol_inertia_off_diags = off_diags;
+        }
+    }
+
+    /// The CollisionFidelity Roblox reads from this data.
+    pub fn fidelity(&self) -> u32 {
+        rustudio_core::collision_data::read(&self.data).map_or(FIDELITY_BOX, |(fidelity, _)| fidelity)
+    }
+
     /// Returns the 5 DOM property pairs (`PhysicalConfigData` + `Unscaled*`).
     pub fn dom_properties(&self) -> [(rbx_dom_weak::Ustr, Variant); 5] {
         [
@@ -1164,9 +1219,38 @@ pub fn build_box_physical_config(initial_size: Vec3) -> PhysicalConfig {
     }
 }
 
+/// `CollisionFidelity.Box` of a part of `initial_size` whose mesh reaches from
+/// `lo` to `hi`. As observed in Studio 0.751, a mesh that isn't centred on its
+/// part gets a box around the mesh, stored as (and from then on) a Hull.
+pub fn box_config(lo: Vec3, hi: Vec3, initial_size: Vec3) -> PhysicalConfig {
+    let mut config = build_box_physical_config(initial_size);
+    let centre = (lo + hi) * 0.5;
+    let off = centre.length_squared();
+    if off > 1e-5 * (1.0 + off) {
+        let corners = (0..8).map(|i| Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), hi, lo)).collect();
+        if let Ok(data) = encode_hulls(FIDELITY_HULL, &[corners]) {
+            config.data = data;
+            config.unscaled_cofm = centre;
+        }
+    }
+    config
+}
+
 struct CanonicalHull {
     verts: Vec<Vec3>,
     faces: Vec<[usize; 3]>,
+}
+
+impl CanonicalHull {
+    /// A piece of a mesh that is `stretch` times as big as the stored one.
+    fn of(piece: &Piece, stretch: Vec3) -> CanonicalHull {
+        CanonicalHull {
+            verts: piece.points.iter().map(|p| *p / stretch).collect(),
+            // (With each triangle started here, the corners are stored in the same
+            // order as in Studio's files.)
+            faces: piece.triangles.iter().map(|&[a, b, c]| [c, a, b].map(|i| i as usize)).collect(),
+        }
+    }
 }
 
 fn canonicalize_hull(points: &[Vec3]) -> Option<CanonicalHull> {
@@ -1230,8 +1314,10 @@ fn canonicalize_hull(points: &[Vec3]) -> Option<CanonicalHull> {
 }
 
 /// Rossignac Edgebreaker CLERS encoder for a closed genus-0 triangulated hull.
-/// Returns `(ordered_vertices, clers_bits)` where `ordered_vertices.len() == hull.verts.len()`.
-fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
+/// Returns `(ordered_vertices, clers_bits)` where `ordered_vertices.len() == hull.verts.len()`,
+/// or None when it can't take the hull: more than two triangles share an edge (a
+/// flat hull's two sides divided alike), or a corner has no triangle.
+fn edgebreaker_encode(hull: &CanonicalHull) -> Option<(Vec<Vec3>, Vec<u8>)> {
     let n_tri = hull.faces.len();
     let n_vert = hull.verts.len();
     let n_corners = n_tri * 3;
@@ -1244,21 +1330,19 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
             cv[c] = f[k];
             let edge = (f[(k + 1) % 3], f[(k + 2) % 3]);
             if half_edges.insert(edge, c).is_some() {
-                manifold = false;
+                return None;
             }
         }
     }
     let mut opp = vec![usize::MAX; n_corners];
-    if manifold {
-        for (ti, f) in hull.faces.iter().enumerate() {
-            for k in 0..3 {
-                let c = ti * 3 + k;
-                let twin = (f[(k + 2) % 3], f[(k + 1) % 3]);
-                if let Some(&oc) = half_edges.get(&twin) {
-                    opp[c] = oc;
-                } else {
-                    manifold = false;
-                }
+    for (ti, f) in hull.faces.iter().enumerate() {
+        for k in 0..3 {
+            let c = ti * 3 + k;
+            let twin = (f[(k + 2) % 3], f[(k + 1) % 3]);
+            if let Some(&oc) = half_edges.get(&twin) {
+                opp[c] = oc;
+            } else {
+                manifold = false;
             }
         }
     }
@@ -1267,7 +1351,7 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
     let next = |c: usize| (c / 3) * 3 + (c + 1) % 3;
     let prev = |c: usize| (c / 3) * 3 + (c + 2) % 3;
 
-    if manifold && n_corners >= 12 {
+    if manifold && n_tri > 0 {
         let mut tri_vis = vec![false; n_tri];
         let mut vert_vis = vec![false; n_vert];
         let mut ordered = Vec::with_capacity(n_vert);
@@ -1328,15 +1412,11 @@ fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
             }
         }
         if ordered.len() == n_vert && tri_vis.iter().all(|&x| x) {
-            return (ordered, bits);
+            return Some((ordered, bits));
         }
     }
 
-    // Fallback for non-manifold hull triangulations: emits exact vertex count
-    // (`n_vert - 3` C symbols followed by closing E).
-    let mut bits = vec![0u8; n_vert.saturating_sub(3)];
-    bits.extend_from_slice(&[1, 1, 1]);
-    (hull.verts.clone(), bits)
+    None
 }
 
 fn pack_clers_words(bits: &[u8]) -> Vec<u8> {
@@ -1357,38 +1437,76 @@ fn pack_clers_words(bits: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The geometry type of the data for a fidelity other than Box.
+fn geometry_type(fidelity: u32) -> u8 {
+    match fidelity {
+        FIDELITY_HULL => 1,
+        FIDELITY_PRECISE => 3,
+        FIDELITY_TUNABLE => TUNABLE_TYPE,
+        _ => 2, // FIDELITY_DEFAULT
+    }
+}
+
 /// Encodes convex hulls (in `InitialSize` space) into a `CSGPHS` v8 blob.
 pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, String> {
+    let canonical: Vec<CanonicalHull> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
     if fidelity == FIDELITY_BOX {
         return Ok(encode_block());
     }
-    let geom_type: u8 = match fidelity {
-        FIDELITY_HULL => 1,
-        FIDELITY_PRECISE => 3,
-        _ => 2, // FIDELITY_DEFAULT
-    };
-    let canonical: Vec<CanonicalHull> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+    // (`hulls` are all the pieces: precision 1.)
+    encode_canonical(geometry_type(fidelity), 1.0, &canonical)
+}
+
+/// The block for the hulls Edgebreaker can't take (csgphs.rs): their triangles
+/// and corners as they are.
+fn encode_extra(hulls: &[&CanonicalHull]) -> Vec<u8> {
+    if hulls.is_empty() {
+        return Vec::new();
+    }
+    // (`CanonicalHull::of` turned the triangles.)
+    let indices = hulls.iter().map(|h| h.faces.iter().flat_map(|&[c, a, b]| [a, b, c].map(|i| i as u32)).collect::<Vec<u32>>());
+    let corners = hulls.iter().map(|h| h.verts.iter().flat_map(|p| p.to_array().map(f32::to_bits)).collect::<Vec<u32>>());
+    let mut block = Vec::new();
+    for lists in [indices.collect::<Vec<_>>(), corners.collect()] {
+        let mut ends = vec![0];
+        ends.extend(lists.iter().scan(0, |end, list| {
+            *end += list.len() as u32;
+            Some(*end)
+        }));
+        let words = std::iter::once(ends.len() as u32).chain(ends).chain(lists.into_iter().flatten());
+        block.extend(words.flat_map(u32::to_le_bytes));
+    }
+    block
+}
+
+/// `precision`: CollisionPrecision, which only Tunable has.
+fn encode_canonical(geometry_type: u8, precision: f32, canonical: &[CanonicalHull]) -> Result<Vec<u8>, String> {
     if canonical.is_empty() {
         return Err("no valid convex hulls to encode".into());
     }
-    let nhull = canonical.len() as u32;
+    let mut nhull = 0u32;
+    let mut extra: Vec<&CanonicalHull> = Vec::new();
     let mut all_verts: Vec<Vec3> = Vec::new();
     let mut all_bits: Vec<u8> = Vec::new();
     let mut ntri = 0u32;
     let mut max_verts = 0u32;
     let mut max_tris = 0u32;
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for h in &canonical {
-        let (ordered, bits) = edgebreaker_encode(h);
+    for h in canonical {
+        for &p in &h.verts {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let Some((ordered, bits)) = edgebreaker_encode(h) else {
+            extra.push(h);
+            continue;
+        };
+        nhull += 1;
         let nv = ordered.len() as u32;
         let nt = h.faces.len() as u32;
         max_verts = max_verts.max(nv);
         max_tris = max_tris.max(nt);
         ntri += nt;
-        for &p in &ordered {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
         all_verts.extend(ordered);
         all_bits.extend(bits);
     }
@@ -1397,14 +1515,16 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     let clers_words = pack_clers_words(&all_bits);
     let clers_bytes = clers_words.len() as u32;
     let vert_bytes = nvert * 12;
+    let extra = encode_extra(&extra);
 
-    let mut raw = Vec::with_capacity(36 + 24 + clers_words.len() + vert_bytes as usize);
-    for v in [nhull, nvert, ntri, max_verts, max_tris, 0u32, nbits, clers_bytes, vert_bytes] {
+    let mut raw = Vec::with_capacity(36 + 24 + extra.len() + clers_words.len() + vert_bytes as usize);
+    for v in [nhull, nvert, ntri, max_verts, max_tris, extra.len() as u32, nbits, clers_bytes, vert_bytes] {
         raw.extend_from_slice(&v.to_le_bytes());
     }
     for v in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] {
         raw.extend_from_slice(&v.to_bits().to_le_bytes());
     }
+    raw.extend_from_slice(&extra);
     raw.extend_from_slice(&clers_words);
     for p in &all_verts {
         raw.extend_from_slice(&p.x.to_bits().to_le_bytes());
@@ -1418,7 +1538,8 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
     blob.extend_from_slice(&8u32.to_le_bytes());
-    blob.extend_from_slice(&[geom_type, 0]);
+    let precision = if geometry_type == TUNABLE_TYPE { (precision * 255.0).round() as u8 } else { 0 };
+    blob.extend_from_slice(&[geometry_type, precision]);
     blob.extend_from_slice(&compressed);
     Ok(blob)
 }
@@ -1507,152 +1628,32 @@ pub fn build_physical_config_from_hulls(
     }
 }
 
-/// Encodes explicit triangles (in `InitialSize` space) as 3-vertex Edgebreaker
-/// hulls (CLERS symbol `E` = `0b111`, 2 double-sided faces per hull) into a
-/// `CSGPHS` v8 blob—matching how Studio's `PreciseConvexDecomposition` encodes
-/// open/thin terrain sheets.
-pub fn encode_triangles(fidelity: u32, tris: &[[Vec3; 3]]) -> Result<Vec<u8>, String> {
-    if fidelity == FIDELITY_BOX {
-        return Ok(encode_block());
-    }
-    let geom_type: u8 = match fidelity {
-        FIDELITY_HULL => 1,
-        FIDELITY_PRECISE => 3,
-        _ => 2,
-    };
-    let mut kept: Vec<[Vec3; 3]> = Vec::with_capacity(tris.len());
-    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for &[a, b, c] in tris {
-        if !(a.is_finite() && b.is_finite() && c.is_finite()) {
-            continue;
-        }
-        if (b - a).cross(c - a).length_squared() <= 1e-12 {
-            continue;
-        }
-        lo = lo.min(a).min(b).min(c);
-        hi = hi.max(a).max(b).max(c);
-        kept.push([a, b, c]);
-    }
-    if kept.is_empty() {
-        return Err("no valid triangles to encode".into());
-    }
-    let nvert = kept.len() * 3;
-    if nvert > rustudio_core::mech::CSGPHS_MAX_VERTS {
-        return Err(format!("too many triangle corners for CSGPHS: {nvert}"));
-    }
-    let nhull = kept.len() as u32;
-    let nvert_u32 = nvert as u32;
-    let ntri = (kept.len() * 2) as u32;
-    let nbits = nvert_u32;
-    let all_bits = vec![1u8; nvert];
-    let clers_words = pack_clers_words(&all_bits);
-    let clers_bytes = clers_words.len() as u32;
-    let vert_bytes = nvert_u32 * 12;
-
-    let mut raw = Vec::with_capacity(36 + 24 + clers_words.len() + vert_bytes as usize);
-    for v in [nhull, nvert_u32, ntri, 3u32, 2u32, 0u32, nbits, clers_bytes, vert_bytes] {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] {
-        raw.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-    raw.extend_from_slice(&clers_words);
-    for [a, b, c] in &kept {
-        for p in [a, b, c] {
-            raw.extend_from_slice(&p.x.to_bits().to_le_bytes());
-            raw.extend_from_slice(&p.y.to_bits().to_le_bytes());
-            raw.extend_from_slice(&p.z.to_bits().to_le_bytes());
-        }
-    }
-    let compressed = zstd::bulk::compress(&raw, 3)
-        .map_err(|e| format!("CSGPHS zstd encode failed: {e}"))?;
-    let mut blob = Vec::with_capacity(12 + compressed.len());
-    blob.extend_from_slice(b"CSGPHS");
-    blob.extend_from_slice(&8u32.to_le_bytes());
-    blob.extend_from_slice(&[geom_type, 0]);
-    blob.extend_from_slice(&compressed);
-    Ok(blob)
+/// What a MeshPart or union with this mesh stores for a CollisionFidelity (and,
+/// for Tunable, a `Tuning`), as Studio 0.751 does: the collision hulls in the
+/// mesh's own coordinates, and at every fidelity the mass of the mesh itself.
+/// `size`: the part's InitialSize.
+///
+/// Files and Team Create carry nothing else about the fidelity.
+pub fn stored_config(mesh: &rustudio_core::mesh::MeshData, size: Vec3, fidelity: u32, tuning: Tuning) -> PhysicalConfig {
+    let scale = size / (mesh.max - mesh.min).max(Vec3::splat(1e-5));
+    let positions: Vec<Vec3> = mesh.positions.iter().map(|p| *p * scale).collect();
+    let mut config = config_in_part_space(&positions, &[], size, fidelity, tuning);
+    config.set_mass(integrate_closed_mesh_mass_props(&positions, &[]));
+    config
 }
 
-/// Returns true when `positions` (a triangle-list mesh) is an open non-convex
-/// surface or a thin concave shell where 64³ flood-fill V-HACD would flood open
-/// air gaps or bridge across layers—so `PreciseConvexDecomposition` should
-/// encode exact 3-vertex triangle hulls instead.
-pub fn uses_precise_triangles(positions: &[Vec3]) -> bool {
-    let tri_count = positions.len() / 3;
-    if tri_count == 0 || tri_count * 3 > rustudio_core::mech::CSGPHS_MAX_VERTS {
-        return false;
+/// `stored_config` from the mesh's hulls in its unit box, already made.
+pub fn stored_config_from_hulls(mesh: &rustudio_core::mesh::MeshData, unit_hulls: &[Vec<Vec3>], size: Vec3, fidelity: u32) -> PhysicalConfig {
+    let scale = size / (mesh.max - mesh.min).max(Vec3::splat(1e-5));
+    let centre = (mesh.min + mesh.max) * 0.5 * scale;
+    let hulls: Vec<Vec<Vec3>> = unit_hulls.iter().map(|h| h.iter().map(|p| *p * size + centre).collect()).collect();
+    let mut config = build_box_physical_config(size);
+    if let Ok(data) = encode_hulls(fidelity, &hulls) {
+        config.data = data;
     }
-    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for &p in positions {
-        if p.is_finite() {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-    }
-    if !lo.is_finite() || !hi.is_finite() {
-        return false;
-    }
-    let centre = (lo + hi) * 0.5;
-    let ext = (hi - lo).max(Vec3::splat(1e-5));
-    let mut vmap: HashMap<[i32; 3], u32> = HashMap::with_capacity(tri_count);
-    let mut edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(tri_count * 2);
-    let mut next_id = 0u32;
-    let mut unit_vol = 0.0f64;
-    let mut valid_tris = 0usize;
-    for c in positions.chunks_exact(3) {
-        if !c.iter().all(|p| p.is_finite()) {
-            continue;
-        }
-        let u = [
-            (c[0] - centre) / ext,
-            (c[1] - centre) / ext,
-            (c[2] - centre) / ext,
-        ];
-        if (u[1] - u[0]).cross(u[2] - u[0]).length_squared() <= 1e-12 {
-            continue;
-        }
-        valid_tris += 1;
-        let a = u[0].as_dvec3();
-        let b = u[1].as_dvec3();
-        let d = u[2].as_dvec3();
-        unit_vol += a.dot(b.cross(d)) / 6.0;
-        let mut idx = [0u32; 3];
-        for (k, p) in u.iter().enumerate() {
-            let key = [
-                (p.x * 10_000.0).round() as i32,
-                (p.y * 10_000.0).round() as i32,
-                (p.z * 10_000.0).round() as i32,
-            ];
-            idx[k] = *vmap.entry(key).or_insert_with(|| {
-                let id = next_id;
-                next_id += 1;
-                id
-            });
-        }
-        if idx[0] != idx[1] && idx[1] != idx[2] && idx[0] != idx[2] {
-            for (i0, i1) in [(idx[0], idx[1]), (idx[1], idx[2]), (idx[2], idx[0])] {
-                let ek = if i0 < i1 { (i0, i1) } else { (i1, i0) };
-                *edges.entry(ek).or_insert(0) += 1;
-            }
-        }
-    }
-    if valid_tris == 0 || edges.is_empty() {
-        return false;
-    }
-    let boundary_edges = edges.values().filter(|&&c| c == 1).count();
-    // Mostly-open sheets / disconnected multi-layer terrain soups (>= 50%
-    // boundary edges) cannot be solid convex brushes missing one face, even if
-    // their sheets happen to lie on the outer bounding-box planes.
-    if boundary_edges > 0 && boundary_edges * 2 >= edges.len() {
-        return true;
-    }
-    let is_open_surface = boundary_edges > 0 && boundary_edges * 20 >= edges.len();
-    let is_thin_shell = valid_tris >= 128 && unit_vol.abs() < 0.15;
-    if !(is_open_surface || is_thin_shell) {
-        return false;
-    }
-    !crate::collision::is_convex_positions(positions)
+    let positions: Vec<Vec3> = mesh.positions.iter().map(|p| *p * scale).collect();
+    config.set_mass(integrate_closed_mesh_mass_props(&positions, &[]));
+    config
 }
 
 /// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
@@ -1663,54 +1664,17 @@ pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u
     if fidelity == FIDELITY_BOX {
         return build_box_physical_config(size);
     }
-    if fidelity == FIDELITY_PRECISE && uses_precise_triangles(positions) {
-        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        for &p in positions {
-            if p.is_finite() {
-                lo = lo.min(p);
-                hi = hi.max(p);
-            }
-        }
-        if lo.is_finite() && hi.is_finite() {
-            let centre = (lo + hi) * 0.5;
-            let ext = (hi - lo).max(Vec3::splat(1e-5));
-            let scaled_tris: Vec<[Vec3; 3]> = positions
-                .chunks_exact(3)
-                .filter(|c| c.iter().all(|p| p.is_finite()))
-                .map(|c| {
-                    [
-                        ((c[0] - centre) / ext) * size,
-                        ((c[1] - centre) / ext) * size,
-                        ((c[2] - centre) / ext) * size,
-                    ]
-                })
-                .collect();
-            if let Ok(data) = encode_triangles(fidelity, &scaled_tris) {
-                let scaled_flat: Vec<Vec3> = scaled_tris.iter().flatten().copied().collect();
-                let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
-                    integrate_closed_mesh_mass_props(&scaled_flat, &[]).unwrap_or_else(|| {
-                        let b = build_box_physical_config(size);
-                        (
-                            b.unscaled_volume,
-                            b.unscaled_cofm,
-                            b.unscaled_vol_inertia_diags,
-                            b.unscaled_vol_inertia_off_diags,
-                        )
-                    });
-                return PhysicalConfig {
-                    data,
-                    unscaled_volume,
-                    unscaled_cofm,
-                    unscaled_vol_inertia_diags,
-                    unscaled_vol_inertia_off_diags,
-                };
-            }
-        }
+    if fidelity != FIDELITY_HULL {
+        let finite = || positions.iter().filter(|p| p.is_finite());
+        let (lo, hi) = finite().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        let (centre, extent) = ((lo + hi) * 0.5, (hi - lo).max(Vec3::splat(1e-5)));
+        let sized: Vec<Vec3> = positions.iter().map(|p| (*p - centre) / extent * size).collect();
+        return config_in_part_space(&sized, &[], size, fidelity, Tuning::default());
     }
-    let Some(unit_hulls) = crate::collision::compute_from_positions(positions, fidelity) else {
+    let Some(hull) = crate::collision::hull_from_positions(positions) else {
         return build_box_physical_config(size);
     };
-    build_physical_config_from_hulls(&unit_hulls, size, fidelity)
+    build_physical_config_from_hulls(&[hull], size, fidelity)
 }
 
 /// Exact f64 tetrahedral volume, center of mass, and volume-inertia tensor for
@@ -1879,6 +1843,21 @@ pub fn build_physical_config_in_part_space(
     initial_size: Vec3,
     fidelity: u32,
 ) -> PhysicalConfig {
+    config_in_part_space(positions, indices, initial_size, fidelity, Tuning::default())
+}
+
+/// The same for a union, which Default splits in its own way.
+pub fn build_union_config(positions: &[Vec3], initial_size: Vec3, fidelity: u32) -> PhysicalConfig {
+    config_in_part_space(positions, &[], initial_size, fidelity, Tuning { union: true, ..Tuning::default() })
+}
+
+fn config_in_part_space(
+    positions: &[Vec3],
+    indices: &[u32],
+    initial_size: Vec3,
+    fidelity: u32,
+    tuning: Tuning,
+) -> PhysicalConfig {
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
     for &p in positions {
@@ -1897,12 +1876,14 @@ pub fn build_physical_config_in_part_space(
         b.unscaled_cofm = c;
         b
     };
-    if fidelity == FIDELITY_BOX || positions.len() < 3 {
+    if positions.len() < 3 {
         return box_cfg(centre);
     }
+    if fidelity == FIDELITY_BOX {
+        return box_config(lo, hi, initial_size);
+    }
 
-    // Build flat triangle positions when indexed so `collision::compute_from_positions`
-    // sees the exact triangle list.
+    // The exact triangle list, for collision.rs.
     let flat_owned;
     let tri_pos: &[Vec3] = if indices.is_empty() {
         positions
@@ -1914,32 +1895,35 @@ pub fn build_physical_config_in_part_space(
         &flat_owned
     };
 
-    let Some(unit_hulls) = crate::collision::compute_from_positions(tri_pos, fidelity) else {
-        return box_cfg(centre);
+    let kind = if tuning.union && fidelity == FIDELITY_DEFAULT { HALVED_TYPE } else { geometry_type(fidelity) };
+    let (canonical, precision) = if matches!(fidelity, FIDELITY_DEFAULT | FIDELITY_PRECISE) {
+        let Some(pieces) = crate::collision::sized_pieces(tri_pos, fidelity, tuning.union, tuning.stop) else {
+            return box_cfg(centre);
+        };
+        (pieces.iter().map(|p| CanonicalHull::of(p, Vec3::ONE)).collect(), 0.0)
+    } else if fidelity == FIDELITY_TUNABLE {
+        let part = tuning.size.unwrap_or(initial_size);
+        let stretch = part / initial_size;
+        let stretch = if stretch.is_finite() && stretch.min_element() > 0.0 { stretch } else { Vec3::ONE };
+        let sized = tri_pos.iter().map(|p| *p * stretch).collect();
+        let Some((pieces, precision)) = crate::collision::tunable_pieces(sized, part.max_element(), tuning) else {
+            return box_cfg(centre);
+        };
+        (pieces.iter().map(|p| CanonicalHull::of(p, stretch)).collect(), precision)
+    } else {
+        let Some(hull) = crate::collision::hull_from_positions(tri_pos) else {
+            return box_cfg(centre);
+        };
+        let hull = canonicalize_hull(&hull.iter().map(|&u| u * ext + centre).collect::<Vec<_>>());
+        (hull.into_iter().collect::<Vec<_>>(), 0.0)
     };
-    if unit_hulls.is_empty() {
-        return box_cfg(centre);
-    }
-    let part_hulls: Vec<Vec<Vec3>> = unit_hulls
-        .iter()
-        .map(|pts| pts.iter().map(|&u| u * ext + centre).collect())
-        .collect();
-    let Ok(data) = encode_hulls(fidelity, &part_hulls) else {
+    let Ok(data) = encode_canonical(kind, precision, &canonical) else {
         return box_cfg(centre);
     };
 
+    let of_the_mesh = (fidelity != FIDELITY_HULL).then(|| integrate_closed_mesh_mass_props(positions, indices)).flatten();
     let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
-        if fidelity == FIDELITY_HULL {
-            let canonical: Vec<CanonicalHull> =
-                part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
-            integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05)))
-        } else if let Some(props) = integrate_closed_mesh_mass_props(positions, indices) {
-            props
-        } else {
-            let canonical: Vec<CanonicalHull> =
-                part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
-            integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05)))
-        };
+        of_the_mesh.unwrap_or_else(|| integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05))));
 
     PhysicalConfig {
         data,
@@ -2057,6 +2041,28 @@ pub(crate) mod tests {
             template = Some(lazy.source.clone());
             let bounds = shape.compute_aabb(&Pose::IDENTITY);
             assert_eq!(bounds.maxs, Vector::new(4.0 * size.x, size.y, size.z));
+            // Rays leave the stretched pieces unmade, and meet the same as they do.
+            let stretched = lazy.source.unit().scale_dyn(lazy.scale, 0).unwrap();
+            let rays = [
+                (Vector::new(0.25, 1.0, 0.25), -Vector::Y),
+                (Vector::new(3.2, 0.2, -2.0), Vector::new(0.1, 0.0, 2.0)),
+                (Vector::new(3.2, 0.2, 0.2), Vector::X),
+                (Vector::new(-1.0, 0.1, 0.1), Vector::new(3.0, 0.1, 0.2)),
+                (Vector::new(2.0, 0.1, 0.1), Vector::Y),
+            ];
+            for (origin, dir) in rays {
+                let ray = Ray::new(origin * lazy.scale, dir * lazy.scale);
+                for solid in [true, false] {
+                    let hits = [&*shape as &dyn Shape, &*stretched].map(|s| s.cast_local_ray_and_get_normal(&ray, 10.0, solid));
+                    match hits {
+                        [Some(a), Some(b)] => {
+                            assert!((a.time_of_impact - b.time_of_impact).abs() < 1e-5, "{a:?} {b:?}");
+                            assert!(a.normal.dot(b.normal) > 0.99999, "{a:?} {b:?}");
+                        }
+                        [a, b] => assert!(a.is_none() && b.is_none(), "{a:?} {b:?}"),
+                    }
+                }
+            }
             assert!(lazy.scaled.get().is_none());
             let probe = Cuboid::new(Vector::splat(0.01));
             let inside = Pose::from_parts(Vector::new(size.x * 3.1, size.y * 0.1, size.z * 0.1), Default::default());
@@ -2159,9 +2165,8 @@ pub(crate) mod tests {
         assert!(n.y > 0.99, "normal={n:?}");
     }
 
-    /// Open multi-layer terrain sheets at PreciseConvexDecomposition must
-    /// encode as exact 3-vertex triangle hulls rather than flood-filled V-HACD
-    /// hulls that seal off the open air gap between floor and overhang.
+    /// Nothing is between two sheets, one above the other, at
+    /// PreciseConvexDecomposition.
     #[test]
     fn precise_open_multilayer_terrain_keeps_air_gap_clear() {
         let mut positions = Vec::new();
@@ -2179,15 +2184,13 @@ pub(crate) mod tests {
             Vec3::new(-20.0, 20.0, -20.0),
             Vec3::new(-20.0, 0.0, -15.0),
         ]);
-        assert!(uses_precise_triangles(&positions));
         let size = Vec3::new(40.0, 40.0, 40.0);
         let cfg = build_physical_config(&positions, size, FIDELITY_PRECISE);
         let Geometry::Pieces(p) = decode(&cfg.data).expect("decode precise triangle sheet") else {
             panic!("expected Pieces");
         };
         assert_eq!(p.fidelity, FIDELITY_PRECISE);
-        assert!(p.hulls.is_empty());
-        assert_eq!(p.tris.len(), 5);
+        assert!(p.hulls.is_empty(), "all of it is flat");
 
         let xf = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
         let hulls = overlap_hull_shapes(&p, Vec3::ONE).unwrap();
@@ -2219,6 +2222,30 @@ pub(crate) mod tests {
         let (dist, _) = ray(&p, &xf, Vec3::ONE, Vec3::new(0.0, 0.0, 0.0), Vec3::NEG_Y, 30.0)
             .expect("ray down from gap hits lower floor");
         assert!((dist - 20.0).abs() < 1e-3, "dist={dist}");
+    }
+
+    /// The first piece of an L at PreciseConvexDecomposition, with its corners in
+    /// the order Studio 0.751 stores them in.
+    #[test]
+    fn a_precise_piece_is_stored_as_studio_does() {
+        let outline = [(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (1.0, 1.0), (1.0, 5.0), (0.0, 5.0)];
+        let at = |i: usize, z: f32| Vec3::new(outline[i].0, outline[i].1, z);
+        let mut positions = Vec::new();
+        for [a, b, c] in [[0, 1, 2], [0, 2, 3], [5, 0, 3], [5, 3, 4]] {
+            positions.extend([at(a, 2.0), at(b, 2.0), at(c, 2.0), at(a, 0.0), at(c, 0.0), at(b, 0.0)]);
+        }
+        for (i, j) in (0..6).map(|i| (i, (i + 1) % 6)) {
+            positions.extend([at(i, 0.0), at(j, 0.0), at(j, 2.0), at(i, 0.0), at(j, 2.0), at(i, 2.0)]);
+        }
+        let config = build_physical_config_in_part_space(&positions, &[], Vec3::new(4.0, 5.0, 2.0), FIDELITY_PRECISE);
+        let stored = crate::csgphs::read(&config.data).unwrap().unwrap();
+        assert_eq!((stored.fidelity, stored.hulls.len()), (FIDELITY_PRECISE, 2));
+        #[rustfmt::skip]
+        let recorded = [
+            [4.0, 1.0, 0.0], [1.0, 1.0, 2.0], [4.0, 1.0, 2.0], [4.0, 0.0, 0.0],
+            [4.0, 0.0, 2.0], [0.0, 0.0, 2.0], [0.0, 0.0, 0.0], [1.0, 1.0, 0.0],
+        ];
+        assert_eq!(stored.hulls[0].points, recorded.map(Vec3::from_array));
     }
 
     #[test]
@@ -2303,6 +2330,103 @@ pub(crate) mod tests {
         let Geometry::Pieces(def_p) = decode(&def_cfg.data).unwrap() else { panic!("pieces") };
         assert_eq!(def_p.fidelity, FIDELITY_DEFAULT);
         assert!(def_p.hulls.len() >= 2, "concave L prism should decompose into >= 2 hulls, got {}", def_p.hulls.len());
+    }
+
+    /// As observed in Studio 0.751: an off-centre mesh's hulls stay where the
+    /// mesh has them, and the mass is the mesh's at every fidelity.
+    #[test]
+    fn stored_config_keeps_the_meshs_place_and_mass() {
+        let mut mesh = rustudio_core::mesh::parse(crate::collision::l_prism_obj().as_bytes()).unwrap();
+        let shift = Vec3::new(3.0, -1.0, 0.5);
+        for p in mesh.positions.iter_mut().chain([&mut mesh.min, &mut mesh.max]) {
+            *p += shift;
+        }
+        let size = (mesh.max - mesh.min) * 2.0;
+        let mass = |c: &PhysicalConfig| (c.unscaled_volume, c.unscaled_cofm, c.unscaled_vol_inertia_diags);
+        let first = stored_config(&mesh, size, FIDELITY_DEFAULT, Tuning::default());
+        for fidelity in [FIDELITY_BOX, FIDELITY_HULL, FIDELITY_PRECISE, FIDELITY_TUNABLE] {
+            let config = stored_config(&mesh, size, fidelity, Tuning::default());
+            assert_eq!(mass(&config), mass(&first), "fidelity {fidelity}");
+            // (Box: a box around the mesh, not the part's.)
+            let read = if fidelity == FIDELITY_BOX { FIDELITY_HULL } else { fidelity };
+            assert_eq!(config.fidelity(), read);
+            let Geometry::Pieces(pieces) = decode(&config.data).unwrap() else { panic!("a box at {fidelity}") };
+            let (lo, hi) = pieces.bounds().unwrap();
+            assert!((lo - mesh.min * 2.0).abs().max_element() < 1e-3 && (hi - mesh.max * 2.0).abs().max_element() < 1e-3, "{fidelity}: {lo} {hi}");
+        }
+    }
+
+    /// Default of a union has data of its own kind, which reads as Default too.
+    #[test]
+    fn a_unions_default_is_stored_as_studio_does() {
+        let mesh = rustudio_core::mesh::parse(crate::collision::l_prism_obj().as_bytes()).unwrap();
+        for (union, kind) in [(false, 2), (true, 6)] {
+            let config = stored_config(&mesh, mesh.max - mesh.min, FIDELITY_DEFAULT, Tuning { union, ..Default::default() });
+            assert_eq!((config.data[10], rustudio_core::collision_data::read(&config.data)), (kind, Some((FIDELITY_DEFAULT, 0.0))));
+        }
+    }
+
+    /// A piece without thickness is stored with its triangles, as in Studio 0.751.
+    #[test]
+    fn flat_pieces_are_stored_with_both_sides() {
+        // A box with a fin of one sheet on it.
+        let slab = cube_positions(Vec3::new(4.0, 1.0, 4.0)).into_iter().map(|p| p + Vec3::Y * 0.5);
+        let [a, b, c, d] = [(1.0, -2.0), (1.0, 2.0), (3.0, 2.0), (3.0, -2.0)].map(|(y, z)| Vec3::new(0.0, y, z));
+        let positions: Vec<Vec3> = slab.chain([a, b, c, a, c, d]).collect();
+        let config = build_physical_config_in_part_space(&positions, &[], Vec3::new(4.0, 3.0, 4.0), FIDELITY_DEFAULT);
+        let data = crate::csgphs::read(&config.data).unwrap().unwrap();
+        let (flat, solid): (Vec<_>, Vec<_>) = data.hulls.iter().partition(|h| !h.faces.is_empty());
+        assert_eq!(solid.len(), 5);
+        for (piece, z) in flat.iter().zip([0.0, -2.0]) {
+            assert_eq!(piece.points, [(1.5, z), (3.0, z), (1.5, z + 2.0), (3.0, z + 2.0)].map(|(y, z)| Vec3::new(0.0, y, z)));
+            assert_eq!(piece.faces, [[0, 1, 3], [0, 3, 2], [0, 2, 3], [0, 3, 1]]);
+        }
+        assert_eq!(flat.len(), 2);
+        let Ok(Geometry::Pieces(pieces)) = decode(&config.data) else { panic!("no pieces") };
+        assert_eq!((pieces.hulls.len(), pieces.tris.len()), (5, 8));
+        assert!(pieces.bounds().unwrap().1.abs_diff_eq(Vec3::new(2.0, 3.0, 2.0), 1e-4));
+
+        // Nothing but a sheet.
+        let sheet = build_physical_config_in_part_space(&[a, b, c, a, c, d], &[], Vec3::new(0.05, 2.0, 4.0), FIDELITY_DEFAULT);
+        let Ok(Geometry::Pieces(pieces)) = decode(&sheet.data) else { panic!("no pieces") };
+        assert_eq!((pieces.hulls.len(), pieces.tris.len()), (0, 4));
+    }
+
+    /// Tunable goes by the part's Size, and its data stays at InitialSize.
+    #[test]
+    fn a_tunable_part_is_split_at_its_size() {
+        let mesh = rustudio_core::mesh::parse(crate::collision::l_prism_obj().as_bytes()).unwrap();
+        let size = mesh.max - mesh.min;
+        let read = |part: Vec3, precision: Option<f32>| {
+            let config = stored_config(&mesh, size, FIDELITY_TUNABLE, Tuning { size: Some(part), precision, ..Default::default() });
+            let Ok(Geometry::Pieces(p)) = decode(&config.data) else { panic!("no pieces") };
+            let (lo, hi) = p.bounds().unwrap();
+            assert!((hi - lo - size).abs().max_element() < 1e-4, "{lo} {hi}");
+            (p.hulls.len(), rustudio_core::collision_data::read(&config.data).unwrap())
+        };
+        let tiny = size * (0.5 / size.max_element());
+        assert_eq!(read(tiny, None), (1, (FIDELITY_TUNABLE, 0.0)));
+        assert_eq!(read(tiny, Some(1.0)), (2, (FIDELITY_TUNABLE, 1.0)));
+        assert_eq!(read(size * 100.0, None), (2, (FIDELITY_TUNABLE, 1.0)));
+        assert_eq!(read(size * 100.0, Some(0.0)), (1, (FIDELITY_TUNABLE, 0.0)));
+    }
+
+    /// The limit up to which Studio 0.751 takes a mesh for centred.
+    #[test]
+    fn a_box_is_the_parts_own_up_to_a_small_offset() {
+        let half = Vec3::new(1.0, 2.0, 3.0);
+        for (offset, fidelity) in [(0.0, FIDELITY_BOX), (0.0031, FIDELITY_BOX), (0.0033, FIDELITY_HULL), (5.0, FIDELITY_HULL)] {
+            for axis in [Vec3::X, Vec3::NEG_Y, Vec3::Z] {
+                let centre = axis * offset;
+                let config = box_config(centre - half, centre + half, half * 2.0);
+                assert_eq!(config.fidelity(), fidelity, "{centre}");
+                if let Geometry::Pieces(pieces) = decode(&config.data).unwrap() {
+                    let (lo, hi) = pieces.bounds().unwrap();
+                    assert!(lo.abs_diff_eq(centre - half, 1e-5) && hi.abs_diff_eq(centre + half, 1e-5), "{lo} {hi}");
+                    assert_eq!((pieces.hulls.len(), pieces.hulls[0].points.len()), (1, 8));
+                }
+            }
+        }
     }
 
     #[test]

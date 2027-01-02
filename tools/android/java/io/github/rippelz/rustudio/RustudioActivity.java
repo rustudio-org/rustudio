@@ -2860,21 +2860,58 @@ public class RustudioActivity extends NativeActivity {
         return false;
     }
 
+    private boolean isPhysicalQwertyKeyboard(android.view.InputDevice dev) {
+        if (dev == null || dev.isVirtual()) {
+            return false;
+        }
+        if ((dev.getSources() & android.view.InputDevice.SOURCE_KEYBOARD)
+                != android.view.InputDevice.SOURCE_KEYBOARD) {
+            return false;
+        }
+        if (dev.getKeyboardType() != android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+            return false;
+        }
+        // Built-in phone keypad/touch/sensor drivers (e.g. mtk-kpd, gpio-keys,
+        // xiaomi-touch, fingerprint/side-key uinput) can advertise SOURCE_KEYBOARD
+        // + KEYBOARD_TYPE_ALPHABETIC even on phones with no physical keyboard.
+        // On Android 10+ (API 29+), require an external peripheral unless running
+        // in ChromeOS, and verify the device actually exposes QWERTY movement keys.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && !dev.isExternal()
+                && !isChromeOs()) {
+            return false;
+        }
+        boolean[] has = dev.hasKeys(
+                android.view.KeyEvent.KEYCODE_Q,
+                android.view.KeyEvent.KEYCODE_W,
+                android.view.KeyEvent.KEYCODE_A,
+                android.view.KeyEvent.KEYCODE_S,
+                android.view.KeyEvent.KEYCODE_D,
+                android.view.KeyEvent.KEYCODE_SPACE);
+        if (has == null) {
+            return false;
+        }
+        for (boolean ok : has) {
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public boolean hasHardwareKeyboard() {
         try {
-            android.content.res.Configuration cfg = getResources().getConfiguration();
-            if (cfg != null
-                    && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
-                    && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
-                return true;
+            if (isChromeOs()) {
+                android.content.res.Configuration cfg = getResources().getConfiguration();
+                if (cfg != null
+                        && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
+                        && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
+                    return true;
+                }
             }
             for (int id : android.view.InputDevice.getDeviceIds()) {
                 android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
-                if (dev != null
-                        && !dev.isVirtual()
-                        && (dev.getSources() & android.view.InputDevice.SOURCE_KEYBOARD)
-                                == android.view.InputDevice.SOURCE_KEYBOARD
-                        && dev.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                if (isPhysicalQwertyKeyboard(dev)) {
                     return true;
                 }
             }

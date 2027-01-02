@@ -349,8 +349,7 @@ fn compile_native_disasm_inner(
     if bytecode.is_empty() {
         return Ok(String::new());
     }
-    crate::runtime::luau_flags();
-    let lua = mlua::Lua::new();
+    let lua = crate::runtime::new_lua();
     let cname = CString::new(format!("={}", chunk_name.replace('\0', "")))
         .unwrap_or_else(|_| CString::new("=script").unwrap());
 

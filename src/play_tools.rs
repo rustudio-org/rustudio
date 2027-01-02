@@ -730,6 +730,7 @@ mod tests {
         }
 
         /// `code` holds in that DataModel.
+        #[track_caller]
         fn check(&mut self, client: Option<usize>, code: &str) {
             let code = format!("assert({code}, 'not so')");
             let err = match client {
@@ -1181,8 +1182,10 @@ mod tests {
         t.act("undo");
         t.check(None, "workspace.Target.Locked");
         t.front(None);
+        t.check(Some(0), "workspace.Target.Locked");
         t.act("undo");
         t.check(None, "not workspace.Target.Locked");
+        t.check(Some(0), "not workspace.Target.Locked");
 
         // What a client cannot do is off there.
         for a in ["script", "import_model", "import_3d", "character", "focus", "union", "weld"] {
@@ -1223,6 +1226,53 @@ mod tests {
         t.check(Some(0), "not workspace:FindFirstChild('Target')");
         t.check(None, "workspace:FindFirstChild('Target')");
         t.ed().stop_play();
+    }
+
+    #[test]
+    fn undo_and_redo_keys_follow_the_setting_in_a_playtest() {
+        use egui::{Key, Modifiers};
+        use rustudio_core::rustudio_settings::set_bool;
+        let press = |t: &mut Test, key, modifiers| {
+            let ctx = t.ctx.clone();
+            for pressed in [true, false] {
+                let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+                ctx.begin_pass(egui::RawInput { events: vec![event], focused: true, ..Default::default() });
+                t.ed().sync_play_tools();
+                t.ed().shortcuts(&ctx);
+                ctx.end_pass().textures_delta.clear();
+            }
+            t.tick(3);
+        };
+        let (changed, unchanged) = ("workspace.Target.Locked", "not workspace.Target.Locked");
+        // The Server's view, and a Client's window while its game has the keys.
+        for view in [None, Some(0)] {
+            let mut t = Test::playing(1);
+            let part = t.target(view).unwrap();
+            t.select(view, vec![part]);
+            t.view(view, Vec::new());
+            t.act("lock");
+            t.check(view, changed);
+            press(&mut t, Key::Z, Modifiers::COMMAND);
+            t.check(view, changed);
+            set_bool("playtest_disable_undo", false);
+            press(&mut t, Key::D, Modifiers::COMMAND);
+            t.check(view, "#workspace:QueryDescendants('#Target') == 1");
+            for redo in [(Key::Y, Modifiers::COMMAND), (Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)] {
+                press(&mut t, Key::Z, Modifiers::COMMAND);
+                t.check(view, unchanged);
+                press(&mut t, redo.0, redo.1);
+                t.check(view, changed);
+            }
+            set_bool("playtest_disable_undo", true);
+            press(&mut t, Key::Z, Modifiers::COMMAND);
+            t.check(view, changed);
+            // The menu's Undo works all the same.
+            t.act("undo");
+            t.check(view, unchanged);
+            press(&mut t, Key::Y, Modifiers::COMMAND);
+            t.check(view, unchanged);
+            t.ed().stop_play();
+        }
     }
 
     #[test]
@@ -1317,7 +1367,7 @@ mod tests {
         t.popped = true;
         t.click(Some(1), VIEW.center());
         let w = &t.app.ed.game.play.as_ref().unwrap().client_windows[1];
-        assert!(!w.on_root_window && !w.pending_input.ray_clicks.is_empty(), "the game's click");
+        assert!(!w.on_root_window && !w.pending_input.detector_buttons.is_empty(), "the game's click");
         t.tick(1);
 
         t.ed().tool = Tool::Move;
@@ -1326,7 +1376,7 @@ mod tests {
         assert_eq!(t.doc(Some(1)).selection, [part]);
         assert_eq!(t.outlined(Some(1)), [part]);
         let w = &t.app.ed.game.play.as_ref().unwrap().client_windows[1];
-        assert!(w.pending_input.ray_clicks.is_empty() && w.pending_input.buttons.is_empty(), "the tool's click");
+        assert!(w.pending_input.detector_buttons.is_empty() && w.pending_input.buttons.is_empty(), "the tool's click");
         let (from, to) = t.x_arrow(Some(1));
         t.drag(Some(1), from, to);
         t.script_x_is_moved(Some(1), true);
@@ -1441,7 +1491,7 @@ mod tests {
             t.click(Some(0), on_button);
             let games = tool == Tool::None;
             let w = &t.app.ed.game.play.as_ref().unwrap().client_windows[0];
-            assert_eq!(!w.pending_input.ray_clicks.is_empty(), games, "{tool:?}: ClickDetectors");
+            assert_eq!(w.pending_input.detector_buttons.iter().any(|&(_, b, _)| b == 1), games, "{tool:?}: ClickDetectors");
             assert_eq!(w.pending_input.buttons.iter().any(|&(b, _)| b == 1), games, "{tool:?}: Tools, Mouse");
             assert_eq!(w.pending_uis_mouse.iter().any(|&(b, ..)| b == 1), games, "{tool:?}: UserInputService");
             assert_eq!(pressed_gui(w), games, "{tool:?}: GuiButtons");

@@ -2151,7 +2151,7 @@ struct LocalAnalysisJob {
 }
 
 /// Runs `analysis::analyze_local` (including C++ `luau_parse_errors` and
-/// `mlua::Lua::new()` compile checks) on a single reusable background thread so
+/// compile checks in a Luau state) on a single reusable background thread so
 /// typing in large scripts never stalls the UI / Android main thread.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -2312,6 +2312,17 @@ pub struct ScriptTabs {
 }
 
 impl ScriptTabs {
+    /// Open tabs show `doc`'s Source. A tab with the focus doesn't follow the
+    /// document by itself, and typing in it writes its whole text back.
+    pub(crate) fn follow_document(&mut self, doc: &rustudio_core::doc::Document) {
+        for (r, buf) in &mut self.bufs {
+            let source = doc_source_str(&doc.dom, *r);
+            if buf.text != source {
+                buf.text = source.to_owned();
+            }
+        }
+    }
+
     /// Retains open script buffers (including inactive and detached tabs) and
     /// releases the native Luau worker only when all tabs close or the setting
     /// changes.
@@ -4731,6 +4742,10 @@ impl Editor {
                     if touch_editor || !cfg!(target_os = "ios") {
                         crate::touch_text_menu::suppress_for(ui.ctx(), editor_id);
                     }
+                    // Reserve a painter slot strictly behind TextEdit's text galley so
+                    // active-line highlights (including opaque theme colors), indent
+                    // guides, and word-occurrence rects never paint over the code.
+                    let backdrop_idx = ui.painter().add(egui::Shape::Noop);
                     let out = egui::TextEdit::multiline(&mut buf.text)
                         .id(editor_id)
                         .code_editor()
@@ -5025,8 +5040,9 @@ impl Editor {
                     } else {
                         (Some(buf.last_cursor.0), None)
                     };
+                    let mut backdrop = decor::BackdropSink::new(ui.painter().clip_rect());
                     decor::paint_editor_guides(
-                        ui.painter(),
+                        &mut backdrop,
                         out.galley_pos,
                         guide_rect,
                         &out.galley,
@@ -5049,7 +5065,7 @@ impl Editor {
                                 buf.multiline_index.as_ref(),
                             ) {
                                 decor::paint_word_occurrences(
-                                    ui.painter(),
+                                    &mut backdrop,
                                     out.galley_pos,
                                     &out.galley,
                                     &buf.text,
@@ -5060,6 +5076,7 @@ impl Editor {
                             }
                         }
                     }
+                    ui.painter().set(backdrop_idx, backdrop.into_shape());
 
                     // Paint Team Create remote collaborator selections, carets, and name pills.
                     if !remote_cursors.is_empty() {
@@ -7397,15 +7414,78 @@ mod tests {
                 egui::Pos2::ZERO,
                 egui::vec2(600.0, 200.0),
             ));
-            decor::paint_word_occurrences(&painter, egui::Pos2::ZERO, &galley, src, "foo", theme.word_bg, None);
+            let mut backdrop = decor::BackdropSink::new(painter.clip_rect());
+            decor::paint_word_occurrences(&mut backdrop, egui::Pos2::ZERO, &galley, src, "foo", theme.word_bg, None);
+            painter.add(backdrop.into_shape());
         });
         out.textures_delta.clear();
-        let count = out
+        fn count_word_rects(shape: &egui::Shape, fill: Color32) -> usize {
+            match shape {
+                egui::Shape::Rect(r) if r.fill == fill => 1,
+                egui::Shape::Vec(v) => v.iter().map(|s| count_word_rects(s, fill)).sum(),
+                _ => 0,
+            }
+        }
+        let count: usize = out
             .shapes
             .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == theme.word_bg))
-            .count();
+            .map(|s| count_word_rects(&s.shape, theme.word_bg))
+            .sum();
         assert_eq!(count, 2, "expected exactly 2 occurrence rects for `foo`");
+    }
+
+    #[test]
+    fn active_line_highlight_paints_behind_text_galley() {
+        let ctx = egui::Context::default();
+        let mut text = "line one\nline two\nline three".to_string();
+        let active_bg = Color32::from_rgb(0x2c, 0x31, 0x3c); // opaque (One Dark)
+        let mut colors = decor::DecorColors::default();
+        colors.active_line_bg = active_bg;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let backdrop_idx = ui.painter().add(egui::Shape::Noop);
+                let te = egui::TextEdit::multiline(&mut text)
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .show(ui);
+                let mut backdrop = decor::BackdropSink::new(ui.painter().clip_rect());
+                let row_h = te.galley.rows.first().map_or(16.0, |r| r.rect().height());
+                decor::paint_editor_guides(
+                    &mut backdrop,
+                    te.galley_pos,
+                    te.response.rect,
+                    &te.galley,
+                    &text,
+                    row_h,
+                    8.0,
+                    4,
+                    Some(2),
+                    None,
+                    &colors,
+                );
+                ui.painter().set(backdrop_idx, backdrop.into_shape());
+            });
+        });
+        out.textures_delta.clear();
+        fn contains_fill(shape: &egui::Shape, fill: Color32) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => r.fill == fill,
+                egui::Shape::Vec(v) => v.iter().any(|s| contains_fill(s, fill)),
+                _ => false,
+            }
+        }
+        fn contains_text(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(_) => true,
+                egui::Shape::Vec(v) => v.iter().any(contains_text),
+                _ => false,
+            }
+        }
+        let bg_pos = out.shapes.iter().position(|s| contains_fill(&s.shape, active_bg));
+        let text_pos = out.shapes.iter().position(|s| contains_text(&s.shape));
+        assert!(bg_pos.is_some(), "expected active-line highlight rect");
+        assert!(text_pos.is_some(), "expected text galley shape");
+        assert!(bg_pos.unwrap() < text_pos.unwrap(), "active-line highlight must paint before text");
     }
 
     #[test]
@@ -8294,8 +8374,24 @@ mod tests {
             full.textures_delta.clear();
         };
 
-        // Let first-frame font discovery settle before measuring cache reuse.
+        // Let first-frame font discovery and background local analysis settle
+        // before measuring cache reuse (otherwise `PendingLocalAnalysis` can
+        // land mid-test and clear `cached_galley` with an unchanged hash key).
         draw_frame(&mut app);
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            draw_frame(&mut app);
+            let pending = app
+                .ed
+                .scripts
+                .bufs
+                .get(&script)
+                .is_some_and(|b| b.pending_local.is_some() || b.pending_types.is_some());
+            if !pending || std::time::Instant::now() >= settle_deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         draw_frame(&mut app);
         let (galley_k1, galley_1) = app
             .ed

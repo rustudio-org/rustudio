@@ -746,6 +746,38 @@ pub async fn sleep_ms(ms: u32) {
     rustudio_account::web::web_http::sleep_ms(ms).await;
 }
 
+/// Sends Roblox a request without signing in, and asks again after a temporary
+/// error (`WEB_PACK_RETRY_MS`). For the same crates as `sleep_ms`.
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_roblox_bytes(method: &str, url: &str, body: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    use rustudio_account::web::web_http;
+    let mut waits = crate::mech::WEB_PACK_RETRY_MS.into_iter();
+    loop {
+        let r = web_http::rbx_fetch(method, url, None, None, body.map(|_| "application/json"), body)
+            .await
+            .map_err(|e| e.to_string())?;
+        if (200..300).contains(&r.status) {
+            return web_http::maybe_gunzip(r.bytes).map_err(|e| e.to_string());
+        }
+        match waits.next() {
+            Some(ms) if web_http::is_transient_status(r.status) => web_http::sleep_ms(ms).await,
+            _ => return Err(format!("HTTP {}", r.status)),
+        }
+    }
+}
+
+/// Reads a file from the browser's asset cache.
+#[cfg(target_arch = "wasm32")]
+pub async fn asset_cache_get(key: &str) -> Option<Vec<u8>> {
+    rustudio_account::web::web_http::asset_cache_get(key).await
+}
+
+/// Saves a file in the browser's asset cache.
+#[cfg(target_arch = "wasm32")]
+pub async fn asset_cache_put(key: &str, bytes: &[u8]) {
+    rustudio_account::web::web_http::asset_cache_put(key, bytes).await;
+}
+
 /// Fetches raw bytes from a relative or absolute URL via the browser Fetch API.
 /// If `window.__rswBootPack` was prefetched in `<head>` for `./studio-boot.pack.gz`,
 /// reuses that in-flight promise so the asset pack downloads in parallel with WASM.

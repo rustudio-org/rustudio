@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     #[test]
     fn sdk_registry_cache_duplicate_validation_and_callback_payload()->mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local client=true;local clicked={}
 local ctx={client=function()return client end,block='Block',disclosure_limit=1,impression_limit=1,disclosure=function(service,data)table.insert(clicked,data)end}
@@ -198,7 +198,7 @@ assert(module.methods.RegisterDisclosureButton==nil and module.methods.RegisterI
     }
     #[test]
     fn placement_cache_validations_and_tracker_lifecycle_match_native() -> mlua::Result<()> {
-        let lua=Lua::new();lua.globals().set("source",SOURCE)?;
+        let lua=crate::runtime::new_lua();lua.globals().set("source",SOURCE)?;
         lua.load(r#"
 local client=true;local universe=1;local calls=0;local waits=0
 local response={placements={PLACEMENT_TYPE_REWARDED_VIDEO={defaultPlacementID=7,customPlacementIDs={8}}}}

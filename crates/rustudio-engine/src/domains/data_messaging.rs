@@ -56,10 +56,10 @@ end
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlua::{Function, Lua};
+    use mlua::Function;
     #[test]
     fn local_messaging_validation_delivery_disconnect() {
-        let lua = Lua::new();
+        let lua = crate::runtime::new_lua();
         lua.load(r#"
 __rs_lua_methods={}; task={wait=function()end};server=true;function __rs_nesting()end
 function create()

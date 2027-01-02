@@ -96,7 +96,7 @@ Folder… (round 15's project folders).
 
 | Item | Studio (measured in an offline Studio) | rustudio | Status |
 |---|---|---|---|
-| Drag a part | with Select or Move, press on a part and drag: it slides over the surfaces under the cursor (a 4-stud cube from (−12, 2, −16) to (−9.33, 2, −1.98) with snap off, (−7, 2, −2) with 1-stud snap), lands on top of a part it is dragged onto, an unselected part is selected first, the selection moves together, one Undo puts it back | the same (src/part_drag.rs): the grab point follows the surface under the cursor (else the ground plane), the part rests on it by its half-extent along the surface normal, the axes along the surface snap to the Move increment, Locked parts stay, one "Drag" undo step; self-test `part-drag` | done |
+| Drag a part | with Select or Move, press on a part and drag: it slides over the surfaces under the cursor (a 4-stud cube from (−12, 2, −16) to (−9.33, 2, −1.98) with snap off, (−7, 2, −2) with 1-stud snap), lands on top of a part it is dragged onto, an unselected part is selected first, the selection moves together, one Undo puts it back | the same (src/part_drag.rs): the grab point follows the surface under the cursor (else the ground plane), the part rests on it by the box of its extents along the surface normal (around the mesh, also when that isn't centred on the part), a mesh's own faces don't guide the snapping along the surface as in Studio (its box does), the axes along the surface snap to the Move increment, Locked parts stay, one "Drag" undo step; self-test `part-drag` | done |
 | Box selection | | the same (src/viewport.rs `marquee_pick`); self-test `box-select-live` | done |
 
 ## Playtests (round 17)

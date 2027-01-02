@@ -2,6 +2,7 @@
 //! client's player says and gives it to the players who may hear it (the
 //! engine's media_voice.rs decides who).
 use super::*;
+use rustudio_core::time::Instant;
 use rustudio_engine::runtime::domains::media::voice;
 use rustudio_engine::voice_stream::Packet;
 
@@ -21,7 +22,7 @@ impl Game {
         if let Some(is_on) = said.active {
             self.set_speaking(is_on);
         }
-        self.relay_voice(said.packets);
+        self.relay_voice(said.packets, Instant::now());
     }
 
     /// The server learns that the active client's microphone went on or off.
@@ -30,13 +31,14 @@ impl Game {
         self.with_side(Side::Server, |rt, _, _| voice::set_speaking(&rt.lua, player, is_on));
     }
 
-    /// The active client's player says `packets`. Whose voice it is follows
-    /// from the slot, so from the connection, and never from what it sent.
+    /// The active client's player says `packets`, which arrived at `now`.
+    /// Whose voice it is follows from the slot, so from the connection, and
+    /// never from what it sent.
     /// Malformed packets and those over the player's allowance are dropped.
-    pub(super) fn relay_voice(&mut self, mut packets: Vec<Packet>) {
+    pub(super) fn relay_voice(&mut self, mut packets: Vec<Packet>, now: Instant) {
         packets.retain(Packet::is_valid);
         let Some(s) = self.play.as_mut() else { return };
-        let (speaker, from, clients, now) = (s.player, s.active_client, s.client_count, s.time);
+        let (speaker, from, clients) = (s.player, s.active_client, s.client_count);
         let proxy = s.client.as_mut().and_then(|c| c.world.as_mut()?.play_peer.as_deref_mut());
         if let Some(peer) = proxy {
             packets.retain(|_| peer.voice_allowance.take(now));

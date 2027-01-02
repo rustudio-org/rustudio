@@ -10,7 +10,8 @@
 //! - 6: mass data, then hulls until the end.
 //! - 7: u8 geometry type, mass data, then hulls until the end, or one packed
 //!   set of hulls for types 4 and 5.
-//! - 8: u8 geometry type, an unused byte, a zstd frame. No mass data.
+//! - 8: u8 geometry type, u8 CollisionPrecision (0 to 255 for 0 to 1; Tunable
+//!   only), a zstd frame. No mass data.
 //!
 //! Mass data: volume, centre of mass (3 floats) and the inertia about it (xx,
 //! xy, xz, yy, yz, zz), at density 1 and InitialSize.
@@ -44,7 +45,7 @@ use std::io::Read;
 use glam::Vec3;
 use rustudio_core::mech::{CSGPHS_MAX_BYTES, CSGPHS_MAX_COORD, CSGPHS_MAX_VERTS};
 
-use crate::physics_mesh::{MassProps, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE, FIDELITY_TUNABLE};
+use crate::physics_mesh::{MassProps, FIDELITY_DEFAULT, FIDELITY_HULL};
 
 pub(crate) struct RawHull {
     pub points: Vec<Vec3>,
@@ -141,20 +142,16 @@ pub(crate) fn read(blob: &[u8]) -> Result<Option<CollisionData>, String> {
     Ok(Some(data))
 }
 
-/// The geometry type says how the hulls were made. Studio collides with them
-/// whatever it is, and derives CollisionFidelity from it.
+/// Studio collides with the hulls whatever the geometry type is, and derives
+/// CollisionFidelity from it.
 fn fidelity_of(geometry_type: u8) -> Result<u32, String> {
-    Ok(match geometry_type {
-        1 => FIDELITY_HULL,
-        // 4 and 5: unions made by a running game. 6: a newer way to split a mesh.
-        2 | 5 | 6 => FIDELITY_DEFAULT,
-        3 | 4 => FIDELITY_PRECISE,
-        7 => FIDELITY_TUNABLE,
-        // Not recorded. Studio's CollisionFidelity reads Box here, but the
-        // part still collides with its hulls, which Box would drop.
-        0 => FIDELITY_DEFAULT,
-        t => return Err(format!("geometry type {t} is not supported")),
-    })
+    // Not recorded. Studio's CollisionFidelity reads Box here, but the part
+    // still collides with its hulls, which Box would drop.
+    if geometry_type == 0 {
+        return Ok(FIDELITY_DEFAULT);
+    }
+    rustudio_core::collision_data::fidelity_of(geometry_type)
+        .ok_or_else(|| format!("geometry type {geometry_type} is not supported"))
 }
 
 /// Versions 3 to 7.
@@ -354,7 +351,7 @@ fn read_extra(mut r: Rest, hulls: &mut Vec<RawHull>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::physics_mesh::{decode, Geometry, Pieces, FIDELITY_BOX};
+    use crate::physics_mesh::{decode, Geometry, Pieces, FIDELITY_BOX, FIDELITY_PRECISE, FIDELITY_TUNABLE};
     use std::sync::Arc;
 
     /// A 2×2×2 box around the origin, triangles outward.
@@ -816,16 +813,21 @@ mod tests {
         let set = |doc: &mut rustudio_core::doc::Document, name: &str, value: Variant| {
             doc.set_prop_live(union, name.into(), value);
         };
+        // (What Properties and scripts read says the same.)
+        let fidelity = |doc: &rustudio_core::doc::Document, r| {
+            let fidelity = fidelity(doc, r);
+            assert_eq!(doc.prop(r, "CollisionFidelity"), fidelity.map(|f| Variant::Enum(rbx_dom_weak::types::Enum::from_u32(f))));
+            fidelity
+        };
         let hulls = |doc: &rustudio_core::doc::Document| match of_part(doc, union) {
             Some(Geometry::Pieces(p)) => p.hulls.len(),
             Some(Geometry::Block) => 0,
             None => panic!("no geometry"),
         };
-        // Without any data: its class's box, or its render mesh (None) when
-        // the file says there is none.
-        assert_eq!(hulls(&doc), 0);
+        // Without any data, or with empty data, it is a box.
+        assert_eq!((hulls(&doc), fidelity(&doc, union)), (0, Some(FIDELITY_BOX)));
         set(&mut doc, "PhysicalConfigData", SharedString::new(Vec::new()).into());
-        assert!(of_part(&doc, union).is_none());
+        assert_eq!((hulls(&doc), fidelity(&doc, union)), (0, Some(FIDELITY_BOX)));
         set(&mut doc, "PhysicsData", BinaryString::from(plain(5, 0, &[cube(), slab()])).into());
         assert_eq!((hulls(&doc), fidelity(&doc, union)), (2, Some(FIDELITY_DEFAULT)));
 

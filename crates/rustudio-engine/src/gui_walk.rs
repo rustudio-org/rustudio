@@ -1534,6 +1534,74 @@ pub(super) struct Rec {
     cull_bounds: Rect,
 }
 
+/// Whether a Folder holds a GuiObject (through Folders). Script/data-only
+/// Folders (e.g. CoreGui.RobloxGui.Modules with 2,250+ ModuleScripts) are
+/// skipped using a per-tree_revision memo; `cache_marks` walks Folder
+/// ancestors on Mark::Tree so inserting a GuiObject into a previously skipped
+/// Folder still invalidates this root.
+fn folder_has_gui(d: &Document, folder: Ref, cache: &mut rustc_hash::FxHashMap<Ref, bool>) -> bool {
+    if let Some(&v) = cache.get(&folder) {
+        return v;
+    }
+    let mut has = false;
+    if let Some(inst) = d.dom.get_by_ref(folder) {
+        for &child in inst.children() {
+            match d.class_of(child).as_deref() {
+                Some("Folder") => {
+                    if folder_has_gui(d, child, cache) {
+                        has = true;
+                        break;
+                    }
+                }
+                Some(class) if doc::is_a(class, "GuiObject") => {
+                    has = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    cache.insert(folder, has);
+    has
+}
+
+/// The GuiObjects `parent` draws: its own and those of its Folders, which
+/// organize GUI descendants without introducing a layout box. `laid` gets the
+/// Folders with a UILayout of their own (`Walk::place_folders`).
+fn gui_children(d: &Document, parent: Ref, in_folder: bool, out: &mut Vec<Ref>, laid: &mut Vec<Ref>, gui: &mut Gui, by: Ref) {
+    gui.walk_kids.push(parent);
+    let Some(inst) = d.dom.get_by_ref(parent) else { return };
+    for &child in inst.children() {
+        match d.class_of(child).as_deref() {
+            Some("Folder") => {
+                gui.walk_reads.push((child, by));
+                if folder_has_gui(d, child, &mut gui.folder_has_gui) {
+                    if gui.node_of(d, child).is_some_and(|n| (n.mods & mod_mask::HAS_LAYOUT) != 0) {
+                        laid.push(child);
+                    }
+                    gui_children(d, child, true, out, laid, gui, by);
+                } else {
+                    gui.walk_kids.push(child);
+                }
+            }
+            Some(class) if doc::is_a(class, "GuiObject") => {
+                gui.walk_reads.push((child, by));
+                out.push(child);
+            }
+            // (a GuiObject's own modifiers are read with it, `Walk::object`)
+            Some(class) if (by.is_none() || in_folder) && (matches!(class, "Path2D" | "ParticleEmitter2D") || doc::is_a(class, "UIBase")) => {
+                gui.walk_reads.push((child, by));
+                // (a grid's cells follow its own constraints)
+                if in_folder && class == "UIGridLayout" {
+                    gui.walk_kids.push(child);
+                    gui.walk_reads.extend(d.dom.get_by_ref(child).into_iter().flat_map(|i| i.children()).map(|&c| (c, by)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Laying out one GUI root.
 pub(super) struct Walk<'a, 'b> {
     pub gui: &'a mut Gui,
@@ -1650,60 +1718,6 @@ impl Walk<'_, '_> {
 
     fn children_in(&mut self, parent: Ref, content: Rect, dn: Down, canvas: Option<egui::Vec2>) {
         let d = self.input.doc;
-        // Folders organize GUI descendants without introducing a layout box.
-        // Skip script/data-only Folders (e.g. CoreGui.RobloxGui.Modules with
-        // 2,250+ ModuleScripts) using a per-tree_revision memo; `cache_marks`
-        // walks Folder ancestors on Mark::Tree so inserting a GuiObject into a
-        // previously skipped Folder still invalidates this root.
-        fn folder_has_gui(d: &Document, folder: Ref, cache: &mut rustc_hash::FxHashMap<Ref, bool>) -> bool {
-            if let Some(&v) = cache.get(&folder) {
-                return v;
-            }
-            let mut has = false;
-            if let Some(inst) = d.dom.get_by_ref(folder) {
-                for &child in inst.children() {
-                    match d.class_of(child).as_deref() {
-                        Some("Folder") => {
-                            if folder_has_gui(d, child, cache) {
-                                has = true;
-                                break;
-                            }
-                        }
-                        Some(class) if doc::is_a(class, "GuiObject") => {
-                            has = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            cache.insert(folder, has);
-            has
-        }
-        fn gui_children(d: &Document, parent: Ref, out: &mut Vec<Ref>, gui: &mut Gui, by: Ref) {
-            gui.walk_kids.push(parent);
-            let Some(inst) = d.dom.get_by_ref(parent) else { return };
-            for &child in inst.children() {
-                match d.class_of(child).as_deref() {
-                    Some("Folder") => {
-                        gui.walk_reads.push((child, by));
-                        if folder_has_gui(d, child, &mut gui.folder_has_gui) {
-                            gui_children(d, child, out, gui, by);
-                        } else {
-                            gui.walk_kids.push(child);
-                        }
-                    }
-                    Some(class) if doc::is_a(class, "GuiObject") => {
-                        gui.walk_reads.push((child, by));
-                        out.push(child);
-                    }
-                    Some(class) if by.is_none() && (matches!(class, "Path2D" | "ParticleEmitter2D") || doc::is_a(class, "UIBase")) => {
-                        gui.walk_reads.push((child, by));
-                    }
-                    _ => {}
-                }
-            }
-        }
         let rev = (d.id, d.tree_revision);
         if self.gui.folder_has_gui_rev != rev {
             self.gui.folder_has_gui.clear();
@@ -1717,17 +1731,18 @@ impl Walk<'_, '_> {
             self.gui.walk_kids.push(parent);
             return;
         }
-        let mut kids = Vec::new();
+        let (mut kids, mut laid_folders) = (Vec::new(), Vec::new());
         if has_gui_kids {
-            gui_children(d, parent, &mut kids, self.gui, self.cur);
+            gui_children(d, parent, false, &mut kids, &mut laid_folders, self.gui, self.cur);
         } else {
             self.gui.walk_kids.push(parent);
         }
-        let placed = if has_layout || !self.table_cells.is_empty() {
+        let mut placed = if has_layout || !self.table_cells.is_empty() {
             self.place_children(parent, content, dn.scale, false, canvas)
         } else {
             rustc_hash::FxHashMap::default()
         };
+        self.place_folders(&laid_folders, content, dn.scale, canvas, &mut placed);
         // Under ZIndexBehavior.Sibling, siblings draw and hit-test in ZIndex
         // order (ties by child order). Under ZIndexBehavior.Global, items and
         // hits are stably sorted by ZIndex across the entire root after walking,
@@ -1771,66 +1786,15 @@ impl Walk<'_, '_> {
         let kids_from = self.gui.walk_kids.len();
         let boxes_from = self.boxes.len();
         let d = self.input.doc;
-        fn folder_has_gui(d: &Document, folder: Ref, cache: &mut rustc_hash::FxHashMap<Ref, bool>) -> bool {
-            if let Some(&v) = cache.get(&folder) {
-                return v;
-            }
-            let mut has = false;
-            if let Some(inst) = d.dom.get_by_ref(folder) {
-                for &child in inst.children() {
-                    match d.class_of(child).as_deref() {
-                        Some("Folder") => {
-                            if folder_has_gui(d, child, cache) {
-                                has = true;
-                                break;
-                            }
-                        }
-                        Some(class) if doc::is_a(class, "GuiObject") => {
-                            has = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            cache.insert(folder, has);
-            has
-        }
-        fn gui_children(d: &Document, parent: Ref, out: &mut Vec<Ref>, gui: &mut Gui, by: Ref) {
-            gui.walk_kids.push(parent);
-            let Some(inst) = d.dom.get_by_ref(parent) else { return };
-            for &child in inst.children() {
-                match d.class_of(child).as_deref() {
-                    Some("Folder") => {
-                        gui.walk_reads.push((child, by));
-                        if folder_has_gui(d, child, &mut gui.folder_has_gui) {
-                            gui_children(d, child, out, gui, by);
-                        } else {
-                            gui.walk_kids.push(child);
-                        }
-                    }
-                    Some(class) if doc::is_a(class, "GuiObject") => {
-                        gui.walk_reads.push((child, by));
-                        out.push(child);
-                    }
-                    Some(class)
-                        if by.is_none()
-                            && (matches!(class, "Path2D" | "ParticleEmitter2D") || doc::is_a(class, "UIBase")) =>
-                    {
-                        gui.walk_reads.push((child, by));
-                    }
-                    _ => {}
-                }
-            }
-        }
         let rev = (d.id, d.tree_revision);
         if self.gui.folder_has_gui_rev != rev {
             self.gui.folder_has_gui.clear();
             self.gui.folder_has_gui_rev = rev;
         }
-        let mut kids = Vec::new();
-        gui_children(d, parent, &mut kids, self.gui, self.cur);
-        let placed = self.place_children(parent, content, dn.scale, false, canvas);
+        let (mut kids, mut laid_folders) = (Vec::new(), Vec::new());
+        gui_children(d, parent, false, &mut kids, &mut laid_folders, self.gui, self.cur);
+        let mut placed = self.place_children(parent, content, dn.scale, false, canvas);
+        self.place_folders(&laid_folders, content, dn.scale, canvas, &mut placed);
         let layout_boxes = self.boxes[boxes_from..].to_vec();
         let header_reads = self.gui.walk_reads[reads_from..].to_vec();
         let header_kids = self.gui.walk_kids[kids_from..].to_vec();
@@ -1893,6 +1857,25 @@ impl Walk<'_, '_> {
             saved_carries,
             has_paths2d,
         )
+    }
+
+    /// A UILayout in a Folder lays out that Folder's own GuiObjects, in the
+    /// content box of the GUI object the Folder is in, and nothing outside it
+    /// (Roblox's Folder reference, "Usage in UI Hierarchies": each Folder may
+    /// have its own UIListLayout, UIGridLayout, UIPageLayout or UITableLayout,
+    /// and a UILayout beside it leaves its contents alone; Studio 0.751 for a
+    /// UIListLayout). A UIPadding there pads nothing.
+    fn place_folders(
+        &mut self,
+        folders: &[Ref],
+        content: Rect,
+        scale: f32,
+        basis: Option<egui::Vec2>,
+        placed: &mut rustc_hash::FxHashMap<Ref, Rect>,
+    ) {
+        for &folder in folders {
+            placed.extend(self.place_children(folder, content, scale, false, basis));
+        }
     }
 
     /// Computes layout slots and their content extent without visiting or painting the slots.
@@ -4777,6 +4760,21 @@ impl Walk<'_, '_> {
         if let Some(m) = hit_memo {
             let delta = origin - m.origin;
             self.replay_memo_shifted(k, origin, delta, dn.clip, &m);
+        } else if self.gui.memo_hold && self.rec.is_empty() && self.gui.memo.contains_key(&k) {
+            // Laid out anew because its GUI is being resized: the next frame
+            // has another size again, so a memo of this one would never be
+            // used, and writing them all was 30 % of the walk. (One inside
+            // an object that has none is written with it.)
+            let replaying = std::mem::replace(&mut self.replaying, 0);
+            let no_cache = self.gui.no_cache.take();
+            let cur = std::mem::replace(&mut self.cur, k);
+            let waiting = std::mem::replace(&mut self.gui.walk_cur, Some(k));
+            self.object(k, parent, laid, dn, canvas);
+            self.gui.walk_cur = waiting;
+            self.cur = cur;
+            self.gui.no_cache = no_cache.or(self.gui.no_cache);
+            self.replaying = replaying;
+            self.gui.memo_walks += 1;
         } else {
             let replaying = std::mem::replace(&mut self.replaying, 0);
             let lens = self.lens();

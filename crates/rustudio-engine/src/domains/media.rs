@@ -1216,8 +1216,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         "GetInteractingEmitters" if class == "AudioListener" => interacting(lua, this, false),
         "GetSpectrum" if class == "AudioAnalyzer" => get_spectrum(lua, this),
         "GetGainAt" if class == "AudioFilter" => gain_at(lua, this, args),
-        "Write" | "Space" if class == "AudioStreamWriter" && !stream_writer_on(lua) => {
-            Err(rt_err("AudioStreamWriter is not enabled"))
+        "Write" | "Space" | "Read" | "Peek"
+            if matches!(class.as_str(), "AudioStreamWriter" | "AudioStreamReader") && !streams_on(lua) =>
+        {
+            Err(rt_err(format!("{class} is not enabled")))
         }
         "Write" if class == "AudioStreamWriter" => stream_write(lua, this, args),
         "Space" if class == "AudioStreamWriter" => stream_space(lua, this),
@@ -3245,19 +3247,20 @@ fn get_spectrum(lua: &Lua, r: Ref) -> mlua::Result<MultiValue> {
 // - The reader accumulates what reaches its Input (dropping oldest frames when
 //   full); Read removes frames, Peek observes them non-destructively.
 
-/// Whether Roblox has switched AudioStreamWriter on (FFlagEnableRealtimeScriptableAudio,
-/// off while it isn't served). Studio 0.751 refuses Space() with "AudioStreamWriter
-/// is not enabled"; its properties, pins and wires work all the same.
-fn stream_writer_on(lua: &Lua) -> bool {
-    super::services::core_members::fast_flag(lua, STREAM_WRITER_FLAG)
+/// Whether Roblox has switched AudioStreamWriter and AudioStreamReader on
+/// (FFlagEnableRealtimeScriptableAudio, off while it isn't served). Studio 0.751
+/// refuses Space() with "AudioStreamWriter is not enabled"; Write, Read and Peek
+/// were not tried there. Properties, pins and wires work all the same.
+fn streams_on(lua: &Lua) -> bool {
+    super::services::core_members::fast_flag(lua, STREAMS_FLAG)
 }
 
-const STREAM_WRITER_FLAG: &str = "EnableRealtimeScriptableAudio";
+const STREAMS_FLAG: &str = "EnableRealtimeScriptableAudio";
 
-/// Turns AudioStreamWriter on or off for this runtime.
+/// Turns AudioStreamWriter and AudioStreamReader on or off for this runtime.
 #[cfg(test)]
-pub(super) fn tests_set_stream_writer(lua: &Lua, on: bool) {
-    super::services::core_members::set_fast_flag_for_test(lua, STREAM_WRITER_FLAG, on);
+pub(super) fn tests_set_streams(lua: &Lua, on: bool) {
+    super::services::core_members::set_fast_flag_for_test(lua, STREAMS_FLAG, on);
 }
 
 /// Channels of a stream node's Layout (Mono by default).
@@ -4497,14 +4500,14 @@ mod asset_tests {
         run_for(code, 1)
     }
 
-    /// (with AudioStreamWriter on)
+    /// (with AudioStreamWriter and AudioStreamReader on)
     fn run_for(code: &str, frames: usize) -> Vec<String> {
         let rt = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Run);
         w.side = Side::Client;
         rt.enter(w);
         rt.bind_globals().unwrap();
-        super::tests_set_stream_writer(&rt.lua, true);
+        super::tests_set_streams(&rt.lua, true);
         rt.lua.load(code).set_name("=t").exec().unwrap();
         for _ in 0..frames {
             rt.step(1.0 / 60.0);

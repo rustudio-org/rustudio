@@ -524,6 +524,44 @@
       window.addEventListener("keydown", retryOnGesture, { capture: true, passive: true });
     })();
 
+    // With one mouse button held, browsers report the others only as a
+    // `pointermove` with a changed `button`. eframe reads buttons from
+    // `pointerdown` and `pointerup`, so the canvas gets those. It only gets the
+    // buttons pressed on it, because the DOM Script Editor tracks its own drags.
+    (() => {
+      const BUTTON_BITS = [1, 4, 2, 8, 16]; // (in `buttons`, by `button`)
+      const opts = { capture: true, passive: true };
+      const getCanvas = () => document.getElementById("rustudio_canvas");
+      let held = 0; // the canvas's buttons, as in `buttons`
+      let synthesizing = false;
+      window.addEventListener("pointerdown", (e) => {
+        if (!synthesizing && e.pointerType === "mouse") held = e.target === getCanvas() ? e.buttons : 0;
+      }, opts);
+      window.addEventListener("pointerup", (e) => {
+        if (!synthesizing && e.pointerType === "mouse") held = 0;
+      }, opts);
+      window.addEventListener("pointercancel", (e) => {
+        if (e.pointerType === "mouse") held = 0;
+      }, opts);
+      window.addEventListener("blur", () => { held = 0; });
+      window.addEventListener("pointermove", (e) => {
+        if (e.pointerType !== "mouse") return;
+        if (e.buttons === 0) { held = 0; return; }
+        const bit = BUTTON_BITS[e.button];
+        if (!bit || !held) return;
+        const canvas = getCanvas();
+        const pressed = (e.buttons & bit) !== 0;
+        if (pressed ? e.target !== canvas : !(held & bit)) return;
+        held = pressed ? held | bit : held & ~bit;
+        synthesizing = true;
+        try {
+          canvas?.dispatchEvent(new PointerEvent(pressed ? "pointerdown" : "pointerup", e));
+        } finally {
+          synthesizing = false;
+        }
+      }, opts);
+    })();
+
     // Web Audio API backend (crates/rustudio-engine/src/audio_web.rs): Roblox
     // Sounds without effects (OGG/MP3/WAV/FLAC decoded natively by the browser
     // off the main thread, with 3D spatial gain/pan, looping/regions,

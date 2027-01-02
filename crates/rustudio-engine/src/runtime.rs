@@ -18529,7 +18529,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         );
                     }
                     SchedThread::Slot { state: co, slot } => {
-                        resume_state(lua, co, args);
+                        resume_slot_timed(lua, co, args, crate::script_profiler::EntryKind::Timer);
                         if let Some(tbl) = &sched_tbl {
                             let _ = tbl.raw_set(slot, Value::Nil);
                         }
@@ -19163,7 +19163,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                                 );
                             }
                             SchedThread::Slot { state: co, slot } => {
-                                resume_state(lua, co, args);
+                                resume_slot_timed(lua, co, args, crate::script_profiler::EntryKind::Deferred);
                                 done_slots.push(slot);
                             }
                         }
@@ -19725,6 +19725,20 @@ fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
         rustudio_core::bench::lua_timed(key, || pre.filter(|l| l != "(resume) ?").unwrap_or_else(|| thread_label(th)), || resume(lua, th, args))
     } else {
         resume(lua, th, args)
+    }
+}
+
+/// `resume_state` while something may measure: a thread kept by its slot is
+/// timed and named as any other.
+fn resume_slot_timed(
+    lua: &Lua,
+    co: *mut mlua::ffi::lua_State,
+    args: Vec<Value>,
+    kind: crate::script_profiler::EntryKind,
+) {
+    match thread_of_state(lua, co) {
+        Ok(th) => crate::script_profiler::with_entry(kind, || (None, None), || resume_thread_timed(lua, &th, args)),
+        Err(e) => report(lua, &e),
     }
 }
 

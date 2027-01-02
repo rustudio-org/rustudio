@@ -495,6 +495,8 @@ fn bench_labels_are_the_running_code() {
     let rt = crowded_server();
     rustudio_core::bench::set_lua_profiling(true);
     let scripts = replaced_scripts(&rt, "BenchGone");
+    start_script(&rt, "BenchGoneDefers", "task.defer(function() end)");
+    frame(&rt);
     rustudio_core::bench::set_lua_profiling(false);
     let out = rt.leave().output;
     assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
@@ -511,6 +513,8 @@ fn bench_labels_are_the_running_code() {
             want.push((format!("(resume) {path}:{waiting}"), waits));
         }
     }
+    want.push(("(start) ServerScriptService.BenchGoneDefers".to_string(), 1));
+    want.push(("(resume) ServerScriptService.BenchGoneDefers:1".to_string(), 1));
     want.sort();
     assert_eq!(seen, want);
 }

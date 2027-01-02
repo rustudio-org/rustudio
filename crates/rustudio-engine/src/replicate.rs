@@ -2409,16 +2409,22 @@ fn drain_live_lane(
         }
         // RUSTUDIO_LOAD_TRACE: which instance a slow structural op was.
         if let Some((t0, r)) = traced.filter(|(t0, _)| t0.elapsed().as_secs_f64() > 0.02) {
-            let (class, name) = server.dom.get_by_ref(r).map(|i| (i.class.to_string(), i.name.clone())).unwrap_or_default();
-            rustudio_core::load_trace::mark(&format!(
-                "slow rep op {:.1} ms: {class} {name:?} under {:?}, {} below",
-                t0.elapsed().as_secs_f64() * 1000.0,
-                server.dom.get_by_ref(r).and_then(|i| server.dom.get_by_ref(i.parent())).map(|p| p.name.clone()),
-                server.dom.descendants_of(r).count().saturating_sub(1),
-            ));
+            rustudio_core::load_trace::mark(&slow_op_line(server, r, t0.elapsed()));
         }
         flush_refs(server, client, map);
     }
+}
+
+/// What RUSTUDIO_LOAD_TRACE prints for a slow op on `r`. `r` is none for an op
+/// that isn't structural, and a destroyed instance is already gone.
+fn slow_op_line(server: &Document, r: Ref, took: std::time::Duration) -> String {
+    let ms = took.as_secs_f64() * 1000.0;
+    let Some(inst) = server.dom.get_by_ref(r) else {
+        return format!("slow rep op {ms:.1} ms: no instance");
+    };
+    let parent = server.dom.get_by_ref(inst.parent()).map(|p| &p.name);
+    let below = server.dom.descendants_of(r).count().saturating_sub(1);
+    format!("slow rep op {ms:.1} ms: {} {:?} under {parent:?}, {below} below", inst.class, inst.name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3732,6 +3738,20 @@ mod tests {
     use super::*;
 
     use crate::runtime::{RunMode, Side, World};
+
+    #[test]
+    fn slow_op_line_allows_a_missing_instance() {
+        let took = std::time::Duration::from_millis(25);
+        let mut server = Document::new_place();
+        let ws = server.workspace().unwrap();
+        let house = InstanceBuilder::new("Model").with_name("House").with_child(InstanceBuilder::new("Part"));
+        let house = server.dom.insert(ws, house);
+        assert_eq!(slow_op_line(&server, house, took), "slow rep op 25.0 ms: Model \"House\" under Some(\"Workspace\"), 1 below");
+
+        server.dom.destroy(house);
+        assert_eq!(slow_op_line(&server, house, took), "slow rep op 25.0 ms: no instance");
+        assert_eq!(slow_op_line(&server, Ref::none(), took), "slow rep op 25.0 ms: no instance");
+    }
 
     #[test]
     fn cow_guest_client_shares_instances_and_strips_what_a_client_never_takes() {

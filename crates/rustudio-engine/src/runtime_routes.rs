@@ -2755,7 +2755,7 @@ unsafe fn fast_namecall(
                                 // Fast Model:PivotTo(cf) updating all parts + WorldPivotData in ONE World borrow
                                 // when no listeners, replication, or Edit-mode hooks apply.
                                 let lua = Lua::get_or_init_from_ptr(l);
-                                if let Ok(part_list) = model_parts(lua, r) {
+                                if let Ok((part_list, models)) = model_parts(lua, r) {
                                     let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
                                         if !w.now.is_empty()
                                             || w.mode == RunMode::Edit
@@ -2768,12 +2768,13 @@ unsafe fn fast_namecall(
                                             return false;
                                         }
                                         let d = w.d();
-                                        for &(p, parent) in part_list.iter() {
-                                            if w.listening.contains(&p)
-                                                || !d.dom.get_by_ref(p).is_some_and(|i| i.parent() == parent)
-                                            {
-                                                return false;
-                                            }
+                                        let in_place = |&(x, parent): &(Ref, Ref)| {
+                                            d.dom.get_by_ref(x).is_some_and(|i| i.parent() == parent)
+                                        };
+                                        if !models.iter().all(in_place)
+                                            || !part_list.iter().all(|e| !w.listening.contains(&e.0) && in_place(e))
+                                        {
+                                            return false;
                                         }
                                         let pivot = rustudio_core::math::cf32::stored_part(model_pivot(w, r));
                                         let target = rustudio_core::math::cf32::stored_part(target);
@@ -2824,11 +2825,14 @@ unsafe fn fast_namecall(
                                             }
                                             doc.mark_prop(r, k_wp);
                                         }
-                                        for (m, cf) in crate::runtime::nested_pivots(doc, r) {
-                                            if let Some(inst) = doc.dom.get_by_ref_mut(m) {
-                                                let moved = rustudio_core::math::cf32::stored_part(cf_mul(&delta, &cf)).to_cframe();
-                                                inst.properties.insert(k_wp, Variant::OptionalCFrame(Some(moved)));
-                                            }
+                                        for &(m, _) in models.iter() {
+                                            let Some(Variant::OptionalCFrame(Some(pivot))) =
+                                                doc.dom.get_by_ref_mut(m).and_then(|i| i.properties.get_mut(&k_wp))
+                                            else {
+                                                continue;
+                                            };
+                                            *pivot = rustudio_core::math::cf32::stored_part(cf_mul(&delta, &Xform::from_cframe(pivot)))
+                                                .to_cframe();
                                             doc.mark_prop(m, k_wp);
                                         }
                                         true

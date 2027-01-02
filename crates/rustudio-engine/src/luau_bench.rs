@@ -348,6 +348,124 @@ c.native_vector3_math = function(n) local x = v for i = 1, n do x = x + w * 0.5 
 return c
 "#;
 
+/// Characters for the Animator's cases: `make(animated, humanoid)` puts an R15
+/// rig in the Workspace, dressed as a player's is (about 110 instances), with
+/// two looped tracks playing over each other when animated.
+const CHARACTERS: &str = r#"
+local JOINTS = {
+    {"HumanoidRootPart", "LowerTorso", "Root"}, {"LowerTorso", "UpperTorso", "Waist"}, {"UpperTorso", "Head", "Neck"},
+    {"UpperTorso", "LeftUpperArm", "LeftShoulder"}, {"LeftUpperArm", "LeftLowerArm", "LeftElbow"}, {"LeftLowerArm", "LeftHand", "LeftWrist"},
+    {"UpperTorso", "RightUpperArm", "RightShoulder"}, {"RightUpperArm", "RightLowerArm", "RightElbow"}, {"RightLowerArm", "RightHand", "RightWrist"},
+    {"LowerTorso", "LeftUpperLeg", "LeftHip"}, {"LeftUpperLeg", "LeftLowerLeg", "LeftKnee"}, {"LeftLowerLeg", "LeftFoot", "LeftAnkle"},
+    {"LowerTorso", "RightUpperLeg", "RightHip"}, {"RightUpperLeg", "RightLowerLeg", "RightKnee"}, {"RightLowerLeg", "RightFoot", "RightAnkle"},
+}
+local KSP = game:GetService("KeyframeSequenceProvider")
+local function clip(priority, swing)
+    local seq = Instance.new("KeyframeSequence")
+    seq.Loop = true
+    seq.Priority = priority
+    for k = 0, 8 do
+        local frame = Instance.new("Keyframe")
+        frame.Time = k / 8
+        local poses = {}
+        for i, j in JOINTS do
+            local pose = Instance.new("Pose")
+            pose.Name = j[2]
+            pose.CFrame = CFrame.Angles(math.sin(k / 8 * math.pi * 2 + i) * swing, 0, 0)
+            if not poses[j[1]] then
+                local root = Instance.new("Pose")
+                root.Name, root.Weight, root.Parent = j[1], 0, frame
+                poses[j[1]] = root
+            end
+            pose.Parent = poses[j[1]]
+            poses[j[2]] = pose
+        end
+        frame.Parent = seq
+    end
+    local a = Instance.new("Animation")
+    a.AnimationId = KSP:RegisterKeyframeSequence(seq)
+    return a
+end
+-- The same sort of clip as curves, as uploaded CurveAnimations have them.
+local function curve_clip(priority, swing)
+    local clip = Instance.new("CurveAnimation")
+    clip.Loop = true
+    clip.Priority = priority
+    local folders = {}
+    for i, j in JOINTS do
+        local parent = folders[j[1]]
+        if not parent then
+            parent = Instance.new("Folder")
+            parent.Name, parent.Parent = j[1], clip
+            folders[j[1]] = parent
+        end
+        local folder = Instance.new("Folder")
+        folder.Name, folder.Parent = j[2], parent
+        folders[j[2]] = folder
+        local turn = Instance.new("EulerRotationCurve")
+        turn.Name, turn.Parent = "Rotation", folder
+        for k = 0, 8 do
+            turn:X():InsertKey(FloatCurveKey.new(k / 8, math.sin(k / 8 * math.pi * 2 + i) * swing, Enum.KeyInterpolationMode.Linear))
+        end
+    end
+    local a = Instance.new("Animation")
+    a.AnimationId = game:GetService("AnimationClipProvider"):RegisterAnimationClip(clip)
+    return a
+end
+local idle, walk
+local made = 0
+local function make(animated, humanoid, curves)
+    made += 1
+    local m = Instance.new("Model")
+    m.Name = "Character" .. made
+    local parts = {}
+    local function part(name)
+        local p = parts[name]
+        if not p then
+            p = Instance.new("Part")
+            p.Name = name
+            p.CFrame = CFrame.new(made % 10 * 8, 5, made // 10 * 8)
+            for _ = 1, 3 do Instance.new("Attachment").Parent = p end
+            p.Parent = m
+            parts[name] = p
+        end
+        return p
+    end
+    for _, j in JOINTS do
+        local motor = Instance.new("Motor6D")
+        motor.Name, motor.Part0, motor.Part1 = j[3], part(j[1]), part(j[2])
+        motor.Parent = motor.Part1
+    end
+    for i = 1, 5 do
+        local hat = Instance.new("Accessory")
+        local handle = Instance.new("Part")
+        handle.Name = "Handle"
+        handle.CFrame = parts.Head.CFrame
+        Instance.new("SpecialMesh").Parent = handle
+        Instance.new("Attachment").Parent = handle
+        local weld = Instance.new("Weld")
+        weld.Part0, weld.Part1, weld.Parent = handle, parts.Head, handle
+        handle.Parent = hat
+        hat.Parent = m
+    end
+    m.PrimaryPart = parts.HumanoidRootPart
+    local controller = Instance.new(if humanoid then "Humanoid" else "AnimationController")
+    if humanoid then controller.RigType = Enum.HumanoidRigType.R15 end
+    controller.Parent = m
+    local animator = Instance.new("Animator")
+    animator.Parent = controller
+    m.Parent = workspace
+    if animated then
+        local clip = if curves then curve_clip else clip
+        idle = idle or clip(Enum.AnimationPriority.Idle, 0.1)
+        walk = walk or clip(Enum.AnimationPriority.Movement, 0.6)
+        animator:LoadAnimation(idle):Play(0)
+        animator:LoadAnimation(walk):Play(0, 0.5)
+    end
+    return m
+end
+"#;
+
 /// Scheduler cases driven from Rust: (name, Lua setup returning the work
 /// per frame, ops per frame).
 const SCHED: &[(&str, &str, u64)] = &[
@@ -388,6 +506,27 @@ const SCHED: &[(&str, &str, u64)] = &[
         for _ = 1, 40 do workspace.DescendantAdded:Connect(function(x) if x:IsA("ProximityPrompt") then s += 1 end end) end
         return {frame = function() f.Parent = nil f.Parent = workspace end}"#,
         4000,
+    ),
+    // (a client's step, by the frame)
+    ("preanimation_rigs_25", "for _ = 1, 25 do make(true, false) end return {}", 1),
+    ("preanimation_rigs_25_curves", "for _ = 1, 25 do make(true, false, true) end return {}", 1),
+    ("preanimation_humanoids_75", "for _ = 1, 75 do make(false, true) end return {}", 1),
+    ("preanimation_characters_25_of_100", "for i = 1, 100 do make(i % 4 == 0, true) end return {}", 1),
+    (
+        // (an effect comes and goes on one of the animated ones each frame)
+        "preanimation_characters_with_effects",
+        r#"local heads, n = {}, 0
+        for i = 1, 100 do local m = make(i % 4 == 0, true) if i % 4 == 0 then table.insert(heads, m.Head) end end
+        return {frame = function()
+            n += 1
+            local old = heads[n % #heads + 1]:FindFirstChild("Effect")
+            if old then old:Destroy() end
+            local e = Instance.new("Attachment")
+            e.Name = "Effect"
+            Instance.new("ParticleEmitter").Parent = e
+            e.Parent = heads[(n + 1) % #heads + 1]
+        end}"#,
+        1,
     ),
     (
         "task_defer_closure_x100",
@@ -531,17 +670,19 @@ fn luau_bench() {
         }
         let rt = fresh();
         load(&rt, &format!("{SETUP} return {{}}"));
-        if name.starts_with("renderstepped") {
-            // (only a client's scripts may connect it)
+        let characters = name.starts_with("preanimation");
+        if characters || name.starts_with("renderstepped") {
+            // (only a client's scripts may connect RenderStepped)
             crate::runtime::world(&rt.lua).unwrap().side = crate::runtime::Side::Client;
         }
-        let t = load(&rt, setup);
+        let t = load(&rt, &if characters { format!("{CHARACTERS}{setup}") } else { setup.to_string() });
         let frame: Option<Function> = t.get("frame").ok();
         let rs = rt.lua.load("return game:GetService('RunService')").call::<Value>(()).unwrap();
         let rs = crate::runtime::opt_inst(&rs).unwrap();
         let event = name.split('_').next().map(|e| match e {
             "heartbeat" => "Heartbeat",
             "renderstepped" => "RenderStepped",
+            "preanimation" => "PreAnimation",
             _ => "",
         });
         report(

@@ -2879,6 +2879,9 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         }
         rigs.push((joints, face_controls, tracks_range, scale));
     }
+    rustudio_core::bench::add("count: anim_rigs", rigs.len() as f64, 1);
+    rustudio_core::bench::add("count: anim_pose_tracks", pose_tracks.len() as f64, 1);
+    rustudio_core::bench::add("count: anim_rebound_rigs", dirty.len() as f64, 1);
     let keyframes_only = |tracks: &[PoseTrack]| tracks.iter().all(|t| t.seq.curves.is_empty());
     let native_count = rigs.iter().filter(|(_, _, range, _)| keyframes_only(&pose_tracks[range.clone()])).count();
     let mut worker_poses = if let Some(pool) = crate::rig::character_pool(native_count) {
@@ -2943,6 +2946,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
     } else {
         let mut contributions = Vec::new();
         let mut pose = Vec::new();
+        let curve_samples = std::cell::Cell::new(0u64);
         for (joints, face_controls, range, scale) in &rigs {
             let track_slice = &pose_tracks[range.clone()];
             let native = keyframes_only(track_slice);
@@ -2959,6 +2963,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     let binding = joint.binding(track.retargeter.as_deref());
                     binding.evaluate(|name| {
                         if let Some(curves) = binding.sample(name, &track.seq.curves) {
+                            curve_samples.set(curve_samples.get() + 1);
                             let f: Function = lua.globals().get("__rs_anim_sample")?;
                             Ok(xform_of(&f.call::<Value>((curves.clone(), track.time))?))
                         } else {
@@ -2986,6 +2991,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 write_facs(lua, face_controls, track_slice)?;
             }
         }
+        rustudio_core::bench::add("count: anim_curve_samples", curve_samples.get() as f64, 1);
     }
     // Drop cached rig bindings once no active tracks remain (smooth fade-outs
     // already wrote Identity on the frame weight reached 0; Stop(0) keeps the

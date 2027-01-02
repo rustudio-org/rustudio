@@ -605,19 +605,28 @@ fn is_anchored(d: &Document, r: Ref) -> bool {
     matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
 }
 
+/// Bool `key` of part `i` (a stored one is read in place: every moved part's
+/// are, each frame).
 #[inline]
-fn is_off(d: &Document, r: Ref) -> bool {
-    let col = !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
-    let touch = !matches!(d.prop(r, "CanTouch"), Some(Variant::Bool(false)));
-    !col && !touch
+fn part_bool(d: &Document, i: &rbx_dom_weak::Instance, key: rbx_dom_weak::Ustr) -> Option<bool> {
+    let b = |v: &Variant| if let Variant::Bool(b) = v { Some(*b) } else { None };
+    match i.properties.get(&key) {
+        Some(v) => b(v),
+        None => d.prop_key(i.referent(), key).as_ref().and_then(b),
+    }
 }
 
 /// The world box a part is filed under: the one queries test, which sits
 /// around the mesh when that isn't centred on the part, not at the CFrame.
-fn part_filed_box(d: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
-    let class = d.class_of(r)?;
-    let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
-    let xf: Xform = crate::runtime::ext::geometry_box(d, r, &class, rustudio_render::scene::xform_of(d, r)?, size);
+fn part_filed_box(d: &Document, i: &rbx_dom_weak::Instance) -> Option<(Vec3, Vec3)> {
+    let r = i.referent();
+    let k_size = rustudio_core::ukey!("Size");
+    let size = match i.properties.get(&k_size) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        Some(_) => Vec3::ONE,
+        None => rustudio_render::scene::vec3_of(d.prop_key(r, k_size)).unwrap_or(Vec3::ONE),
+    };
+    let xf: Xform = crate::runtime::ext::geometry_box(d, r, i.class.as_str(), rustudio_render::scene::xform_of(d, r)?, size);
     let own = size.abs() * 0.5 + Vec3::splat(MARGIN);
     let m = xf.rot;
     let half = m.x_axis.abs() * own.x + m.y_axis.abs() * own.y + m.z_axis.abs() * own.z;
@@ -631,19 +640,16 @@ fn unit_place(d: &Document, parts: &[Ref]) -> Place {
     let mut anchored = false;
     let mut all_off = true;
     for &p in parts {
-        let Some((lo, hi)) = part_filed_box(d, p) else {
+        let Some((i, (lo, hi))) = d.dom.get_by_ref(p).and_then(|i| Some((i, part_filed_box(d, i)?))) else {
             return Place::Loose;
         };
         bounds = Some(match bounds {
             Some((blo, bhi)) => (blo.min(lo), bhi.max(hi)),
             None => (lo, hi),
         });
-        if is_anchored(d, p) {
-            anchored = true;
-        }
-        if !is_off(d, p) {
-            all_off = false;
-        }
+        anchored |= part_bool(d, i, rustudio_core::ukey!("Anchored")) == Some(true);
+        all_off &= part_bool(d, i, rustudio_core::ukey!("CanCollide")) == Some(false)
+            && part_bool(d, i, rustudio_core::ukey!("CanTouch")) == Some(false);
     }
     let Some((lo, hi)) = bounds else {
         return Place::Loose;

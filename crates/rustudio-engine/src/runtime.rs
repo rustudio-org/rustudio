@@ -11466,15 +11466,19 @@ struct ModelParts {
 }
 
 struct ModelPartList {
-    /// (part, its parent when listed)
-    parts: std::rc::Rc<[(Ref, Ref)]>,
+    parts: PartList,
+    /// The Models inside, which keep their pivots with the parts.
+    models: PartList,
     /// The model and every descendant.
     members: rustc_hash::FxHashSet<Ref>,
 }
 
-/// `model`'s BasePart descendants (itself first when it is one), each with
-/// its parent when listed (see `ModelParts`).
-pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(Ref, Ref)]>> {
+/// Instances, each with its parent when listed.
+type PartList = std::rc::Rc<[(Ref, Ref)]>;
+
+/// `model`'s BasePart descendants (itself first when it is one), and the
+/// Models under it (see `ModelParts`).
+pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<(PartList, PartList)> {
     if lua.app_data_ref::<ModelParts>().is_none() {
         lua.set_app_data(ModelParts::default());
     }
@@ -11527,22 +11531,24 @@ pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(R
         }
     }
     if let Some(e) = c.lists.get(&model) {
-        return Ok(e.parts.clone());
+        return Ok((e.parts.clone(), e.models.clone()));
     }
     if c.lists.len() >= mech::MODEL_PART_LISTS {
         c.lists.clear();
     }
     let mut members = rustc_hash::FxHashSet::default();
-    let mut parts = Vec::new();
+    let (mut parts, mut models) = (Vec::new(), Vec::new());
     for i in d.dom.descendants_of(model) {
         members.insert(i.referent());
         if doc::is_a(&i.class, "BasePart") {
             parts.push((i.referent(), i.parent()));
+        } else if i.referent() != model && doc::is_a(&i.class, "Model") {
+            models.push((i.referent(), i.parent()));
         }
     }
-    let parts: std::rc::Rc<[(Ref, Ref)]> = parts.into();
-    c.lists.insert(model, ModelPartList { parts: parts.clone(), members });
-    Ok(parts)
+    let (parts, models): (PartList, PartList) = (parts.into(), models.into());
+    c.lists.insert(model, ModelPartList { parts: parts.clone(), models: models.clone(), members });
+    Ok((parts, models))
 }
 
 /// Drops `model`'s kept part list (a part in it was found moved).
@@ -11559,7 +11565,7 @@ pub(crate) fn model_parts_map<T>(
     model: Ref,
     mut read: impl FnMut(&Document, Ref, &str) -> Option<T>,
 ) -> mlua::Result<Vec<T>> {
-    let list = model_parts(lua, model)?;
+    let (list, _) = model_parts(lua, model)?;
     {
         let w = world(lua)?;
         let d = w.d();
@@ -23926,6 +23932,35 @@ mod tests {
             out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("part pivot offset")),
             "{out:?}"
         );
+    }
+
+    /// A model inside keeps its own pivot with the parts at every PivotTo of
+    /// the outer one, from the call after it came in to the last before it
+    /// left, as does one whose pivot is first set between two calls.
+    #[test]
+    fn inner_model_pivots_follow_while_inside() {
+        let out = run(r#"
+            local function near(m, x, y, z) local p = m:GetPivot().Position
+                assert((p - Vector3.new(x, y, z)).Magnitude < 1e-3, m.Name .. " " .. tostring(p)) end
+            local function part(x, parent) local p = Instance.new("Part") p.Anchored = true p.Position = Vector3.new(x, 0, 0) p.Parent = parent return p end
+            local m = Instance.new("Model") part(0, m)
+            m.WorldPivot = CFrame.new(0, 0, 0) m.Parent = workspace
+            local folder = Instance.new("Folder") folder.Parent = m
+            m:PivotTo(CFrame.new(0, 10, 0))
+            local inner = Instance.new("Model") inner.Name = "Inner"
+            part(5, inner) inner.WorldPivot = CFrame.new(5, 10, 0) inner.Parent = folder
+            local late = Instance.new("Model") late.Name = "Late" late.Parent = inner
+            m:PivotTo(CFrame.new(0, 20, 0))
+            near(inner, 5, 20, 0)
+            late.WorldPivot = CFrame.new(7, 20, 0)
+            m:PivotTo(CFrame.new(0, 30, 0))
+            near(inner, 5, 30, 0) near(late, 7, 30, 0)
+            folder.Parent = workspace
+            m:PivotTo(CFrame.new(0, 40, 0))
+            near(inner, 5, 30, 0) near(late, 7, 30, 0)
+            print("inner pivots")
+        "#);
+        assert!(out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("inner pivots")), "{out:?}");
     }
 
     /// PivotTo and GetBoundingBox keep a model's part list between calls:

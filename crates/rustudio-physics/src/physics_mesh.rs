@@ -988,13 +988,23 @@ impl Shape for ScaledCompound {
 impl RayCast for ScaledCompound {
     fn cast_local_ray_and_get_normal(&self, ray: &Ray, max: f32, solid: bool) -> Option<RayIntersection> {
         let squeezed = Ray::new(ray.origin / self.scale, ray.dir / self.scale);
-        let mut hit = self.source.unit().cast_local_ray_and_get_normal(&squeezed, max, solid)?;
-        hit.normal = if (hit.time_of_impact == 0.0 && solid) || (hit.normal + squeezed.dir.normalize()).length_squared() < 1e-6 {
-            // From inside: the ray's own direction, not a face's.
-            -ray.dir.normalize()
-        } else {
-            (hit.normal / self.scale).normalize_or_zero()
-        };
+        let unit = self.source.unit();
+        let mut hit = unit.cast_local_ray_and_get_normal(&squeezed, max, solid)?;
+        if solid && hit.time_of_impact == 0.0 {
+            // From inside, a solid's normal is the ray's own direction, which doesn't stretch as a
+            // face's does. The two can look the same, so start a little further back: from there
+            // a ray that began on the surface meets its face first.
+            let back = 1e-4 * squeezed.origin.abs().max_element().max(1.0) / squeezed.dir.length();
+            let behind = Ray::new(squeezed.origin - squeezed.dir * back, squeezed.dir);
+            match unit.cast_local_ray_and_get_normal(&behind, 2.0 * back, true) {
+                Some(face) if face.time_of_impact > 0.0 => hit.normal = face.normal,
+                _ => {
+                    hit.normal = -ray.dir.normalize();
+                    return Some(hit);
+                }
+            }
+        }
+        hit.normal = (hit.normal / self.scale).normalize_or_zero();
         Some(hit)
     }
 }
@@ -2075,6 +2085,48 @@ pub(crate) mod tests {
             let gap = Vector::new(size.x * 2.0, size.y * 0.1, size.z * 0.1);
             assert!(!shape.contains_local_point(gap));
             assert!(collider_shape(&p, size, true, true).unwrap().contains_local_point(gap));
+        }
+    }
+
+    /// Rays at the slope of a stretched wedge: exactly, nearly and not at all
+    /// head-on to it before the stretch, from outside, on it and inside.
+    #[test]
+    fn rays_get_the_normal_of_a_stretched_slope() {
+        // (A shape of its own: the test above looks at what is kept of its.)
+        let left = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let right = left.iter().map(|p| *p + Vec3::X * 5.0).collect();
+        let blob = encode_hulls(FIDELITY_PRECISE, &[left, right]).unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("MeshPart")
+            .with_property("PhysicalConfigData", SharedString::new(blob)));
+        let Geometry::Pieces(p) = of_part(&doc, part).unwrap() else { panic!("block") };
+        let on_slope = Vector::new(0.25, 0.25, 0.5);
+        for size in [Vec3::new(4.0, 2.0, 1.0), Vec3::new(0.5, 3.0, 2.0), Vec3::new(1.0, 1.0, 16.0), Vec3::ONE] {
+            let shape = collider_shape(&p, size, false, true).unwrap();
+            let scale = shape.as_shape::<ScaledCompound>().unwrap().scale;
+            let slope = (Vector::ONE / scale).normalize();
+            for off in [0.0, 1e-7, 1e-5, 3e-4, 9e-4, 2e-3, 0.1, 0.6] {
+                let dir = Vector::new(-1.0 + off, -1.0 - off, -1.0);
+                let cast = |from: Vector, solid: bool| {
+                    let ray = Ray::new(from * scale, dir * scale);
+                    let hit = shape.cast_local_ray_and_get_normal(&ray, 10.0, solid).unwrap();
+                    (hit.time_of_impact, hit.normal)
+                };
+                let same = |a: Vector, b: Vector| a.dot(b) > 0.99999;
+                for solid in [true, false] {
+                    let (time, normal) = cast(on_slope - dir * 2.0, solid);
+                    assert!((time - 2.0).abs() < 1e-5 && same(normal, slope), "outside {size} {off} {solid}: {time} {normal}");
+                    let (time, normal) = cast(on_slope, solid);
+                    assert!(time.abs() < 1e-5 && same(normal, slope), "on it {size} {off} {solid}: {time} {normal}");
+                }
+                let inside = on_slope + dir * 0.125;
+                let (time, normal) = cast(inside, true);
+                assert!(time == 0.0 && same(normal, -(dir * scale).normalize()), "inside {size} {off}: {time} {normal}");
+                // (not solid: the face it leaves by, turned against the ray)
+                let (time, normal) = cast(inside, false);
+                assert!(time > 0.01 && normal.abs().max_element() == 1.0 && normal.dot(dir * scale) < 0.0, "leaving {size} {off}: {time} {normal}");
+            }
         }
     }
 

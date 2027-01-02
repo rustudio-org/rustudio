@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use rbx_dom_weak::types::{Enum, Ref, SharedString, Variant};
 use rbx_dom_weak::{Instance, Ustr};
+use rustc_hash::FxHashSet;
 use rustudio_core::assets::{AssetStore, Fetch};
 use rustudio_core::collision_data::{airflow_mesh, stored_fidelity};
 use rustudio_core::doc::{self, Document, Mark, Marks, Reader};
@@ -29,12 +30,35 @@ pub(crate) const PRECISE_AIRFLOW: u32 = 2;
 #[derive(Default)]
 pub(crate) struct CollisionEdits {
     doc_id: u64,
-    parts: Vec<Ref>,
+    parts: Queue,
     /// What a worker is making: splitting a big mesh takes seconds.
     making: Option<Making>,
     made_in_frame: bool,
     /// None: the mesh can't be read.
     made: HashMap<Shape, Option<Data>>,
+}
+
+/// Parts in the order they came, each once.
+#[derive(Default, Debug)]
+struct Queue {
+    parts: Vec<Ref>,
+    queued: FxHashSet<Ref>,
+}
+
+impl Queue {
+    fn push(&mut self, r: Ref) {
+        if self.queued.insert(r) {
+            self.parts.push(r);
+        }
+    }
+}
+
+impl std::ops::Deref for Queue {
+    type Target = [Ref];
+
+    fn deref(&self) -> &[Ref] {
+        &self.parts
+    }
 }
 
 struct Making {
@@ -226,12 +250,6 @@ impl CollisionEdits {
     }
 }
 
-fn queue_part(parts: &mut Vec<Ref>, r: Ref) {
-    if !parts.contains(&r) {
-        parts.push(r);
-    }
-}
-
 impl crate::app::Editor {
     pub(crate) fn has_collision_edits(&self) -> bool {
         !self.collision_edits.parts.is_empty()
@@ -252,11 +270,11 @@ impl crate::app::Editor {
         if let Marks::Some(marks) = doc.marks_for(Reader::CollisionData) {
             for mark in marks {
                 match mark {
-                    Mark::Prop(r, _) => queue_part(&mut edits.parts, r),
+                    Mark::Prop(r, _) => edits.parts.push(r),
                     Mark::Tree(r) => {
                         for child in doc.subtree(r) {
                             if doc.dom.get_by_ref(child).is_some_and(is_set) {
-                                queue_part(&mut edits.parts, child);
+                                edits.parts.push(child);
                             }
                         }
                     }
@@ -274,7 +292,7 @@ impl crate::app::Editor {
         }
         let folder = doc.path.as_deref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         let mut warnings = Vec::new();
-        for r in std::mem::take(&mut edits.parts) {
+        for r in std::mem::take(&mut edits.parts).parts {
             let Some(inst) = doc.dom.get_by_ref(r).filter(|i| is_set(i)) else { continue };
             // (What gave a part its value, the value, and whether the part
             // reads as that already.)
@@ -357,7 +375,7 @@ impl crate::app::Editor {
                 }
             }
             if retry {
-                queue_part(&mut edits.parts, r);
+                edits.parts.push(r);
             }
         }
         if edits.making.as_ref().is_some_and(|making| !making.wanted) {
@@ -793,6 +811,19 @@ mod tests {
                 assert!(sent, "{property}: {:?}", plan.ops);
             }
         }
+    }
+
+    #[test]
+    fn parts_are_queued_once_in_the_order_they_came() {
+        let [a, b, c] = std::array::from_fn(|_| Ref::new());
+        let mut queue = Queue::default();
+        for r in [b, a, b, c, a] {
+            queue.push(r);
+        }
+        assert_eq!(queue[..], [b, a, c]);
+        assert_eq!(std::mem::take(&mut queue).parts, [b, a, c]);
+        queue.push(a);
+        assert_eq!(queue[..], [a]);
     }
 
     /// A part waiting on both collision data and precise airflow stays queued

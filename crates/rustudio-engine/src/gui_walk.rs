@@ -360,6 +360,11 @@ fn single_line_ascii(text: &str) -> bool {
     text.bytes().all(|byte| byte == b' ' || byte.is_ascii_graphic())
 }
 
+/// A Chinese or Japanese character. Rows may end beside one without a space.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
+
 /// Whether epaint had to split a single word across rows because it exceeded
 /// `max_width` (Roblox `TextScaled` shrinks the font size rather than breaking
 /// a word mid-word).
@@ -371,7 +376,9 @@ pub(super) fn has_mid_word_break(galley: &egui::Galley) -> bool {
         let last = w[0].row.glyphs.last().map(|g| g.chr);
         let first = w[1].row.glyphs.first().map(|g| g.chr);
         match (last, first) {
-            (Some(a), Some(b)) => !a.is_whitespace() && !b.is_whitespace() && !matches!(a, '-' | '/'),
+            (Some(a), Some(b)) => {
+                !a.is_whitespace() && !b.is_whitespace() && !matches!(a, '-' | '/') && !is_cjk(a) && !is_cjk(b)
+            }
             _ => false,
         }
     })
@@ -8081,6 +8088,53 @@ mod tests {
                     }
                 }
             }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn japanese_rows_break_between_characters() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            let layout = |text: &str, width: f32| {
+                let mut format = egui::TextFormat::default();
+                format.studio_text_size = Some(20.0);
+                let mut job = LayoutJob::single_section(text.into(), format);
+                job.wrap.max_width = width;
+                job.round_output_to_gui = false;
+                ctx.fonts_mut(|fonts| fonts.layout_job(job))
+            };
+            // The rows of `text` in a box just wide enough for `fits`.
+            let rows = |text: &str, fits: &str| {
+                let width = layout(fits, f32::INFINITY).rect.width() + 1.0;
+                layout(text, width).rows.iter().map(|row| row.row.text()).collect::<Vec<_>>()
+            };
+            assert_eq!(rows("青空 図書館", "青空 図書"), ["青空 図書", "館"]);
+            assert_eq!(rows("本。図書館", "本。図"), ["本。図", "書館"]);
+            // A word in Latin letters stays whole.
+            assert_eq!(rows("青空 abc", "青空 ab"), ["青空 ", "abc"]);
+            // A small kana doesn't start a row.
+            assert_eq!(rows("青シャツ", "青シ"), ["青", "シャ", "ツ"]);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn text_scaled_fills_the_box_with_rows_of_japanese() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            let build = |size: f32, wrap: bool| {
+                let mut job = LayoutJob::simple(
+                    "青空図書館".into(), FontId::proportional(size), egui::Color32::WHITE,
+                    if wrap { 70.0 } else { f32::INFINITY },
+                );
+                job.sections[0].format.line_height = Some(size);
+                job.round_output_to_gui = false;
+                job
+            };
+            let size = TextFitCache::default().size(&ctx, egui::vec2(70.0, 180.0), 100.0, false, 1.0, false, build).unwrap().0;
+            let rows = ctx.fonts_mut(|fonts| fonts.layout_job(build(size, true))).rows.len();
+            assert!(rows > 1, "one row at size {size}");
         });
         output.textures_delta.clear();
     }

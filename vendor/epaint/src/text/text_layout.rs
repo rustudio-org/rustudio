@@ -1185,12 +1185,24 @@ fn line_break_studio(
         });
     };
 
+    // Chinese and Japanese have no spaces: a row may also end before or after
+    // one of their characters. Studio does this between two ideographs. Which
+    // characters can't start a row is epaint's list, not measured in Studio.
+    let can_break_before = |index: usize| {
+        let before = glyphs[c_starts[index - 1]].chr;
+        let after = glyphs[c_starts[index]].chr;
+        (is_cjk(before) || is_cjk(after)) && is_cjk_break_allowed(after)
+    };
+
     let mut start = 0usize;
     let mut opening = 0usize;
     for index in 0..count {
         if c_spaces[index] {
             opening = index + 1;
             continue;
+        }
+        if index > 0 && can_break_before(index) {
+            opening = index;
         }
         if index > start && width(start, index + 1) > wrap_width {
             if job.wrap.max_rows <= out_rows.len() {

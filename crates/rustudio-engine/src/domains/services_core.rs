@@ -391,8 +391,10 @@ fn studio_fast_int(flag: &str) -> Option<i64> {
 fn studio_engine_feature(feature: &str) -> bool {
     matches!(
         feature,
-        // Measured live in Studio 0.747/0.748
-        "InGameChromeSignalAPI"
+        // The OpenXR integration implements the VRService device-name API.
+        "EnableVRUpdate3"
+            // Measured live in Studio 0.747/0.748
+            | "InGameChromeSignalAPI"
             | "EnablePerBubbleCustomization"
             | "EnableDisplayBubble"
             | "EnableChatInputBarConfigurationAutocompleteEnabled"

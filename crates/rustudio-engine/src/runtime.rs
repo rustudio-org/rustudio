@@ -6354,6 +6354,12 @@ fn index_routed(
 ) -> mlua::Result<Value> {
     let class: &str = class_u.as_str();
     rustudio_core::telemetry::touch(class, key);
+    // CoreScripts call :match directly on this value. Always return a string,
+    // including before an XR session has been created.
+    if class == "VRService" && key == "VRDeviceName" {
+        let name = if world(lua)?.side == Side::Client { crate::vr::device_name() } else { String::new() };
+        return Ok(Value::String(lua.create_string(name)?));
+    }
     match rt.special {
         routes::Special::None => {}
         routes::Special::Name => {

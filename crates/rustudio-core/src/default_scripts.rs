@@ -175,10 +175,30 @@ fn vfs_rel(path: &Path) -> Option<String> {
 }
 
 fn read(path: &Path) -> Option<String> {
-    if let Some(rel) = vfs_rel(path) {
-        return crate::studio_vfs::read_studio_text(&rel);
+    let source = if let Some(rel) = vfs_rel(path) {
+        crate::studio_vfs::read_studio_text(&rel)?
+    } else {
+        std::fs::read_to_string(path).ok()?
+    };
+    Some(adapt_default_vr_camera(source))
+}
+
+/// Adapt the Studio-supplied camera modules when creating the default player.
+/// Preserve game-provided PlayerModules and full six-axis headset tracking.
+fn adapt_default_vr_camera(source: String) -> String {
+    if source.contains("function VRBaseCamera:getRotation(dt)") {
+        return source.replace("if UserGameSettings.VRSmoothRotationEnabled then",
+            "if true then -- rustudio uses smooth horizontal VR turning");
     }
-    std::fs::read_to_string(path).ok()
+    if source.contains("function VRCamera:UpdateImmersionCamera(") {
+        // Use the existing first-person alignment path even when gestures are off.
+        let source = source.replace("if VRService.AvatarGestures then", "if true then");
+        let source = source.replace("self.characterOrientation.CFrame = curCamera.CFrame * torsoRotation",
+            "local facing = curCamera.CFrame * torsoRotation\n\t\t\tlocal _, worldYaw, _ = facing:ToEulerAnglesYXZ()\n\t\t\tself.characterOrientation.CFrame = CFrame.Angles(0, worldYaw, 0)");
+        return source.replace("local torsoRotation = self.controlModule:GetEstimatedVRTorsoFrame()",
+            "local head = VRService:GetUserCFrame(Enum.UserCFrame.Head)\n\t\t\tlocal _, yaw, _ = head:ToEulerAnglesYXZ()\n\t\t\tlocal torsoRotation = CFrame.Angles(0, yaw, 0)");
+    }
+    source
 }
 
 fn script(class: &str, name: &str, source: String) -> InstanceBuilder {
@@ -1780,7 +1800,6 @@ pub fn built_in_animate(rig: RigType) -> InstanceBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     /// A place whose Workspace.PlayerScriptsUseInputActionSystem is `state`
     /// (Enum.RolloutState Default 0, Disabled 1, Enabled 2).
     fn place_with_flag(state: u32) -> Document {

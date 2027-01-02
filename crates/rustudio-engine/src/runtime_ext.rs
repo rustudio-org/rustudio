@@ -610,9 +610,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetImageForKeyCode", "UserInputService"),
     ("GetDeviceRotation", "UserInputService"),
     ("GetDeviceGravity", "UserInputService"),
-    ("GetUserCFrame", "VRService"),
-    ("GetUserCFrameEnabled", "VRService"),
-    ("RecenterUserHeadCFrame", "VRService"),
     ("RequestNavigation", "VRService"),
     ("IsTenFootInterface", "GuiService"),
     ("GetGuiInset", "GuiService"),
@@ -9696,10 +9693,10 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         ("UserInputService", "KeyboardEnabled") => b(flags()?.keyboard),
         ("UserInputService", "MouseEnabled") => b(flags()?.mouse),
         ("UserInputService", "GamepadEnabled") => b(flags()?.gamepad || world(lua)?.input.gamepad_mask() != 0),
+        ("UserInputService" | "VRService", "VREnabled") => b(world(lua)?.side == Side::Client && crate::vr::enabled()),
         (
             "UserInputService",
-            "VREnabled"
-            | "AccelerometerEnabled"
+            "AccelerometerEnabled"
             | "GyroscopeEnabled"
             | "OnScreenKeyboardVisible",
         ) => b(false),
@@ -9725,13 +9722,14 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         }
         (
             "VRService",
-            "VREnabled"
-            | "ThirdPersonFollowCamEnabled"
+            "ThirdPersonFollowCamEnabled"
             | "AvatarGestures"
             | "AutomaticScaling"
             | "FadeOutViewOnCollision",
         ) => b(false),
-        ("VRService", "VRDeviceName") => Ok(Some(Value::String(lua.create_string("")?))),
+        ("VRService", "VRDeviceName") => Ok(Some(Value::String(lua.create_string(
+            if world(lua)?.side == Side::Client { crate::vr::device_name() } else { String::new() }
+        )?))),
         ("Camera", "NearPlaneZ") => Ok(Some(Value::Number(-0.1))),
         // Round 25: the cell box CopyRegion(MaxExtents) copies everything in,
         // and a TerrainRegion's size from its extents.
@@ -12342,7 +12340,26 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
         }
         // BasePart helpers (Roblox docs), for one part at a time.
-        "GetRenderCFrame" => one(cframe_value(lua, part_xform(lua, this)?)?),
+        "GetRenderCFrame" => {
+            let mut cf = part_xform(lua, this)?;
+            let w = world(lua)?;
+            let is_camera = w.d().class_of(this).is_some_and(|c| c == "Camera");
+            let locked = !matches!(w.d().prop(this, "HeadLocked"), Some(Variant::Bool(false)));
+            let scale = match w.d().prop(this, "HeadScale") {
+                Some(Variant::Float32(n)) => n,
+                Some(Variant::Float64(n)) => n as f32,
+                _ => 1.0,
+            };
+            let client = w.side == Side::Client;
+            drop(w);
+            if is_camera && locked && client {
+                if let Some(head) = crate::vr::pose("Head") {
+                    cf.pos += cf.rot * (head.pos * scale);
+                    cf.rot *= head.rot;
+                }
+            }
+            one(cframe_value(lua, cf)?)
+        },
         "GetClosestPointOnSurface" => {
             let a1 = arg(args, 1);
             if matches!(a1, Value::Nil) {

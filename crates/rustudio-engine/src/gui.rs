@@ -1471,6 +1471,10 @@ pub struct Gui {
     /// SurfaceGui / BillboardGui triangles (AlwaysOnTop false) for the
     /// renderer's depth-tested pass, by egui texture (round 23).
     pub world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
+    /// Camera used to produce the world GUI batches.
+    pub world_view_proj: glam::Mat4,
+    pub world_camera_pos: glam::Vec3,
+    pub(crate) vr_world: bool,
     /// Recycled `GuiBatch` vertex/index allocations reused across frames.
     pub(crate) world_batch_pool: Vec<rustudio_render::world_gui::GuiBatch>,
     /// ViewportFrames (drawn by the renderer, vf_render.rs): each one's

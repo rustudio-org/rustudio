@@ -46,6 +46,7 @@ pub mod avatar;
 pub mod fallback;
 pub mod float_mode;
 pub mod gui;
+pub mod vr;
 pub mod font_enum;
 pub mod gui_modal;
 pub mod microphone;

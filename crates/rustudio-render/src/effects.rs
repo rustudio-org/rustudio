@@ -3192,6 +3192,11 @@ impl Effects {
         std::mem::take(&mut self.fresh).then_some(&self.out)
     }
 
+    /// The current geometry can be rendered by multiple stereo views.
+    pub fn stereo_frame(&mut self) -> Option<&mut FxFrame> {
+        (!self.out.draws.is_empty()).then_some(&mut self.out)
+    }
+
     /// Number of effect draw calls recorded in the last rendered frame.
     pub fn drawn_count(&self) -> usize {
         self.out.draws.len()

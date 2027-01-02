@@ -49,6 +49,10 @@ pub struct Gamepads {
     /// A host pad moved out of Gamepad1 for the simulated pad: (from, to),
     /// reported by the next poll as a disconnect and a connect.
     moved: Option<(usize, usize)>,
+    #[cfg(windows)]
+    vr_slot: Option<usize>,
+    #[cfg(windows)]
+    vr_state: State,
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -138,6 +142,37 @@ impl Gamepads {
             self.reserved = self.slots[0].is_none().then_some(0);
         }
         self.reserved
+    }
+
+    #[cfg(windows)]
+    pub fn inject_openxr(&mut self, frame: &mut Frame, active: bool) {
+        let controls = rustudio_engine::vr::controls();
+        if controls.is_none() {
+            if let Some(slot) = self.vr_slot.take() {
+                self.vr_state.update(State::default(), slot, &mut frame.inputs);
+                self.vr_state = State::default();
+                frame.removed |= 1 << slot;
+            }
+            return;
+        }
+        let slot = match self.vr_slot.filter(|&i| frame.devices[i].is_none()) {
+            Some(i) => i,
+            None => {
+                self.vr_state = State::default();
+                let Some(i) = frame.devices.iter().position(Option::is_none) else {
+                    self.vr_slot = None;
+                    return;
+                };
+                self.vr_slot = Some(i);
+                frame.added |= 1 << i;
+                i
+            }
+        };
+        let c = controls.unwrap();
+        let next = if active { State { buttons: c.buttons, sticks: c.sticks } } else { State::default() };
+        self.vr_state.update(next, slot, &mut frame.inputs);
+        frame.connected |= 1 << slot;
+        frame.devices[slot] = Some(self.vr_state.device(rustudio_engine::runtime::ext::STANDARD_GAMEPAD_KEYS));
     }
 
     pub fn poll(&mut self, active: bool) -> Frame {

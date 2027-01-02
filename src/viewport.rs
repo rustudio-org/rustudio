@@ -3155,16 +3155,20 @@ impl Editor {
             // hiding editor gizmos from both scene and overlay adornment passes.
             let adorn = std::mem::take(&mut self.game.extra_adorn);
             let previous = self.game.view_render_size.take();
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
+            self.game
+                .draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
             self.game.view_render_size = previous;
             self.game.extra_adorn = adorn;
         } else {
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
+            self.game
+                .draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
         }
         self.hud.viewport_drawn |= self.game.viewport_drawn;
         self.hud.viewport_layer = Some(resp.layer_id);
 
         let playing = self.game.is_playing();
+        #[cfg(windows)]
+        let xr_gui_start = ctx.graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
         let show_gui = self.ui.show_gui;
         self.game.show_core_gui = self.ui.show_core_gui;
         // On a multi-window Server viewport, keep the Client's DeviceView off
@@ -3174,7 +3178,20 @@ impl Editor {
         } else {
             None
         };
-        let gui_took = self.game.draw_view_gui(&ctx, &painter, rect, &resp, show_gui);
+        let gui_took = self
+            .game
+            .draw_view_gui(&ctx, &painter, rect, &resp, show_gui);
+        #[cfg(windows)]
+        let xr_client_view = self
+            .game
+            .play
+            .as_ref()
+            .is_some_and(|s| s.showing == rustudio_engine::runtime::Side::Client);
+        #[cfg(windows)]
+        if playing && !immersive && xr_client_view {
+            rustudio_player::openxr_windows::cache_ui(&ctx, &painter, xr_gui_start, rect);
+            rustudio_player::openxr_windows::hide_mirrored_ui(&ctx, &painter, xr_gui_start);
+        }
         // What plugins put in CoreGui, over the edit view, and the edit-mode
         // input plugins hear (src/plugin_host/widgets_ui.rs); a press a
         // CoreGui button, a handle or an active plugin's mouse took is not
@@ -3235,6 +3252,11 @@ impl Editor {
             // Same game input path, without editor gizmos, selection, context
             // menus or native plugin tools intercepting clicks.
             self.game.game_viewport(ui, rect, &resp, gui_took);
+            #[cfg(windows)]
+            if playing && xr_client_view {
+                rustudio_player::openxr_windows::cache_ui(&ctx, &painter, xr_gui_start, rect);
+                rustudio_player::openxr_windows::hide_mirrored_ui(&ctx, &painter, xr_gui_start);
+            }
             return;
         }
         self.game.finish_view_gui(&ctx, rect, dt);

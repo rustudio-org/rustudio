@@ -9,6 +9,18 @@ use rustudio_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene}
 
 use crate::game::Game;
 
+#[cfg(windows)]
+pub(crate) fn mirror_uv(rect: Rect, size: [u32; 2]) -> Rect {
+    let dest = rect.width() / rect.height().max(1.0);
+    let source = size[0] as f32 / size[1].max(1) as f32;
+    let half = if dest > source {
+        egui::vec2(0.5, 0.5 * source / dest)
+    } else {
+        egui::vec2(0.5 * dest / source, 0.5)
+    };
+    Rect::from_center_size(Pos2::new(0.5, 0.5), half * 2.0)
+}
+
 fn terrain_grass_enabled(detail: usize, decoration: bool, length: f32) -> bool {
     detail != 2 && decoration && length.is_finite() && length > 0.0
 }
@@ -20,8 +32,154 @@ fn uses_part_pack(kind: f32, material_id: u32) -> bool {
     kind < 0.5 || (kind == 3.0 && material_id == 1568)
 }
 
+#[cfg(windows)]
+pub(crate) struct XrReadback {
+    eye: usize,
+    buffer: egui_wgpu::wgpu::Buffer,
+    device: egui_wgpu::wgpu::Device,
+    ready: std::sync::mpsc::Receiver<Result<(), egui_wgpu::wgpu::BufferAsyncError>>,
+    size: [u32; 2],
+    row: u32,
+    bgra: bool,
+}
+
+#[cfg(windows)]
+impl XrReadback {
+    pub(crate) fn wait(&self) -> Result<(), String> {
+        self.device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Keep the mapped bytes borrowed through the GL upload. The driver can
+    /// consume the padded rows and BGRA format directly.
+    pub(crate) fn with_mapped(self, upload: impl FnOnce(&[u8], u32, bool, [u32; 2]) -> Result<(), String>) -> Result<(), String> {
+        self.ready.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let data = self.buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+        let result = upload(&data, self.row, self.bgra, self.size);
+        drop(data);
+        self.buffer.unmap();
+        crate::openxr_windows::recycle_readback(self.eye, self.buffer);
+        result
+    }
+}
+
 impl Game {
-    /// This frame's Highlight instances (highlight.rs): enabled, adorning
+    /// Ray through the image actually displayed in the play viewport.
+    pub fn viewport_ray(&self, rect: Rect, p: Pos2) -> rustudio_core::math::Ray {
+        #[cfg(windows)]
+        if self.play.as_ref().is_some_and(|s| s.showing == rustudio_engine::runtime::Side::Client) {
+            if let Some(ray) = crate::openxr_windows::mirror_ray(rect, p) { return ray; }
+        }
+        self.cam.ray(rect, p)
+    }
+    #[cfg(windows)]
+    pub(crate) fn xr_head_settings(&self) -> (bool, f32) {
+        let camera = self.doc.find_child(self.doc.dom.root_ref(), "Workspace")
+            .and_then(|ws| match self.doc.prop(ws, "CurrentCamera") {
+                Some(Variant::Ref(r)) if self.doc.exists(r) => Some(r),
+                _ => None,
+            });
+        let Some(camera) = camera else { return (true, 1.0) };
+        let locked = !matches!(self.doc.prop(camera, "HeadLocked"), Some(Variant::Bool(false)));
+        let scale = match self.doc.prop(camera, "HeadScale") {
+            Some(Variant::Float32(v)) => v,
+            Some(Variant::Float64(v)) => v as f32,
+            _ => 1.0,
+        };
+        (locked, if scale.is_finite() { scale.max(0.0) } else { 1.0 })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn xr_highlights(&mut self) -> Vec<rustudio_render::highlight::HighlightDraw> {
+        let mut highlights = self.highlight_draws();
+        let room = rustudio_render::highlight::MAX.saturating_sub(highlights.len());
+        highlights.extend(self.extra_highlights.iter().take(room).cloned());
+        highlights
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn xr_eye_pixels(&mut self, eye: usize, camera: rustudio_render::camera::Camera,
+        projection: glam::Mat4, ui_projection: glam::Mat4, bar_projection: glam::Mat4, lasers: [Option<[glam::Vec2; 2]>; 2],
+        highlights: &[rustudio_render::highlight::HighlightDraw], size: [u32; 2], client: Option<usize>) -> Result<(XrReadback, egui::TextureId), String> {
+        use egui_wgpu::wgpu;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+        let eye_pos = camera.pos;
+        let eye_right = camera.right();
+        let eye_back = -camera.forward();
+        let eye_relative_vp = projection * camera.view_rel();
+        let eye_vp = projection * camera.view();
+        let original = std::mem::replace(&mut self.cam, camera);
+        let quality = self.quality_profile();
+        let (mut globals, postfx, lights, shadows, sun_cascades) = self.frame_lighting_opts(rect, true, quality);
+        let clouds = quality.is_none_or(|p| p.clouds())
+            .then(|| rustudio_render::clouds::look(&self.doc)).flatten();
+        let vp = projection * self.cam.view_rel();
+        globals.view_proj = vp.to_cols_array_2d();
+        globals.inv_view_proj = vp.inverse().to_cols_array_2d();
+        let cull_view_proj = projection * self.cam.view();
+        let fov_y = self.cam.fov_deg.to_radians();
+        self.cam = original;
+        let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
+        let rs = self.render_state.as_ref().ok_or("No GPU device")?;
+        let renderer = self.renderer.as_mut().ok_or("No renderer")?;
+        let slot = 0x5852_0000 + eye as u64;
+        let (mut fx, batches, source, source_pos) = match client {
+            Some(idx) => match self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                Some(w) => (w.effects.stereo_frame(), w.gui.world_batches.as_slice(), w.gui.world_view_proj, w.gui.world_camera_pos),
+                None => (None, &[][..], glam::Mat4::IDENTITY, glam::Vec3::ZERO),
+            },
+            None => (self.effects.stereo_frame(), self.gui.world_batches.as_slice(), self.gui.world_view_proj, self.gui.world_camera_pos),
+        };
+        // Geometry is shared across eyes. Particle and beam shaders use
+        // camera-relative positions, so update their view uniforms per eye.
+        let saved_fx = fx.as_deref_mut().map(|f| {
+            let saved = (f.vp, f.cam, f.right, f.cam_back);
+            f.vp = eye_relative_vp.to_cols_array_2d();
+            f.cam = [eye_pos.x, eye_pos.y, eye_pos.z, f.cam[3]];
+            f.right = [eye_right.x, eye_right.y, eye_right.z, 0.0];
+            f.cam_back = [eye_back.x, eye_back.y, eye_back.z, 0.0];
+            saved
+        });
+        let batches = rustudio_render::world_gui::reproject_batches(
+            batches,
+            source,
+            source_pos,
+            eye_vp,
+            glam::Vec2::new(projection.x_axis.x, projection.y_axis.y),
+            eye_pos,
+        );
+        let rendered = renderer.render_monitor_with_effects(rs, slot, size, &Frame {
+            globals, postfx, quality, cull_view_proj, fov_y, lights: &lights,
+            shadows, immediate_shadows: false, sun_cascades, lines: &[],
+            sky: true, water: self.water_waves, clouds, probe: None, wireframe: false, adorn: &[],
+        }, fx.as_deref(), crate::openxr_windows::font_update(), &batches, curve, eye == 0, highlights);
+        if let (Some(f), Some((vp, cam, right, back))) = (fx, saved_fx) {
+            (f.vp, f.cam, f.right, f.cam_back) = (vp, cam, right, back);
+        }
+        let mirror = rendered.ok_or("OpenXR monitor render failed")?;
+        let composite = crate::openxr_windows::composite_ui(rs, eye, size, mirror, ui_projection, bar_projection, lasers);
+        let composed = composite.is_some();
+        let (texture, mirror) = match composite {
+            Some((texture, id)) => (texture, id),
+            None => (renderer.monitor_image(slot).ok_or("No OpenXR render texture")?, mirror),
+        };
+        let [w, h] = size;
+        let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = crate::openxr_windows::readback_buffer(&rs.device, eye, row as u64 * h as u64);
+        let mut encoder = rs.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo {
+            buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+        }, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        rs.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        let bgra = composed && matches!(rs.target_format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        Ok((XrReadback { eye, buffer, device: rs.device.clone(), ready: rx, size, row, bgra }, mirror))
+    }
+
+
+
+/// This frame's Highlight instances (highlight.rs): enabled, adorning
     /// (Adornee, else the parent) something in the Workspace; the parts
     /// they cover are the adornee and its descendant parts. The list of
     /// Highlights is kept by a class index fed from the change journal (a
@@ -4534,10 +4692,20 @@ impl Game {
         }
         let hl_glass = self.highlighted_glass_refs();
         self.collect_viewport_adornments_into();
+        if let Some(r) = self.renderer.as_mut() { r.set_highlighted_glass(hl_glass); }
+        #[allow(unused_mut)]
+        let mut xr_mirror: Option<(egui::TextureId, [u32; 2])> = None;
+        #[allow(unused_mut)]
+        let mut xr_attempted = false;
+        #[cfg(windows)]
+        if !bg_server && crate::openxr_windows::active()
+            && self.play.as_ref().is_some_and(|s| s.showing == rustudio_engine::runtime::Side::Client) {
+            xr_attempted = true;
+            xr_mirror = crate::openxr_windows::present(self, None);
+        }
         let vp_render = rustudio_core::bench::scope("vp_render");
-        let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
+        let mut tex = if xr_mirror.is_some() { None } else { match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
-                r.set_highlighted_glass(hl_glass);
                 if bg_server {
                     r.set_preserve_shadow_cache(true);
                 }
@@ -4567,7 +4735,7 @@ impl Game {
                 )
             }
             _ => None,
-        };
+        }};
         // Reflections are only prepared while frames are drawn. Play already
         // asks for its own, at the rate it wants.
         #[cfg(target_arch = "wasm32")]
@@ -4575,6 +4743,20 @@ impl Game {
             ctx.request_repaint();
         }
         drop(vp_render);
+        #[allow(unused_mut)]
+        let mut uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        #[cfg(windows)]
+        if !bg_server {
+            if self.play.as_ref().is_some_and(|s| s.showing == rustudio_engine::runtime::Side::Client) {
+                if !xr_attempted { xr_mirror = crate::openxr_windows::present(self, None); }
+                if let Some((id, eye_size)) = xr_mirror {
+                    tex = Some(id);
+                    uv = mirror_uv(rect, eye_size);
+                }
+            } else if self.play.is_none() {
+                crate::openxr_windows::stop(self.render_state.as_ref());
+            }
+        }
         if let Some(start) = draw_start {
             self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
         }
@@ -4584,7 +4766,7 @@ impl Game {
                 painter.image(
                     id,
                     rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    uv,
                     Color32::WHITE,
                 );
                 self.viewport_drawn = true;
@@ -4764,18 +4946,26 @@ impl Game {
                     )
                 };
                 if let (Some(id), Some(at)) = (image, at) {
-                    let drawn = gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at);
-                    if drawn && !locked_center {
-                        ctx.set_cursor_icon(egui::CursorIcon::None);
-                    } else if !drawn && locked_center {
-                        // (the system cursor is hidden: an image that isn't
-                        // there leaves Roblox's arrow, not nothing)
-                        gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), rustudio_engine::mouse_lock::LOCKED_ARROW, at);
+                    if !rustudio_engine::vr::enabled() {
+                        let drawn = gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at);
+                        if drawn && !locked_center {
+                            ctx.set_cursor_icon(egui::CursorIcon::None);
+                        } else if !drawn && locked_center {
+                            // (the system cursor is hidden: an image that isn't
+                            // there leaves Roblox's arrow, not nothing)
+                            gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), rustudio_engine::mouse_lock::LOCKED_ARROW, at);
+                        }
                     }
                 }
             }
         }
         let studio = self.play_game_input() && self.studio_tool_active(None);
+        #[cfg(windows)]
+        if playing {
+            if let Some(event) = crate::openxr_windows::pointer_event(gui_rect) {
+                self.gui.input_touches(&ctx, gui_rect, &[event]);
+            }
+        }
         let touch_mode = self.touch_mode();
         let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode {
             coalesce_touch_moves(ctx.input(|i| {
@@ -7424,6 +7614,11 @@ impl Game {
         self.finish_pixel_inspect();
         self.poll_pixel_inspect(&ctx);
         self.game_viewport(ui, rect, &resp, gui_took);
+        #[cfg(windows)]
+        if self.play.as_ref().is_some_and(|s| s.showing == rustudio_engine::runtime::Side::Client) {
+            crate::openxr_windows::cache_ui(&ctx, &painter, shapes_before_gui, rect);
+            crate::openxr_windows::hide_mirrored_ui(&ctx, &painter, shapes_before_gui);
+        }
         self.draw_pixel_inspect_overlay(&ctx, &painter, rect, resp.hover_pos());
     }
 
@@ -7851,6 +8046,12 @@ impl Game {
         // sessions stay smooth at 60–144+ FPS.
         const BG_VIEWPORT_INTERVAL_S: f32 = 1.0 / 24.0;
         let hi_q = self.client_window_high_quality(idx, focused, full_quality);
+        #[cfg(windows)]
+        let hi_q = hi_q || (menu_here && crate::openxr_windows::active());
+        #[cfg(windows)]
+        let xr_direct = menu_here && crate::openxr_windows::active();
+        #[cfg(not(windows))]
+        let xr_direct = false;
         let saved_cam = std::mem::replace(&mut self.cam, client_cam);
         let cached_tex = self.renderer.as_ref().and_then(|r| r.extra_viewport_texture(slot));
         let frame_no = self.frame_no;
@@ -8031,7 +8232,7 @@ impl Game {
                 }
             }
             drop(_sfx);
-            let tex = {
+            let tex = if xr_direct { cached_tex } else {
                 let Game { renderer, render_state, play, cam, water_waves, show_wireframe, .. } = self;
                 let (fx, adorn) = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
                     Some(w) => (w.effects.drawn(), w.frame_adorn.as_slice()),
@@ -8079,19 +8280,11 @@ impl Game {
         } else {
             (cached_tex, Vec::new())
         };
-        match tex {
-            Some(id) => {
-                painter.image(
-                    id,
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            None => {
-                painter.rect_filled(rect, 0.0, theme::bg());
-            }
-        }
+        #[allow(unused_variables)]
+        let bg_shape = match tex {
+            Some(id) => painter.image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE),
+            None => painter.rect_filled(rect, 0.0, theme::bg()),
+        };
         for (p, text, font_size, c) in wire_texts {
             if let Some(at) = self.cam.project(rect, p) {
                 let col = Color32::from_rgba_unmultiplied(
@@ -8355,6 +8548,14 @@ impl Game {
                 }
             }
         }
+        #[cfg(windows)]
+        if menu_here {
+            if let Some(event) = crate::openxr_windows::pointer_event(gui_rect) {
+                if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                    win.gui.input_touches(&ctx, gui_rect, &[event]);
+                }
+            }
+        }
         let gui_took = {
             let _sgui = rustudio_core::bench::scope("client_win_gui");
             let Game {
@@ -8387,11 +8588,13 @@ impl Game {
                         )
                     };
                     if let (Some(id), Some(at)) = (image, at) {
-                        let drawn = win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at);
-                        if drawn && !lock_center_held {
-                            ctx.set_cursor_icon(egui::CursorIcon::None);
-                        } else if !drawn && lock_center_held {
-                            win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), rustudio_engine::mouse_lock::LOCKED_ARROW, at);
+                        if !rustudio_engine::vr::enabled() {
+                            let drawn = win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at);
+                            if drawn && !lock_center_held {
+                                ctx.set_cursor_icon(egui::CursorIcon::None);
+                            } else if !drawn && lock_center_held {
+                                win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), rustudio_engine::mouse_lock::LOCKED_ARROW, at);
+                            }
                         }
                     }
                 }
@@ -8598,6 +8801,7 @@ impl Game {
                         }
                     }
                 }
+                if !xr_direct {
                 let (world_batches, adorn_list) = match play.as_ref().and_then(|s| s.client_windows.get(idx)) {
                     Some(w) => (w.gui.world_batches.as_slice(), w.frame_adorn.as_slice()),
                     None => (&[][..], &[][..]),
@@ -8623,6 +8827,17 @@ impl Game {
                 if extra_active {
                     r.end_extra_viewport(slot);
                 }
+                }
+            }
+            #[cfg(windows)]
+            if menu_here && self.swap_client_window_scene(idx) {
+                if let Some((id, eye_size)) = crate::openxr_windows::present(self, Some(idx)) {
+                    let uv = mirror_uv(rect, eye_size);
+                    let mut mesh = egui::epaint::Mesh::with_texture(id);
+                    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+                    painter.set(bg_shape, egui::Shape::mesh(mesh));
+                }
+                self.swap_client_window_scene(idx);
             }
         }
 
@@ -9112,6 +9327,11 @@ impl Game {
             }
         }
 
+        #[cfg(windows)]
+        if menu_here {
+            crate::openxr_windows::cache_ui(&ctx, &painter, client_shapes_before_gui, rect);
+            crate::openxr_windows::hide_mirrored_ui(&ctx, &painter, client_shapes_before_gui);
+        }
         // Restore Main (Server) window camera.
         self.cam = saved_cam;
         Some(ClientView { resp, drawn: render_3d })

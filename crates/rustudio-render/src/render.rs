@@ -13960,6 +13960,29 @@ impl Renderer {
         id
     }
 
+    pub fn render_monitor_with_effects(&mut self, rs: &egui_wgpu::RenderState, slot: u64,
+        size: [u32; 2], frame: &Frame<'_>, fx: Option<&crate::world_gui::FxFrame>,
+        font_update: (u64, Option<[u32; 4]>), batches: &[crate::world_gui::GuiBatch],
+        tone_curve: Option<[f32; 5]>, refresh_shadows: bool,
+        highlights: &[crate::highlight::HighlightDraw]) -> Option<egui::TextureId> {
+        self.finish_frame(rs);
+        crate::render_thread::wait();
+        self.swap_monitor_target(slot);
+        self.set_preserve_shadow_cache(!refresh_shadows);
+        let id = self.render_with_effects(rs, size, frame, fx);
+        self.draw_world_gui(rs, font_update, batches, tone_curve);
+        self.finish_frame(rs);
+        self.draw_highlights(rs, highlights);
+        crate::render_thread::wait();
+        self.set_preserve_shadow_cache(false);
+        self.swap_monitor_target(slot);
+        id
+    }
+
+    /// Finished monitor image, suitable for copying after render_monitor.
+    pub fn monitor_image(&self, slot: u64) -> Option<wgpu::Texture> {
+        self.extra_viewports.get(&slot)?.target.as_ref().map(|t| t.display.clone())
+    }
     fn swap_monitor_target(&mut self, slot: u64) {
         let entry = self.extra_viewports.entry(slot).or_default();
         std::mem::swap(&mut self.water_clock, &mut entry.water_clock);

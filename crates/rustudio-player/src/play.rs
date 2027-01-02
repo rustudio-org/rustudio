@@ -4660,6 +4660,8 @@ impl Game {
     pub fn stop_play_now(&mut self, host: &mut dyn GameHost) {
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
+        #[cfg(windows)]
+        crate::openxr_windows::stop(self.render_state.as_ref());
         self.cancel_play_start();
         rustudio_core::load_trace::mark("session: ending");
         self.silence();
@@ -10887,6 +10889,8 @@ impl Game {
                 .as_mut()
                 .map(|s| {
                     let mut frame = s.gamepads.poll(accepts_gamepad);
+                    #[cfg(windows)]
+                    s.gamepads.inject_openxr(&mut frame, accepts_gamepad);
                     let pad = std::mem::take(&mut s.pad_inputs);
                     if accepts_gamepad {
                         frame.inputs.extend(pad);
@@ -11522,6 +11526,7 @@ impl Game {
                     ev(state, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
                 }
             }
+            rustudio_engine::runtime::domains::gui_input::step_vr(&rt.lua);
             rt.dispatch();
 
             // Render step (Studio 0.747 `render_step_order`):

@@ -1146,7 +1146,8 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                     return 1;
                 }
             }
-            if rt.plain || rt.child_only || (key == "Position" && rt.core_special && rt.domains == 0 && !rt.ext && !rt.restricted && doc::is_a(class.as_str(), "BasePart")) {
+            // VRDeviceName is computed from OpenXR and must use the routed read.
+            if key != "VRDeviceName" && (rt.plain || rt.child_only || (key == "Position" && rt.core_special && rt.domains == 0 && !rt.ext && !rt.restricted && doc::is_a(class.as_str(), "BasePart"))) {
                 let direct_ok = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
                     let d = w.d();
                     let i = d.dom.get_by_ref(r)?;

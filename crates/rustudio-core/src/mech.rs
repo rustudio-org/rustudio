@@ -1927,6 +1927,13 @@ pub const SELECTION_SPHERE_OUTLINE_SHELL: f32 = 1.0;
 /// Half-width (in studs) of each 3D border bar on SurfaceSelection face outlines (full bar width = 0.4).
 pub const SURFACE_SELECTION_BORDER_THICKNESS: f32 = 0.2;
 
+/// Estimated fraction of each eye's angular extent reserved for the VR UI.
+pub const XR_UI_WIDTH_FRACTION: f32 = 0.75;
+pub const XR_UI_HEIGHT_FRACTION: f32 = 0.75;
+
+/// Estimated smoothing time in seconds for the spatial VR interface.
+pub const XR_PANEL_FOLLOW_SECONDS: f32 = 0.12;
+
 // "Class.Member is a stub (it does nothing here)" in the Output (rustudio's own message; stubs.rs)
 pub const STUB_LINES: usize = 5; // members named on a line of their own in a session; later ones share one line
 pub const STUB_GROUP_QUIET: f64 = 1.0; // seconds without another such member before that shared line is printed

@@ -446,8 +446,8 @@ the same constant.
 | | Has an effect | None | None, and none expected | Unsure |
 |---|---|---|---|---|
 | Properties a script can set | 1691 | 285 | 184 | 38 |
-| Read-only properties | 347 | 17 | 18 | 10 |
-| Events | 311 | 8 | 45 | 3 |
+| Read-only properties | 348 | 17 | 17 | 10 |
+| Events | 313 | 8 | 43 | 3 |
 | Functions | 1254 | 32 | 13 | 8 |
 | Callbacks | 9 | 1 | 0 | 0 |
 
@@ -483,9 +483,9 @@ Stub functions (each says so on its first call): **AdService** RegisterDisclosur
 None expected, never reported:
 
 - Studio's own tools: 182 members of AdPlacement, AnimationImportData, AssetDeliveryProxy, AssetPatchSettings, AuroraScriptObject, BaseImportData, ExecutedRemoteCommand, Feature, FeatureMatchingService, FunctionalTest, GroupImportData, ImportSession, IncrementalPatchBuilder, LiveSyncService, MaterialImportData, MeshImportData, MicroProfilerService, NetworkClient, NetworkMarker, NetworkSettings, PatchMapping, PluginAction, PluginDragEvent, PluginGui, PluginMenu, PluginToolbarButton, RTAnimationTracker, ReflectionMetadataClass, ReflectionMetadataItem, RenderingTest, RootImportData, RuntimeContentService, SceneAnalysisService, ScriptDebugger, StudioAttachment, StudioDeviceSimulatorService, SyncScriptBuilder, TaskScheduler, TerrainDetail, TestService, TrackerLodController.
-- Roblox's app: 40 members of AdGui, AvatarCreationService, BaseCoreGuiConfiguration, CaptureService, CapturesViewConfiguration, CoreGuiConfiguration, ExperienceInviteOptions, NotificationService, PlayerListConfiguration, PointsService, ScreenshotHud, SelfViewConfiguration, SocialService, TeleportOptions, UserGameSettings.
+- Roblox's app: 39 members of AdGui, AvatarCreationService, BaseCoreGuiConfiguration, CaptureService, CapturesViewConfiguration, CoreGuiConfiguration, ExperienceInviteOptions, NotificationService, PlayerListConfiguration, PointsService, ScreenshotHud, SelfViewConfiguration, SocialService, TeleportOptions, UserGameSettings.
 - Roblox's servers: 9 members of DataModel, TeleportService, TextGenerator, Workspace.
-- hardware rustudio does not drive: 14 members of DragDetector, GuiButton, UserInputService, VRService, VideoDeviceInput.
+- hardware rustudio does not drive: 12 members of DragDetector, GuiButton, UserInputService, VRService, VideoDeviceInput.
 - only tunes how Roblox runs: 6 members of AnimationNodeDefinition, AnimationValueNodeDefinition, Animator, SoundService, StateMachineTransitionDefinition, Workspace.
 - nothing in Studio either: 9 members of CollectionService, FloorWire, HopperBin, Humanoid, Skin, VelocityMotor.
 

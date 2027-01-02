@@ -97,6 +97,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetDeviceAcceleration", "UserInputService"),
     ("GetMouseButtonsPressed", "UserInputService"),
     ("GetUserCFrame", "UserInputService"),
+    ("GetUserCFrame", "VRService"),
+    ("GetUserCFrameEnabled", "VRService"),
+    ("RecenterUserHeadCFrame", "VRService"),
     ("RecenterUserHeadCFrame", "UserInputService"),
     ("SetNavigationGamepad", "UserInputService"),
     ("GetFocusedTextBox", "UserInputService"),
@@ -408,6 +411,7 @@ const LUA_PROPS: &[(&str, &str)] = &[
     ("VRService", "GuiInputUserCFrame"),
     ("VRService", "VRDeviceAvailable"),
     ("VRService", "VRDeviceName"),
+    ("VRService", "VRSessionActive"),
     ("VRService", "VRSessionState"),
     ("VRService", "DidPointerHit"),
     ("VRService", "LaserDistance"),
@@ -528,6 +532,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
 }
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
+    if class == "VRService" && key == "VRDeviceName" {
+        let name = if world(lua)?.side == Side::Client { crate::vr::device_name() } else { String::new() };
+        return Ok(Some(Value::String(lua.create_string(name)?)));
+    }
+    if matches!(class, "VRService" | "UserInputService") && key == "VREnabled" {
+        return Ok(Some(Value::Boolean(world(lua)?.side == Side::Client && crate::vr::enabled())));
+    }
     if let Some(s) = stored(class, key) {
         let v = world(lua)?.d().prop(r, key);
         return Ok(Some(match v {
@@ -833,6 +844,30 @@ fn input_object(lua: &Lua, fields: Table) -> mlua::Result<Value> {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     path2d::install(lua)?;
     let g = lua.create_table()?;
+    g.set("vr_device_name", lua.create_function(|lua, ()| {
+        if world(lua).is_ok_and(|w| w.side == Side::Client) { Ok(crate::vr::device_name()) } else { Ok(String::new()) }
+    })?)?;
+    g.set("vr_enabled", lua.create_function(|lua, ()| {
+        Ok(world(lua).is_ok_and(|w| w.side == Side::Client) && crate::vr::enabled())
+    })?)?;
+    g.set("vr_pose", lua.create_function(|lua, name: String| {
+        let pose = if world(lua).is_ok_and(|w| w.side == Side::Client) {
+            crate::vr::pose(&name)
+        } else { None };
+        crate::ltypes::LCFrame(pose.unwrap_or(rustudio_core::math::Xform {
+            pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY,
+        })).into_lua(lua)
+    })?)?;
+    g.set("vr_pose_enabled", lua.create_function(|lua, name: String| {
+        Ok(world(lua).is_ok_and(|w| w.side == Side::Client) && crate::vr::pose(&name).is_some())
+    })?)?;
+    g.set("vr_recenter", lua.create_function(|lua, ()| {
+        if world(lua).is_ok_and(|w| w.side == Side::Client) { crate::vr::recenter(); }
+        Ok(())
+    })?)?;
+    let vr_step: Function = lua.load(include_str!("vr_step.luau"))
+        .set_name("=rustudio.vr_step").call(g.clone())?;
+    lua.set_named_registry_value("rs_vr_step", vr_step)?;
     g.set("require_serial_input", lua.create_function(|lua, ()| crate::runtime::actor_vm::require_serial(lua))?)?;
     // fire(inst, name, ...): queue an event the way the engine does.
     g.set(
@@ -3545,6 +3580,23 @@ pub fn restyle(lua: &Lua) {
     restyle_dt(lua, 0.0);
 }
 
+/// Fires client `VRService` / `UserInputService` pose and `VREnabled` signals
+/// whenever OpenXR tracking state changes. No-op when VR has never been active.
+pub fn step_vr(lua: &Lua) {
+    if !crate::vr::ever_enabled() {
+        return;
+    }
+    if !world(lua).is_ok_and(|w| w.side == Side::Client) {
+        return;
+    }
+    let Ok(f) = lua.named_registry_value::<Function>("rs_vr_step") else { return };
+    if let Err(e) = f.call::<()>(()) {
+        if let Ok(mut w) = world(lua) {
+            w.output.push((rustudio_core::log::Level::Error, format!("vr_step: {}", error_message(&e))));
+        }
+    }
+}
+
 /// Runs one client style pass (stepping running transitions by `dt`, then resolving rules).
 pub fn restyle_dt(lua: &Lua, dt: f64) {
     let Ok(m) = module(lua) else { return };
@@ -4541,5 +4593,179 @@ mod prompt_ui_tests {
             teardown_fires >= 1,
             "removing last StyleLink in native fast mode must fire StyledProp teardown signal"
         );
+    }
+
+    #[test]
+    fn vr_service_and_user_input_service_poses_and_signals() {
+        use glam::{Mat3, Vec3};
+        use rustudio_core::math::Xform;
+
+        let _guard = crate::vr::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::vr::clear();
+
+        let client_rt = crate::runtime::Runtime::new().unwrap();
+        let mut cw = crate::runtime::World::new(Document::new_place(), crate::runtime::RunMode::Play);
+        cw.side = Side::Client;
+        client_rt.enter(cw);
+        client_rt.bind_globals().unwrap();
+
+        let server_rt = crate::runtime::Runtime::new().unwrap();
+        let mut sw = crate::runtime::World::new(Document::new_place(), crate::runtime::RunMode::Play);
+        sw.side = Side::Server;
+        server_rt.enter(sw);
+        server_rt.bind_globals().unwrap();
+
+        client_rt
+            .lua
+            .load(
+                r#"
+                local VR = game:GetService("VRService")
+                local UIS = game:GetService("UserInputService")
+                _G.vr_events = {}
+                VR:GetPropertyChangedSignal("VREnabled"):Connect(function()
+                    table.insert(_G.vr_events, "vr_enabled:" .. tostring(VR.VREnabled))
+                end)
+                UIS:GetPropertyChangedSignal("VREnabled"):Connect(function()
+                    table.insert(_G.vr_events, "uis_enabled:" .. tostring(UIS.VREnabled))
+                end)
+                VR.UserCFrameEnabled:Connect(function(cf, on)
+                    table.insert(_G.vr_events, "cframe_en:" .. cf.Name .. ":" .. tostring(on))
+                end)
+                VR.UserCFrameChanged:Connect(function(cf, val)
+                    table.insert(_G.vr_events, "vr_cf:" .. cf.Name .. ":" .. math.floor(val.Position.X + 0.5))
+                end)
+                UIS.UserCFrameChanged:Connect(function(cf, val)
+                    table.insert(_G.vr_events, "uis_cf:" .. cf.Name .. ":" .. math.floor(val.Position.X + 0.5))
+                end)
+                assert(not VR.VREnabled and not UIS.VREnabled)
+                assert(UIS.UserHeadCFrame.Position == Vector3.zero)
+                assert(UIS:GetUserCFrame(Enum.UserCFrame.Head).Position == Vector3.zero)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        crate::runtime::security::with_main_identity(&client_rt.lua, crate::runtime::security::CORE, || {
+            client_rt
+                .lua
+                .load(
+                    r#"
+                    local VR = game:GetService("VRService")
+                    assert(not VR.VRDeviceAvailable and not VR.VRSessionActive)
+                    assert(VR.VRDeviceName == "")
+                    assert(VR.VRSessionState == Enum.VRSessionState.Undefined)
+                    "#,
+                )
+                .exec()
+        })
+        .unwrap();
+
+        crate::vr::set_device_name("TestHMD".into());
+        crate::vr::publish([
+            Some(Xform { pos: Vec3::new(3.0, 4.0, 5.0), rot: Mat3::IDENTITY }),
+            Some(Xform { pos: Vec3::new(1.0, 2.0, 3.0), rot: Mat3::IDENTITY }),
+            None,
+        ]);
+        step_vr(&client_rt.lua);
+        client_rt.dispatch();
+
+        client_rt
+            .lua
+            .load(
+                r#"
+                local VR = game:GetService("VRService")
+                local UIS = game:GetService("UserInputService")
+                assert(VR.VREnabled and UIS.VREnabled)
+                assert((VR:GetUserCFrame(Enum.UserCFrame.Head).Position - Vector3.new(3, 4, 5)).Magnitude < 1e-4)
+                assert((UIS.UserHeadCFrame.Position - Vector3.new(3, 4, 5)).Magnitude < 1e-4)
+                assert((UIS:GetUserCFrame(Enum.UserCFrame.LeftHand).Position - Vector3.new(1, 2, 3)).Magnitude < 1e-4)
+                assert(VR:GetUserCFrameEnabled(Enum.UserCFrame.Head))
+                assert(VR:GetUserCFrameEnabled(Enum.UserCFrame.LeftHand))
+                assert(not VR:GetUserCFrameEnabled(Enum.UserCFrame.RightHand))
+
+                local log = table.concat(_G.vr_events, ",")
+                assert(log:find("vr_enabled:true", 1, true), "missing vr_enabled:true in " .. log)
+                assert(log:find("uis_enabled:true", 1, true), "missing uis_enabled:true in " .. log)
+                assert(log:find("cframe_en:Head:true", 1, true), "missing cframe_en:Head:true in " .. log)
+                assert(log:find("vr_cf:Head:3", 1, true), "missing vr_cf:Head:3 in " .. log)
+                assert(log:find("uis_cf:Head:3", 1, true), "missing uis_cf:Head:3 in " .. log)
+
+                UIS:RecenterUserHeadCFrame()
+                assert(UIS.UserHeadCFrame.Position.Magnitude < 1e-4, "RecenterUserHeadCFrame did not zero head")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        crate::runtime::security::with_main_identity(&client_rt.lua, crate::runtime::security::CORE, || {
+            client_rt
+                .lua
+                .load(
+                    r#"
+                    local VR = game:GetService("VRService")
+                    assert(VR.VRDeviceAvailable and VR.VRSessionActive)
+                    assert(VR.VRDeviceName == "TestHMD", "got " .. tostring(VR.VRDeviceName))
+                    assert(VR.VRSessionState == Enum.VRSessionState.Focused, "got " .. tostring(VR.VRSessionState))
+                    "#,
+                )
+                .exec()
+        })
+        .unwrap();
+
+        // Server must never observe local client OpenXR tracking.
+        server_rt
+            .lua
+            .load(
+                r#"
+                local VR = game:GetService("VRService")
+                local UIS = game:GetService("UserInputService")
+                assert(not VR.VREnabled and not UIS.VREnabled)
+                assert(UIS.UserHeadCFrame.Position == Vector3.zero)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        crate::runtime::security::with_main_identity(&server_rt.lua, crate::runtime::security::CORE, || {
+            server_rt
+                .lua
+                .load(
+                    r#"
+                    local VR = game:GetService("VRService")
+                    assert(not VR.VRDeviceAvailable and not VR.VRSessionActive)
+                    assert(VR.VRDeviceName == "")
+                    "#,
+                )
+                .exec()
+        })
+        .unwrap();
+
+        // Clearing VR must fire VREnabled false and UserCFrameEnabled false on next step_vr.
+        crate::vr::clear();
+        step_vr(&client_rt.lua);
+        client_rt.dispatch();
+        client_rt
+            .lua
+            .load(
+                r#"
+                local VR = game:GetService("VRService")
+                assert(not VR.VREnabled)
+                local log = table.concat(_G.vr_events, ",")
+                assert(log:find("vr_enabled:false", 1, true), "missing vr_enabled:false in " .. log)
+                assert(log:find("cframe_en:Head:false", 1, true), "missing cframe_en:Head:false in " .. log)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        crate::runtime::security::with_main_identity(&client_rt.lua, crate::runtime::security::CORE, || {
+            client_rt
+                .lua
+                .load(
+                    r#"
+                    local VR = game:GetService("VRService")
+                    assert(not VR.VRDeviceAvailable and not VR.VRSessionActive)
+                    assert(VR.VRSessionState == Enum.VRSessionState.Undefined)
+                    "#,
+                )
+                .exec()
+        })
+        .unwrap();
     }
 }

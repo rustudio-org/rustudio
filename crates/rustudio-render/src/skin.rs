@@ -413,6 +413,27 @@ pub fn mesh_joined_to_bones(doc: &Document, joint: Ref, boned: &mut HashMap<Ref,
     [(a, b), (b, a)].into_iter().find(|&(m, host)| is_mesh(m) && has_bones(host)).map(|(m, _)| m)
 }
 
+/// If `joint` is an enabled rigid joint touching a part with Bones (or an
+/// intermediate part in a rigged assembly), returns a host endpoint so
+/// `posed_by` also reaches multi-hop welded MeshParts.
+pub fn boned_joint_host(doc: &Document, joint: Ref, boned: &mut HashMap<Ref, bool>) -> Option<Ref> {
+    if !rustudio_core::body::is_rigid_joint(&doc.class_of(joint)?) || !rustudio_core::body::joint_enabled(doc, joint) {
+        return None;
+    }
+    let (a, b) = rustudio_core::body::joint_parts(doc, joint)?;
+    let mut has_bones = |r: Ref| *boned.entry(r).or_insert_with(|| rigged_below(doc, r, false));
+    if has_bones(a) {
+        Some(a)
+    } else if has_bones(b) {
+        Some(b)
+    } else {
+        let scope_has_bones = |r: Ref| rig_scope(doc, r).is_some_and(|m| {
+            doc.subtree(m).into_iter().any(|x| doc.class_of(x).is_some_and(|c| c == "Bone"))
+        });
+        scope_has_bones(a).then_some(a)
+    }
+}
+
 /// Whether `part` is in no Model, so that only the joints it holds itself are
 /// found.
 pub fn is_loose(doc: &Document, part: Ref) -> bool {

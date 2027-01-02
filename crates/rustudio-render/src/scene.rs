@@ -2096,8 +2096,13 @@ impl Scene {
             let same_rig = sp.mesh_asset.as_ref().filter(|_| ni.class == "MeshPart").is_none_or(|m| {
                 let now = crate::skin::deps_with(new_doc, new_r, Some(&m.id), &mut joints);
                 let had = |d: &Ref| sp.motion_deps.iter().any(|o| old_to_new.get(o) == Some(d));
-                let is_part = |d: Ref| old_doc.class_of(d).is_some_and(|c| doc::is_a(&c, "BasePart"));
-                let kept = |d: &Ref| old_to_new.get(d).is_some_and(|d| now.contains(d)) || is_part(*d);
+                let is_wrap_sibling = |d: Ref| {
+                    old_doc.dom.get_by_ref(d).is_some_and(|i| {
+                        doc::is_a(&i.class, "BasePart")
+                            && i.children().iter().any(|k| old_doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))
+                    })
+                };
+                let kept = |d: &Ref| old_to_new.get(d).is_some_and(|d| now.contains(d)) || is_wrap_sibling(*d);
                 now.is_empty() != sp.skinned && now.iter().all(had) && sp.motion_deps.iter().all(kept)
             });
             let fast_identical = same_identity
@@ -2442,7 +2447,9 @@ fn affects_parent_draw(class: &str) -> bool {
             bone_parts.extend(crate::skin::bone_part(doc, x));
             let mesh = crate::skin::mesh_joined_to_bones(doc, x, &mut boned);
             joined.extend(mesh);
-            mesh.is_some()
+            let host = crate::skin::boned_joint_host(doc, x, &mut boned);
+            bone_parts.extend(host);
+            mesh.is_some() || host.is_some()
         };
         let marks_scope = rustudio_core::bench::scope("ss_marks");
         for m in marks {
@@ -4573,6 +4580,7 @@ mod tests {
             normals: vec![Vec3::Z],
             uvs: vec![glam::Vec2::ZERO],
             colors: Vec::new(),
+            planes: Vec::new(),
             extent: Vec3::ONE,
             center: Vec3::ZERO,
             facs: None,

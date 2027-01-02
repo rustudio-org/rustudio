@@ -6314,7 +6314,11 @@ impl Document {
         }
         for (r, name, target) in restored {
             if let Some(i) = self.dom.get_by_ref_mut(r) {
-                i.properties.insert(name, Variant::Ref(target));
+                let val = Variant::Ref(target);
+                for (twin, tv) in prop_twins(i.class.as_str(), Some(i), name.as_str(), &val) {
+                    i.properties.insert(ustr(twin), tv);
+                }
+                i.properties.insert(name, val);
             }
         }
     }
@@ -12556,6 +12560,24 @@ mod spill_tests {
         doc.undo();
         doc.redo();
         assert_eq!(prop(&doc, weld_of(&doc, copies[0]), "Part1"), copies[1]);
+
+        let saved = doc.encode_all(false).expect("encode binary place");
+        let mut reopened = Document::new_place();
+        reopened.dom = Document::decode(&saved).expect("decode binary place");
+        let reopened_ws = reopened.workspace().unwrap();
+        let reopened_welds: Vec<Ref> = reopened
+            .dom
+            .get_by_ref(reopened_ws)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|&p| reopened.find_child(p, "WeldConstraint"))
+            .collect();
+        assert_eq!(reopened_welds.len(), 3);
+        for w in reopened_welds {
+            assert!(reopened.exists(prop(&reopened, w, "Part0")));
+            assert!(reopened.exists(prop(&reopened, w, "Part1")));
+        }
     }
 
     #[test]

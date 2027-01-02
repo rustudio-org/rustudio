@@ -1779,7 +1779,7 @@ impl Physics {
         let Some(hb) = self.hums.by_model.get(&model) else {
             return Some((xf, v, w));
         };
-        if hb.remote_owned || hb.held_at.is_some() {
+        if hb.remote_owned || (hb.held_at.is_some() && hb.seat.is_none()) {
             return Some((xf, v, w));
         }
         let body = hb.body;
@@ -2248,6 +2248,8 @@ impl Physics {
                     }
                 }
                 self.reset_motion_history(body);
+            } else if let Some((xf, _, _)) = restored {
+                hb.held_at = Some(xf);
             }
         }
     }
@@ -3035,6 +3037,9 @@ impl Physics {
                 }
                 if let Some(h) = self.hums.by_model.get_mut(&model) {
                     h.seat = None;
+                    if had.is_some() {
+                        h.held_at = None;
+                    }
                 }
             }
             Some((part, root_at)) => {
@@ -3071,6 +3076,7 @@ impl Physics {
                         }
                         if let Some(h) = self.hums.by_model.get_mut(&model) {
                             h.seat = Some((part, None));
+                            h.held_at = None;
                         }
                     }
                     Some(sb) => {

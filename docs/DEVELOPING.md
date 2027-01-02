@@ -195,6 +195,11 @@ with whole pixels, 120 with the pen). The value is read once at startup.
 `RUSTUDIO_HEADLESS_HZ=144` paces a headless run (and a `--bench` with it,
 which is otherwise unpaced) at that display rate instead of 60 Hz, to see
 how Play behaves on a faster monitor.
+`RUSTUDIO_PERF_FPS=unlimited` lets the player's window (and a headless run)
+draw and step as fast as it can instead of at the display's rate; a number
+(`RUSTUDIO_PERF_FPS=240`) caps it there. The editor reads the same variable
+in place of its "Editor frame limit" setting; the player ignores the setting.
+It isn't used with `--play-host` or `--play-connect`.
 `RUSTUDIO_MOTION_TRACE=FILE` writes how the player's character moves from
 one displayed frame to the next, for finding stutter: a line for each
 displayed frame, gameplay step and worker step

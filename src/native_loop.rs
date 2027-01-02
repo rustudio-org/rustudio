@@ -17,6 +17,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::WindowId;
 
 use crate::app::RustudioApp;
+use rustudio_player::frame_rate::{frame_period, next_paced_deadline};
 
 #[cfg(any(test, target_os = "android"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1244,20 +1245,6 @@ fn refresh_cap_mhz(millihertz: impl Iterator<Item = u32>) -> u32 {
     millihertz.filter(|m| *m >= 24_000).max().unwrap_or(60_000)
 }
 
-fn frame_period(millihertz: u32) -> Duration {
-    Duration::from_nanos(1_000_000_000_000u64 / u64::from(millihertz.max(1)))
-}
-
-/// Phase-locked frame deadline so timer wakeup slack doesn't accumulate across
-/// frames, while re-anchoring after an idle gap, early input redraw, or overrun
-/// so no catch-up burst runs.
-fn next_paced_deadline(prev: Option<Instant>, now: Instant, period: Duration) -> Instant {
-    match prev {
-        Some(due) if now >= due && now.saturating_duration_since(due) < period => due + period,
-        _ => now + period,
-    }
-}
-
 /// The start of the frame after one that began at `last`, paced to a display
 /// whose vblanks fall on `vblank` + k × `period`: a frame taking `chain`
 /// (CPU, then GPU) starts so it is ready `ready_phase` of a refresh after a
@@ -1766,23 +1753,6 @@ mod tests {
         assert_eq!(refresh_cap_mhz([0].into_iter()), 60_000);
         assert_eq!(frame_period(144_000), Duration::from_nanos(6_944_444));
         assert_eq!(frame_period(143_912), Duration::from_nanos(6_948_690));
-    }
-
-    #[test]
-    fn paced_deadline_keeps_grid_without_catchup_burst() {
-        let t0 = Instant::now();
-        let period = frame_period(144_000);
-        let d1 = next_paced_deadline(None, t0, period);
-        assert_eq!(d1, t0 + period);
-        // Slightly late wakeup stays on the grid instead of drifting forward.
-        let d2 = next_paced_deadline(Some(d1), d1 + Duration::from_micros(300), period);
-        assert_eq!(d2, t0 + period * 2);
-        // Idle gap (> 1 period late) re-anchors instead of bursting.
-        let after_idle = d2 + period * 3;
-        assert_eq!(next_paced_deadline(Some(d2), after_idle, period), after_idle + period);
-        // Early input-driven redraw re-anchors forward from now.
-        let early = d2 - Duration::from_millis(2);
-        assert_eq!(next_paced_deadline(Some(d2), early, period), early + period);
     }
 
     #[test]

@@ -12,7 +12,8 @@
 //!
 //! Frames are paced at 60 Hz (a display's vsync, which a windowed test run
 //! gets from gamescope), or at `RUSTUDIO_HEADLESS_HZ`, except under --bench
-//! without it, which measures unpaced. A run that only takes a picture of the
+//! without it, which measures unpaced. The player's `RUSTUDIO_PERF_FPS`
+//! (frame_rate.rs) goes before both. A run that only takes a picture of the
 //! edit view leaves the waits out while nothing is loading; the run's clock
 //! goes on as if it had waited (sim_clock::skip).
 //!
@@ -39,6 +40,9 @@ pub struct Options {
     pub size: [u32; 2],
     pub render: bool,
     pub paced: bool,
+    /// The rate a paced run keeps (`frame_rate`); Display is 60 Hz, or
+    /// `RUSTUDIO_HEADLESS_HZ`.
+    pub limit: rustudio_core::rustudio_settings::FpsLimit,
     /// Device px per logical point (`--device-scale`, 1 without it).
     pub scale: f32,
 }
@@ -179,7 +183,7 @@ pub fn run<A: eframe::App>(
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|hz| hz.is_finite() && *hz > 1e-6)
         .unwrap_or(60.0);
-    let period = Duration::from_secs_f64(1.0 / hz);
+    let period = crate::frame_rate::headless_period(opts.limit, Duration::from_secs_f64(1.0 / hz));
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     let mut owed = Vec::new();

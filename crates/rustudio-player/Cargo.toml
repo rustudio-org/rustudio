@@ -37,6 +37,8 @@ tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "io-
 rcgen = "0.13"
 rand = "0.8"
 libc = "0.2"
+# The window's Wayland frame callbacks (src/frame_rate.rs).
+winit = { version = "0.30", default-features = false }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 mlua = { version = "0.12", features = ["luau", "luau-jit"] }

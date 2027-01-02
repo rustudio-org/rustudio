@@ -2341,6 +2341,16 @@ pub fn fps_limit_mode() -> FpsLimit {
     parse_fps_limit(&v).unwrap_or(FpsLimit::Display)
 }
 
+/// The frame limit `RUSTUDIO_PERF_FPS` alone asks for, without the editor's
+/// saved one: `Err` with its text when that can't be read, None when unset.
+pub fn fps_limit_env() -> Option<Result<FpsLimit, String>> {
+    env("RUSTUDIO_PERF_FPS").map(read_fps_limit)
+}
+
+fn read_fps_limit(v: String) -> Result<FpsLimit, String> {
+    parse_fps_limit(&v).ok_or(v)
+}
+
 /// Whether a hot phone or tablet lowers the frame rate (on by default).
 pub fn fps_lowered_when_hot() -> bool {
     #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -3007,6 +3017,9 @@ mod tests {
         assert_eq!(parse_fps_limit("0"), Some(FpsLimit::Unlimited));
         assert_eq!(parse_fps_limit("144"), Some(FpsLimit::Cap(144.0)));
         assert_eq!(parse_fps_limit(" 97.5 fps"), Some(FpsLimit::Cap(97.5)));
+        assert_eq!(read_fps_limit("unlimited".into()), Ok(FpsLimit::Unlimited));
+        assert_eq!(read_fps_limit("240".into()), Ok(FpsLimit::Cap(240.0)));
+        assert_eq!(read_fps_limit("fast".into()), Err("fast".into()));
         assert_eq!(parse_fps_limit("-5"), None);
         assert_eq!(parse_fps_limit("abc"), None);
     }

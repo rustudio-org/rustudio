@@ -44,6 +44,12 @@ const ACTIVE_CLIENT_STEP: Duration = Duration::from_nanos(16_666_667);
 /// enter a spurious `recv_timeout` sleep while still preventing unpaced
 /// headless benchmarks from spinning Lua at thousands of Hz.
 const MIN_DISPLAY_STEP: Duration = Duration::from_nanos(3_000_000);
+
+/// The spacing in force: none where `RUSTUDIO_PERF_FPS` sets the window's rate.
+fn min_display_step() -> Duration {
+    if crate::frame_rate::from_variable() { Duration::ZERO } else { MIN_DISPLAY_STEP }
+}
+
 /// Bounded wait budget on `Main` when joining the focused client thread's
 /// in-flight display frame before presenting on high-refresh / unpaced runs.
 pub(super) const CLIENT_JOIN_BUDGET: Duration = Duration::from_millis(3);
@@ -111,7 +117,7 @@ fn compute_step_deadline(
         // frames never add an extra 3 ms sleep before processing input.
         last_step
     } else if active && has_new_display_frame {
-        last_step + MIN_DISPLAY_STEP
+        last_step + min_display_step()
     } else if active_presenting {
         last_display_at
             .map(|t| t + ACTIVE_PRESENT_WINDOW)

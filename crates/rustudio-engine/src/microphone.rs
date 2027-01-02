@@ -568,6 +568,78 @@ mod device {
     }
 }
 
+/// A person's microphone for the tests of a whole game. It speaks as the game
+/// steps ([`Stepped::speak`]), not by the computer's clock: the graph plays the
+/// same samples however slowly the steps and the microphone's thread run.
+#[cfg(test)]
+pub(crate) struct Stepped {
+    microphone: Arc<Microphone>,
+    pub opened: Arc<AtomicUsize>,
+    /// Samples spoken, and how many of them the thread has passed on.
+    spoken: Arc<AtomicUsize>,
+    passed_on: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+impl Stepped {
+    /// `sound`: each sample by its number, at 48 kHz.
+    pub fn new(
+        permission: impl Fn() -> Permission + Send + Sync + 'static,
+        sound: impl Fn(usize) -> f32 + Send + Sync + 'static,
+    ) -> Self {
+        let counters: [Arc<AtomicUsize>; 3] = Default::default();
+        let [opened, spoken, passed_on] = counters.clone();
+        let sound = Arc::new(sound);
+        let open = move |ring: Arc<Ring>| {
+            opened.fetch_add(1, Ordering::SeqCst);
+            let (spoken, passed_on, sound) = (Arc::clone(&spoken), Arc::clone(&passed_on), Arc::clone(&sound));
+            let mut made = spoken.load(Ordering::SeqCst);
+            Ok(Device {
+                rate: 48_000,
+                is_lost: Box::new(move || {
+                    // (asked again only after it passed on the last ones)
+                    passed_on.store(made, Ordering::SeqCst);
+                    let due = spoken.load(Ordering::SeqCst);
+                    ring.push((made..due).map(|i| sound(i)));
+                    made = due;
+                    false
+                }),
+                stream: Box::new(()),
+            })
+        };
+        let microphone = Microphone::new(open, permission);
+        microphone.arm();
+        let [opened, spoken, passed_on] = counters;
+        Self { microphone, opened, spoken, passed_on }
+    }
+
+    /// The next `n` samples, which the graph can read when this returns. None
+    /// while the microphone is muted or nobody uses it.
+    pub fn speak(&self, n: usize) {
+        let wait = |is_done: &dyn Fn(&Status) -> bool| {
+            let start = Instant::now();
+            while !is_done(&self.microphone.status()) {
+                assert!(start.elapsed() < Duration::from_secs(60), "the microphone's thread hangs");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait(&|s| s.is_open || s.is_muted || !s.is_wanted);
+        if self.microphone.status().is_open {
+            let due = self.spoken.fetch_add(n, Ordering::SeqCst) + n;
+            wait(&|s| !s.is_open || self.passed_on.load(Ordering::SeqCst) >= due);
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for Stepped {
+    type Target = Arc<Microphone>;
+
+    fn deref(&self) -> &Arc<Microphone> {
+        &self.microphone
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

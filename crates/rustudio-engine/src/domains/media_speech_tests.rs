@@ -385,7 +385,7 @@ fn text_keeps_its_last_characters() {
 /// never asks both at once, and opens/sends nothing when either is refused.
 #[test]
 fn microphone_to_speech_to_text_needs_both_permissions() {
-    use crate::microphone::{Device, Microphone, Ring};
+    use crate::microphone::Stepped;
     use rbx_dom_weak::InstanceBuilder;
     use rustudio_core::rustudio_settings::Permission;
     use std::sync::Mutex;
@@ -395,36 +395,16 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
     let _signed = Signed::at(Some(&server));
 
     let make = |perm: Permission| {
-        let opens = Arc::new(AtomicUsize::new(0));
         let speaking = Arc::new(AtomicBool::new(false));
         let permission = Arc::new(Mutex::new(perm));
-        let (o, sp, p) = (Arc::clone(&opens), Arc::clone(&speaking), Arc::clone(&permission));
-        let mic = Microphone::new(
-            move |ring: Arc<Ring>| {
-                o.fetch_add(1, Ordering::SeqCst);
-                let sp = Arc::clone(&sp);
-                let (start, mut made) = (Instant::now(), 0usize);
-                Ok(Device {
-                    rate: 48_000,
-                    is_lost: Box::new(move || {
-                        let due = (start.elapsed().as_secs_f64() * 48_000.0) as usize;
-                        let talk = sp.load(Ordering::Relaxed);
-                        ring.push((made..due).map(|i| {
-                            if talk {
-                                0.3 * (i as f32 / 48_000.0 * std::f32::consts::TAU * 200.0).sin()
-                            } else {
-                                0.0
-                            }
-                        }));
-                        made = due;
-                        false
-                    }),
-                    stream: Box::new(()),
-                })
-            },
+        let (sp, p) = (Arc::clone(&speaking), Arc::clone(&permission));
+        let mic = Stepped::new(
             move || *p.lock().unwrap(),
+            move |i| {
+                let loud = if sp.load(Ordering::Relaxed) { 0.3 } else { 0.0 };
+                loud * (i as f32 / 48_000.0 * std::f32::consts::TAU * 200.0).sin()
+            },
         );
-        mic.arm();
 
         let rt = Runtime::new().unwrap();
         let mut d = Document::new_place();
@@ -453,20 +433,20 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
             .set_name("=mic_stt")
             .exec()
             .unwrap();
-        (Game(rt), mic, opens, speaking, permission)
+        (Game(rt), mic, speaking, permission)
     };
 
     // 1. Speech-to-text refused while microphone is allowed: mic never opens, nothing sent.
     gate::set_place(unsaved());
     gate::answer(&unsaved(), Answer::Never);
     {
-        let (game, mic, opens, speaking, _) = make(Permission::Allowed);
+        let (game, mic, speaking, _) = make(Permission::Allowed);
         speaking.store(true, Ordering::Relaxed);
         for _ in 0..20 {
             game.0.step(1.0 / 60.0);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(opens.load(Ordering::SeqCst), 0, "mic must not open when STT is refused");
+        assert_eq!(mic.opened.load(Ordering::SeqCst), 0, "mic must not open when STT is refused");
         assert!(!mic.status().is_open);
         assert!(server.requests().is_empty());
     }
@@ -475,26 +455,26 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
     gate::set_place(unsaved());
     gate::answer(&unsaved(), Answer::Allow);
     {
-        let (game, mic, opens, speaking, _) = make(Permission::Denied);
+        let (game, mic, speaking, _) = make(Permission::Denied);
         speaking.store(true, Ordering::Relaxed);
         for _ in 0..20 {
             game.0.step(1.0 / 60.0);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(opens.load(Ordering::SeqCst), 0, "mic must not open when denied");
+        assert_eq!(mic.opened.load(Ordering::SeqCst), 0, "mic must not open when denied");
         assert!(!mic.status().is_open);
         assert!(server.requests().is_empty());
     }
 
     // 3. Both start Ask: asked one at a time, then audio flows to the service once both allow.
     gate::set_place(unsaved());
-    let (game, mic, opens, speaking, permission) = make(Permission::Ask);
+    let (game, mic, speaking, permission) = make(Permission::Ask);
     for _ in 0..5 {
         game.0.step(1.0 / 60.0);
     }
     assert_eq!(gate::question(), Some(unsaved()), "STT asks first");
     assert!(!mic.status().is_asking, "both dialogs must not open at once");
-    assert_eq!(opens.load(Ordering::SeqCst), 0);
+    assert_eq!(mic.opened.load(Ordering::SeqCst), 0);
 
     gate::answer(&unsaved(), Answer::Allow);
     for _ in 0..5 {
@@ -502,36 +482,29 @@ fn microphone_to_speech_to_text_needs_both_permissions() {
     }
     assert_eq!(gate::question(), None);
     assert!(mic.status().is_asking, "mic asks once STT is allowed");
-    assert_eq!(opens.load(Ordering::SeqCst), 0);
+    assert_eq!(mic.opened.load(Ordering::SeqCst), 0);
 
     *permission.lock().unwrap() = Permission::Allowed;
     speaking.store(true, Ordering::Relaxed);
-    // (generous: a recording ends after 1.25 s of the game's time, some 80
-    // steps, however long a step takes)
-    let limit = Duration::from_secs(60);
-    let end = Instant::now() + limit;
-    let mut detected = false;
-    while Instant::now() < end {
-        game.0.step(1.0 / 60.0);
-        std::thread::sleep(Duration::from_millis(16));
-        if game.eval("return stt.VoiceDetected") == "true" {
-            detected = true;
-            break;
+    let step = |steps: usize| {
+        for _ in 0..steps {
+            game.0.step(1.0 / 60.0);
+            mic.speak(48_000 / 60);
         }
-    }
-    assert!(detected, "VoiceDetected should trigger from fake microphone");
+    };
+    step(30);
+    assert_eq!(game.eval("return stt.VoiceDetected"), "true", "the microphone is heard");
     // Speak a little longer than TRANSCRIBE_MIN_CLIP_S, then go silent to end the clip.
-    for _ in 0..45 {
-        game.0.step(1.0 / 60.0);
-        std::thread::sleep(Duration::from_millis(16));
-    }
+    step(45);
     speaking.store(false, Ordering::Relaxed);
-    let end = Instant::now() + limit;
+    step(120);
+    // (the answer comes by the real network)
+    let end = Instant::now() + Duration::from_secs(60);
     while Instant::now() < end && game.eval("return stt.Text").is_empty() {
-        game.0.step(1.0 / 60.0);
-        std::thread::sleep(Duration::from_millis(16));
+        step(1);
+        std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert_eq!(mic.opened.load(Ordering::SeqCst), 1);
     assert_eq!(game.eval("return stt.Text"), "hello from mic");
     assert_eq!(server.requests().len(), 1);
 }

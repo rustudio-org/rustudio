@@ -1896,7 +1896,16 @@ impl Game {
             // away and gave it back group by group.
             let gone = (budgeted && !layered).then(|| renderer.world_items_where(|r| scene.get(r).is_none()));
             match gone {
-                Some((gone, true)) => changes.removed.extend(gone),
+                Some((gone, true)) => {
+                    for &r in &gone {
+                        if !renderer.is_layered(r) {
+                            for slot in rustudio_render::skin::forget_part(r) {
+                                renderer.free_skin_slot(slot);
+                            }
+                        }
+                    }
+                    changes.removed.extend(gone);
+                }
                 _ => {
                     if layered {
                         renderer.clear_layered_items();

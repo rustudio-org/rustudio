@@ -907,3 +907,189 @@ fn scroll_nested_clips_and_rotated_cards_preserve_memo_and_parity() {
         }
     }
 }
+
+/// A large page: a scrolling column of rows that size themselves, each with a
+/// caption and a list of cards, each card a picture with a badge over two
+/// lines of text.
+const PAGE: &str = r##"
+local make = Instance.new
+local function list(parent, dir, pad)
+    local l = make("UIListLayout")
+    l.FillDirection = dir
+    l.Padding = UDim.new(0, pad)
+    l.SortOrder = Enum.SortOrder.LayoutOrder
+    l.Parent = parent
+end
+local function label(parent, order, text, width)
+    local t = make("TextLabel")
+    t.AutomaticSize = if width then Enum.AutomaticSize.Y else Enum.AutomaticSize.XY
+    t.Size = if width then UDim2.new(1, 0, 0, 0) else UDim2.new()
+    t.Text = text
+    t.TextSize = 14
+    t.LayoutOrder = order
+    t.Parent = parent
+    return t
+end
+local function card(i)
+    local c = make("Frame")
+    c.Name = "Card" .. i
+    c.LayoutOrder = i
+    c.Size = UDim2.fromOffset(120, 0)
+    c.AutomaticSize = Enum.AutomaticSize.Y
+    list(c, Enum.FillDirection.Vertical, 6)
+    local picture = make("ImageLabel")
+    picture.Size = UDim2.fromScale(1, 1)
+    picture.SizeConstraint = Enum.SizeConstraint.RelativeXX
+    picture.Parent = c
+    make("UIGradient", picture)
+    local badge = make("Frame")
+    badge.AnchorPoint = Vector2.one
+    badge.Position = UDim2.new(1, -4, 1, -4)
+    badge.AutomaticSize = Enum.AutomaticSize.XY
+    badge.Parent = picture
+    list(badge, Enum.FillDirection.Horizontal, 2)
+    label(badge, 1, "#" .. i)
+    local texts = make("Frame")
+    texts.Size = UDim2.fromScale(1, 0)
+    texts.AutomaticSize = Enum.AutomaticSize.Y
+    texts.LayoutOrder = 2
+    list(texts, Enum.FillDirection.Vertical, 2)
+    label(texts, 1, "Item number " .. i, true)
+    label(texts, 2, "ten coins each", true)
+    texts.Parent = c
+    return c
+end
+local function row(parent, r, cards)
+    local f = make("Frame")
+    f.Name = "Row" .. r
+    f.LayoutOrder = r
+    f.Size = UDim2.fromScale(1, 0)
+    f.AutomaticSize = Enum.AutomaticSize.Y
+    list(f, Enum.FillDirection.Vertical, 8)
+    label(f, 1, "Row " .. r, true)
+    local shelf = make("Frame")
+    shelf.Name = "Shelf"
+    shelf.LayoutOrder = 2
+    shelf.Size = UDim2.fromScale(1, 0)
+    shelf.AutomaticSize = Enum.AutomaticSize.Y
+    list(shelf, Enum.FillDirection.Horizontal, 12)
+    for i = 1, cards do card(i).Parent = shelf end
+    shelf.Parent = f
+    f.Parent = parent
+    return f
+end
+local function page(gui, rows, cards)
+    local body = make("Frame")
+    body.Size = UDim2.fromScale(1, 1)
+    local scroll = make("ScrollingFrame")
+    scroll.Size = UDim2.fromScale(1, 1)
+    scroll.CanvasSize = UDim2.new()
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    local pad = make("UIPadding", scroll)
+    pad.PaddingLeft = UDim.new(0, 12)
+    local column = make("Frame")
+    column.Size = UDim2.fromScale(1, 0)
+    column.AutomaticSize = Enum.AutomaticSize.Y
+    column.Parent = scroll
+    list(column, Enum.FillDirection.Vertical, 16)
+    for r = 1, rows do row(column, r, cards) end
+    scroll.Parent = body
+    body.Parent = gui
+    return column
+end
+"##;
+
+/// What reading AbsolutePosition and AbsoluteSize of every object of a page
+/// costs: first, again, and with writes between the reads.
+#[test]
+#[ignore]
+fn bench_box_reads() {
+    crate::runtime::ext::ABS_RECHECK.set(false);
+    let rows: usize = std::env::var("RUSTUDIO_BOX_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    for drawn in [false, true] {
+        let (rt, _) = client_runtime();
+        let lua = &rt.lua;
+        let env = crate::globals_parity::harness_env(lua).unwrap();
+        let src = format!(
+            r##"{PAGE}
+local gui = make("ScreenGui")
+local other = make("ScreenGui")
+local aside = make("Frame", other)
+local column = page(gui, {rows}, 10)
+gui.Parent = game.Players.LocalPlayer.PlayerGui
+other.Parent = gui.Parent
+local objects = {{}}
+for _, d in gui:GetDescendants() do if d:IsA("GuiObject") then table.insert(objects, d) end end
+local gradients = gui:QueryDescendants("UIGradient")
+local function timed(name, n, f)
+    -- (what the one before left to work out again isn't this one's)
+    for _, o in objects do local _ = o.AbsoluteSize end
+    local t = os.clock()
+    f()
+    t = os.clock() - t
+    print(string.format("%-58s %9.2f ms  %9.2f us each", name, t * 1e3, t * 1e6 / n))
+end
+local function read(between)
+    return function()
+        for i, o in objects do
+            if between then between(i, o) end
+            local _ = o.AbsolutePosition.Y + o.AbsoluteSize.Y
+        end
+    end
+end
+local M = {{ n = #objects }}
+local n = #objects
+function M.run(what)
+    print(what, n, "objects")
+    local t = os.clock()
+    read()()
+    print(string.format("%-58s %9.2f ms  %9.2f us each", "first reads", (os.clock() - t) * 1e3, (os.clock() - t) * 1e6 / n))
+    timed("again", n, read())
+    timed("a color written before each", n, read(function(i, o) o.BackgroundColor3 = Color3.new(i / n, 0, 0) end))
+    timed("a gradient moved before each", n, read(function(i) gradients[i % #gradients + 1].Offset = Vector2.new(i / n, 0) end))
+    timed("Size written as it is before each", n, read(function(_, o) o.Size = o.Size end))
+    timed("another ScreenGui's Size written before each", n, read(function(i) aside.Size = UDim2.fromOffset(i, 1) end))
+    timed("a gradient added before each tenth", n, read(function(i, o) if i % 10 == 0 then make("UIStroke", o) end end))
+    timed("a badge moved before each tenth", n, read(function(i) if i % 10 == 0 then gradients[i % #gradients + 1].Parent:FindFirstChildOfClass("Frame").Position = UDim2.fromOffset(i, 0) end end))
+    timed("a text written before each tenth", n, read(function(i) if i % 10 == 0 then column.Row1.TextLabel.Text = "Row " .. i end end))
+    local shelf = column.Row2.Shelf
+    timed("50 cards added, each read as it arrives", 50, function()
+        for i = 1, 50 do
+            local c = card(100 + i)
+            c.Parent = shelf
+            local _ = c.AbsoluteSize.Y + c.ImageLabel.AbsoluteSize.Y
+        end
+    end)
+    timed("50 rows added, then every new object read", 50, function()
+        local new = {{}}
+        for i = 1, 5 do
+            for _, d in row(column, 100 + i, 10):GetDescendants() do if d:IsA("GuiObject") then table.insert(new, d) end end
+        end
+        for _, o in new do local _ = o.AbsoluteSize.Y end
+    end)
+end
+return M
+"##
+        );
+        let m: mlua::Table = lua.load(src).set_name("=bench").set_environment(env).call(()).unwrap();
+        if drawn {
+            // the page as Play hands it over, laid out by the walk
+            let ctx = egui::Context::default();
+            let (mut gui, cam, mut store) = (Gui::default(), Camera::default(), AssetStore::default());
+            for frame in 1..=3u64 {
+                let mut w = rt.world_mut().unwrap();
+                let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+                draw_frame(&ctx, &mut gui, w.dm(), &cam, &mut store, rect, None, false);
+                w.input.gui_layout = gui.layout.clone();
+                w.input.gui_layout_gen = frame;
+            }
+        } else {
+            rt.world_mut().unwrap().input.gui_layout_gen = 1;
+        }
+        crate::runtime::ext::fire_layout_changes(lua).unwrap();
+        m.get::<mlua::Function>("run").unwrap().call::<()>(if drawn { "drawn" } else { "not drawn yet" }).unwrap();
+        for (_, line) in rt.leave().output {
+            println!("{}", line.split("  \u{2014}").next().unwrap_or_default());
+        }
+    }
+}

@@ -922,6 +922,9 @@ side {
     pub(crate) styled_layout_marks: Vec<doc::Mark>,
     pub(crate) read_layout: rustc_hash::FxHashMap<Ref, ext::ReadLayout>,
     pub(crate) read_layout_text_gen: u64,
+    /// The sizes the reads measured (`AutomaticSize`, a list's items), kept
+    /// until something in what was measured changes.
+    pub(crate) kept_sizes: crate::gui::KeptSizes,
     /// something they depend on changes: a script reading the same undrawn
     /// objects again (a game's marquee poll: 277 labels every 0.5 s,
     /// most in hidden menus) laid each one out again on every read.
@@ -930,7 +933,8 @@ side {
     /// by `abs_clock`. `abs_child_stamps`: when a container's children-only
     /// layout (UIListLayout/UIGridLayout/UIPadding/CanvasPosition) last
     /// changed without altering the container's own box. `abs_epoch` moves
-    /// with the journal and the drawn layout (`abs_epoch_key`); a read kept
+    /// with the last journal entry that may change a layout (`abs_moved`)
+    /// and the drawn layout (`abs_epoch_key`); a read kept
     /// in the current one is not checked again. `abs_holders`: the non-GUI
     /// objects on the way up of a kept read (a Folder, a Model holding frames).
     pub(crate) abs_memo: rustc_hash::FxHashMap<Ref, ext::AbsMemo>,
@@ -942,6 +946,7 @@ side {
     /// polling (e.g. `web_social_http`) can pace burst completions per step.
     pub(crate) step_seq: u64,
     pub(crate) abs_epoch: u64,
+    pub(crate) abs_moved: u64,
     pub(crate) abs_epoch_key: (u64, u64),
     pub(crate) abs_holders: rustc_hash::FxHashSet<Ref>,
     /// TextBounds measured for reads of undrawn text (`ext::text_bounds_kept`),
@@ -2892,6 +2897,7 @@ impl World {
             styled_layout_marks: Vec::new(),
             read_layout: Default::default(),
             read_layout_text_gen: 0,
+            kept_sizes: Default::default(),
             abs_memo: Default::default(),
             abs_memo_key: None,
             abs_stamps: Default::default(),
@@ -2899,6 +2905,7 @@ impl World {
             abs_clock: 0,
             step_seq: 0,
             abs_epoch: 0,
+            abs_moved: 0,
             abs_epoch_key: (u64::MAX, u64::MAX),
             abs_holders: Default::default(),
             text_memo: Default::default(),
@@ -18752,6 +18759,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.scroll_seen.remove(x);
                 w.abs_memo.remove(x);
                 w.text_memo.remove(x);
+                w.kept_sizes.forget(*x);
                 w.abs_stamps.remove(x);
                 w.abs_holders.remove(x);
                 w.started.remove(x);

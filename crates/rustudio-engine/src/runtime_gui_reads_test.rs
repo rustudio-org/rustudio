@@ -217,6 +217,7 @@ fn from_nothing(w: &mut World, r: Ref) -> Vec<f32> {
         std::mem::take(&mut w.abs_memo),
         std::mem::take(&mut w.text_memo),
         std::mem::take(&mut w.read_layout),
+        std::mem::take(&mut w.kept_sizes),
     );
     let class = w.d().class_of(r).unwrap();
     let mut out = Vec::new();
@@ -235,7 +236,7 @@ fn from_nothing(w: &mut World, r: Ref) -> Vec<f32> {
         let (canvas, window) = scrolling_sizes(w, r);
         out.extend([canvas[0], canvas[1], window[0], window[1]]);
     }
-    (w.abs_memo, w.text_memo, w.read_layout) = kept;
+    (w.abs_memo, w.text_memo, w.read_layout, w.kept_sizes) = kept;
     out
 }
 
@@ -353,6 +354,7 @@ fn kept_gui_reads_fire_the_same_signals() {
                     w.abs_memo.clear();
                     w.text_memo.clear();
                     w.read_layout.clear();
+                    w.kept_sizes.clear();
                 };
                 if k == 1 {
                     forget(e);

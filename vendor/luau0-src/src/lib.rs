@@ -138,7 +138,8 @@ impl Build {
             println!("cargo:rerun-if-env-changed=WASI_SDK_PATH");
             let candidate = env::var_os("WASI_SDK_PATH")
                 .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/wasi-sdk")));
+                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/wasi-sdk")))
+                .or_else(|| env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".local/wasi-sdk")));
             let sdk = candidate
                 // rustudio: the Windows wasi-sdk names it clang++.exe. Only this
                 // check needs the ending, because Command adds .exe on Windows
@@ -163,8 +164,8 @@ impl Build {
         if let Some(ref sdk) = wasi_sdk {
             let sysroot = sdk.join("share/wasi-sysroot");
             config
-                .compiler(sdk.join("bin/clang++"))
-                .archiver(sdk.join("bin/llvm-ar"))
+                .compiler(sdk.join(format!("bin/clang++{}", env::consts::EXE_SUFFIX)))
+                .archiver(sdk.join(format!("bin/llvm-ar{}", env::consts::EXE_SUFFIX)))
                 .target("wasm32-wasip1")
                 .flag("--target=wasm32-wasip1")
                 .flag(format!("--sysroot={}", sysroot.display()))

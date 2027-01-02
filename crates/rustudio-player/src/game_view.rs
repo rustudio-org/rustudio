@@ -3163,13 +3163,14 @@ impl Game {
                             // A slot on the GPU keeps the UVs it was made with,
                             // so a mesh with other UVs needs a new slot.
                             let last = draw_cache.skin.get(&r).and_then(|s| s.jobs.iter().find(|j| j.slot == (slot_key, 0)));
-                            if !rustudio_render::skin::cpu_skinning() && last.is_none_or(|j| !std::sync::Arc::ptr_eq(&j.base, &gm.base)) {
+                            let cpu = rustudio_render::skin::cpu_skinning() || !renderer.can_skin_gpu();
+                            if !cpu && last.is_none_or(|j| !std::sync::Arc::ptr_eq(&j.base, &gm.base)) {
                                 for slot in rustudio_render::skin::forget_part(slot_key) {
                                     renderer.free_skin_slot(slot);
                                 }
                             }
                             let have = rustudio_render::skin::slot_of(slot_key, corners);
-                            let mesh = if rustudio_render::skin::cpu_skinning() {
+                            let mesh = if cpu {
                                 let (p, n) = rustudio_render::skin::deform(&gm.base, &palette, Vec3::ONE, Vec3::ZERO);
                                 renderer.set_mesh(&device, &queue, have, &p, &n, &gm.base.uvs, &[])
                             } else {
